@@ -7,7 +7,7 @@
 在 AI 高频修改代码与辅助提交的工作流下，Git 客户端的核心价值正从“填表提交”转向**高信噪比的代码变更审阅与分支掌控**。MonoGit 的目标：
 
 - **去杂线、低噪音**：采用纯中性 Zinc 灰阶、大留白与克制的 1px 分层，把视觉焦点彻底留给 Diff 与分支脉络。
-- **原生双语与中文友好**：内建简体中文与英文，并在中文环境下支持「全中文」或「中文界面 + 英文核心 Git 动词（如 `Stage` / `Stash` / `Rebase`）」，兼顾阅读效率与术语准确度。
+- **原生双语与中文友好**：内建简体中文与英文，随系统语言自动切换并在中文界面统一展示地道中文 Git 术语，兼顾阅读效率与操作安全。
 - **轻量常驻**：依托原生 WKWebView 与异步 Rust Git 执行器，拒绝浏览器内核常驻与无效轮询带来的内存和 CPU 飙升。
 
 ## 技术栈
@@ -28,7 +28,7 @@ MonoGit/
   src/
     styles/tokens.css & index.css                 Mono 2.0 桌面端令牌（含例外登记）与 14 档字阶
     components/{layout,ui}/                       三栏工作台壳层与精简 Mono 2.0 组件库
-    lib/ & lib/i18n/                              Tauri IPC 封装、主题、动效与中英双语/术语模式
+    lib/ & lib/i18n/                              Tauri IPC 封装、主题、动效与前后端中英双语
     modules/{workspace,settings}/                 变更/历史三栏视图与居中双栏设置弹窗
   src-tauri/
     src/{lib.rs,commands/,db/,git/,i18n.rs,tray.rs} Tauri 2 插件、IPC Commands、SQLite、Git CLI 与托盘

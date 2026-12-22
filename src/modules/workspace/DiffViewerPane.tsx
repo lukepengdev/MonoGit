@@ -155,7 +155,7 @@ export function DiffViewerPane({
   onCopyPath,
   onRevealPath,
 }: DiffViewerPaneProps) {
-  const { t, term } = useI18n()
+  const { t } = useI18n()
   const scrollRef = useRef<HTMLDivElement>(null)
 
   const language = useMemo(
@@ -219,7 +219,7 @@ export function DiffViewerPane({
                 className="h-6 px-2 type-meta"
                 onClick={() => selectedFile && onRequestDiscardFile?.(selectedFile)}
               >
-                {term('discard')}
+                {t('workspace.diff.discard')}
               </Button>
               <Button
                 variant="secondary"
@@ -228,7 +228,7 @@ export function DiffViewerPane({
                 className="h-6 px-2 type-meta"
                 onClick={() => onStageFile?.(diff.path)}
               >
-                {term('stage')}
+                {t('workspace.diff.stage')}
               </Button>
             </>
           ) : diff.staged ? (
@@ -239,7 +239,7 @@ export function DiffViewerPane({
               className="h-6 px-2 type-meta"
               onClick={() => onUnstageHunk?.(diff, hunk)}
             >
-              {t('workspace.diff.hunkUnstage', { term: term('unstage') })}
+              {t('workspace.diff.hunkUnstage')}
             </Button>
           ) : (
             <>
@@ -250,7 +250,7 @@ export function DiffViewerPane({
                 className="h-6 px-2 type-meta"
                 onClick={() => onRequestDiscardHunk?.(diff, hunk)}
               >
-                {t('workspace.diff.hunkDiscard', { term: term('discard') })}
+                {t('workspace.diff.hunkDiscard')}
               </Button>
               <Button
                 variant="secondary"
@@ -259,7 +259,7 @@ export function DiffViewerPane({
                 className="h-6 px-2 type-meta"
                 onClick={() => onStageHunk?.(diff, hunk)}
               >
-                {t('workspace.diff.hunkStage', { term: term('stage') })}
+                {t('workspace.diff.hunkStage')}
               </Button>
             </>
           )}
@@ -308,7 +308,7 @@ export function DiffViewerPane({
                   disabled={mutating}
                   onClick={() => onUnstageFile?.(selectedFile.path)}
                 >
-                  {term('unstage')}
+                  {t('workspace.diff.unstage')}
                 </Button>
               ) : (
                 <>
@@ -318,7 +318,7 @@ export function DiffViewerPane({
                     disabled={mutating}
                     onClick={() => onRequestDiscardFile?.(selectedFile)}
                   >
-                    {term('discard')}
+                    {t('workspace.diff.discard')}
                   </Button>
                   <Button
                     variant="secondary"
@@ -326,7 +326,7 @@ export function DiffViewerPane({
                     disabled={mutating}
                     onClick={() => onStageFile?.(selectedFile.path)}
                   >
-                    {term('stage')}
+                    {t('workspace.diff.stage')}
                   </Button>
                 </>
               )}

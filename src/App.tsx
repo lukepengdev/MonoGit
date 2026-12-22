@@ -61,8 +61,14 @@ import { ThemeProvider } from '@/lib/theme'
 import { SettingsDialog, type SettingsSectionId } from '@/modules/settings/SettingsDialog'
 import { BranchPopover } from '@/modules/workspace/BranchPopover'
 import type { DiffViewMode } from '@/modules/workspace/DiffViewerPane'
+import { SyncConfirmDialog } from '@/modules/workspace/SyncConfirmDialog'
 import { WorktreePopover } from '@/modules/workspace/WorktreePopover'
 import { WorkspaceView, type PendingDiscard } from '@/modules/workspace/WorkspaceView'
+import {
+  buildSyncTooltip,
+  type SyncAction,
+  type SyncContext,
+} from '@/modules/workspace/sync-helpers'
 import { formatWorktreeShortLabel } from '@/modules/workspace/worktree-helpers'
 
 const DIFF_MODE_STORAGE_KEY = 'monogit.diffMode'
@@ -94,7 +100,7 @@ function reconcileSelectedFile(
 }
 
 function MonoGitWorkspace() {
-  const { t, term } = useI18n()
+  const { t } = useI18n()
   const { toast } = useToast()
 
   const [repos, setRepos] = useState<RepoRecord[]>([])
@@ -120,7 +126,8 @@ function MonoGitWorkspace() {
   // 分支、远端同步、储藏与工作树（M2 / M3.1）
   const [branches, setBranches] = useState<BranchInfo[]>([])
   const [loadingBranches, setLoadingBranches] = useState(false)
-  const [syncingAction, setSyncingAction] = useState<'fetch' | 'pull' | 'push' | null>(null)
+  const [syncingAction, setSyncingAction] = useState<SyncAction | null>(null)
+  const [pendingSyncAction, setPendingSyncAction] = useState<SyncAction | null>(null)
   const [pendingMergeBranch, setPendingMergeBranch] = useState<string | null>(null)
   const [stashes, setStashes] = useState<StashEntry[]>([])
   const [loadingStashes, setLoadingStashes] = useState(false)
@@ -555,6 +562,7 @@ function MonoGitWorkspace() {
     setStatus(null)
     setBranches([])
     setStashes([])
+    setPendingSyncAction(null)
     setCommits([])
     setHistoryHasMore(false)
     setHistoryNextSkip(0)
@@ -1066,10 +1074,15 @@ function MonoGitWorkspace() {
   ])
 
   const handleSync = useCallback(
-    async (action: 'fetch' | 'pull' | 'push') => {
+    async (action: SyncAction) => {
       if (!effectiveRepoPath || syncingAction) return
       setSyncingAction(action)
-      const actionLabel = term(action)
+      const actionLabel =
+        action === 'fetch'
+          ? t('topbar.fetch')
+          : action === 'pull'
+            ? t('topbar.pull')
+            : t('topbar.push')
       try {
         const res =
           action === 'fetch'
@@ -1078,7 +1091,7 @@ function MonoGitWorkspace() {
               ? await repoPull(effectiveRepoPath)
               : await repoPush(effectiveRepoPath)
         toast({
-          title: t('topbar.syncDone', { term: actionLabel }),
+          title: t('topbar.syncDone', { action: actionLabel }),
           description: res.summary || undefined,
           variant: 'success',
           duration: 2400,
@@ -1091,7 +1104,7 @@ function MonoGitWorkspace() {
         ])
       } catch (err) {
         toast({
-          title: t('topbar.syncFailed', { term: actionLabel }),
+          title: t('topbar.syncFailed', { action: actionLabel }),
           description: formatInvokeError(err),
           variant: 'danger',
         })
@@ -1107,9 +1120,16 @@ function MonoGitWorkspace() {
       refreshRepoStatus,
       syncingAction,
       t,
-      term,
       toast,
     ],
+  )
+
+  const handleConfirmSync = useCallback(
+    (action: SyncAction) => {
+      setPendingSyncAction(null)
+      void handleSync(action)
+    },
+    [handleSync],
   )
 
   const handleStashPush = useCallback(
@@ -1401,9 +1421,25 @@ function MonoGitWorkspace() {
         : t('shell.nav.worktrees')
 
   const branchLabel = status?.branch ?? activeRepo?.headLabel ?? null
-  const fetchTerm = term('fetch')
-  const pullTerm = term('pull')
-  const pushTerm = term('push')
+
+  const syncContext = useMemo<SyncContext | null>(() => {
+    if (!activeRepo) return null
+    const dirtyCount =
+      (status?.staged.length ?? 0) + (status?.unstaged.length ?? 0)
+    return {
+      repoName: activeRepo.name,
+      worktreeLabel:
+        activeWorktree && !activeWorktree.isMain
+          ? formatWorktreeShortLabel(activeWorktree)
+          : null,
+      branch: status?.branch ?? activeRepo.headLabel ?? 'HEAD',
+      isDetached: status?.isDetached ?? false,
+      upstream: status?.upstream ?? null,
+      ahead: status?.ahead ?? 0,
+      behind: status?.behind ?? 0,
+      dirtyCount,
+    }
+  }, [activeRepo, activeWorktree, status])
 
   const showWorktreePopover = Boolean(
     activeWorktree && (worktrees.length > 1 || !activeWorktree.isMain),
@@ -1453,42 +1489,46 @@ function MonoGitWorkspace() {
 
   const headerActions = (
     <>
-      {activeRepo && (
+      {activeRepo && syncContext && (
         <div className="flex items-center gap-1.5">
-          <Tooltip content={t('topbar.fetch', { term: fetchTerm })} side="bottom">
+          <Tooltip content={buildSyncTooltip('fetch', syncContext, t)} side="bottom">
             <Button
               variant="secondary"
-              size="icon-sm"
+              size="sm"
               isLoading={syncingAction === 'fetch'}
               disabled={syncingAction !== null}
-              aria-label={t('topbar.fetch', { term: fetchTerm })}
-              onClick={() => void handleSync('fetch')}
+              leftIcon={<Download className="h-3.5 w-3.5" strokeWidth={1.65} />}
+              onClick={() => setPendingSyncAction('fetch')}
             >
-              <Download className="h-3.5 w-3.5" strokeWidth={1.65} />
+              {t('topbar.fetch')}
             </Button>
           </Tooltip>
 
-          <Button
-            variant="secondary"
-            size="sm"
-            isLoading={syncingAction === 'pull'}
-            disabled={syncingAction !== null}
-            leftIcon={<ArrowDown className="h-3.5 w-3.5" strokeWidth={1.65} />}
-            onClick={() => void handleSync('pull')}
-          >
-            {t('topbar.pull', { term: pullTerm })}
-          </Button>
+          <Tooltip content={buildSyncTooltip('pull', syncContext, t)} side="bottom">
+            <Button
+              variant="secondary"
+              size="sm"
+              isLoading={syncingAction === 'pull'}
+              disabled={syncingAction !== null}
+              leftIcon={<ArrowDown className="h-3.5 w-3.5" strokeWidth={1.65} />}
+              onClick={() => setPendingSyncAction('pull')}
+            >
+              {t('topbar.pull')}
+            </Button>
+          </Tooltip>
 
-          <Button
-            variant="secondary"
-            size="sm"
-            isLoading={syncingAction === 'push'}
-            disabled={syncingAction !== null}
-            leftIcon={<ArrowUp className="h-3.5 w-3.5" strokeWidth={1.65} />}
-            onClick={() => void handleSync('push')}
-          >
-            {t('topbar.push', { term: pushTerm })}
-          </Button>
+          <Tooltip content={buildSyncTooltip('push', syncContext, t)} side="bottom">
+            <Button
+              variant="secondary"
+              size="sm"
+              isLoading={syncingAction === 'push'}
+              disabled={syncingAction !== null}
+              leftIcon={<ArrowUp className="h-3.5 w-3.5" strokeWidth={1.65} />}
+              onClick={() => setPendingSyncAction('push')}
+            >
+              {t('topbar.push')}
+            </Button>
+          </Tooltip>
         </div>
       )}
 
@@ -1603,6 +1643,13 @@ function MonoGitWorkspace() {
         onSectionChange={setSettingsSection}
         gitEnv={gitEnv}
         onGitEnvRefresh={refreshGitEnv}
+      />
+
+      <SyncConfirmDialog
+        action={pendingSyncAction}
+        context={syncContext}
+        onCancel={() => setPendingSyncAction(null)}
+        onConfirm={handleConfirmSync}
       />
     </>
   )

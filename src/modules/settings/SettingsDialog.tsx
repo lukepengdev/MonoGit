@@ -47,9 +47,7 @@ import {
 } from '@/lib/desktop-behavior'
 import {
   SUPPORTED_LOCALES,
-  resolveGitTerm,
   useI18n,
-  type GitTermMode,
   type Locale,
   type LocalePreference,
 } from '@/lib/i18n'
@@ -95,7 +93,7 @@ const SECTION_ICONS: Record<SettingsSectionId, LucideIcon> = {
 
 /**
  * MonoGit 居中双栏设置弹窗（⌘,）：
- * 左栏搜索与分类导航，右栏承载通用设置（主题 / 语言 / Git 术语 / 桌面驻留）与环境诊断。
+ * 左栏搜索与分类导航，右栏承载通用设置（主题 / 语言 / 桌面驻留）与环境诊断。
  */
 export function SettingsDialog({
   open,
@@ -109,9 +107,7 @@ export function SettingsDialog({
     preference,
     locale,
     systemLocale,
-    gitTermMode,
     setPreference,
-    setGitTermMode,
     t,
   } = useI18n()
   const { mode, setMode } = useTheme()
@@ -302,14 +298,6 @@ export function SettingsDialog({
         keywords: ['language', 'chinese', 'english', '语言', '中文', '英文'],
       },
       {
-        id: 'termMode',
-        section: 'general',
-        sectionLabel: t('settings.cat.general.label'),
-        title: t('settings.termMode.label'),
-        description: `${t('settings.termMode.zh')} / ${t('settings.termMode.enVerbs')}`,
-        keywords: ['git', 'term', 'stage', 'rebase', '术语', '暂存', '变基'],
-      },
-      {
         id: 'closeToTray',
         section: 'general',
         sectionLabel: t('settings.cat.general.label'),
@@ -368,19 +356,6 @@ export function SettingsDialog({
     ],
     [t],
   )
-
-  const termModeOptions = useMemo(
-    () => [
-      { value: 'zh', label: t('settings.termMode.zh') },
-      { value: 'en-verbs', label: t('settings.termMode.enVerbs') },
-    ],
-    [t],
-  )
-
-  const termPreview = useMemo(() => {
-    const sampleKeys = ['stage', 'stash', 'rebase'] as const
-    return sampleKeys.map((k) => resolveGitTerm(locale, gitTermMode, k)).join(' / ')
-  }, [locale, gitTermMode])
 
   const activeDescriptor = sections.find((s) => s.id === activeSection) ?? sections[0]
   const transition = reducedMotion ? motionTransitions.reduced : motionTransitions.easeSoft
@@ -485,30 +460,6 @@ export function SettingsDialog({
                     }
                   }}
                   className="w-44"
-                />
-              </SettingRow>
-
-              <CardDivider inset />
-
-              <SettingRow
-                label={t('settings.termMode.label')}
-                description={
-                  locale === 'en'
-                    ? t('settings.termMode.enDisabledDesc')
-                    : t('settings.termMode.desc', { preview: termPreview })
-                }
-              >
-                <Select
-                  value={gitTermMode}
-                  options={termModeOptions}
-                  disabled={locale === 'en'}
-                  ariaLabel={t('settings.termMode.ariaLabel')}
-                  onChange={(next) => {
-                    if (next === 'zh' || next === 'en-verbs') {
-                      setGitTermMode(next as GitTermMode)
-                    }
-                  }}
-                  className="w-48"
                 />
               </SettingRow>
             </SettingCard>

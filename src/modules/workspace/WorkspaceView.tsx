@@ -178,7 +178,7 @@ export function WorkspaceView({
   onCopyPath,
   onRevealPath,
 }: WorkspaceViewProps) {
-  const { t, term } = useI18n()
+  const { t } = useI18n()
 
   const gitStatusBadge = (() => {
     if (checkingGit && !gitEnv) {
@@ -334,8 +334,8 @@ export function WorkspaceView({
         }}
         title={
           pendingDiscard?.type === 'hunk'
-            ? t('workspace.discard.hunkTitle', { term: term('discard') })
-            : t('workspace.discard.fileTitle', { term: term('discard') })
+            ? t('workspace.discard.hunkTitle')
+            : t('workspace.discard.fileTitle')
         }
         description={
           pendingDiscard?.type === 'hunk'
@@ -347,7 +347,7 @@ export function WorkspaceView({
               ? t('workspace.discard.fileDesc', { path: pendingDiscard.file.path })
               : ''
         }
-        confirmText={term('discard')}
+        confirmText={t('workspace.discard.confirmAction')}
         destructive
         isLoading={mutating}
         onConfirm={onConfirmDiscard}

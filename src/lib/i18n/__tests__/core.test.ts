@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   getResolvedLocale,
   interpolate,
-  resolveGitTerm,
   resolveLocale,
   resolveSystemLocale,
   setActiveLocaleForTesting,
@@ -40,17 +39,6 @@ describe('i18n core resolution and interpolation', () => {
     setActiveLocaleForTesting('en')
     expect(getResolvedLocale()).toBe('en')
     setActiveLocaleForTesting(null)
-  })
-
-  it('resolves Git action terms across Chinese full, Chinese + English verbs, and English UI', () => {
-    expect(resolveGitTerm('zh-CN', 'zh', 'stage')).toBe('暂存')
-    expect(resolveGitTerm('zh-CN', 'zh', 'discard')).toBe('丢弃')
-    expect(resolveGitTerm('zh-CN', 'zh', 'rebase')).toBe('变基')
-    expect(resolveGitTerm('zh-CN', 'en-verbs', 'stage')).toBe('Stage')
-    expect(resolveGitTerm('zh-CN', 'en-verbs', 'discard')).toBe('Discard')
-    expect(resolveGitTerm('zh-CN', 'en-verbs', 'rebase')).toBe('Rebase')
-    expect(resolveGitTerm('en', 'zh', 'stage')).toBe('Stage')
-    expect(resolveGitTerm('en', 'en-verbs', 'cherryPick')).toBe('Cherry-pick')
   })
 
   it('interpolates parameters cleanly and handles missing or repeated tokens', () => {

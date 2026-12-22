@@ -9,7 +9,7 @@ flowchart LR
   subgraph Frontend["Frontend (React 18 + Tailwind 4 + Vite :1421)"]
     Shell["AppShell 三栏壳层\nSidebar / TopBar / Workspace"]
     Settings["SettingsDialog (⌘,)"]
-    I18n["I18nProvider\nzh-CN / en + gitTermMode"]
+    I18n["I18nProvider\nzh-CN / en"]
     Theme["ThemeProvider\nsystem / light / dark"]
     IPC["src/lib/tauri.ts\n类型化 invoke + 浏览器降级"]
   end
@@ -74,7 +74,7 @@ flowchart LR
 | 表名 | 用途 | 核心字段 |
 | :--- | :--- | :--- |
 | `schema_migrations` | 版本化迁移记录 | `version` (PK), `name`, `applied_at` |
-| `app_kv` | 主题、语言、术语风格、后台驻留等键值配置 | `key` (PK), `value`, `is_raw`, `updated_at` |
+| `app_kv` | 主题、语言、后台驻留等键值配置 | `key` (PK), `value`, `is_raw`, `updated_at` |
 | `repositories` | 本地 Git 仓库书签与最近访问排序 | `id` (PK), `path` (UNIQUE), `name`, `head_label`, `pinned_at`, `last_opened_at`, `created_at` |
 
 ---

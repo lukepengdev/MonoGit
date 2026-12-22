@@ -71,7 +71,7 @@ export function ChangesListPane({
   onRequestDiscardFile,
   onCommit,
 }: ChangesListPaneProps) {
-  const { t, term } = useI18n()
+  const { t } = useI18n()
   const scrollRef = useRef<HTMLDivElement>(null)
   const [stagedCollapsed, setStagedCollapsed] = useState(false)
   const [unstagedCollapsed, setUnstagedCollapsed] = useState(false)
@@ -209,8 +209,8 @@ export function ChangesListPane({
               if (row.type === 'header') {
                 const isStagedGroup = row.group === 'staged'
                 const bulkLabel = isStagedGroup
-                  ? t('workspace.changes.unstageAll', { term: term('unstage') })
-                  : t('workspace.changes.stageAll', { term: term('stage') })
+                  ? t('workspace.changes.unstageAll')
+                  : t('workspace.changes.stageAll')
 
                 return (
                   <div
@@ -323,7 +323,7 @@ export function ChangesListPane({
                   <div className="absolute right-1.5 flex items-center gap-0.5 opacity-0 transition-[opacity] duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
                     {file.staged ? (
                       <Tooltip
-                        content={t('workspace.changes.unstageFile', { term: term('unstage') })}
+                        content={t('workspace.changes.unstageFile')}
                         side="top"
                       >
                         <button
@@ -333,9 +333,7 @@ export function ChangesListPane({
                             event.stopPropagation()
                             onUnstagePaths([file.path])
                           }}
-                          aria-label={t('workspace.changes.unstageFile', {
-                            term: term('unstage'),
-                          })}
+                          aria-label={t('workspace.changes.unstageFile')}
                           className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
                         >
                           <Minus className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -344,7 +342,7 @@ export function ChangesListPane({
                     ) : (
                       <>
                         <Tooltip
-                          content={t('workspace.changes.discardFile', { term: term('discard') })}
+                          content={t('workspace.changes.discardFile')}
                           side="top"
                         >
                           <button
@@ -354,16 +352,14 @@ export function ChangesListPane({
                               event.stopPropagation()
                               onRequestDiscardFile(file)
                             }}
-                            aria-label={t('workspace.changes.discardFile', {
-                              term: term('discard'),
-                            })}
+                            aria-label={t('workspace.changes.discardFile')}
                             className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:opacity-40 cursor-pointer"
                           >
                             <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
                           </button>
                         </Tooltip>
                         <Tooltip
-                          content={t('workspace.changes.stageFile', { term: term('stage') })}
+                          content={t('workspace.changes.stageFile')}
                           side="top"
                         >
                           <button
@@ -373,9 +369,7 @@ export function ChangesListPane({
                               event.stopPropagation()
                               onStagePaths([file.path])
                             }}
-                            aria-label={t('workspace.changes.stageFile', {
-                              term: term('stage'),
-                            })}
+                            aria-label={t('workspace.changes.stageFile')}
                             className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
                           >
                             <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -412,7 +406,6 @@ export function ChangesListPane({
           onClick={() => void handleCommitSubmit()}
         >
           {t('workspace.changes.commitSummary', {
-            term: term('commit'),
             count: staged.length,
           })}
         </Button>

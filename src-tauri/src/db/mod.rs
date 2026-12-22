@@ -464,7 +464,7 @@ mod tests {
         assert!(db.kv_get_all().unwrap().is_empty());
 
         db.kv_set("monogit.theme", "light", true).unwrap();
-        db.kv_set("monogit.gitTermMode", "en-verbs", true).unwrap();
+        db.kv_set("monogit.locale", "zh-CN", true).unwrap();
 
         assert_eq!(
             db.kv_get("monogit.theme").unwrap(),

@@ -6,7 +6,7 @@
 
 `MonoGit` 是面向开源的极简黑白桌面 Git 客户端，专为 AI 编程时代的代码审阅与仓库掌控打造，采用 Tauri 2 + Rust + SQLite + React 18 + TypeScript + Vite 6 + Tailwind CSS 4 + Framer Motion：
 
-- 界面默认跟随系统主题（支持跟随系统 / 浅色 / 深色切换）与系统语言（支持跟随系统 / 简体中文 / English，并在中文环境下可选「全中文」或「中文界面 + 英文核心 Git 动词」双术语模式）。
+- 界面默认跟随系统主题（支持跟随系统 / 浅色 / 深色切换）与系统语言（支持跟随系统 / 简体中文 / English）。
 - 采用单主窗口桌面架构，支持关闭窗口退居后台与顶部状态栏常驻图标（含原生右键菜单，不包含状态栏悬浮小窗）。
 - 依赖由 `package-lock.json` 与 `src-tauri/Cargo.lock` 锁定；无外网 CDN、无本地 Node 桥接服务。
 
@@ -51,7 +51,7 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
 | `DevelopDocument` | 相对软链接至 `../SharedDevelopDocument`，提供共享设计指南与版本号管理规范 |
 | `src/styles/tokens.css`、`src/index.css` | Mono 2.0 桌面端设计令牌（含 Git 例外登记表）与 14 档桌面字阶样式 |
 | `src/components/layout/`、`src/components/ui/` | 三栏壳层（`AppShell`/`Sidebar`/`TopBar`/`BrandMark`）与精简 Mono 2.0 共享组件库 |
-| `src/lib/`、`src/lib/i18n/` | Tauri IPC 封装、主题、动效曲线、前后端同步双语 i18n 与 Git 术语风格 |
+| `src/lib/`、`src/lib/i18n/` | Tauri IPC 封装、主题、动效曲线与前后端同步双语 i18n |
 | `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台（`WorkspaceView`/`ChangesListPane`/`DiffViewerPane`/`HistoryView`/`WorktreesView`/`BranchPopover`/`StashPopover`/`WorktreePopover`/`commit-graph`/`diff-helpers`/`worktree-helpers`/`syntax`）与居中双栏设置弹窗 |
 | `src-tauri/src/lib.rs`、`commands/mod.rs`、`tray.rs` | Tauri 2 应用启动、原生插件注册、38 个 IPC Commands 与状态栏/窗口驻留生命周期 |
 | `src-tauri/src/db/mod.rs`、`git/{mod,status,diff,log,branch,stash,watcher,worktree}.rs`、`i18n.rs` | SQLite WAL 持久化与迁移、异步 Git CLI（状态/Diff/历史/分支/同步/储藏/多 Agent Worktree）、防抖文件监听与 Rust 双语本地化 |

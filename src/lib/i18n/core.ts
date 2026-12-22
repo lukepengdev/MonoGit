@@ -1,24 +1,7 @@
-import type { GitTermKey, GitTermMode, Locale, LocalePreference, TranslationParams } from './types'
-
-export const GIT_TERMS: Record<GitTermKey, { zh: string; en: string }> = {
-  stage: { zh: '暂存', en: 'Stage' },
-  unstage: { zh: '取消暂存', en: 'Unstage' },
-  discard: { zh: '丢弃', en: 'Discard' },
-  stash: { zh: '储藏', en: 'Stash' },
-  rebase: { zh: '变基', en: 'Rebase' },
-  cherryPick: { zh: '拣选', en: 'Cherry-pick' },
-  commit: { zh: '提交', en: 'Commit' },
-  fetch: { zh: '获取', en: 'Fetch' },
-  pull: { zh: '拉取', en: 'Pull' },
-  push: { zh: '推送', en: 'Push' },
-}
+import type { Locale, LocalePreference, TranslationParams } from './types'
 
 export function isValidLocalePreference(value: unknown): value is LocalePreference {
   return value === 'system' || value === 'zh-CN' || value === 'en'
-}
-
-export function isValidGitTermMode(value: unknown): value is GitTermMode {
-  return value === 'zh' || value === 'en-verbs'
 }
 
 export function resolveSystemLocale(languages?: readonly string[]): Locale {
@@ -64,22 +47,6 @@ export function resolveLocale(
   systemLocale: Locale = resolveSystemLocale(),
 ): Locale {
   return preference === 'system' ? systemLocale : preference
-}
-
-/**
- * 解析核心 Git 操作术语：
- * 英文界面始终返回英文；中文界面下支持「全中文」或「中文界面 + 英文核心动词」模式。
- */
-export function resolveGitTerm(
-  locale: Locale,
-  termMode: GitTermMode,
-  termKey: GitTermKey,
-): string {
-  const entry = GIT_TERMS[termKey]
-  if (locale === 'en' || termMode === 'en-verbs') {
-    return entry.en
-  }
-  return entry.zh
 }
 
 export function interpolate(template: string, params?: TranslationParams): string {

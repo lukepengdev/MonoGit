@@ -35,7 +35,7 @@ export function StashPopover({
   onStashPop,
   onRequestDropStash,
 }: StashPopoverProps) {
-  const { locale, t, term } = useI18n()
+  const { locale, t } = useI18n()
   const reducedMotion = useReducedMotion()
   const [open, setOpen] = useState(false)
   const [message, setMessage] = useState('')
@@ -98,11 +98,9 @@ export function StashPopover({
     }
   }
 
-  const stashTerm = term('stash')
-
   return (
     <div ref={rootRef} className="relative">
-      <Tooltip content={t('stash.triggerTooltip', { term: stashTerm })} side="bottom">
+      <Tooltip content={t('stash.triggerTooltip')} side="bottom">
         <Button
           ref={triggerRef}
           variant="ghost"
@@ -110,7 +108,7 @@ export function StashPopover({
           aria-haspopup="dialog"
           aria-expanded={open}
           aria-controls={open ? panelId : undefined}
-          aria-label={t('stash.triggerTooltip', { term: stashTerm })}
+          aria-label={t('stash.triggerTooltip')}
           onClick={handleToggle}
           className={cn(stashes.length > 0 && 'h-7 px-2 gap-1')}
         >
@@ -183,7 +181,7 @@ export function StashPopover({
                     isLoading={mutating}
                     onClick={() => void handlePush()}
                   >
-                    {t('stash.saveAction', { term: stashTerm })}
+                    {t('stash.saveAction')}
                   </Button>
                 </div>
               </div>
