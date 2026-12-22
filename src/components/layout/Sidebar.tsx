@@ -584,7 +584,7 @@ function SidebarContent({
             isDraggingThis
               ? 'border-dashed border-[var(--border-hover)] bg-transparent opacity-35'
               : active
-                ? 'type-compact-medium border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                ? 'type-compact-medium border-transparent bg-[var(--selected)] text-[var(--text-primary)]'
                 : 'type-compact border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
           )}
         >
@@ -1100,7 +1100,7 @@ function SidebarContent({
                         'group focus-ring flex h-9 w-full items-center justify-between gap-2 rounded-[var(--radius-control)] border px-3 text-left cursor-pointer',
                         'transition-[color,background-color,border-color] duration-150',
                         active
-                          ? 'type-body-medium border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                          ? 'type-body-medium border-transparent bg-[var(--selected)] text-[var(--text-primary)]'
                           : 'type-body border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                       )}
                     >
@@ -1261,7 +1261,7 @@ function SidebarContent({
                                     'focus-ring flex h-8 w-full items-center justify-between gap-1.5 rounded-[var(--radius-sm)] border px-2 pr-7 text-left cursor-pointer',
                                     'transition-[color,background-color,border-color] duration-150',
                                     isCur
-                                      ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                                      ? 'border-transparent bg-transparent text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                                       : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                                   )}
                                 >
@@ -1291,7 +1291,7 @@ function SidebarContent({
 
                                   <span className="flex shrink-0 items-center gap-1">
                                     {occupiedElsewhere && (
-                                      <span className="type-badge rounded-[var(--radius-2xs)] border border-[var(--info-border)] bg-[var(--info-soft)] px-1 text-[var(--info)]">
+                                      <span className="type-badge rounded-[var(--radius-2xs)] border border-[var(--border)] px-1 text-[var(--text-tertiary)]">
                                         WT
                                       </span>
                                     )}

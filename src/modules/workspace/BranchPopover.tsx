@@ -366,7 +366,7 @@ export function BranchPopover({
                               })}
                               side="right"
                             >
-                              <span className="type-badge rounded-[var(--radius-xs)] border border-[var(--info-border)] bg-[var(--info-soft)] px-1.5 py-0 text-[var(--info)]">
+                              <span className="type-badge rounded-[var(--radius-xs)] border border-[var(--border)] px-1.5 py-0 text-[var(--text-tertiary)]">
                                 {t('branch.inWorktreeBadge')}
                               </span>
                             </Tooltip>

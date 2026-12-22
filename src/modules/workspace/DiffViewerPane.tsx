@@ -4,6 +4,7 @@ import { Archive, Copy, FolderOpen, GitCommitHorizontal } from 'lucide-react'
 import { Button, CapsuleBadge, EmptyState, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type { DiffHunk, FileDiff, StatusFile } from '@/lib/tauri'
+import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import {
   buildSplitRows,
@@ -119,9 +120,9 @@ function SplitCellView({
 
   const rowBg =
     cell.kind === 'add'
-      ? 'bg-[var(--success-soft)]'
+      ? 'bg-[var(--diff-add-line)]'
       : cell.kind === 'delete'
-        ? 'bg-[var(--danger-soft)]'
+        ? 'bg-[var(--diff-del-line)]'
         : ''
   const marker =
     cell.kind === 'add' ? '+' : cell.kind === 'delete' ? '-' : ' '
@@ -134,7 +135,7 @@ function SplitCellView({
 
   return (
     <div className={cn('flex min-w-0 flex-1 items-center', rowBg)}>
-      <span className="type-meta-mono w-11 shrink-0 select-none border-r border-[var(--border-subtle)] pr-2 text-right text-[var(--text-quaternary)]">
+      <span className="type-meta-mono flex w-11 shrink-0 select-none items-center justify-end self-stretch border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
         {cell.lineNumber ?? ''}
       </span>
       <span
@@ -180,6 +181,8 @@ export function DiffViewerPane({
   onRevealPath,
 }: DiffViewerPaneProps) {
   const { t } = useI18n()
+  const { codeFontSize } = useTheme()
+  const lineHeight = codeRowHeight(codeFontSize)
   const scrollRef = useRef<HTMLDivElement>(null)
 
   const language = useMemo(
@@ -204,10 +207,14 @@ export function DiffViewerPane({
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => {
       const row = diffMode === 'unified' ? unifiedRows[index] : splitRows[index]
-      return row?.type === 'hunk-header' ? 34 : 22
+      return row?.type === 'hunk-header' ? 34 : lineHeight
     },
     overscan: 20,
   })
+
+  useEffect(() => {
+    virtualizer.measure()
+  }, [virtualizer, lineHeight])
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -277,16 +284,16 @@ export function DiffViewerPane({
           {diff.isUntracked ? (
             <>
               <Button
-                variant="destructive"
+                variant="ghost"
                 size="sm"
                 disabled={mutating}
-                className="h-6 px-2 type-meta"
+                className="h-6 px-2 type-meta hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
                 onClick={() => selectedFile && onRequestDiscardFile?.(selectedFile)}
               >
                 {t('workspace.diff.discard')}
               </Button>
               <Button
-                variant="secondary"
+                variant="ghost"
                 size="sm"
                 disabled={mutating}
                 className="h-6 px-2 type-meta"
@@ -297,7 +304,7 @@ export function DiffViewerPane({
             </>
           ) : diff.staged ? (
             <Button
-              variant="secondary"
+              variant="ghost"
               size="sm"
               disabled={mutating}
               className="h-6 px-2 type-meta"
@@ -308,16 +315,16 @@ export function DiffViewerPane({
           ) : (
             <>
               <Button
-                variant="destructive"
+                variant="ghost"
                 size="sm"
                 disabled={mutating}
-                className="h-6 px-2 type-meta"
+                className="h-6 px-2 type-meta hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
                 onClick={() => onRequestDiscardHunk?.(diff, hunk)}
               >
                 {t('workspace.diff.hunkDiscard')}
               </Button>
               <Button
-                variant="secondary"
+                variant="ghost"
                 size="sm"
                 disabled={mutating}
                 className="h-6 px-2 type-meta"
@@ -380,6 +387,7 @@ export function DiffViewerPane({
                     variant="destructive"
                     size="sm"
                     disabled={mutating}
+                    className="border-[var(--border)]"
                     onClick={() => onRequestDiscardFile?.(selectedFile)}
                   >
                     {t('workspace.diff.discard')}
@@ -569,9 +577,9 @@ export function DiffViewerPane({
 
                   const rowBg =
                     row.kind === 'add'
-                      ? 'bg-[var(--success-soft)]'
+                      ? 'bg-[var(--diff-add-line)]'
                       : row.kind === 'delete'
-                        ? 'bg-[var(--danger-soft)]'
+                        ? 'bg-[var(--diff-del-line)]'
                         : ''
                   const marker =
                     row.kind === 'add' ? '+' : row.kind === 'delete' ? '-' : ' '
@@ -593,21 +601,21 @@ export function DiffViewerPane({
                         height: `${vItem.size}px`,
                         transform: `translateY(${vItem.start}px)`,
                       }}
-                      className={cn('flex items-center', rowBg)}
+                      className={cn('flex items-stretch', rowBg)}
                     >
-                      <span className="type-meta-mono w-12 shrink-0 select-none pr-2 text-right text-[var(--text-quaternary)]">
+                      <span className="type-meta-mono flex w-12 shrink-0 select-none items-center justify-end bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
                         {row.oldLine ?? ''}
                       </span>
-                      <span className="type-meta-mono w-12 shrink-0 select-none border-r border-[var(--border-subtle)] pr-2 text-right text-[var(--text-quaternary)]">
+                      <span className="type-meta-mono flex w-12 shrink-0 select-none items-center justify-end border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
                         {row.newLine ?? ''}
                       </span>
                       <span
                         aria-hidden="true"
-                        className={cn('type-code w-6 shrink-0 select-none text-center', markerColor)}
+                        className={cn('type-code flex w-6 shrink-0 select-none items-center justify-center', markerColor)}
                       >
                         {marker}
                       </span>
-                      <div className="type-code min-w-0 flex-1 whitespace-pre pr-4 text-[var(--text-primary)]">
+                      <div className="type-code flex min-w-0 flex-1 items-center whitespace-pre pr-4 text-[var(--text-primary)]">
                         {renderCodeContent(row.content, row.kind, language, row.segments)}
                       </div>
                     </div>

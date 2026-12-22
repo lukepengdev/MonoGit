@@ -63,7 +63,7 @@ import {
   type AppInfo,
   type GitEnvironment,
 } from '@/lib/tauri'
-import { useTheme, type ThemeMode } from '@/lib/theme'
+import { CODE_FONT_SIZES, UI_FONT_SIZES, useTheme, type ThemeMode } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 
 export type SettingsSectionId = 'general' | 'environment'
@@ -110,7 +110,7 @@ export function SettingsDialog({
     setPreference,
     t,
   } = useI18n()
-  const { mode, setMode } = useTheme()
+  const { mode, setMode, uiFontSize, setUiFontSize, codeFontSize, setCodeFontSize } = useTheme()
   const { toast } = useToast()
   const reducedMotion = useReducedMotion()
   const desktopRuntime = isTauriRuntime()
@@ -290,6 +290,14 @@ export function SettingsDialog({
         keywords: ['theme', 'dark', 'light', '主题', '深色', '浅色', '外观'],
       },
       {
+        id: 'font-size',
+        section: 'general',
+        sectionLabel: t('settings.cat.general.label'),
+        title: t('settings.font.ui.label'),
+        description: t('settings.font.code.label'),
+        keywords: ['font', 'size', 'code', 'zoom', '字体', '字号', '代码', '缩放'],
+      },
+      {
         id: 'language',
         section: 'general',
         sectionLabel: t('settings.cat.general.label'),
@@ -344,6 +352,20 @@ export function SettingsDialog({
       { value: 'dark', label: t('settings.appearance.dark') },
     ],
     [t],
+  )
+
+  const uiFontSizeOptions = useMemo(
+    () =>
+      UI_FONT_SIZES.map((value) => ({
+        value,
+        label: t(`settings.font.ui.${value}` as const),
+      })),
+    [t],
+  )
+
+  const codeFontSizeOptions = useMemo(
+    () => CODE_FONT_SIZES.map((size) => ({ value: String(size), label: `${size} px` })),
+    [],
   )
 
   const languageOptions = useMemo(
@@ -429,6 +451,30 @@ export function SettingsDialog({
                       setMode(next as ThemeMode)
                     }
                   }}
+                  className="w-44"
+                />
+              </SettingRow>
+              <CardDivider inset />
+              <SettingRow label={t('settings.font.ui.label')}>
+                <Select
+                  value={uiFontSize}
+                  options={uiFontSizeOptions}
+                  ariaLabel={t('settings.font.ui.label')}
+                  onChange={(next) => {
+                    if (next === 'small' || next === 'default' || next === 'large') {
+                      setUiFontSize(next)
+                    }
+                  }}
+                  className="w-44"
+                />
+              </SettingRow>
+              <CardDivider inset />
+              <SettingRow label={t('settings.font.code.label')}>
+                <Select
+                  value={String(codeFontSize)}
+                  options={codeFontSizeOptions}
+                  ariaLabel={t('settings.font.code.label')}
+                  onChange={(next) => setCodeFontSize(Number(next))}
                   className="w-44"
                 />
               </SettingRow>

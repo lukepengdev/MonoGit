@@ -407,7 +407,7 @@ const zhCnMessages = {
   'settings.footerRuntimeAria': '查看运行环境与 Git 诊断',
 
   'settings.cat.general.label': '通用',
-  'settings.cat.general.desc': '外观主题、界面语言与桌面窗口行为。',
+  'settings.cat.general.desc': '外观主题、字号、界面语言与桌面窗口行为。',
   'settings.cat.environment.label': '环境诊断',
   'settings.cat.environment.desc': '检查本机 Git CLI、运行模式与本地 SQLite 数据库路径。',
 
@@ -417,6 +417,11 @@ const zhCnMessages = {
   'settings.appearance.system': '跟随系统',
   'settings.appearance.light': '浅色',
   'settings.appearance.dark': '深色',
+  'settings.font.ui.label': '界面字号',
+  'settings.font.ui.small': '小',
+  'settings.font.ui.default': '标准',
+  'settings.font.ui.large': '大',
+  'settings.font.code.label': '代码字号',
 
   'settings.language.sectionTitle': '语言',
   'settings.language.label': '界面语言',
@@ -870,7 +875,7 @@ const enMessages: Record<MessageKey, string> = {
   'settings.footerRuntimeAria': 'View runtime and Git diagnostics',
 
   'settings.cat.general.label': 'General',
-  'settings.cat.general.desc': 'Appearance, interface language, and window behavior.',
+  'settings.cat.general.desc': 'Appearance, font size, interface language, and window behavior.',
   'settings.cat.environment.label': 'Environment',
   'settings.cat.environment.desc': 'Local Git CLI availability, runtime mode, and SQLite database path.',
 
@@ -880,6 +885,11 @@ const enMessages: Record<MessageKey, string> = {
   'settings.appearance.system': 'System',
   'settings.appearance.light': 'Light',
   'settings.appearance.dark': 'Dark',
+  'settings.font.ui.label': 'Interface Font Size',
+  'settings.font.ui.small': 'Small',
+  'settings.font.ui.default': 'Default',
+  'settings.font.ui.large': 'Large',
+  'settings.font.code.label': 'Code Font Size',
 
   'settings.language.sectionTitle': 'Language',
   'settings.language.label': 'Interface Language',

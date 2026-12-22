@@ -231,7 +231,7 @@ export function WorktreePopover({
           open
             ? 'border-[var(--border-hover)] bg-[var(--surface)] text-[var(--text-primary)]'
             : !activeWorktree.isMain
-              ? 'border-[var(--info-border)] bg-[var(--info-soft)] text-[var(--info)] hover:border-[var(--info)]'
+              ? 'border-[var(--border-hover)] bg-[var(--surface)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
               : 'border-[var(--border)] bg-[var(--surface-raised)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
         )}
       >

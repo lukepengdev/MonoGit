@@ -13,6 +13,13 @@
         document.documentElement.dataset.theme = isDark ? 'dark' : 'light'
         document.documentElement.style.colorScheme = isDark ? 'dark' : 'light'
 
+        var uiScale = { small: 0.93, large: 1.07 }[localStorage.getItem('monogit.uiFontSize')]
+        if (uiScale) document.documentElement.style.setProperty('--ui-font-scale', String(uiScale))
+        var codeSize = Number(localStorage.getItem('monogit.codeFontSize'))
+        if (codeSize >= 12 && codeSize <= 16) {
+          document.documentElement.style.setProperty('--code-font-size', codeSize + 'px')
+        }
+
         var localePref = localStorage.getItem('monogit.locale') || 'system'
         var resolvedLocale = 'zh-CN'
         if (localePref === 'zh-CN' || localePref === 'en') {

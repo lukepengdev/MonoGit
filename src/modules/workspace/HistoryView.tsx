@@ -515,7 +515,7 @@ export function HistoryView({
                         'transition-[color,background-color,border-color] duration-150',
                         graphRow ? 'pl-1' : 'pl-2.5',
                         isSelected
-                          ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                          ? 'border-transparent bg-[var(--selected-strong)] text-[var(--text-primary)]'
                           : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                       )}
                     >
@@ -808,10 +808,10 @@ export function HistoryView({
                       onClick={() => onSelectFile(file)}
                       aria-current={active ? 'true' : undefined}
                       className={cn(
-                        'focus-ring flex h-7 w-full items-center gap-2 rounded-[var(--radius-sm)] border px-2 text-left cursor-pointer',
+                        'focus-ring relative flex h-7 w-full items-center gap-2 rounded-[var(--radius-sm)] border px-2 text-left cursor-pointer',
                         'transition-[color,background-color,border-color] duration-150',
                         active
-                          ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                          ? 'border-transparent bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0.5 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
                           : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                       )}
                     >

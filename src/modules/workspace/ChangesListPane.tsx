@@ -355,11 +355,11 @@ export function ChangesListPane({
                     onClick={() => onSelectFile(file)}
                     aria-current={isSelected ? 'true' : undefined}
                     className={cn(
-                      'focus-ring flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] border px-2 text-left cursor-pointer',
+                      'focus-ring relative flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] border px-2 text-left cursor-pointer',
                       'transition-[color,background-color,border-color] duration-150',
                       file.staged ? 'pr-8' : 'pr-14',
                       isSelected
-                        ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                        ? 'border-transparent bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0.5 before:top-2 before:bottom-2 before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
                         : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                     )}
                   >
@@ -373,7 +373,12 @@ export function ChangesListPane({
                     </span>
 
                     <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                      <span className="type-compact shrink-0 truncate max-w-[65%] text-[var(--text-primary)]">
+                      <span
+                        className={cn(
+                          'type-compact shrink-0 truncate max-w-[65%] text-[var(--text-primary)]',
+                          isSelected && 'font-medium',
+                        )}
+                      >
                         {fileName}
                       </span>
                       {dirPath && (
