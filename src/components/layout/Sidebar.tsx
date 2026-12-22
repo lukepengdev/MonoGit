@@ -12,10 +12,7 @@ import {
   FolderTree,
   GitCommitHorizontal,
   GitPullRequestDraft,
-  Monitor,
-  Moon,
   Settings,
-  Sun,
   Trash2,
   X,
 } from 'lucide-react'
@@ -24,7 +21,6 @@ import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import type { RepoRecord } from '@/lib/tauri'
-import { useTheme, type ThemeMode } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import { BrandMark } from './BrandMark'
 
@@ -72,8 +68,7 @@ function SidebarContent({
   showCloseButton?: boolean
   onClose?: () => void
 }) {
-  const { mode, setMode } = useTheme()
-  const { locale, setPreference, t } = useI18n()
+  const { t } = useI18n()
   const reducedMotion = useReducedMotion()
   const [contextMenu, setContextMenu] = useState<RepoContextMenuState | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -134,12 +129,6 @@ function SidebarContent({
       window.removeEventListener('blur', handleViewportDismiss)
     }
   }, [contextMenu])
-
-  const themeOptions: readonly { mode: ThemeMode; label: string; icon: typeof Sun }[] = [
-    { mode: 'system', label: t('shell.theme.system'), icon: Monitor },
-    { mode: 'light', label: t('shell.theme.light'), icon: Sun },
-    { mode: 'dark', label: t('shell.theme.dark'), icon: Moon },
-  ]
 
   const viewItems: readonly {
     id: WorkspaceViewId
@@ -368,8 +357,8 @@ function SidebarContent({
         </div>
       </OverlayScrollArea>
 
-      {/* 底部固定区：设置入口 + 语言快捷切换 + 三态主题胶囊 */}
-      <div className="mt-auto shrink-0 space-y-2 border-t border-[var(--border-subtle)] px-3 py-3">
+      {/* 底部固定区：设置入口 */}
+      <div className="mt-auto shrink-0 border-t border-[var(--border-subtle)] px-3 py-3">
         <button
           type="button"
           onClick={() => {
@@ -405,51 +394,6 @@ function SidebarContent({
             ⌘,
           </Kbd>
         </button>
-
-        <div className="flex items-center gap-1.5">
-          {/* 快捷语言切换 */}
-          <Tooltip content={t('shell.language.quickSwitch')} side="top">
-            <button
-              type="button"
-              onClick={() => setPreference(locale === 'zh-CN' ? 'en' : 'zh-CN')}
-              aria-label={t('shell.language.quickSwitch')}
-              className="type-badge focus-ring inline-flex h-8 shrink-0 items-center justify-center rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-2.5 font-mono text-[var(--text-secondary)] transition-[color,background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              {locale === 'zh-CN' ? '中' : 'EN'}
-            </button>
-          </Tooltip>
-
-          {/* 三态主题切换胶囊轨 */}
-          <div
-            role="group"
-            aria-label={t('shell.theme.switcher')}
-            className="grid flex-1 grid-cols-3 gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
-          >
-            {themeOptions.map((opt) => {
-              const Icon = opt.icon
-              const selected = mode === opt.mode
-              return (
-                <Tooltip key={opt.mode} content={opt.label} side="top" className="w-full">
-                  <button
-                    type="button"
-                    onClick={() => setMode(opt.mode)}
-                    aria-label={opt.label}
-                    aria-pressed={selected}
-                    className={cn(
-                      'focus-ring inline-flex h-7 w-full items-center justify-center rounded-[var(--radius-pill)] cursor-pointer',
-                      'transition-[color,background-color,border-color] duration-150',
-                      selected
-                        ? 'border border-[var(--border-hover)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                        : 'border border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
-                    )}
-                  >
-                    <Icon aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
-                  </button>
-                </Tooltip>
-              )
-            })}
-          </div>
-        </div>
       </div>
 
       {(() => {

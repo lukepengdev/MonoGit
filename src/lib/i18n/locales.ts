@@ -30,11 +30,6 @@ const zhCnMessages = {
   'shell.sidebar.removeRepoConfirmAction': '从列表移除',
   'shell.settings': '设置',
   'shell.settings.ariaLabel': '打开设置（⌘,）',
-  'shell.language.quickSwitch': '切换界面语言',
-  'shell.theme.switcher': '外观主题切换',
-  'shell.theme.system': '跟随系统',
-  'shell.theme.light': '浅色模式',
-  'shell.theme.dark': '深色模式',
 
   // TopBar
   'topbar.openRepo': '打开仓库',
@@ -344,11 +339,6 @@ const enMessages: Record<MessageKey, string> = {
   'shell.sidebar.removeRepoConfirmAction': 'Remove from List',
   'shell.settings': 'Settings',
   'shell.settings.ariaLabel': 'Open Settings (⌘,)',
-  'shell.language.quickSwitch': 'Switch interface language',
-  'shell.theme.switcher': 'Appearance theme switcher',
-  'shell.theme.system': 'Follow system',
-  'shell.theme.light': 'Light mode',
-  'shell.theme.dark': 'Dark mode',
 
   // TopBar
   'topbar.openRepo': 'Open Repo',
