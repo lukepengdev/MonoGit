@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { FolderPlus } from 'lucide-react'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
 import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd } from '@/components/ui'
@@ -61,6 +62,7 @@ export interface WorkspaceViewProps {
   historyDiff: FileDiff | null
   loadingHistoryDiff: boolean
   onOpenRepo: () => void
+  onOpenHistory?: () => void
   onRefreshStatus: () => void
   onSelectFile: (file: StatusFile) => void
   onDiffModeChange: (mode: DiffViewMode) => void
@@ -142,6 +144,7 @@ export function WorkspaceView({
   historyDiff,
   loadingHistoryDiff,
   onOpenRepo,
+  onOpenHistory,
   onRefreshStatus,
   onSelectFile,
   onDiffModeChange,
@@ -179,6 +182,11 @@ export function WorkspaceView({
   onRevealPath,
 }: WorkspaceViewProps) {
   const { t } = useI18n()
+  const [stashOpen, setStashOpen] = useState(false)
+
+  useEffect(() => {
+    setStashOpen(false)
+  }, [effectiveRepoPath, activeView])
 
   const gitStatusBadge = (() => {
     if (checkingGit && !gitEnv) {
@@ -234,6 +242,7 @@ export function WorkspaceView({
 
   const hasLocalChanges =
     (status?.staged.length ?? 0) + (status?.unstaged.length ?? 0) > 0
+  const isCleanWorkspace = status !== null && !hasLocalChanges
   const currentBranchLabel = status?.branch ?? activeRepo.headLabel ?? 'HEAD'
 
   return (
@@ -291,6 +300,8 @@ export function WorkspaceView({
                 hasLocalChanges={hasLocalChanges}
                 loading={loadingStashes}
                 mutating={mutating}
+                open={stashOpen}
+                onOpenChange={setStashOpen}
                 onOpenPopover={onOpenStashPopover}
                 onStashPush={onStashPush}
                 onStashApply={onStashApply}
@@ -313,7 +324,16 @@ export function WorkspaceView({
             loading={loadingDiff}
             mutating={mutating}
             diffMode={diffMode}
+            isCleanWorkspace={isCleanWorkspace}
+            cleanBranchLabel={currentBranchLabel}
+            cleanHeadShortHash={commits[0]?.shortHash ?? null}
+            cleanStashCount={stashes.length}
             onDiffModeChange={onDiffModeChange}
+            onOpenHistory={onOpenHistory}
+            onOpenStashes={() => {
+              setStashOpen(true)
+              onOpenStashPopover()
+            }}
             onStageFile={(path) => onStagePaths([path])}
             onUnstageFile={(path) => onUnstagePaths([path])}
             onRequestDiscardFile={onRequestDiscardFile}

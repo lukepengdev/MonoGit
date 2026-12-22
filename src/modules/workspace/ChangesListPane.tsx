@@ -8,7 +8,7 @@ import {
   RefreshCw,
   RotateCcw,
 } from 'lucide-react'
-import { Button, CapsuleBadge, EmptyState, Textarea, Tooltip } from '@/components/ui'
+import { Button, CapsuleBadge, Textarea, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type { RepoStatus, StatusFile } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
@@ -189,13 +189,10 @@ export function ChangesListPane({
             </span>
           </div>
         ) : totalCount === 0 ? (
-          <div className="flex h-full items-center justify-center p-2">
-            <EmptyState
-              eyebrow="CLEAN"
-              title={t('workspace.changes.cleanTitle')}
-              description={t('workspace.changes.cleanDesc')}
-              className="px-4 py-8"
-            />
+          <div className="flex h-full items-center justify-center px-6 text-center">
+            <span className="type-compact text-[var(--text-tertiary)]">
+              {t('workspace.changes.cleanListHint')}
+            </span>
           </div>
         ) : (
           <div
@@ -385,31 +382,42 @@ export function ChangesListPane({
         )}
       </div>
 
-      {/* 底部极简提交区 */}
-      <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-3">
-        <Textarea
-          rows={3}
-          value={commitMessage}
-          disabled={committing}
-          onChange={(event) => setCommitMessage(event.target.value)}
-          onKeyDown={handleTextareaKeyDown}
-          placeholder={t('workspace.changes.commitPlaceholder')}
-          aria-label={t('workspace.changes.commitPlaceholder')}
-          className="type-compact min-h-[72px] resize-none"
-        />
-        <Button
-          variant="primary"
-          size="sm"
-          fullWidth
-          isLoading={committing}
-          disabled={!canCommit}
-          onClick={() => void handleCommitSubmit()}
-        >
-          {t('workspace.changes.commitSummary', {
-            count: staged.length,
-          })}
-        </Button>
-      </div>
+      {/* 底部提交区：无变更且无草稿时收敛为紧凑提示条，有变更或草稿时展开完整表单 */}
+      {totalCount === 0 && commitMessage.trim().length === 0 ? (
+        <div className="flex h-11 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] px-4">
+          <span className="type-meta text-[var(--text-quaternary)]">
+            {t('workspace.changes.noCommitChanges')}
+          </span>
+          <span className="type-meta-mono tabular-nums text-[var(--text-quaternary)]">
+            0
+          </span>
+        </div>
+      ) : (
+        <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-3">
+          <Textarea
+            rows={3}
+            value={commitMessage}
+            disabled={committing}
+            onChange={(event) => setCommitMessage(event.target.value)}
+            onKeyDown={handleTextareaKeyDown}
+            placeholder={t('workspace.changes.commitPlaceholder')}
+            aria-label={t('workspace.changes.commitPlaceholder')}
+            className="type-compact min-h-[72px] resize-none"
+          />
+          <Button
+            variant="primary"
+            size="sm"
+            fullWidth
+            isLoading={committing}
+            disabled={!canCommit}
+            onClick={() => void handleCommitSubmit()}
+          >
+            {t('workspace.changes.commitSummary', {
+              count: staged.length,
+            })}
+          </Button>
+        </div>
+      )}
     </section>
   )
 }

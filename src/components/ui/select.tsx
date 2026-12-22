@@ -1,9 +1,11 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { Check, ChevronDown } from 'lucide-react'
 import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 import { motionTransitions } from '@/lib/motion'
+import { useFloatingPopover } from './popover'
 
 export interface SelectOption {
   value: string
@@ -41,34 +43,31 @@ export function Select({
   const resolvedPlaceholder = placeholder ?? t('ui.selectPlaceholder')
   const [open, setOpen] = useState(false)
   const [activeIndex, setActiveIndex] = useState(-1)
-  const rootRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLUListElement>(null)
   const listboxId = useId()
   const reducedMotion = useReducedMotion()
 
   const currentOption = options.find((opt) => opt.value === value)
 
-  useEffect(() => {
-    if (!open) return
-    const handleOutside = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
-        setOpen(false)
-      }
+  const handlePopoverClose = useCallback((restoreFocus: boolean) => {
+    setOpen(false)
+    if (restoreFocus) {
+      triggerRef.current?.focus()
     }
-    const handleKey = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        setOpen(false)
-        triggerRef.current?.focus()
-      }
-    }
-    document.addEventListener('mousedown', handleOutside)
-    document.addEventListener('keydown', handleKey)
-    return () => {
-      document.removeEventListener('mousedown', handleOutside)
-      document.removeEventListener('keydown', handleKey)
-    }
-  }, [open])
+  }, [])
+
+  const position = useFloatingPopover({
+    open,
+    onClose: handlePopoverClose,
+    triggerRef,
+    panelRef,
+    align: 'start',
+    preferredSide: 'bottom',
+    sideOffset: 6,
+    estimatedHeight: 160,
+    matchAnchorWidth: true,
+  })
 
   useEffect(() => {
     if (!open || activeIndex < 0) return
@@ -134,8 +133,73 @@ export function Select({
       ? `${listboxId}-option-${activeIndex}`
       : undefined
 
+  const slideOffset = position?.side === 'top' ? 4 : -4
+
+  const listboxTree = (
+    <AnimatePresence>
+      {open && (
+        <motion.ul
+          ref={panelRef}
+          id={listboxId}
+          role="listbox"
+          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: slideOffset, scale: 0.98 }}
+          animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: slideOffset, scale: 0.98 }}
+          transition={
+            reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy
+          }
+          style={{
+            top: position?.top ?? 0,
+            left: position?.left ?? 0,
+            width: position?.width,
+            maxWidth: position?.maxWidth,
+            maxHeight: position ? Math.min(240, position.maxHeight) : 240,
+            transformOrigin: position?.transformOrigin ?? '50% 0%',
+            visibility: position ? 'visible' : 'hidden',
+          }}
+          className="fixed z-[65] overflow-auto rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none"
+        >
+          {options.map((opt, index) => {
+            const selected = opt.value === value
+            return (
+              <li
+                key={opt.value}
+                id={`${listboxId}-option-${index}`}
+                role="option"
+                aria-selected={selected}
+                onMouseEnter={() => setActiveIndex(index)}
+                onClick={() => handleSelect(opt, index)}
+                className={cn(
+                  'flex cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 transition-[background-color,color] duration-150',
+                  selected ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)]',
+                  activeIndex === index && 'bg-[var(--surface-hover)] text-[var(--text-primary)]',
+                )}
+              >
+                <span className="min-w-0 flex flex-col">
+                  <span className="type-compact truncate">{opt.label}</span>
+                  {opt.description && (
+                    <span className="type-meta truncate text-[var(--text-tertiary)]">
+                      {opt.description}
+                    </span>
+                  )}
+                </span>
+                {selected && (
+                  <Check
+                    aria-hidden="true"
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]"
+                    strokeWidth={1.75}
+                  />
+                )}
+              </li>
+            )
+          })}
+        </motion.ul>
+      )}
+    </AnimatePresence>
+  )
+
   return (
-    <div ref={rootRef} onKeyDown={handleKeyDown} className={cn('relative w-full', className)}>
+    <div onKeyDown={handleKeyDown} className={cn('relative w-full', className)}>
       <button
         ref={triggerRef}
         type="button"
@@ -168,56 +232,7 @@ export function Select({
         </motion.span>
       </button>
 
-      <AnimatePresence>
-        {open && (
-          <motion.ul
-            id={listboxId}
-            role="listbox"
-            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.98 }}
-            animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.98 }}
-            transition={
-              reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy
-            }
-            className="absolute left-0 right-0 z-50 mt-1.5 max-h-60 overflow-auto rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none"
-          >
-            {options.map((opt, index) => {
-              const selected = opt.value === value
-              return (
-                <li
-                  key={opt.value}
-                  id={`${listboxId}-option-${index}`}
-                  role="option"
-                  aria-selected={selected}
-                  onMouseEnter={() => setActiveIndex(index)}
-                  onClick={() => handleSelect(opt, index)}
-                  className={cn(
-                    'flex cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 transition-[background-color,color] duration-150',
-                    selected ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)]',
-                    activeIndex === index && 'bg-[var(--surface-hover)] text-[var(--text-primary)]',
-                  )}
-                >
-                  <span className="min-w-0 flex flex-col">
-                    <span className="type-compact truncate">{opt.label}</span>
-                    {opt.description && (
-                      <span className="type-meta truncate text-[var(--text-tertiary)]">
-                        {opt.description}
-                      </span>
-                    )}
-                  </span>
-                  {selected && (
-                    <Check
-                      aria-hidden="true"
-                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]"
-                      strokeWidth={1.75}
-                    />
-                  )}
-                </li>
-              )
-            })}
-          </motion.ul>
-        )}
-      </AnimatePresence>
+      {typeof document !== 'undefined' ? createPortal(listboxTree, document.body) : listboxTree}
     </div>
   )
 }

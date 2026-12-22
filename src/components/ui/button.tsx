@@ -108,7 +108,10 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
         {isLoading && loadingText ? (
           <span>{loadingText}</span>
         ) : (
-          children !== undefined && children !== null && <span>{children}</span>
+          children !== undefined &&
+          children !== null && (
+            <span className="inline-flex items-center gap-1.5">{children}</span>
+          )
         )}
       </motion.button>
     )

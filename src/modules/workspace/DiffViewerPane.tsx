@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, type ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Copy, FolderOpen } from 'lucide-react'
+import { Archive, Copy, FolderOpen, GitCommitHorizontal } from 'lucide-react'
 import { Button, CapsuleBadge, EmptyState, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type { DiffHunk, FileDiff, StatusFile } from '@/lib/tauri'
@@ -26,7 +26,13 @@ export interface DiffViewerPaneProps {
   loading: boolean
   mutating: boolean
   diffMode: DiffViewMode
+  isCleanWorkspace?: boolean
+  cleanBranchLabel?: string
+  cleanHeadShortHash?: string | null
+  cleanStashCount?: number
   onDiffModeChange: (mode: DiffViewMode) => void
+  onOpenHistory?: () => void
+  onOpenStashes?: () => void
   onStageFile?: (path: string) => void
   onUnstageFile?: (path: string) => void
   onRequestDiscardFile?: (file: StatusFile) => void
@@ -42,6 +48,18 @@ function formatByteSize(bytes: number): string {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
   }
   return `${Math.max(1, Math.round(bytes / 1024))} KB`
+}
+
+function renderMonoSegment(template: string, token: string, value: string): ReactNode {
+  const idx = template.indexOf(token)
+  if (idx === -1) return template
+  return (
+    <>
+      {template.slice(0, idx)}
+      <span className="font-mono text-[var(--text-secondary)]">{value}</span>
+      {template.slice(idx + token.length)}
+    </>
+  )
 }
 
 function renderCodeContent(
@@ -145,7 +163,13 @@ export function DiffViewerPane({
   loading,
   mutating,
   diffMode,
+  isCleanWorkspace = false,
+  cleanBranchLabel,
+  cleanHeadShortHash,
+  cleanStashCount = 0,
   onDiffModeChange,
+  onOpenHistory,
+  onOpenStashes,
   onStageFile,
   onUnstageFile,
   onRequestDiscardFile,
@@ -201,6 +225,46 @@ export function DiffViewerPane({
   }, [selectedFile, diff?.origPath])
 
   const fullFilePath = selectedFile ? `${repoPath}/${selectedFile.path}` : repoPath
+
+  const cleanDescription = useMemo<ReactNode>(() => {
+    if (readOnly || !isCleanWorkspace) return null
+    const segments: ReactNode[] = []
+    if (cleanBranchLabel) {
+      segments.push(
+        <span key="branch">
+          {renderMonoSegment(t('workspace.changes.cleanOnBranch', { branch: '{branch}' }), '{branch}', cleanBranchLabel)}
+        </span>,
+      )
+    }
+    if (cleanHeadShortHash) {
+      segments.push(
+        <span key="commit">
+          {renderMonoSegment(t('workspace.changes.cleanLatestCommit', { hash: '{hash}' }), '{hash}', cleanHeadShortHash)}
+        </span>,
+      )
+    }
+    if (cleanStashCount > 0) {
+      segments.push(
+        <span key="stash">
+          {t('workspace.changes.cleanStashHint', { count: cleanStashCount })}
+        </span>,
+      )
+    }
+    if (segments.length === 0) {
+      return t('workspace.changes.cleanDesc')
+    }
+    return segments.reduce<ReactNode[]>((acc, item, idx) => {
+      if (idx > 0) {
+        acc.push(
+          <span key={`sep-${idx}`} aria-hidden="true" className="mx-1.5 text-[var(--text-quaternary)]">
+            ·
+          </span>,
+        )
+      }
+      acc.push(item)
+      return acc
+    }, [])
+  }, [readOnly, isCleanWorkspace, cleanBranchLabel, cleanHeadShortHash, cleanStashCount, t])
 
   const renderHunkRow = (hunk: DiffHunk) => (
     <div className="flex h-[34px] items-center justify-between gap-3 border-y border-[var(--border-subtle)] bg-[var(--surface)] px-3">
@@ -333,35 +397,37 @@ export function DiffViewerPane({
             </div>
           )}
 
-          {/* Unified / Split 胶囊分段开关 */}
-          <div
-            role="group"
-            aria-label={t('workspace.diff.viewModeAria')}
-            className="inline-flex h-8 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
-          >
-            {(['unified', 'split'] as const).map((modeOption) => {
-              const active = diffMode === modeOption
-              return (
-                <button
-                  key={modeOption}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onDiffModeChange(modeOption)}
-                  className={cn(
-                    'type-meta focus-ring inline-flex h-6 items-center justify-center rounded-[var(--radius-pill)] px-2.5 cursor-pointer',
-                    'transition-[color,background-color,border-color] duration-150',
-                    active
-                      ? 'border border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                      : 'border border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
-                  )}
-                >
-                  {modeOption === 'unified'
-                    ? t('workspace.diff.unified')
-                    : t('workspace.diff.split')}
-                </button>
-              )
-            })}
-          </div>
+          {/* Unified / Split 胶囊分段开关（仅选中文件时展示） */}
+          {selectedFile && (
+            <div
+              role="group"
+              aria-label={t('workspace.diff.viewModeAria')}
+              className="inline-flex h-8 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
+            >
+              {(['unified', 'split'] as const).map((modeOption) => {
+                const active = diffMode === modeOption
+                return (
+                  <button
+                    key={modeOption}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onDiffModeChange(modeOption)}
+                    className={cn(
+                      'type-meta focus-ring inline-flex h-6 items-center justify-center rounded-[var(--radius-pill)] px-2.5 cursor-pointer',
+                      'transition-[color,background-color,border-color] duration-150',
+                      active
+                        ? 'border border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                        : 'border border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {modeOption === 'unified'
+                      ? t('workspace.diff.unified')
+                      : t('workspace.diff.split')}
+                  </button>
+                )
+              })}
+            </div>
+          )}
 
           <Tooltip content={t('topbar.copyPath')} side="bottom">
             <Button
@@ -390,12 +456,51 @@ export function DiffViewerPane({
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
         {!selectedFile ? (
           <div className="flex flex-1 items-center justify-center p-6">
-            <EmptyState
-              eyebrow="DIFF INSPECTOR"
-              title={t('workspace.diff.selectTitle')}
-              description={t('workspace.diff.selectDesc')}
-              className="max-w-[440px]"
-            />
+            {!readOnly && isCleanWorkspace ? (
+              <EmptyState
+                variant="embedded"
+                eyebrow="CLEAN"
+                title={t('workspace.changes.cleanTitle')}
+                description={cleanDescription}
+                action={
+                  (onOpenHistory || (cleanStashCount > 0 && onOpenStashes)) && (
+                    <>
+                      {onOpenHistory && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          leftIcon={
+                            <GitCommitHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
+                          }
+                          onClick={onOpenHistory}
+                        >
+                          {t('workspace.changes.viewHistoryAction')}
+                        </Button>
+                      )}
+                      {cleanStashCount > 0 && onOpenStashes && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          leftIcon={<Archive className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                          onClick={onOpenStashes}
+                        >
+                          {t('workspace.changes.openStashesAction', { count: cleanStashCount })}
+                        </Button>
+                      )}
+                    </>
+                  )
+                }
+                className="max-w-[460px]"
+              />
+            ) : (
+              <EmptyState
+                variant="embedded"
+                eyebrow="DIFF INSPECTOR"
+                title={t('workspace.diff.selectTitle')}
+                description={t('workspace.diff.selectDesc')}
+                className="max-w-[440px]"
+              />
+            )}
           </div>
         ) : loading && (!diff || diff.path !== selectedFile.path || diff.staged !== selectedFile.staged) ? (
           <div className="flex flex-1 items-center justify-center p-6">
@@ -406,6 +511,7 @@ export function DiffViewerPane({
         ) : diff?.isBinary ? (
           <div className="flex flex-1 items-center justify-center p-6">
             <EmptyState
+              variant="embedded"
               eyebrow="BINARY"
               title={t('workspace.diff.binaryTitle')}
               description={t('workspace.diff.binaryDesc')}
@@ -415,6 +521,7 @@ export function DiffViewerPane({
         ) : diff?.tooLarge ? (
           <div className="flex flex-1 items-center justify-center p-6">
             <EmptyState
+              variant="embedded"
               eyebrow="LARGE DIFF"
               title={t('workspace.diff.tooLargeTitle', { size: formatByteSize(diff.byteSize) })}
               description={t('workspace.diff.tooLargeDesc')}
@@ -424,6 +531,7 @@ export function DiffViewerPane({
         ) : rowCount === 0 ? (
           <div className="flex flex-1 items-center justify-center p-6">
             <EmptyState
+              variant="embedded"
               eyebrow="NO DIFF"
               title={t('workspace.diff.emptyTitle')}
               description={t('workspace.diff.emptyDesc')}

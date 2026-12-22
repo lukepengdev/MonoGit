@@ -10,8 +10,13 @@ export {
   type DialogProps,
   type DialogSize,
 } from './dialog'
-export { EmptyState, type EmptyStateProps } from './empty-state'
+export { EmptyState, type EmptyStateProps, type EmptyStateVariant } from './empty-state'
 export { Kbd, type KbdProps } from './kbd'
+export {
+  useFloatingPopover,
+  type PopoverPositionResult,
+  type UseFloatingPopoverOptions,
+} from './popover'
 export {
   CardDivider,
   Eyebrow,

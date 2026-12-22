@@ -333,13 +333,10 @@ export function HistoryView({
               </span>
             </div>
           ) : commits.length === 0 ? (
-            <div className="flex h-full items-center justify-center p-2">
-              <EmptyState
-                eyebrow="HISTORY"
-                title={t('workspace.history.emptyTitle')}
-                description={t('workspace.history.emptyDesc')}
-                className="px-4 py-8"
-              />
+            <div className="flex h-full items-center justify-center px-6 text-center">
+              <span className="type-compact text-[var(--text-tertiary)]">
+                {t('workspace.history.emptyTitle')}
+              </span>
             </div>
           ) : visibleCommits.length === 0 ? (
             <div className="flex h-full items-center justify-center p-4 text-center">
@@ -459,13 +456,30 @@ export function HistoryView({
 
       {/* 右栏：提交详情 + 变更文件清单 + 只读 Diff 复用 */}
       {!selectedCommit ? (
-        <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-          <EmptyState
-            eyebrow="COMMIT INSPECTOR"
-            title={t('workspace.history.selectTitle')}
-            description={t('workspace.history.selectDesc')}
-            className="max-w-[440px]"
-          />
+        <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg)] p-4 sm:p-5">
+          <div className="flex flex-1 items-center justify-center rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)] p-6">
+            {loading && commits.length === 0 ? (
+              <span className="type-compact text-[var(--text-tertiary)]">
+                {t('workspace.history.loading')}
+              </span>
+            ) : commits.length === 0 ? (
+              <EmptyState
+                variant="embedded"
+                eyebrow="HISTORY"
+                title={t('workspace.history.emptyTitle')}
+                description={t('workspace.history.emptyDesc')}
+                className="max-w-[440px]"
+              />
+            ) : (
+              <EmptyState
+                variant="embedded"
+                eyebrow="COMMIT INSPECTOR"
+                title={t('workspace.history.selectTitle')}
+                description={t('workspace.history.selectDesc')}
+                className="max-w-[440px]"
+              />
+            )}
+          </div>
         </div>
       ) : (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">

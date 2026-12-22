@@ -1610,6 +1610,7 @@ function MonoGitWorkspace() {
           historyDiff={historyDiff}
           loadingHistoryDiff={loadingHistoryDiff}
           onOpenRepo={() => void handleOpenRepo()}
+          onOpenHistory={() => setActiveView('history')}
           onRefreshStatus={() => effectiveRepoPath && void refreshRepoStatus(effectiveRepoPath)}
           onSelectFile={handleSelectFile}
           onDiffModeChange={setDiffMode}
