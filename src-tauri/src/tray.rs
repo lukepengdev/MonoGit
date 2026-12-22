@@ -206,6 +206,9 @@ pub fn show_main_window(app: &AppHandle) {
 
 pub fn hide_main_window(app: &AppHandle) {
     let _ = app.emit_to(MAIN_WINDOW_LABEL, FLUSH_DRAFTS_EVENT, ());
+    if let Some(state) = app.try_state::<AppState>() {
+        state.watcher.set_window_focused(app, false);
+    }
 
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = window.hide();

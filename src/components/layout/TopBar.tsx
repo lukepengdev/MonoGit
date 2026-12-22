@@ -6,6 +6,7 @@ import { useI18n } from '@/lib/i18n'
 export interface TopBarProps {
   title: string
   branchLabel?: string | null
+  branchSlot?: ReactNode
   ahead?: number
   behind?: number
   actions?: ReactNode
@@ -19,6 +20,7 @@ export interface TopBarProps {
 export function TopBar({
   title,
   branchLabel,
+  branchSlot,
   ahead = 0,
   behind = 0,
   actions,
@@ -52,13 +54,17 @@ export function TopBar({
           {title}
         </h1>
 
-        {branchLabel && (
-          <CapsuleBadge variant="subtle" mono className="no-drag shrink-0">
-            <span className="inline-flex items-center gap-1">
-              <GitBranch aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
-              <span>{branchLabel}</span>
-            </span>
-          </CapsuleBadge>
+        {branchSlot ? (
+          branchSlot
+        ) : (
+          branchLabel && (
+            <CapsuleBadge variant="subtle" mono className="no-drag shrink-0">
+              <span className="inline-flex items-center gap-1">
+                <GitBranch aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
+                <span>{branchLabel}</span>
+              </span>
+            </CapsuleBadge>
+          )
         )}
 
         {ahead > 0 && (

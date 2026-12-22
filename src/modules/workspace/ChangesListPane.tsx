@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   ChevronDown,
@@ -20,6 +20,7 @@ export interface ChangesListPaneProps {
   mutating: boolean
   committing: boolean
   selectedFile: StatusFile | null
+  headerSlot?: ReactNode
   onSelectFile: (file: StatusFile) => void
   onRefresh: () => void
   onStagePaths: (paths: string[]) => void
@@ -62,6 +63,7 @@ export function ChangesListPane({
   mutating,
   committing,
   selectedFile,
+  headerSlot,
   onSelectFile,
   onRefresh,
   onStagePaths,
@@ -159,17 +161,20 @@ export function ChangesListPane({
           </CapsuleBadge>
         </div>
 
-        <Tooltip content={t('workspace.changes.refreshTooltip')} side="bottom">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            isLoading={loading}
-            aria-label={t('workspace.changes.refreshTooltip')}
-            onClick={onRefresh}
-          >
-            <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
-          </Button>
-        </Tooltip>
+        <div className="flex items-center gap-1">
+          {headerSlot}
+          <Tooltip content={t('workspace.changes.refreshTooltip')} side="bottom">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              isLoading={loading}
+              aria-label={t('workspace.changes.refreshTooltip')}
+              onClick={onRefresh}
+            >
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
+            </Button>
+          </Tooltip>
+        </div>
       </div>
 
       {/* 虚拟滚动变更列表 */}

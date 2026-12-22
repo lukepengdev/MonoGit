@@ -3,15 +3,20 @@ import type { WorkspaceViewId } from '@/components/layout/Sidebar'
 import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type {
+  CommitFileChange,
+  CommitSummary,
   DiffHunk,
   FileDiff,
   GitEnvironment,
   RepoRecord,
   RepoStatus,
+  StashEntry,
   StatusFile,
 } from '@/lib/tauri'
 import { ChangesListPane } from './ChangesListPane'
 import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
+import { HistoryView } from './HistoryView'
+import { StashPopover } from './StashPopover'
 
 export type PendingDiscard =
   | { type: 'file'; file: StatusFile }
@@ -31,6 +36,20 @@ export interface WorkspaceViewProps {
   loadingDiff: boolean
   diffMode: DiffViewMode
   pendingDiscard: PendingDiscard | null
+  stashes: readonly StashEntry[]
+  loadingStashes: boolean
+  pendingDropStash: StashEntry | null
+  pendingMergeBranch: string | null
+  commits: readonly CommitSummary[]
+  historyHasMore: boolean
+  loadingHistory: boolean
+  loadingMoreHistory: boolean
+  selectedCommit: CommitSummary | null
+  commitFiles: readonly CommitFileChange[]
+  loadingCommitFiles: boolean
+  selectedHistoryFile: CommitFileChange | null
+  historyDiff: FileDiff | null
+  loadingHistoryDiff: boolean
   onOpenRepo: () => void
   onRefreshStatus: () => void
   onSelectFile: (file: StatusFile) => void
@@ -44,6 +63,20 @@ export interface WorkspaceViewProps {
   onConfirmDiscard: () => Promise<void>
   onCancelDiscard: () => void
   onCommit: (message: string) => Promise<boolean>
+  onOpenStashPopover: () => void
+  onStashPush: (message: string, includeUntracked: boolean) => Promise<boolean>
+  onStashApply: (reference: string) => Promise<boolean>
+  onStashPop: (reference: string) => Promise<boolean>
+  onRequestDropStash: (entry: StashEntry) => void
+  onConfirmDropStash: () => Promise<void>
+  onCancelDropStash: () => void
+  onConfirmMergeBranch: () => Promise<void>
+  onCancelMergeBranch: () => void
+  onRefreshHistory: () => void
+  onLoadMoreHistory: () => void
+  onSelectCommit: (commit: CommitSummary) => void
+  onSelectHistoryFile: (file: CommitFileChange) => void
+  onCopyHash: (hash: string) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
 }
@@ -51,7 +84,7 @@ export interface WorkspaceViewProps {
 /**
  * MonoGit 三栏工作区视图：
  * - 未打开仓库时居中展示 Mono 2.0 EmptyState；
- * - 已打开仓库时承载中栏变更列表 / 历史槽位 + 右栏 Diff 审阅器 + 破坏性丢弃确认弹窗。
+ * - 已打开仓库时承载「变更」与「历史」双视图以及破坏性/分支合并确认弹窗。
  */
 export function WorkspaceView({
   activeRepo,
@@ -67,6 +100,20 @@ export function WorkspaceView({
   loadingDiff,
   diffMode,
   pendingDiscard,
+  stashes,
+  loadingStashes,
+  pendingDropStash,
+  pendingMergeBranch,
+  commits,
+  historyHasMore,
+  loadingHistory,
+  loadingMoreHistory,
+  selectedCommit,
+  commitFiles,
+  loadingCommitFiles,
+  selectedHistoryFile,
+  historyDiff,
+  loadingHistoryDiff,
   onOpenRepo,
   onRefreshStatus,
   onSelectFile,
@@ -80,6 +127,20 @@ export function WorkspaceView({
   onConfirmDiscard,
   onCancelDiscard,
   onCommit,
+  onOpenStashPopover,
+  onStashPush,
+  onStashApply,
+  onStashPop,
+  onRequestDropStash,
+  onConfirmDropStash,
+  onCancelDropStash,
+  onConfirmMergeBranch,
+  onCancelMergeBranch,
+  onRefreshHistory,
+  onLoadMoreHistory,
+  onSelectCommit,
+  onSelectHistoryFile,
+  onCopyHash,
   onCopyPath,
   onRevealPath,
 }: WorkspaceViewProps) {
@@ -137,55 +198,85 @@ export function WorkspaceView({
     )
   }
 
-  if (activeView === 'history') {
-    return (
-      <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-        <EmptyState
-          eyebrow="M2 · HISTORY"
-          title={t('workspace.history.emptyTitle')}
-          description={t('workspace.history.emptyDesc')}
-          className="max-w-[460px]"
-        />
-      </div>
-    )
-  }
+  const hasLocalChanges =
+    (status?.staged.length ?? 0) + (status?.unstaged.length ?? 0) > 0
+  const currentBranchLabel = status?.branch ?? activeRepo.headLabel ?? 'HEAD'
 
   return (
     <>
-      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-        <ChangesListPane
-          status={status}
-          loading={loadingStatus}
-          mutating={mutating}
-          committing={committing}
-          selectedFile={selectedFile}
-          onSelectFile={onSelectFile}
-          onRefresh={onRefreshStatus}
-          onStagePaths={onStagePaths}
-          onUnstagePaths={onUnstagePaths}
-          onRequestDiscardFile={onRequestDiscardFile}
-          onCommit={onCommit}
-        />
-
-        <DiffViewerPane
+      {activeView === 'history' ? (
+        <HistoryView
           repoPath={activeRepo.path}
-          selectedFile={selectedFile}
-          diff={activeDiff}
-          loading={loadingDiff}
-          mutating={mutating}
+          commits={commits}
+          hasMore={historyHasMore}
+          loading={loadingHistory}
+          loadingMore={loadingMoreHistory}
+          selectedCommit={selectedCommit}
+          commitFiles={commitFiles}
+          loadingCommitFiles={loadingCommitFiles}
+          selectedFile={selectedHistoryFile}
+          activeDiff={historyDiff}
+          loadingDiff={loadingHistoryDiff}
           diffMode={diffMode}
+          onRefresh={onRefreshHistory}
+          onLoadMore={onLoadMoreHistory}
+          onSelectCommit={onSelectCommit}
+          onSelectFile={onSelectHistoryFile}
           onDiffModeChange={onDiffModeChange}
-          onStageFile={(path) => onStagePaths([path])}
-          onUnstageFile={(path) => onUnstagePaths([path])}
-          onRequestDiscardFile={onRequestDiscardFile}
-          onStageHunk={onStageHunk}
-          onUnstageHunk={onUnstageHunk}
-          onRequestDiscardHunk={onRequestDiscardHunk}
+          onCopyHash={onCopyHash}
           onCopyPath={onCopyPath}
           onRevealPath={onRevealPath}
         />
-      </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+          <ChangesListPane
+            status={status}
+            loading={loadingStatus}
+            mutating={mutating}
+            committing={committing}
+            selectedFile={selectedFile}
+            headerSlot={
+              <StashPopover
+                stashes={stashes}
+                hasLocalChanges={hasLocalChanges}
+                loading={loadingStashes}
+                mutating={mutating}
+                onOpenPopover={onOpenStashPopover}
+                onStashPush={onStashPush}
+                onStashApply={onStashApply}
+                onStashPop={onStashPop}
+                onRequestDropStash={onRequestDropStash}
+              />
+            }
+            onSelectFile={onSelectFile}
+            onRefresh={onRefreshStatus}
+            onStagePaths={onStagePaths}
+            onUnstagePaths={onUnstagePaths}
+            onRequestDiscardFile={onRequestDiscardFile}
+            onCommit={onCommit}
+          />
 
+          <DiffViewerPane
+            repoPath={activeRepo.path}
+            selectedFile={selectedFile}
+            diff={activeDiff}
+            loading={loadingDiff}
+            mutating={mutating}
+            diffMode={diffMode}
+            onDiffModeChange={onDiffModeChange}
+            onStageFile={(path) => onStagePaths([path])}
+            onUnstageFile={(path) => onUnstagePaths([path])}
+            onRequestDiscardFile={onRequestDiscardFile}
+            onStageHunk={onStageHunk}
+            onUnstageHunk={onUnstageHunk}
+            onRequestDiscardHunk={onRequestDiscardHunk}
+            onCopyPath={onCopyPath}
+            onRevealPath={onRevealPath}
+          />
+        </div>
+      )}
+
+      {/* 丢弃文件/Hunk 确认弹窗 */}
       <ConfirmDialog
         open={pendingDiscard !== null}
         onOpenChange={(open) => {
@@ -210,6 +301,48 @@ export function WorkspaceView({
         destructive
         isLoading={mutating}
         onConfirm={onConfirmDiscard}
+      />
+
+      {/* 删除储藏确认弹窗 */}
+      <ConfirmDialog
+        open={pendingDropStash !== null}
+        onOpenChange={(open) => {
+          if (!open && !mutating) onCancelDropStash()
+        }}
+        title={t('stash.dropConfirmTitle')}
+        description={
+          pendingDropStash
+            ? t('stash.dropConfirmDesc', {
+                reference: pendingDropStash.reference,
+                message: pendingDropStash.message,
+              })
+            : ''
+        }
+        confirmText={t('stash.drop')}
+        destructive
+        isLoading={mutating}
+        onConfirm={onConfirmDropStash}
+      />
+
+      {/* 分支合并确认弹窗 */}
+      <ConfirmDialog
+        open={pendingMergeBranch !== null}
+        onOpenChange={(open) => {
+          if (!open && !mutating) onCancelMergeBranch()
+        }}
+        title={t('branch.mergeConfirmTitle')}
+        description={
+          pendingMergeBranch
+            ? t('branch.mergeConfirmDesc', {
+                source: pendingMergeBranch,
+                target: currentBranchLabel,
+              })
+            : ''
+        }
+        confirmText={t('branch.mergeConfirmAction')}
+        destructive={false}
+        isLoading={mutating}
+        onConfirm={onConfirmMergeBranch}
       />
     </>
   )

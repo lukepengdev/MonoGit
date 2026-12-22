@@ -68,6 +68,6 @@ MonoGit 采用固定的桌面端三栏信息架构（窄屏 `< 768px` 按 `MW-L1
 | 阶段 | 目标与范围 | 状态 |
 | :--- | :--- | :--- |
 | **M0** | 完整工程文档与规范接入、Mono 2.0 三栏空白壳层、主题三态、双语与术语模式、系统托盘驻留、SQLite 持久化、异步 Git 环境检测与本地仓库书签管理 | 已完成 |
-| **M1（当前）** | 工作区 `git status` 解析、虚拟化变更列表、虚拟化 Unified/Split Diff 阅读器、词级差异与离线语法高亮、文件与 Hunk 级 `Stage / Unstage / Discard`、本地 Commit 提交 | 已完成 |
-| **M2（分支历史与自动感知）** | 虚拟化提交历史与 1.5px 泳道 Commit Graph、分支切换/新建/合并、Stash 管理、带 300–500ms 防抖与失焦降频的 `notify` 文件监听 | 规划中 |
+| **M1** | 工作区 `git status` 解析、虚拟化变更列表、虚拟化 Unified/Split Diff 阅读器、词级差异与离线语法高亮、文件与 Hunk 级 `Stage / Unstage / Discard`、本地 Commit 提交 | 已完成 |
+| **M2（当前：分支历史与自动感知）** | 虚拟化提交历史与 1.5px 泳道 Commit Graph、分支切换/新建/合并与远端 Fetch/Pull/Push 同步、Stash 管理、带 400ms 防抖与失焦降频的 `notify` 文件监听 | 已完成 |
 | **M3（AI 时代增强）** | Worktree 管理、三方冲突可视化辅助、接入本机 AI CLI / 模型生成中文/英文 Commit 摘要与变更审阅总结 | 规划中 |

@@ -15,8 +15,9 @@ flowchart LR
   end
 
   subgraph Backend["Backend (Tauri 2 + Rust)"]
-    Commands["commands/mod.rs\n17 个 IPC Commands"]
-    Git["git/mod.rs\nGitService (tokio::process)"]
+    Commands["commands/mod.rs\n34 个 IPC Commands"]
+    Git["git/{mod,status,diff,log,branch,stash}.rs\nGitService (tokio::process)"]
+    Watcher["git/watcher.rs\nnotify-debouncer-mini (400ms)"]
     DB["db/mod.rs\nSQLite WAL + schema_migrations"]
     Locale["i18n.rs\nAtomicU8 LocaleState"]
     Tray["tray.rs\n状态栏托盘 + DesktopBehavior"]
@@ -28,6 +29,7 @@ flowchart LR
   Theme --> IPC
   IPC <--> Commands
   Commands --> Git
+  Commands --> Watcher
   Commands --> DB
   Commands --> Locale
   Commands --> Tray
@@ -57,10 +59,10 @@ flowchart LR
 1. **DOM 虚拟化**：超过 100 行的变更文件列表、提交历史列表与大文件 Diff 行视图，一律通过 `@tanstack/react-virtual` 进行窗口化虚拟渲染，严禁全量挂载 DOM 节点。
 2. **后端分页与懒加载**：提交历史按页拉取（默认每页 `100` 条）；大文件（例如 `> 1 MB` 或超长单行产物）默认拦截预览或分片按需加载，不在切换仓库时预加载全部 Diff。
 3. **非阻塞异步调度**：所有仓库探测与 Git 命令均在 `async` 命令中异步执行，避免卡死主线程或 WebView 渲染帧。
-4. **受控的文件监听（M2 接入）**：
+4. **受控的文件监听（M2 已接入）**：
    - 使用 `notify` + `notify-debouncer-mini` 对当前激活仓库建立监听；
-   - 默认屏蔽 `.git/objects/` 与高频临时路径噪声，设置 **300–500ms 防抖窗口**；
-   - 主窗口失去焦点或隐藏到后台时自动降频为低开销脏标记，仅在窗口重新聚焦时合并刷新一次，根治 AI 编码高频写入文件导致的 CPU 飙升。
+   - 默认屏蔽 `.git/objects/`、`.git/logs/`、`COMMIT_EDITMSG`、`*.lock` 与编辑器临时文件，设置 **400ms 防抖窗口**；
+   - 主窗口失去焦点或隐藏到后台时自动降频为低开销脏标记，仅在窗口重新聚焦时合并发送一次 `monogit://repo-changed` 事件，根治 AI 编码高频写入文件导致的 CPU 飙升。
 
 ---
 
@@ -78,7 +80,7 @@ flowchart LR
 
 ## 5. IPC 契约清单
 
-### 5.1 已落地 Commands（M0 + M1，共 17 个）
+### 5.1 已落地 Commands（M0 + M1 + M2，共 34 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -99,9 +101,26 @@ flowchart LR
 | `repo_discard` | `path, trackedPaths, untrackedPaths` | `()` | 还原工作区已跟踪文件或删除经安全校验的未跟踪路径 |
 | `repo_apply_hunk` | `path, fileHeader, hunkRawPatch, action` | `()` | 通过 `git apply` 按 Hunk 执行 `stage / unstage / discard` |
 | `repo_commit` | `path, message` | `CommitResult` | 通过标准输入流提交并更新仓库 HEAD 记录 |
+| `repo_log_page` | `path, skip, limit` | `CommitLogPage` | 分页拉取 `--all --topo-order --date-order --decorate=full` 提交历史 |
+| `repo_commit_files` | `path, hash` | `Vec<CommitFileChange>` | 解析单条提交（含根提交与合并提交）的文件变更清单 |
+| `repo_commit_diff_file` | `path, hash, filePath` | `FileDiff` | 读取单条提交中指定文件的只读 Diff |
+| `repo_branches` | `path: String` | `Vec<BranchInfo>` | 列出本地分支及上游跟踪 `ahead / behind` 状态 |
+| `repo_checkout` | `path, branch` | `()` | 校验分支名后执行 `git switch` 并同步 HEAD 缓存 |
+| `repo_create_branch` | `path, name, startPoint` | `()` | 新建并切换本地分支（兼容 unborn HEAD） |
+| `repo_merge_branch` | `path, branch` | `SyncResult` | 执行 `git merge --no-edit <branch>` 合并本地分支 |
+| `repo_fetch` | `path: String` | `SyncResult` | 执行 `git fetch --all --prune` 同步远端引用 |
+| `repo_pull` | `path: String` | `SyncResult` | 拉取当前分支远端更新 |
+| `repo_push` | `path: String` | `SyncResult` | 推送本地提交至远端（无上游时自动关联 `-u <remote> HEAD`） |
+| `repo_stash_list` | `path: String` | `Vec<StashEntry>` | 读取当前仓库储藏条目列表 |
+| `repo_stash_push` | `path, message, includeUntracked` | `()` | 储藏工作区本地变更（可选包含未跟踪文件） |
+| `repo_stash_apply` | `path, reference` | `()` | 校验 `stash@{N}` 后应用储藏 |
+| `repo_stash_pop` | `path, reference` | `()` | 校验 `stash@{N}` 后弹出储藏 |
+| `repo_stash_drop` | `path, reference` | `()` | 校验 `stash@{N}` 后删除储藏 |
+| `repo_watch_start` | `path: String` | `()` | 启动 `notify-debouncer-mini`（400ms 防抖 + 失焦降频）监听 |
+| `repo_watch_stop` | 无 | `()` | 停止当前仓库文件监听 |
 
-### 5.2 M2 预留扩展接口（规划）
-- **M2**：`repo_log_page(repoPath, cursor, limit)`、`repo_branches(repoPath)`、`repo_checkout(repoPath, target)`、`repo_watch_start / stop`
+### 5.2 M3 预留扩展接口（规划）
+- **M3**：Worktree 枚举与创建/清理、三方冲突块解析、本地 AI 提交摘要与变更审阅命令
 
 ---
 
@@ -112,5 +131,5 @@ flowchart LR
 | 阶段 | Rust 新增依赖 | 前端新增依赖 | 接入触发条件 |
 | :--- | :--- | :--- | :--- |
 | **M0** | `tauri`、`tauri-plugin-{dialog,clipboard-manager,opener}`、`rusqlite`、`tokio`、`serde`、`serde_json`、`uuid` | `react`、`react-dom`、`framer-motion`、`lucide-react`、`clsx`、`tailwind-merge`、`tailwindcss` | 基础壳层、持久化与仓库管理 |
-| **M1（当前）** | 启用 `tokio` `io-util`（标准输入管道，零新增 crate） | `@tanstack/react-virtual`、`highlight.js`（按需子集注册） | 变更文件列表、Unified/Split 虚拟化 Diff 与 Hunk 级操作 |
-| **M2** | `notify`、`notify-debouncer-mini` | 复用 `@tanstack/react-virtual` | 工作区自动刷新与万级提交历史图落地时 |
+| **M1** | 启用 `tokio` `io-util`（标准输入管道，零新增 crate） | `@tanstack/react-virtual`、`highlight.js`（按需子集注册） | 变更文件列表、Unified/Split 虚拟化 Diff 与 Hunk 级操作 |
+| **M2（当前）** | `notify`、`notify-debouncer-mini` | 复用 `@tanstack/react-virtual` | 工作区自动刷新（400ms 防抖 + 失焦降频）与万级提交历史图落地 |

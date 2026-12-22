@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::db::Database;
+use crate::git::watcher::RepoWatcher;
 use crate::git::GitService;
 use crate::i18n::LocaleState;
 use crate::tray::DesktopBehavior;
@@ -16,6 +17,7 @@ use crate::tray::DesktopBehavior;
 pub struct AppState {
     pub db: Database,
     pub git: GitService,
+    pub watcher: RepoWatcher,
     pub desktop_behavior: DesktopBehavior,
     pub locale: Arc<LocaleState>,
     pub app_name: String,
@@ -48,6 +50,7 @@ pub fn run() {
             app.manage(AppState {
                 db,
                 git: GitService::with_locale(locale.clone()),
+                watcher: RepoWatcher::new(),
                 desktop_behavior,
                 locale,
                 app_name,
@@ -60,8 +63,18 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == tray::MAIN_WINDOW_LABEL {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    tray::handle_main_window_close_requested(window.app_handle(), api);
+                match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        tray::handle_main_window_close_requested(window.app_handle(), api);
+                    }
+                    tauri::WindowEvent::Focused(focused) => {
+                        if let Some(state) = window.app_handle().try_state::<AppState>() {
+                            state
+                                .watcher
+                                .set_window_focused(window.app_handle(), *focused);
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
@@ -83,6 +96,23 @@ pub fn run() {
             commands::repo_discard,
             commands::repo_apply_hunk,
             commands::repo_commit,
+            commands::repo_log_page,
+            commands::repo_commit_files,
+            commands::repo_commit_diff_file,
+            commands::repo_branches,
+            commands::repo_checkout,
+            commands::repo_create_branch,
+            commands::repo_merge_branch,
+            commands::repo_fetch,
+            commands::repo_pull,
+            commands::repo_push,
+            commands::repo_stash_list,
+            commands::repo_stash_push,
+            commands::repo_stash_apply,
+            commands::repo_stash_pop,
+            commands::repo_stash_drop,
+            commands::repo_watch_start,
+            commands::repo_watch_stop,
         ])
         .build(tauri::generate_context!())
         .expect("构建 MonoGit 桌面应用失败")

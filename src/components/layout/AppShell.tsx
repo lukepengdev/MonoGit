@@ -9,6 +9,7 @@ export interface AppShellProps {
   activeView: WorkspaceViewId
   pageTitle: string
   branchLabel?: string | null
+  branchSlot?: ReactNode
   ahead?: number
   behind?: number
   headerActions?: ReactNode
@@ -31,6 +32,7 @@ export function AppShell({
   activeView,
   pageTitle,
   branchLabel,
+  branchSlot,
   ahead,
   behind,
   headerActions,
@@ -73,6 +75,7 @@ export function AppShell({
         <TopBar
           title={pageTitle}
           branchLabel={branchLabel}
+          branchSlot={branchSlot}
           ahead={ahead}
           behind={behind}
           actions={headerActions}

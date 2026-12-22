@@ -5,7 +5,10 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::db::{KvEntry, RepoRecord};
+use crate::git::branch::{BranchInfo, SyncResult};
 use crate::git::diff::FileDiff;
+use crate::git::log::{CommitFileChange, CommitLogPage};
+use crate::git::stash::StashEntry;
 use crate::git::status::RepoStatus;
 use crate::git::{CommitResult, GitEnvironment, HunkAction};
 use crate::i18n::{pick, LocaleState, KEY_LOCALE};
@@ -238,4 +241,192 @@ pub async fn repo_commit(
         let _ = state.db.repo_update_head(trimmed, &res.branch);
     }
     Ok(res)
+}
+
+#[tauri::command]
+pub async fn repo_log_page(
+    state: State<'_, AppState>,
+    path: String,
+    skip: u32,
+    limit: u32,
+) -> Result<CommitLogPage, String> {
+    state
+        .git
+        .log_page(Path::new(path.trim()), skip, limit)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_commit_files(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+) -> Result<Vec<CommitFileChange>, String> {
+    state
+        .git
+        .commit_files(Path::new(path.trim()), &hash)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_commit_diff_file(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+    file_path: String,
+) -> Result<FileDiff, String> {
+    state
+        .git
+        .commit_diff_file(Path::new(path.trim()), &hash, &file_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_branches(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<BranchInfo>, String> {
+    state.git.list_branches(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_checkout(
+    state: State<'_, AppState>,
+    path: String,
+    branch: String,
+) -> Result<(), String> {
+    let trimmed = path.trim();
+    let trimmed_branch = branch.trim();
+    state
+        .git
+        .checkout_branch(Path::new(trimmed), trimmed_branch)
+        .await?;
+    let _ = state.db.repo_update_head(trimmed, trimmed_branch);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn repo_create_branch(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+    start_point: Option<String>,
+) -> Result<(), String> {
+    let trimmed = path.trim();
+    let trimmed_name = name.trim();
+    state
+        .git
+        .create_branch(Path::new(trimmed), trimmed_name, start_point.as_deref())
+        .await?;
+    let _ = state.db.repo_update_head(trimmed, trimmed_name);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn repo_merge_branch(
+    state: State<'_, AppState>,
+    path: String,
+    branch: String,
+) -> Result<SyncResult, String> {
+    state
+        .git
+        .merge_branch(Path::new(path.trim()), &branch)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_fetch(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<SyncResult, String> {
+    state.git.fetch(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_pull(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<SyncResult, String> {
+    state.git.pull(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_push(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<SyncResult, String> {
+    state.git.push(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_stash_list(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<StashEntry>, String> {
+    state.git.stash_list(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_stash_push(
+    state: State<'_, AppState>,
+    path: String,
+    message: Option<String>,
+    include_untracked: bool,
+) -> Result<(), String> {
+    state
+        .git
+        .stash_push(Path::new(path.trim()), message.as_deref(), include_untracked)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_stash_apply(
+    state: State<'_, AppState>,
+    path: String,
+    reference: String,
+) -> Result<(), String> {
+    state
+        .git
+        .stash_apply(Path::new(path.trim()), &reference)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_stash_pop(
+    state: State<'_, AppState>,
+    path: String,
+    reference: String,
+) -> Result<(), String> {
+    state
+        .git
+        .stash_pop(Path::new(path.trim()), &reference)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_stash_drop(
+    state: State<'_, AppState>,
+    path: String,
+    reference: String,
+) -> Result<(), String> {
+    state
+        .git
+        .stash_drop(Path::new(path.trim()), &reference)
+        .await
+}
+
+#[tauri::command]
+pub fn repo_watch_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    state
+        .watcher
+        .start(app, Path::new(path.trim()), state.locale.current())
+}
+
+#[tauri::command]
+pub fn repo_watch_stop(state: State<'_, AppState>) {
+    state.watcher.stop();
 }

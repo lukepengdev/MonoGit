@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { revealItemInDir } from '@tauri-apps/plugin-opener'
@@ -92,6 +93,64 @@ export interface CommitResult {
 }
 
 export type HunkAction = 'stage' | 'unstage' | 'discard'
+
+export interface CommitRef {
+  name: string
+  kind: 'head' | 'local' | 'remote' | 'tag'
+}
+
+export interface CommitSummary {
+  hash: string
+  shortHash: string
+  parents: string[]
+  authorName: string
+  authorEmail: string
+  authoredAt: number
+  subject: string
+  body: string
+  refs: CommitRef[]
+}
+
+export interface CommitLogPage {
+  commits: CommitSummary[]
+  hasMore: boolean
+  nextSkip: number
+}
+
+export interface CommitFileChange {
+  path: string
+  origPath: string | null
+  status: string
+}
+
+export interface BranchInfo {
+  name: string
+  isCurrent: boolean
+  isRemote: boolean
+  upstream: string | null
+  ahead: number
+  behind: number
+  commitHash: string
+  commitSubject: string
+}
+
+export interface SyncResult {
+  action: string
+  summary: string
+}
+
+export interface StashEntry {
+  index: number
+  reference: string
+  message: string
+  branch: string
+  createdAt: number
+}
+
+export interface RepoChangedEvent {
+  path: string
+  kind: string
+}
 
 const BROWSER_KV_PREFIX = 'monogit.kv.'
 const BROWSER_REPOS_KEY = 'monogit.repos'
@@ -353,6 +412,170 @@ export async function repoCommit(path: string, message: string): Promise<CommitR
     return { hash: 'preview', branch: 'main' }
   }
   return invoke<CommitResult>('repo_commit', { path, message })
+}
+
+export async function repoLogPage(
+  path: string,
+  skip: number,
+  limit = 100,
+): Promise<CommitLogPage> {
+  if (!isTauriRuntime()) {
+    return { commits: [], hasMore: false, nextSkip: skip }
+  }
+  return invoke<CommitLogPage>('repo_log_page', { path, skip, limit })
+}
+
+export async function repoCommitFiles(
+  path: string,
+  hash: string,
+): Promise<CommitFileChange[]> {
+  if (!isTauriRuntime()) {
+    return []
+  }
+  return invoke<CommitFileChange[]>('repo_commit_files', { path, hash })
+}
+
+export async function repoCommitDiffFile(
+  path: string,
+  hash: string,
+  filePath: string,
+): Promise<FileDiff> {
+  if (!isTauriRuntime()) {
+    return {
+      path: filePath,
+      origPath: null,
+      staged: false,
+      isUntracked: false,
+      isBinary: false,
+      tooLarge: false,
+      byteSize: 0,
+      additions: 0,
+      deletions: 0,
+      fileHeader: '',
+      hunks: [],
+    }
+  }
+  return invoke<FileDiff>('repo_commit_diff_file', { path, hash, filePath })
+}
+
+export async function repoBranches(path: string): Promise<BranchInfo[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        name: 'main',
+        isCurrent: true,
+        isRemote: false,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        commitHash: 'preview',
+        commitSubject: '',
+      },
+    ]
+  }
+  return invoke<BranchInfo[]>('repo_branches', { path })
+}
+
+export async function repoCheckout(path: string, branch: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_checkout', { path, branch })
+}
+
+export async function repoCreateBranch(
+  path: string,
+  name: string,
+  startPoint?: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_create_branch', {
+    path,
+    name,
+    startPoint: startPoint ?? null,
+  })
+}
+
+export async function repoMergeBranch(path: string, branch: string): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'merge', summary: '' }
+  }
+  return invoke<SyncResult>('repo_merge_branch', { path, branch })
+}
+
+export async function repoFetch(path: string): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'fetch', summary: '' }
+  }
+  return invoke<SyncResult>('repo_fetch', { path })
+}
+
+export async function repoPull(path: string): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'pull', summary: '' }
+  }
+  return invoke<SyncResult>('repo_pull', { path })
+}
+
+export async function repoPush(path: string): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'push', summary: '' }
+  }
+  return invoke<SyncResult>('repo_push', { path })
+}
+
+export async function repoStashList(path: string): Promise<StashEntry[]> {
+  if (!isTauriRuntime()) {
+    return []
+  }
+  return invoke<StashEntry[]>('repo_stash_list', { path })
+}
+
+export async function repoStashPush(
+  path: string,
+  message?: string,
+  includeUntracked = true,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_stash_push', {
+    path,
+    message: message ?? null,
+    includeUntracked,
+  })
+}
+
+export async function repoStashApply(path: string, reference: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_stash_apply', { path, reference })
+}
+
+export async function repoStashPop(path: string, reference: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_stash_pop', { path, reference })
+}
+
+export async function repoStashDrop(path: string, reference: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_stash_drop', { path, reference })
+}
+
+export async function repoWatchStart(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_watch_start', { path })
+}
+
+export async function repoWatchStop(): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_watch_stop')
+}
+
+export async function onRepoChanged(
+  handler: (payload: RepoChangedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {}
+  }
+  return listen<RepoChangedEvent>('monogit://repo-changed', (event) => {
+    handler(event.payload)
+  })
 }
 
 export async function openDirectoryDialog(): Promise<string | null> {
