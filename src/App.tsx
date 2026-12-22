@@ -28,7 +28,6 @@ import {
   repoCheckoutCommit,
   repoCheckoutRemoteBranch,
   repoCommit,
-  repoCommitDiffFile,
   repoCommitFiles,
   repoCreateBranch,
   repoDeleteBranch,
@@ -191,9 +190,6 @@ function MonoGitWorkspace() {
   const [selectedCommit, setSelectedCommit] = useState<CommitSummary | null>(null)
   const [commitFiles, setCommitFiles] = useState<CommitFileChange[]>([])
   const [loadingCommitFiles, setLoadingCommitFiles] = useState(false)
-  const [selectedHistoryFile, setSelectedHistoryFile] = useState<CommitFileChange | null>(null)
-  const [historyDiff, setHistoryDiff] = useState<FileDiff | null>(null)
-  const [loadingHistoryDiff, setLoadingHistoryDiff] = useState(false)
 
   const statusReqSeq = useRef(0)
   const diffReqSeq = useRef(0)
@@ -202,7 +198,6 @@ function MonoGitWorkspace() {
   const worktreesReqSeq = useRef(0)
   const historyReqSeq = useRef(0)
   const commitFilesReqSeq = useRef(0)
-  const historyDiffReqSeq = useRef(0)
 
   const selectedFileRef = useRef<StatusFile | null>(null)
   selectedFileRef.current = selectedFile
@@ -451,62 +446,28 @@ function MonoGitWorkspace() {
     [],
   )
 
-  const loadCommitDiffFor = useCallback(
-    async (repoPath: string, hash: string, file: CommitFileChange | null) => {
-      const seq = ++historyDiffReqSeq.current
-      if (!file) {
-        setHistoryDiff(null)
-        setLoadingHistoryDiff(false)
-        return
-      }
-      setLoadingHistoryDiff(true)
-      try {
-        const diff = await repoCommitDiffFile(repoPath, hash, file.path)
-        if (historyDiffReqSeq.current === seq) {
-          setHistoryDiff(diff)
-        }
-      } catch (err) {
-        if (historyDiffReqSeq.current === seq) {
-          setHistoryDiff(null)
-          toast({
-            title: t('workspace.toast.operationFailed'),
-            description: formatInvokeError(err),
-            variant: 'danger',
-          })
-        }
-      } finally {
-        if (historyDiffReqSeq.current === seq) {
-          setLoadingHistoryDiff(false)
-        }
-      }
-    },
-    [t, toast],
-  )
-
   const selectCommitAndInspect = useCallback(
     async (repoPath: string, commit: CommitSummary | null) => {
+      const changedCommit = commit?.hash !== selectedCommitRef.current?.hash
+      selectedCommitRef.current = commit
       setSelectedCommit(commit)
       const seq = ++commitFilesReqSeq.current
       if (!commit) {
         setCommitFiles([])
-        setSelectedHistoryFile(null)
-        setHistoryDiff(null)
         setLoadingCommitFiles(false)
         return
+      }
+      if (changedCommit) {
+        setCommitFiles([])
       }
       setLoadingCommitFiles(true)
       try {
         const files = await repoCommitFiles(repoPath, commit.hash)
         if (commitFilesReqSeq.current !== seq) return
         setCommitFiles(files)
-        const firstFile = files[0] ?? null
-        setSelectedHistoryFile(firstFile)
-        await loadCommitDiffFor(repoPath, commit.hash, firstFile)
       } catch (err) {
         if (commitFilesReqSeq.current === seq) {
           setCommitFiles([])
-          setSelectedHistoryFile(null)
-          setHistoryDiff(null)
           toast({
             title: t('workspace.toast.operationFailed'),
             description: formatInvokeError(err),
@@ -519,7 +480,7 @@ function MonoGitWorkspace() {
         }
       }
     },
-    [loadCommitDiffFor, t, toast],
+    [t, toast],
   )
 
   const refreshHistory = useCallback(
@@ -531,8 +492,6 @@ function MonoGitWorkspace() {
         setHistoryNextSkip(0)
         setSelectedCommit(null)
         setCommitFiles([])
-        setSelectedHistoryFile(null)
-        setHistoryDiff(null)
         setLoadingHistory(false)
         return
       }
@@ -626,8 +585,6 @@ function MonoGitWorkspace() {
     setSelectedCommit(null)
     selectedCommitRef.current = null
     setCommitFiles([])
-    setSelectedHistoryFile(null)
-    setHistoryDiff(null)
 
     if (effectiveRepoPath) {
       void refreshRepoStatus(effectiveRepoPath, null)
@@ -724,16 +681,6 @@ function MonoGitWorkspace() {
       void selectCommitAndInspect(effectiveRepoPath, commit)
     },
     [effectiveRepoPath, selectCommitAndInspect],
-  )
-
-  const handleSelectHistoryFile = useCallback(
-    (file: CommitFileChange) => {
-      setSelectedHistoryFile(file)
-      if (effectiveRepoPath && selectedCommit) {
-        void loadCommitDiffFor(effectiveRepoPath, selectedCommit.hash, file)
-      }
-    },
-    [effectiveRepoPath, loadCommitDiffFor, selectedCommit],
   )
 
   const handleSwitchWorktree = useCallback(
@@ -2218,9 +2165,6 @@ function MonoGitWorkspace() {
           selectedCommit={selectedCommit}
           commitFiles={commitFiles}
           loadingCommitFiles={loadingCommitFiles}
-          selectedHistoryFile={selectedHistoryFile}
-          historyDiff={historyDiff}
-          loadingHistoryDiff={loadingHistoryDiff}
           onOpenRepo={() => void handleOpenRepo()}
           onOpenHistory={() => setActiveView('history')}
           onRefreshStatus={() => effectiveRepoPath && void refreshRepoStatus(effectiveRepoPath)}
@@ -2254,7 +2198,6 @@ function MonoGitWorkspace() {
           onRefreshHistory={() => effectiveRepoPath && void refreshHistory(effectiveRepoPath)}
           onLoadMoreHistory={() => void loadMoreHistory()}
           onSelectCommit={handleSelectCommit}
-          onSelectHistoryFile={handleSelectHistoryFile}
           onRequestMergeCommit={setPendingMergeTarget}
           onRequestCreateBranchFromCommit={setCreateBranchRequest}
           onOpenCommitMenu={openCommitContextMenu}

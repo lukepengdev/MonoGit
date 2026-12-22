@@ -28,7 +28,8 @@ use diff::{
     build_hunk_patch, build_untracked_file_diff, parse_unified_diff, FileDiff, MAX_DIFF_BYTES,
 };
 use log::{
-    parse_commit_files_z, parse_log_output, validate_commit_hash, CommitFileChange, CommitLogPage,
+    merge_numstat, parse_commit_files_z, parse_log_output, parse_numstat_z, validate_commit_hash,
+    CommitFileChange, CommitLogPage,
 };
 use stash::{parse_stash_list, validate_stash_ref, StashEntry};
 use status::{parse_porcelain_v2_z, RepoStatus};
@@ -524,27 +525,38 @@ impl GitService {
             return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
         }
 
-        let bytes = self
-            .run_git_raw(
-                Some(repo_path),
-                &[
-                    "diff-tree",
-                    "--root",
-                    "-m",
-                    "--first-parent",
-                    "--no-commit-id",
-                    "--name-status",
-                    "-r",
-                    "-M",
-                    "-z",
-                    trimmed,
-                ],
-                None,
-                GIT_IO_TIMEOUT,
-            )
-            .await?;
+        let name_status_args = [
+            "diff-tree",
+            "--root",
+            "-m",
+            "--first-parent",
+            "--no-commit-id",
+            "--name-status",
+            "-r",
+            "-M",
+            "-z",
+            trimmed,
+        ];
+        let numstat_args = [
+            "diff-tree",
+            "--root",
+            "-m",
+            "--first-parent",
+            "--no-commit-id",
+            "--numstat",
+            "-r",
+            "-M",
+            "-z",
+            trimmed,
+        ];
 
-        Ok(parse_commit_files_z(&bytes))
+        let (bytes, stat_bytes) = tokio::try_join!(
+            self.run_git_raw(Some(repo_path), &name_status_args, None, GIT_IO_TIMEOUT),
+            self.run_git_raw(Some(repo_path), &numstat_args, None, GIT_IO_TIMEOUT),
+        )?;
+        let mut files = parse_commit_files_z(&bytes);
+        merge_numstat(&mut files, &parse_numstat_z(&stat_bytes));
+        Ok(files)
     }
 
     pub async fn commit_diff_file(
@@ -2204,6 +2216,8 @@ mod tests {
         assert_eq!(root_files.len(), 1);
         assert_eq!(root_files[0].path, "alpha.txt");
         assert_eq!(root_files[0].status, "A");
+        assert_eq!(root_files[0].additions, Some(1));
+        assert_eq!(root_files[0].deletions, Some(0));
 
         let root_diff = git
             .commit_diff_file(dir.path(), &c1.hash, "alpha.txt")

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -37,6 +37,8 @@ pub struct CommitFileChange {
     pub path: String,
     pub orig_path: Option<String>,
     pub status: String,
+    pub additions: Option<u32>,
+    pub deletions: Option<u32>,
 }
 
 /// 校验提交哈希仅包含合法十六进制字符，防止选项注入。
@@ -227,6 +229,8 @@ pub fn parse_commit_files_z(bytes: &[u8]) -> Vec<CommitFileChange> {
                     path,
                     orig_path: Some(orig_path),
                     status,
+                    additions: None,
+                    deletions: None,
                 });
             }
         } else {
@@ -240,12 +244,69 @@ pub fn parse_commit_files_z(bytes: &[u8]) -> Vec<CommitFileChange> {
                     path,
                     orig_path: None,
                     status,
+                    additions: None,
+                    deletions: None,
                 });
             }
         }
     }
 
     files
+}
+
+/// 解析 `git diff-tree --root -m --first-parent --no-commit-id --numstat -r -M -z <hash>` 输出。
+pub fn parse_numstat_z(bytes: &[u8]) -> HashMap<String, (Option<u32>, Option<u32>)> {
+    let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut stats = HashMap::new();
+    let mut i = 0;
+
+    while i < parts.len() {
+        let raw = parts[i];
+        i += 1;
+        if raw.is_empty() {
+            continue;
+        }
+
+        let line = String::from_utf8_lossy(raw);
+        let mut cols = line.splitn(3, '\t');
+        let (Some(add_s), Some(del_s), Some(path_s)) = (cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+
+        let additions = add_s.trim().parse::<u32>().ok();
+        let deletions = del_s.trim().parse::<u32>().ok();
+
+        let path = if path_s.is_empty() {
+            if i + 1 >= parts.len() {
+                break;
+            }
+            let new_path = String::from_utf8_lossy(parts[i + 1]).into_owned();
+            i += 2;
+            new_path
+        } else {
+            path_s.to_string()
+        };
+
+        if !path.is_empty() {
+            stats.entry(path).or_insert((additions, deletions));
+        }
+    }
+
+    stats
+}
+
+/// 按新文件路径回填 `--numstat` 统计的增删行数。
+pub fn merge_numstat(
+    files: &mut [CommitFileChange],
+    stats: &HashMap<String, (Option<u32>, Option<u32>)>,
+) {
+    for file in files {
+        if let Some(&(additions, deletions)) = stats.get(&file.path) {
+            file.additions = additions;
+            file.deletions = deletions;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -330,5 +391,52 @@ mod tests {
         assert!(!validate_commit_hash("--help"));
         assert!(!validate_commit_hash("abc"));
         assert!(!validate_commit_hash("zzzzzzz"));
+    }
+
+    #[test]
+    fn parses_numstat_z_and_merges_into_commit_files() {
+        let name_status_records: [&[u8]; 9] = [
+            b"A",
+            "src/新建.ts".as_bytes(),
+            b"R100",
+            b"src/old.rs",
+            b"src/new.rs",
+            b"M",
+            b"assets/logo.png",
+            b"M",
+            b"README.md",
+        ];
+        let mut name_status_raw = Vec::new();
+        for rec in name_status_records {
+            name_status_raw.extend_from_slice(rec);
+            name_status_raw.push(0);
+        }
+
+        let numstat_records: [&[u8]; 6] = [
+            "12\t0\tsrc/新建.ts".as_bytes(),
+            b"8\t3\t",
+            b"src/old.rs",
+            b"src/new.rs",
+            b"-\t-\tassets/logo.png",
+            b"4\t2\tREADME.md",
+        ];
+        let mut numstat_raw = Vec::new();
+        for rec in numstat_records {
+            numstat_raw.extend_from_slice(rec);
+            numstat_raw.push(0);
+        }
+
+        let mut files = parse_commit_files_z(&name_status_raw);
+        let stats = parse_numstat_z(&numstat_raw);
+        merge_numstat(&mut files, &stats);
+
+        assert_eq!(files[0].additions, Some(12));
+        assert_eq!(files[0].deletions, Some(0));
+        assert_eq!(files[1].additions, Some(8));
+        assert_eq!(files[1].deletions, Some(3));
+        assert_eq!(files[2].additions, None);
+        assert_eq!(files[2].deletions, None);
+        assert_eq!(files[3].additions, Some(4));
+        assert_eq!(files[3].deletions, Some(2));
     }
 }

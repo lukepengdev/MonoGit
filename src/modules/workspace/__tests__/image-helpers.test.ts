@@ -81,6 +81,8 @@ describe('image-helpers', () => {
       path: 'img/new.png',
       origPath,
       status,
+      additions: null,
+      deletions: null,
     })
     expect(resolveCommitImageSources(file('M'), 'abc1234')).toEqual({
       before: { kind: 'parent', path: 'img/new.png', hash: 'abc1234', contentKey: 'abc1234' },
@@ -92,7 +94,10 @@ describe('image-helpers', () => {
     expect(resolveCommitImageSources(file('A'), 'abc1234')?.before).toBeNull()
     expect(resolveCommitImageSources(file('D'), 'abc1234')?.after).toBeNull()
     expect(
-      resolveCommitImageSources({ path: 'README.md', origPath: null, status: 'M' }, 'abc1234'),
+      resolveCommitImageSources(
+        { path: 'README.md', origPath: null, status: 'M', additions: 1, deletions: 0 },
+        'abc1234',
+      ),
     ).toBeNull()
   })
 

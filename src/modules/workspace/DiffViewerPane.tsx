@@ -9,10 +9,9 @@ import { cn } from '@/lib/utils'
 import {
   buildSplitRows,
   buildUnifiedRows,
-  type SplitCell,
-  type WordSegment,
 } from './diff-helpers'
-import { detectLanguage, highlightCodeLine } from './syntax'
+import { SplitLineRow, UnifiedLineRow } from './diff-rows'
+import { detectLanguage } from './syntax'
 import { isVectorImage, type ImageSourcePair } from './image-helpers'
 import { ImageCompareCanvas, useImageCompareMode, type ImageNav } from './ImageCompareCanvas'
 import { SegmentedControl } from './ImagePreviewParts'
@@ -67,94 +66,6 @@ function renderMonoSegment(template: string, token: string, value: string): Reac
       <span className="font-mono text-[var(--text-secondary)]">{value}</span>
       {template.slice(idx + token.length)}
     </>
-  )
-}
-
-function renderCodeContent(
-  content: string,
-  kind: 'context' | 'add' | 'delete' | 'noNewline',
-  language: string | null,
-  segments?: readonly WordSegment[],
-) {
-  if (segments && segments.some((seg) => seg.emphasized)) {
-    const wordClass =
-      kind === 'add'
-        ? 'rounded-[var(--radius-2xs)] bg-[var(--diff-add-word)]'
-        : 'rounded-[var(--radius-2xs)] bg-[var(--diff-del-word)]'
-    return (
-      <span className="mono-code">
-        {segments.map((seg, idx) =>
-          seg.emphasized ? (
-            <span key={idx} className={wordClass}>
-              {seg.text}
-            </span>
-          ) : (
-            <span key={idx}>{seg.text}</span>
-          ),
-        )}
-      </span>
-    )
-  }
-
-  const highlighted = kind === 'noNewline' ? null : highlightCodeLine(content, language)
-  if (highlighted !== null) {
-    return (
-      <span
-        className="mono-code"
-        dangerouslySetInnerHTML={{ __html: highlighted }}
-      />
-    )
-  }
-
-  return <span>{content || ' '}</span>
-}
-
-function SplitCellView({
-  cell,
-  language,
-}: {
-  cell: SplitCell | null
-  language: string | null
-}) {
-  if (!cell) {
-    return (
-      <div className="flex min-w-0 flex-1 items-center bg-[var(--surface-raised)] px-2 text-[var(--text-quaternary)]">
-        <span className="type-meta-mono w-10 shrink-0 select-none pr-2 text-right" />
-        <span className="type-code select-none"> </span>
-      </div>
-    )
-  }
-
-  const rowBg =
-    cell.kind === 'add'
-      ? 'bg-[var(--diff-add-line)]'
-      : cell.kind === 'delete'
-        ? 'bg-[var(--diff-del-line)]'
-        : ''
-  const marker =
-    cell.kind === 'add' ? '+' : cell.kind === 'delete' ? '-' : ' '
-  const markerColor =
-    cell.kind === 'add'
-      ? 'text-[var(--success)]'
-      : cell.kind === 'delete'
-        ? 'text-[var(--danger)]'
-        : 'text-[var(--text-quaternary)]'
-
-  return (
-    <div className={cn('flex min-w-0 flex-1 items-center', rowBg)}>
-      <span className="type-meta-mono flex w-11 shrink-0 select-none items-center justify-end self-stretch border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
-        {cell.lineNumber ?? ''}
-      </span>
-      <span
-        aria-hidden="true"
-        className={cn('type-code w-5 shrink-0 select-none text-center', markerColor)}
-      >
-        {marker}
-      </span>
-      <div className="type-code min-w-0 flex-1 whitespace-pre pr-3 text-[var(--text-primary)]">
-        {renderCodeContent(cell.content, cell.kind, language, cell.segments)}
-      </div>
-    </div>
   )
 }
 
@@ -639,21 +550,6 @@ export function DiffViewerPane({
                     )
                   }
 
-                  const rowBg =
-                    row.kind === 'add'
-                      ? 'bg-[var(--diff-add-line)]'
-                      : row.kind === 'delete'
-                        ? 'bg-[var(--diff-del-line)]'
-                        : ''
-                  const marker =
-                    row.kind === 'add' ? '+' : row.kind === 'delete' ? '-' : ' '
-                  const markerColor =
-                    row.kind === 'add'
-                      ? 'text-[var(--success)]'
-                      : row.kind === 'delete'
-                        ? 'text-[var(--danger)]'
-                        : 'text-[var(--text-quaternary)]'
-
                   return (
                     <div
                       key={row.key}
@@ -665,23 +561,8 @@ export function DiffViewerPane({
                         height: `${vItem.size}px`,
                         transform: `translateY(${vItem.start}px)`,
                       }}
-                      className={cn('flex items-stretch', rowBg)}
                     >
-                      <span className="type-meta-mono flex w-12 shrink-0 select-none items-center justify-end bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
-                        {row.oldLine ?? ''}
-                      </span>
-                      <span className="type-meta-mono flex w-12 shrink-0 select-none items-center justify-end border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
-                        {row.newLine ?? ''}
-                      </span>
-                      <span
-                        aria-hidden="true"
-                        className={cn('type-code flex w-6 shrink-0 select-none items-center justify-center', markerColor)}
-                      >
-                        {marker}
-                      </span>
-                      <div className="type-code flex min-w-0 flex-1 items-center whitespace-pre pr-4 text-[var(--text-primary)]">
-                        {renderCodeContent(row.content, row.kind, language, row.segments)}
-                      </div>
+                      <UnifiedLineRow row={row} language={language} />
                     </div>
                   )
                 }
@@ -718,10 +599,8 @@ export function DiffViewerPane({
                       height: `${vItem.size}px`,
                       transform: `translateY(${vItem.start}px)`,
                     }}
-                    className="flex items-stretch divide-x divide-[var(--border-subtle)]"
                   >
-                    <SplitCellView cell={row.left} language={language} />
-                    <SplitCellView cell={row.right} language={language} />
+                    <SplitLineRow row={row} language={language} />
                   </div>
                 )
               })}

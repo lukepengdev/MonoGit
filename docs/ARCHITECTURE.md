@@ -58,7 +58,7 @@ flowchart LR
 为了彻底避免传统桌面客户端动辄占用数 GB 内存和后台空转吃满 CPU 的问题，后续模块开发必须严守以下四条红线：
 
 1. **DOM 虚拟化**：超过 100 行的变更文件列表、提交历史列表与大文件 Diff 行视图，一律通过 `@tanstack/react-virtual` 进行窗口化虚拟渲染，严禁全量挂载 DOM 节点。
-2. **后端分页与懒加载**：提交历史按页拉取（默认每页 `100` 条）；大文件（例如 `> 1 MB` 或超长单行产物）默认拦截预览或分片按需加载，不在切换仓库时预加载全部 Diff。
+2. **后端分页与懒加载**：提交历史按页拉取（默认每页 `100` 条）；大文件（例如 `> 1 MB` 或超长单行产物）默认拦截预览或分片按需加载，不在切换仓库时预加载全部 Diff。历史视图的文档流审阅采用视口内按文件懒加载（并发上限 `3`），并对锁文件/生成产物、单文件超过 `300` 行及超过 `15` 个文件的提交自动折叠，仅在展开且进入视口时请求单文件 Diff。
 3. **非阻塞异步调度**：所有仓库探测与 Git 命令均在 `async` 命令中异步执行，避免卡死主线程或 WebView 渲染帧。
 4. **受控的文件监听（M2 已接入）**：
    - 使用 `notify` + `notify-debouncer-mini` 对当前激活仓库建立监听；
@@ -104,7 +104,7 @@ flowchart LR
 | `repo_apply_hunk` | `path, fileHeader, hunkRawPatch, action` | `()` | 通过 `git apply` 按 Hunk 执行 `stage / unstage / discard` |
 | `repo_commit` | `path, message` | `CommitResult` | 通过标准输入流提交并更新仓库 HEAD 记录 |
 | `repo_log_page` | `path, skip, limit` | `CommitLogPage` | 分页拉取 `--all --topo-order --date-order --decorate=full` 提交历史 |
-| `repo_commit_files` | `path, hash` | `Vec<CommitFileChange>` | 解析单条提交（含根提交与合并提交）的文件变更清单 |
+| `repo_commit_files` | `path, hash` | `Vec<CommitFileChange>` | 解析单条提交（含根提交与合并提交）的文件变更清单及 `--numstat` 增删行数 |
 | `repo_commit_diff_file` | `path, hash, filePath` | `FileDiff` | 读取单条提交中指定文件的只读 Diff |
 | `repo_branches` | `path: String` | `Vec<BranchInfo>` | 列出本地分支及上游跟踪 `ahead / behind` 状态 |
 | `repo_checkout` | `path, branch` | `()` | 校验分支名后执行 `git switch` 并同步 HEAD 缓存 |

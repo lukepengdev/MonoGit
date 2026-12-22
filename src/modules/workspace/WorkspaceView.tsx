@@ -62,9 +62,6 @@ export interface WorkspaceViewProps {
   selectedCommit: CommitSummary | null
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
-  selectedHistoryFile: CommitFileChange | null
-  historyDiff: FileDiff | null
-  loadingHistoryDiff: boolean
   onOpenRepo: () => void
   onOpenHistory?: () => void
   onRefreshStatus: () => void
@@ -102,7 +99,6 @@ export interface WorkspaceViewProps {
   onRefreshHistory: () => void
   onLoadMoreHistory: () => void
   onSelectCommit: (commit: CommitSummary) => void
-  onSelectHistoryFile: (file: CommitFileChange) => void
   onRequestMergeCommit: (target: MergeRequestTarget) => void
   onRequestCreateBranchFromCommit: (req: CreateBranchDialogRequest) => void
   onOpenCommitMenu: (
@@ -158,9 +154,6 @@ export function WorkspaceView({
   selectedCommit,
   commitFiles,
   loadingCommitFiles,
-  selectedHistoryFile,
-  historyDiff,
-  loadingHistoryDiff,
   onOpenRepo,
   onOpenHistory,
   onRefreshStatus,
@@ -194,7 +187,6 @@ export function WorkspaceView({
   onRefreshHistory,
   onLoadMoreHistory,
   onSelectCommit,
-  onSelectHistoryFile,
   onRequestMergeCommit,
   onRequestCreateBranchFromCommit,
   onOpenCommitMenu,
@@ -324,15 +316,11 @@ export function WorkspaceView({
           selectedCommit={selectedCommit}
           commitFiles={commitFiles}
           loadingCommitFiles={loadingCommitFiles}
-          selectedFile={selectedHistoryFile}
-          activeDiff={historyDiff}
-          loadingDiff={loadingHistoryDiff}
           diffMode={diffMode}
           onHistoryScopeChange={onHistoryScopeChange}
           onRefresh={onRefreshHistory}
           onLoadMore={onLoadMoreHistory}
           onSelectCommit={onSelectCommit}
-          onSelectFile={onSelectHistoryFile}
           onDiffModeChange={onDiffModeChange}
           onRequestMergeCommit={onRequestMergeCommit}
           onRequestCreateBranchFromCommit={onRequestCreateBranchFromCommit}

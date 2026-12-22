@@ -1,23 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
-  Copy,
-  GitBranch,
   GitCommitHorizontal,
-  GitMerge,
   MoreHorizontal,
   RefreshCw,
   Search,
   X,
 } from 'lucide-react'
-import { Button, CapsuleBadge, EmptyState, Tooltip } from '@/components/ui'
+import { Button, CapsuleBadge, EmptyState, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type {
   BranchInfo,
   CommitFileChange,
   CommitRef,
   CommitSummary,
-  FileDiff,
 } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { computeCommitAncestors, resolveHeadCommitHash } from './branch-helpers'
@@ -26,17 +22,12 @@ import {
   computeCommitGraph,
   formatRelativeTime,
   laneColorVar,
+  refPillClasses,
   type GraphEdge,
   type GraphRow,
 } from './commit-graph'
-import { formatFileDir } from './diff-helpers'
-import {
-  DiffViewerPane,
-  type DiffFileDescriptor,
-  type DiffViewMode,
-} from './DiffViewerPane'
-import { isImagePath, resolveCommitImageSources, stepIndex } from './image-helpers'
-import type { ImageNav } from './ImageCompareCanvas'
+import { CommitReviewPane } from './CommitReviewPane'
+import type { DiffViewMode } from './DiffViewerPane'
 
 export interface HistoryViewProps {
   repoPath: string
@@ -52,15 +43,11 @@ export interface HistoryViewProps {
   selectedCommit: CommitSummary | null
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
-  selectedFile: CommitFileChange | null
-  activeDiff: FileDiff | null
-  loadingDiff: boolean
   diffMode: DiffViewMode
   onHistoryScopeChange: (currentOnly: boolean) => void
   onRefresh: () => void
   onLoadMore: () => void
   onSelectCommit: (commit: CommitSummary) => void
-  onSelectFile: (file: CommitFileChange) => void
   onDiffModeChange: (mode: DiffViewMode) => void
   onRequestMergeCommit: (target: MergeRequestTarget) => void
   onRequestCreateBranchFromCommit: (req: CreateBranchDialogRequest) => void
@@ -86,13 +73,13 @@ const LANE_SPACING = 14
 const LANE_PADDING_X = 11
 const MAX_VISIBLE_LANES = 8
 
-const STATUS_BADGE_CLASSES: Record<string, string> = {
-  M: 'text-[var(--warning)]',
-  A: 'text-[var(--success)]',
-  D: 'text-[var(--danger)]',
-  R: 'text-[var(--info)]',
-  C: 'text-[var(--info)]',
-  U: 'text-[var(--danger)]',
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
+  return (
+    ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
+    target.closest('[role="menu"]') !== null
+  )
 }
 
 function laneCenterX(col: number): number {
@@ -175,34 +162,10 @@ function CommitGraphCell({
   )
 }
 
-function refPillClasses(kind: CommitRef['kind']): string {
-  switch (kind) {
-    case 'head':
-      return 'border-[var(--info-border)] bg-[var(--info-soft)] text-[var(--info)]'
-    case 'local':
-      return 'border-[var(--border-hover)] bg-[var(--surface)] text-[var(--text-primary)]'
-    case 'tag':
-      return 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]'
-    default:
-      return 'border-[var(--border)] bg-[var(--surface-raised)] text-[var(--text-tertiary)]'
-  }
-}
-
-function formatCommitDate(unixSeconds: number, locale: 'zh-CN' | 'en'): string {
-  if (!unixSeconds || unixSeconds <= 0) return ''
-  return new Intl.DateTimeFormat(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(new Date(unixSeconds * 1000))
-}
-
 /**
  * 历史与分支图视图（⌘2）：
  * - 中栏：虚拟化提交历史 + 1.5px SVG 泳道 Commit Graph（分页加载 100 条/页）
- * - 右栏：提交详情头 + 变更文件清单 + 只读 DiffViewerPane 复用
+ * - 右栏：文档流审阅画布 CommitReviewPane（提交说明 + 吸顶文件头 + 懒加载连续 Diff + 迷你大纲）
  */
 export function HistoryView({
   repoPath,
@@ -218,15 +181,11 @@ export function HistoryView({
   selectedCommit,
   commitFiles,
   loadingCommitFiles,
-  selectedFile,
-  activeDiff,
-  loadingDiff,
   diffMode,
   onHistoryScopeChange,
   onRefresh,
   onLoadMore,
   onSelectCommit,
-  onSelectFile,
   onDiffModeChange,
   onRequestMergeCommit,
   onRequestCreateBranchFromCommit,
@@ -261,7 +220,6 @@ export function HistoryView({
     return branches.find((b) => !b.isRemote && b.name === refItem.name) ?? null
   }
 
-  const targetBranchLabel = isDetached ? 'HEAD' : currentBranch || 'HEAD'
   const selectedIsAncestor = selectedCommit ? headAncestors.has(selectedCommit.hash) : true
 
   const visibleCommits = useMemo(() => {
@@ -319,46 +277,43 @@ export function HistoryView({
     onLoadMore,
   ])
 
-  const diffSelectedFile = useMemo<DiffFileDescriptor | null>(() => {
-    if (!selectedFile) return null
-    return {
-      path: selectedFile.path,
-      origPath: selectedFile.origPath,
-      status: selectedFile.status,
-      staged: false,
-    }
-  }, [selectedFile])
+  // J / K 在提交列表内切换下一条 / 上一条提交
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return
+      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+      if (hasOpenDialog() || isEditableTarget(event.target)) return
+      const key = event.key.toLowerCase()
+      if (key !== 'j' && key !== 'k') return
+      if (visibleCommits.length === 0) return
 
-  const imageFiles = useMemo(
-    () => commitFiles.filter((file) => isImagePath(file.path)),
-    [commitFiles],
-  )
-  const imageSources = useMemo(
-    () =>
-      selectedFile && selectedCommit
-        ? resolveCommitImageSources(selectedFile, selectedCommit.hash)
-        : null,
-    [selectedCommit, selectedFile],
-  )
-  const imageIndex = selectedFile
-    ? imageFiles.findIndex((file) => file.path === selectedFile.path)
-    : -1
-  const imageNav: ImageNav | null =
-    imageSources && imageIndex >= 0
-      ? {
-          index: imageIndex,
-          total: imageFiles.length,
-          onStep: (delta) => {
-            const next = imageFiles[stepIndex(imageIndex, delta, imageFiles.length)]
-            if (next) onSelectFile(next)
-          },
-        }
-      : null
+      event.preventDefault()
+      const currentIdx = selectedCommit
+        ? visibleCommits.findIndex((c) => c.hash === selectedCommit.hash)
+        : -1
+      const nextIdx =
+        key === 'j'
+          ? currentIdx < 0
+            ? 0
+            : Math.min(visibleCommits.length - 1, currentIdx + 1)
+          : currentIdx <= 0
+            ? 0
+            : currentIdx - 1
+      const nextCommit = visibleCommits[nextIdx]
+      if (nextCommit && nextCommit.hash !== selectedCommit?.hash) {
+        onSelectCommit(nextCommit)
+      }
+      virtualizer.scrollToIndex(nextIdx, { align: 'auto' })
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [onSelectCommit, selectedCommit, virtualizer, visibleCommits])
 
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       {/* 中栏：提交历史 + 1.5px 泳道分支图 */}
-      <section className="flex w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:w-[340px] md:border-b-0 md:border-r xl:w-[380px]">
+      <section className="flex w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
         <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
           <div className="flex min-w-0 items-center gap-2">
             <span className="type-compact-medium truncate text-[var(--text-primary)]">
@@ -638,7 +593,7 @@ export function HistoryView({
         </div>
       </section>
 
-      {/* 右栏：提交详情 + 变更文件清单 + 只读 Diff 复用 */}
+      {/* 右栏：文档流审阅画布 */}
       {!selectedCommit ? (
         <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg)] p-4 sm:p-5">
           <div className="flex flex-1 items-center justify-center rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)] p-6">
@@ -666,225 +621,25 @@ export function HistoryView({
           </div>
         </div>
       ) : (
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          {/* 提交头信息 */}
-          <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg)] px-5 py-3.5">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0 flex-1 space-y-1">
-                <h2 className="type-panel-title text-[var(--text-primary)]">
-                  {selectedCommit.subject}
-                </h2>
-                {selectedCommit.body && (
-                  <p className="type-compact max-h-24 overflow-y-auto whitespace-pre-wrap text-[var(--text-secondary)]">
-                    {selectedCommit.body}
-                  </p>
-                )}
-              </div>
-
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                {selectedCommit.parents.length > 1 && (
-                  <CapsuleBadge variant="subtle">
-                    {t('workspace.history.mergeCommit')}
-                  </CapsuleBadge>
-                )}
-
-                <Tooltip
-                  content={
-                    selectedIsAncestor
-                      ? t('workspace.history.alreadyAncestorTooltip')
-                      : t('history.menu.mergeCommitInto', { target: targetBranchLabel })
-                  }
-                  side="bottom"
-                >
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={mutating || selectedIsAncestor || isDetached}
-                    leftIcon={<GitMerge className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                    onClick={() =>
-                      onRequestMergeCommit({
-                        kind: 'commit',
-                        ref: selectedCommit.hash,
-                        displayName: selectedCommit.shortHash,
-                        shortHash: selectedCommit.shortHash,
-                      })
-                    }
-                  >
-                    {t('workspace.history.mergeAction', { target: targetBranchLabel })}
-                  </Button>
-                </Tooltip>
-
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={mutating}
-                  leftIcon={<GitBranch className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                  onClick={() =>
-                    onRequestCreateBranchFromCommit({
-                      startPoint: selectedCommit.hash,
-                      startPointLabel: t('branch.create.startCommitOption', {
-                        hash: selectedCommit.shortHash,
-                        subject: selectedCommit.subject,
-                      }),
-                    })
-                  }
-                >
-                  {t('workspace.history.createBranchAction')}
-                </Button>
-
-                <Tooltip content={t('workspace.history.copyHash')} side="bottom">
-                  <button
-                    type="button"
-                    onClick={() => onCopyHash(selectedCommit.hash)}
-                    aria-label={t('workspace.history.copyHash')}
-                    className="focus-ring type-meta-mono inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] px-2.5 text-[var(--text-secondary)] transition-[color,background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <span>{selectedCommit.shortHash}</span>
-                    <Copy className="h-3 w-3" strokeWidth={1.65} />
-                  </button>
-                </Tooltip>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="type-meta flex flex-wrap items-center gap-2 text-[var(--text-tertiary)]">
-                <span className="font-medium text-[var(--text-secondary)]">
-                  {selectedCommit.authorName}
-                </span>
-                {selectedCommit.authorEmail && (
-                  <span className="font-mono text-[var(--text-quaternary)]">
-                    &lt;{selectedCommit.authorEmail}&gt;
-                  </span>
-                )}
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">
-                  {formatCommitDate(selectedCommit.authoredAt, locale)}
-                </span>
-              </div>
-
-              {selectedCommit.refs.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1">
-                  {selectedCommit.refs.map((refItem) => {
-                    const matchedBranch = findBranchForRef(refItem)
-                    return (
-                      <span
-                        key={`detail-${refItem.kind}:${refItem.name}`}
-                        onContextMenu={
-                          matchedBranch
-                            ? (event) => {
-                                event.preventDefault()
-                                event.stopPropagation()
-                                onOpenBranchMenu(
-                                  matchedBranch,
-                                  event.clientX,
-                                  event.clientY,
-                                  event.currentTarget,
-                                )
-                              }
-                            : undefined
-                        }
-                        className={cn(
-                          'type-badge rounded-[var(--radius-xs)] border px-1.5 py-0 font-mono',
-                          matchedBranch && 'cursor-context-menu hover:border-[var(--border-hover)]',
-                          refPillClasses(refItem.kind),
-                        )}
-                      >
-                        {refItem.name}
-                      </span>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* 当前提交变更文件清单 */}
-          <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--surface-raised)]/40 px-4 py-2">
-            <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
-              <span className="type-meta font-medium text-[var(--text-secondary)]">
-                {t('workspace.history.filesTitle')}
-              </span>
-              <CapsuleBadge variant="subtle" mono>
-                {commitFiles.length}
-              </CapsuleBadge>
-            </div>
-
-            {loadingCommitFiles ? (
-              <div className="py-3 text-center">
-                <span className="type-compact text-[var(--text-tertiary)]">
-                  {t('workspace.changes.loading')}
-                </span>
-              </div>
-            ) : commitFiles.length === 0 ? (
-              <div className="py-2 text-center">
-                <span className="type-compact text-[var(--text-tertiary)]">
-                  {t('workspace.history.noFiles')}
-                </span>
-              </div>
-            ) : (
-              <div className="max-h-[144px] space-y-0.5 overflow-y-auto overscroll-contain">
-                {commitFiles.map((file) => {
-                  const active = selectedFile?.path === file.path
-                  const { fileName, dirPath } = formatFileDir(file.path)
-                  const statusColor =
-                    STATUS_BADGE_CLASSES[file.status] ?? 'text-[var(--text-tertiary)]'
-
-                  return (
-                    <button
-                      key={`${file.status}:${file.path}`}
-                      type="button"
-                      onClick={() => onSelectFile(file)}
-                      aria-current={active ? 'true' : undefined}
-                      className={cn(
-                        'focus-ring relative flex h-7 w-full items-center gap-2 rounded-[var(--radius-sm)] border px-2 text-left cursor-pointer',
-                        'transition-[color,background-color,border-color] duration-150',
-                        active
-                          ? 'border-transparent bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0.5 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
-                          : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          'type-badge w-3.5 shrink-0 text-center font-mono',
-                          statusColor,
-                        )}
-                      >
-                        {file.status}
-                      </span>
-                      <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                        <span className="type-compact truncate text-[var(--text-primary)]">
-                          {fileName}
-                        </span>
-                        {dirPath && (
-                          <span className="type-meta min-w-0 truncate text-[var(--text-quaternary)]">
-                            {dirPath}
-                          </span>
-                        )}
-                      </span>
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* 只读 Diff 阅读画布 */}
-          <DiffViewerPane
-            repoPath={repoPath}
-            contextKey={selectedCommit.hash}
-            readOnly
-            selectedFile={diffSelectedFile}
-            diff={activeDiff}
-            loading={loadingDiff}
-            mutating={false}
-            diffMode={diffMode}
-            onDiffModeChange={onDiffModeChange}
-            onCopyPath={onCopyPath}
-            onRevealPath={onRevealPath}
-            imageSources={imageSources}
-            imageNav={imageNav}
-          />
-        </div>
+        <CommitReviewPane
+          repoPath={repoPath}
+          commit={selectedCommit}
+          commitFiles={commitFiles}
+          loadingCommitFiles={loadingCommitFiles}
+          branches={branches}
+          currentBranch={currentBranch}
+          isDetached={isDetached}
+          selectedIsAncestor={selectedIsAncestor}
+          mutating={mutating}
+          diffMode={diffMode}
+          onDiffModeChange={onDiffModeChange}
+          onRequestMergeCommit={onRequestMergeCommit}
+          onRequestCreateBranchFromCommit={onRequestCreateBranchFromCommit}
+          onOpenBranchMenu={onOpenBranchMenu}
+          onCopyHash={onCopyHash}
+          onCopyPath={onCopyPath}
+          onRevealPath={onRevealPath}
+        />
       )}
     </div>
   )

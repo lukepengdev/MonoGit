@@ -146,6 +146,8 @@ export interface CommitFileChange {
   path: string
   origPath: string | null
   status: string
+  additions: number | null
+  deletions: number | null
 }
 
 export interface BranchInfo {

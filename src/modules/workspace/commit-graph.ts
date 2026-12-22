@@ -1,6 +1,6 @@
 import { tForLocale } from '@/lib/i18n/locales'
 import type { Locale } from '@/lib/i18n/types'
-import type { CommitSummary } from '@/lib/tauri'
+import type { CommitRef, CommitSummary } from '@/lib/tauri'
 
 export type GraphEdgeKind =
   | 'pass'
@@ -273,4 +273,28 @@ export function formatRelativeTime(
     return `${month}-${day}`
   }
   return `${date.getFullYear()}-${month}-${day}`
+}
+
+export function refPillClasses(kind: CommitRef['kind']): string {
+  switch (kind) {
+    case 'head':
+      return 'border-[var(--info-border)] bg-[var(--info-soft)] text-[var(--info)]'
+    case 'local':
+      return 'border-[var(--border-hover)] bg-[var(--surface)] text-[var(--text-primary)]'
+    case 'tag':
+      return 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]'
+    default:
+      return 'border-[var(--border)] bg-[var(--surface-raised)] text-[var(--text-tertiary)]'
+  }
+}
+
+export function formatCommitDate(unixSeconds: number, locale: Locale): string {
+  if (!unixSeconds || unixSeconds <= 0) return ''
+  return new Intl.DateTimeFormat(locale === 'zh-CN' ? 'zh-CN' : 'en-US', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date(unixSeconds * 1000))
 }
