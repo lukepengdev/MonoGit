@@ -3,8 +3,16 @@ import { MotionConfig } from 'framer-motion'
 import { ArrowDown, ArrowUp, Download, FolderPlus } from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
 import type { SidebarReorderCommit, WorkspaceViewId } from '@/components/layout/Sidebar'
-import { Button, ConfirmDialog, ToastProvider, Tooltip, hasOpenDialog, useToast } from '@/components/ui'
-import { installNativeContextMenuGuard } from '@/lib/desktop-behavior'
+import {
+  Button,
+  CapsuleBadge,
+  ConfirmDialog,
+  ToastProvider,
+  Tooltip,
+  hasOpenDialog,
+  useToast,
+} from '@/components/ui'
+import { clampContextMenuPosition, installNativeContextMenuGuard } from '@/lib/desktop-behavior'
 import { I18nProvider, useI18n } from '@/lib/i18n'
 import {
   copyText,
@@ -17,10 +25,14 @@ import {
   repoApplyHunk,
   repoBranches,
   repoCheckout,
+  repoCheckoutCommit,
+  repoCheckoutRemoteBranch,
   repoCommit,
   repoCommitDiffFile,
   repoCommitFiles,
   repoCreateBranch,
+  repoDeleteBranch,
+  repoDeleteRemoteBranch,
   repoDiffFile,
   repoDiscard,
   repoFetch,
@@ -31,10 +43,13 @@ import {
   repoGroupToggleCollapse,
   repoList,
   repoLogPage,
-  repoMergeBranch,
+  repoMerge,
+  repoMergeAbort,
   repoPull,
   repoPush,
+  repoPushBranch,
   repoRemove,
+  repoRenameBranch,
   repoReorder,
   repoSetPinned,
   repoStage,
@@ -58,6 +73,7 @@ import {
   type DiffHunk,
   type FileDiff,
   type GitEnvironment,
+  type MergeStrategy,
   type RepoGroupRecord,
   type RepoRecord,
   type RepoStatus,
@@ -68,11 +84,21 @@ import {
 } from '@/lib/tauri'
 import { ThemeProvider } from '@/lib/theme'
 import { SettingsDialog, type SettingsSectionId } from '@/modules/settings/SettingsDialog'
+import {
+  CreateBranchDialog,
+  DeleteBranchDialog,
+  MergeDialog,
+  RenameBranchDialog,
+  type CreateBranchDialogRequest,
+  type MergeRequestTarget,
+} from '@/modules/workspace/BranchDialogs'
 import { BranchPopover } from '@/modules/workspace/BranchPopover'
 import type { DiffViewMode } from '@/modules/workspace/DiffViewerPane'
+import { GitContextMenu, type GitContextMenuState } from '@/modules/workspace/GitContextMenu'
 import { SyncConfirmDialog } from '@/modules/workspace/SyncConfirmDialog'
 import { WorktreePopover } from '@/modules/workspace/WorktreePopover'
 import { WorkspaceView, type PendingDiscard } from '@/modules/workspace/WorkspaceView'
+import { computeCommitAncestors, resolveHeadCommitHash } from '@/modules/workspace/branch-helpers'
 import {
   buildSyncTooltip,
   type SyncAction,
@@ -142,7 +168,12 @@ function MonoGitWorkspace() {
   const [loadingBranches, setLoadingBranches] = useState(false)
   const [syncingAction, setSyncingAction] = useState<SyncAction | null>(null)
   const [pendingSyncAction, setPendingSyncAction] = useState<SyncAction | null>(null)
-  const [pendingMergeBranch, setPendingMergeBranch] = useState<string | null>(null)
+  const [gitContextMenu, setGitContextMenu] = useState<GitContextMenuState | null>(null)
+  const [createBranchRequest, setCreateBranchRequest] = useState<CreateBranchDialogRequest | null>(null)
+  const [pendingRenameBranch, setPendingRenameBranch] = useState<BranchInfo | null>(null)
+  const [pendingDeleteBranch, setPendingDeleteBranch] = useState<BranchInfo | null>(null)
+  const [pendingMergeTarget, setPendingMergeTarget] = useState<MergeRequestTarget | null>(null)
+  const [pendingAbortMerge, setPendingAbortMerge] = useState(false)
   const [stashes, setStashes] = useState<StashEntry[]>([])
   const [loadingStashes, setLoadingStashes] = useState(false)
   const [pendingDropStash, setPendingDropStash] = useState<StashEntry | null>(null)
@@ -154,6 +185,7 @@ function MonoGitWorkspace() {
   const [commits, setCommits] = useState<CommitSummary[]>([])
   const [historyHasMore, setHistoryHasMore] = useState(false)
   const [historyNextSkip, setHistoryNextSkip] = useState(0)
+  const [historyCurrentOnly, setHistoryCurrentOnly] = useState(false)
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false)
   const [selectedCommit, setSelectedCommit] = useState<CommitSummary | null>(null)
@@ -178,6 +210,8 @@ function MonoGitWorkspace() {
   activeViewRef.current = activeView
   const selectedCommitRef = useRef<CommitSummary | null>(null)
   selectedCommitRef.current = selectedCommit
+  const historyCurrentOnlyRef = useRef(historyCurrentOnly)
+  historyCurrentOnlyRef.current = historyCurrentOnly
 
   const activeRepo = useMemo(
     () => repos.find((item) => item.id === activeRepoId) ?? null,
@@ -489,7 +523,7 @@ function MonoGitWorkspace() {
   )
 
   const refreshHistory = useCallback(
-    async (repoPath: string | null, silent = false) => {
+    async (repoPath: string | null, silent = false, currentOnlyOverride?: boolean) => {
       const seq = ++historyReqSeq.current
       if (!repoPath) {
         setCommits([])
@@ -505,8 +539,9 @@ function MonoGitWorkspace() {
       if (!silent) {
         setLoadingHistory(true)
       }
+      const currentOnly = currentOnlyOverride ?? historyCurrentOnlyRef.current
       try {
-        const page = await repoLogPage(repoPath, 0, HISTORY_PAGE_SIZE)
+        const page = await repoLogPage(repoPath, 0, HISTORY_PAGE_SIZE, currentOnly)
         if (historyReqSeq.current !== seq) return
         setCommits(page.commits)
         setHistoryHasMore(page.hasMore)
@@ -546,6 +581,7 @@ function MonoGitWorkspace() {
         effectiveRepoPath,
         historyNextSkip,
         HISTORY_PAGE_SIZE,
+        historyCurrentOnlyRef.current,
       )
       if (historyReqSeq.current !== seq) return
       setCommits((prev) => {
@@ -578,6 +614,12 @@ function MonoGitWorkspace() {
     setBranches([])
     setStashes([])
     setPendingSyncAction(null)
+    setGitContextMenu(null)
+    setCreateBranchRequest(null)
+    setPendingRenameBranch(null)
+    setPendingDeleteBranch(null)
+    setPendingMergeTarget(null)
+    setPendingAbortMerge(false)
     setCommits([])
     setHistoryHasMore(false)
     setHistoryNextSkip(0)
@@ -1018,16 +1060,219 @@ function MonoGitWorkspace() {
   )
 
   const handleCreateBranch = useCallback(
-    async (name: string): Promise<boolean> => {
+    async (
+      name: string,
+      startPoint?: string,
+      checkout = true,
+      trackingRemoteBranch?: string | null,
+    ): Promise<boolean> => {
       if (!effectiveRepoPath) return false
       setMutating(true)
       try {
-        await repoCreateBranch(effectiveRepoPath, name)
+        if (trackingRemoteBranch) {
+          const checkedName = await repoCheckoutRemoteBranch(
+            effectiveRepoPath,
+            trackingRemoteBranch,
+            name,
+          )
+          toast({
+            title: t('branch.checkedOutRemoteToast', { name: checkedName }),
+            variant: 'success',
+            duration: 2400,
+          })
+        } else {
+          await repoCreateBranch(effectiveRepoPath, name, startPoint, checkout)
+          toast({
+            title: t(checkout ? 'branch.createdToast' : 'branch.createdNoSwitchToast', {
+              name,
+            }),
+            variant: 'success',
+            duration: 2200,
+          })
+        }
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath, checkout ? null : undefined),
+          loadBranches(effectiveRepoPath),
+          loadWorktrees(effectiveRepoPath, true),
+          refreshHistory(effectiveRepoPath),
+        ])
+        return true
+      } catch (err) {
         toast({
-          title: t('branch.createdToast', { name }),
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
+  )
+
+  const handleRenameBranch = useCallback(
+    async (oldName: string, newName: string): Promise<boolean> => {
+      if (!effectiveRepoPath) return false
+      setMutating(true)
+      try {
+        await repoRenameBranch(effectiveRepoPath, oldName, newName)
+        toast({
+          title: t('branch.renamedToast', { name: newName }),
           variant: 'success',
           duration: 2200,
         })
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath),
+          loadBranches(effectiveRepoPath),
+          loadWorktrees(effectiveRepoPath, true),
+          refreshHistory(effectiveRepoPath),
+        ])
+        return true
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
+  )
+
+  const handleDeleteBranch = useCallback(
+    async (branch: BranchInfo, force: boolean): Promise<boolean> => {
+      if (!effectiveRepoPath) return false
+      setMutating(true)
+      try {
+        if (branch.isRemote) {
+          await repoDeleteRemoteBranch(effectiveRepoPath, branch.name)
+          toast({
+            title: t('branch.deletedRemoteToast', { name: branch.name }),
+            variant: 'neutral',
+            duration: 2400,
+          })
+        } else {
+          await repoDeleteBranch(effectiveRepoPath, branch.name, force)
+          toast({
+            title: t('branch.deletedToast', { name: branch.name }),
+            variant: 'neutral',
+            duration: 2200,
+          })
+        }
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath),
+          loadBranches(effectiveRepoPath),
+          loadWorktrees(effectiveRepoPath, true),
+          refreshHistory(effectiveRepoPath),
+        ])
+        return true
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
+  )
+
+  const handlePushBranch = useCallback(
+    async (branchName: string) => {
+      if (!effectiveRepoPath) return
+      setMutating(true)
+      try {
+        const res = await repoPushBranch(effectiveRepoPath, branchName)
+        toast({
+          title: t('branch.pushedToast', { name: branchName }),
+          description: res.summary || undefined,
+          variant: 'success',
+          duration: 2400,
+        })
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath),
+          loadBranches(effectiveRepoPath),
+        ])
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadBranches, refreshRepoStatus, t, toast],
+  )
+
+  const handleCheckoutCommit = useCallback(
+    async (commit: CommitSummary) => {
+      if (!effectiveRepoPath) return
+      setMutating(true)
+      try {
+        const shortHash = await repoCheckoutCommit(effectiveRepoPath, commit.hash)
+        toast({
+          title: t('workspace.history.detachedToast', { hash: shortHash }),
+          variant: 'info',
+          duration: 2400,
+        })
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath, null),
+          loadBranches(effectiveRepoPath),
+          loadWorktrees(effectiveRepoPath, true),
+          refreshHistory(effectiveRepoPath),
+        ])
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
+  )
+
+  const handleExecuteMerge = useCallback(
+    async (target: MergeRequestTarget, strategy: MergeStrategy): Promise<boolean> => {
+      if (!effectiveRepoPath) return false
+      setMutating(true)
+      try {
+        const res = await repoMerge(effectiveRepoPath, target.ref, strategy)
+        if (res.hasConflicts) {
+          toast({
+            title: t('branch.mergeConflictToast', { name: target.displayName }),
+            description: res.summary || undefined,
+            variant: 'warning',
+            duration: 3600,
+          })
+          setActiveView('changes')
+        } else if (strategy === 'squash') {
+          toast({
+            title: t('branch.mergeSquashedToast', { name: target.displayName }),
+            description: res.summary || undefined,
+            variant: 'success',
+            duration: 2800,
+          })
+          setActiveView('changes')
+        } else {
+          toast({
+            title: t('branch.mergedToast', { name: target.displayName }),
+            description: res.summary || undefined,
+            variant: 'success',
+            duration: 2600,
+          })
+        }
         await Promise.all([
           refreshRepoStatus(effectiveRepoPath, null),
           loadBranches(effectiveRepoPath),
@@ -1049,18 +1294,16 @@ function MonoGitWorkspace() {
     [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
   )
 
-  const handleConfirmMergeBranch = useCallback(async () => {
-    if (!effectiveRepoPath || !pendingMergeBranch) return
-    const target = pendingMergeBranch
+  const handleConfirmAbortMerge = useCallback(async () => {
+    if (!effectiveRepoPath) return
     setMutating(true)
     try {
-      const res = await repoMergeBranch(effectiveRepoPath, target)
-      setPendingMergeBranch(null)
+      await repoMergeAbort(effectiveRepoPath)
+      setPendingAbortMerge(false)
       toast({
-        title: t('branch.mergedToast', { name: target }),
-        description: res.summary || undefined,
-        variant: 'success',
-        duration: 2600,
+        title: t('branch.mergeAbortedToast'),
+        variant: 'neutral',
+        duration: 2200,
       })
       await Promise.all([
         refreshRepoStatus(effectiveRepoPath, null),
@@ -1077,16 +1320,7 @@ function MonoGitWorkspace() {
     } finally {
       setMutating(false)
     }
-  }, [
-    effectiveRepoPath,
-    loadBranches,
-    loadWorktrees,
-    pendingMergeBranch,
-    refreshHistory,
-    refreshRepoStatus,
-    t,
-    toast,
-  ])
+  }, [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast])
 
   const handleSync = useCallback(
     async (action: SyncAction) => {
@@ -1569,6 +1803,109 @@ function MonoGitWorkspace() {
     [t, toast],
   )
 
+  const handleCopySubject = useCallback(
+    async (subject: string) => {
+      try {
+        await copyText(subject)
+        toast({
+          title: t('workspace.history.subjectCopied'),
+          variant: 'success',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
+  )
+
+  const handleCopyBranchName = useCallback(
+    async (branchName: string) => {
+      try {
+        await copyText(branchName)
+        toast({
+          title: t('branch.nameCopiedToast', { name: branchName }),
+          variant: 'success',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
+  )
+
+  const openBranchContextMenu = useCallback(
+    (
+      branch: BranchInfo,
+      clientX: number,
+      clientY: number,
+      triggerEl: HTMLElement | null,
+    ) => {
+      const pos = clampContextMenuPosition(
+        clientX,
+        clientY,
+        268,
+        340,
+        window.innerWidth,
+        window.innerHeight,
+      )
+      setGitContextMenu({
+        kind: 'branch',
+        branch,
+        left: pos.left,
+        top: pos.top,
+        triggerEl,
+      })
+    },
+    [],
+  )
+
+  const openCommitContextMenu = useCallback(
+    (
+      commit: CommitSummary,
+      clientX: number,
+      clientY: number,
+      triggerEl: HTMLElement | null,
+    ) => {
+      const pos = clampContextMenuPosition(
+        clientX,
+        clientY,
+        268,
+        350,
+        window.innerWidth,
+        window.innerHeight,
+      )
+      setGitContextMenu({
+        kind: 'commit',
+        commit,
+        left: pos.left,
+        top: pos.top,
+        triggerEl,
+      })
+    },
+    [],
+  )
+
+  const handleHistoryScopeChange = useCallback(
+    (nextCurrentOnly: boolean) => {
+      setHistoryCurrentOnly(nextCurrentOnly)
+      historyCurrentOnlyRef.current = nextCurrentOnly
+      if (effectiveRepoPath) {
+        void refreshHistory(effectiveRepoPath, false, nextCurrentOnly)
+      }
+    },
+    [effectiveRepoPath, refreshHistory],
+  )
+
   const handleRevealPath = useCallback(
     async (path: string) => {
       try {
@@ -1661,6 +1998,14 @@ function MonoGitWorkspace() {
         : t('shell.nav.worktrees')
 
   const branchLabel = status?.branch ?? activeRepo?.headLabel ?? null
+  const headHash = useMemo(
+    () => resolveHeadCommitHash(commits, branchLabel, Boolean(status?.isDetached)),
+    [commits, branchLabel, status?.isDetached],
+  )
+  const headAncestors = useMemo(
+    () => computeCommitAncestors(commits, headHash),
+    [commits, headHash],
+  )
 
   const syncContext = useMemo<SyncContext | null>(() => {
     if (!activeRepo) return null
@@ -1720,9 +2065,25 @@ function MonoGitWorkspace() {
             })
             setActiveWorktreePath(wtPath)
           }}
-          onCreateBranch={handleCreateBranch}
-          onRequestMergeBranch={(name) => setPendingMergeBranch(name)}
+          onCreateBranch={(name) => handleCreateBranch(name)}
+          onRequestCreateBranch={(req) => setCreateBranchRequest(req ?? {})}
+          onRequestCheckoutRemote={(branch) =>
+            setCreateBranchRequest({ trackingRemoteBranch: branch.name })
+          }
+          onOpenBranchMenu={openBranchContextMenu}
         />
+      )}
+
+      {status?.isMerging && (
+        <button
+          type="button"
+          onClick={() => setActiveView('changes')}
+          className="focus-ring cursor-pointer rounded-[var(--radius-pill)]"
+        >
+          <CapsuleBadge variant="warning" dot>
+            {t('workspace.merge.mergingBadge')}
+          </CapsuleBadge>
+        </button>
       )}
     </div>
   ) : undefined
@@ -1791,6 +2152,9 @@ function MonoGitWorkspace() {
         activeRepoId={activeRepoId}
         activeView={activeView}
         worktreeCount={activeRepo ? worktrees.length : 0}
+        branches={activeRepo ? branches : []}
+        isDetached={Boolean(status?.isDetached)}
+        activeWorktreePath={effectiveRepoPath}
         pageTitle={pageTitle}
         branchLabel={branchLabel}
         branchSlot={branchSlot}
@@ -1807,6 +2171,14 @@ function MonoGitWorkspace() {
         onRequestDeleteGroup={(group) => void handleRequestDeleteGroup(group)}
         onReorderCommit={(commit) => void handleReorderCommit(commit)}
         onSelectView={setActiveView}
+        onSwitchBranch={(name) => void handleSwitchBranch(name)}
+        onSwitchWorktree={(wtPath) => handleSwitchWorktree(wtPath)}
+        onRequestCreateBranch={() => setCreateBranchRequest({})}
+        onRequestCheckoutRemote={(branch) =>
+          setCreateBranchRequest({ trackingRemoteBranch: branch.name })
+        }
+        onOpenBranchMenu={openBranchContextMenu}
+        onCloseExternalMenus={() => setGitContextMenu(null)}
         settingsOpen={settingsOpen}
         onOpenSettings={() => setSettingsOpen(true)}
       >
@@ -1829,7 +2201,6 @@ function MonoGitWorkspace() {
           stashes={stashes}
           loadingStashes={loadingStashes}
           pendingDropStash={pendingDropStash}
-          pendingMergeBranch={pendingMergeBranch}
           worktrees={worktrees}
           loadingWorktrees={loadingWorktrees}
           pendingRemoveWorktree={pendingRemoveWorktree}
@@ -1838,6 +2209,7 @@ function MonoGitWorkspace() {
           historyHasMore={historyHasMore}
           loadingHistory={loadingHistory}
           loadingMoreHistory={loadingMoreHistory}
+          historyCurrentOnly={historyCurrentOnly}
           selectedCommit={selectedCommit}
           commitFiles={commitFiles}
           loadingCommitFiles={loadingCommitFiles}
@@ -1865,8 +2237,7 @@ function MonoGitWorkspace() {
           onRequestDropStash={setPendingDropStash}
           onConfirmDropStash={handleConfirmDropStash}
           onCancelDropStash={() => setPendingDropStash(null)}
-          onConfirmMergeBranch={handleConfirmMergeBranch}
-          onCancelMergeBranch={() => setPendingMergeBranch(null)}
+          onRequestAbortMerge={() => setPendingAbortMerge(true)}
           onRefreshWorktrees={() => effectiveRepoPath && void loadWorktrees(effectiveRepoPath)}
           onSelectWorktree={(wtPath) => handleSwitchWorktree(wtPath, true)}
           onCreateWorktree={handleCreateWorktree}
@@ -1874,15 +2245,100 @@ function MonoGitWorkspace() {
           onConfirmRemoveWorktree={handleConfirmRemoveWorktree}
           onCancelRemoveWorktree={() => setPendingRemoveWorktree(null)}
           onPruneWorktrees={handlePruneWorktrees}
+          onHistoryScopeChange={handleHistoryScopeChange}
           onRefreshHistory={() => effectiveRepoPath && void refreshHistory(effectiveRepoPath)}
           onLoadMoreHistory={() => void loadMoreHistory()}
           onSelectCommit={handleSelectCommit}
           onSelectHistoryFile={handleSelectHistoryFile}
+          onRequestMergeCommit={setPendingMergeTarget}
+          onRequestCreateBranchFromCommit={setCreateBranchRequest}
+          onOpenCommitMenu={openCommitContextMenu}
+          onOpenBranchMenu={openBranchContextMenu}
           onCopyHash={(hash) => void handleCopyHash(hash)}
           onCopyPath={(path) => void handleCopyPath(path)}
           onRevealPath={(path) => void handleRevealPath(path)}
         />
       </AppShell>
+
+      <GitContextMenu
+        menu={gitContextMenu}
+        branches={branches}
+        currentBranch={branchLabel ?? 'HEAD'}
+        isDetached={Boolean(status?.isDetached)}
+        activeWorktreePath={effectiveRepoPath}
+        headAncestors={headAncestors}
+        mutating={mutating}
+        onClose={(restoreFocus) => {
+          const trigger = gitContextMenu?.triggerEl
+          setGitContextMenu(null)
+          if (restoreFocus) {
+            trigger?.focus()
+          }
+        }}
+        onSwitchBranch={(name) => void handleSwitchBranch(name)}
+        onSwitchWorktree={(wtPath) => handleSwitchWorktree(wtPath)}
+        onRequestMerge={setPendingMergeTarget}
+        onRequestCreateBranch={setCreateBranchRequest}
+        onRequestRenameBranch={setPendingRenameBranch}
+        onRequestDeleteBranch={setPendingDeleteBranch}
+        onRequestCheckoutRemote={(branch) =>
+          setCreateBranchRequest({ trackingRemoteBranch: branch.name })
+        }
+        onPushBranch={(name) => void handlePushBranch(name)}
+        onCopyBranchName={(name) => void handleCopyBranchName(name)}
+        onCheckoutCommit={(commit) => void handleCheckoutCommit(commit)}
+        onCopyHash={(hash) => void handleCopyHash(hash)}
+        onCopySubject={(subject) => void handleCopySubject(subject)}
+      />
+
+      <CreateBranchDialog
+        request={createBranchRequest}
+        branches={branches}
+        currentBranchLabel={branchLabel ?? 'HEAD'}
+        mutating={mutating}
+        onClose={() => setCreateBranchRequest(null)}
+        onSubmit={({ name, startPoint, checkout, trackingRemoteBranch }) =>
+          handleCreateBranch(name, startPoint, checkout, trackingRemoteBranch)
+        }
+      />
+
+      <RenameBranchDialog
+        branch={pendingRenameBranch}
+        branches={branches}
+        mutating={mutating}
+        onClose={() => setPendingRenameBranch(null)}
+        onSubmit={handleRenameBranch}
+      />
+
+      <DeleteBranchDialog
+        branch={pendingDeleteBranch}
+        mutating={mutating}
+        onClose={() => setPendingDeleteBranch(null)}
+        onSubmit={handleDeleteBranch}
+      />
+
+      <MergeDialog
+        target={pendingMergeTarget}
+        targetBranchLabel={branchLabel ?? 'HEAD'}
+        isDetached={Boolean(status?.isDetached)}
+        dirtyCount={(status?.staged.length ?? 0) + (status?.unstaged.length ?? 0)}
+        mutating={mutating}
+        onClose={() => setPendingMergeTarget(null)}
+        onSubmit={handleExecuteMerge}
+      />
+
+      <ConfirmDialog
+        open={pendingAbortMerge}
+        onOpenChange={(open) => {
+          if (!open && !mutating) setPendingAbortMerge(false)
+        }}
+        title={t('workspace.merge.abortConfirmTitle')}
+        description={t('workspace.merge.abortConfirmDesc')}
+        confirmText={t('workspace.merge.abortAction')}
+        destructive
+        isLoading={mutating}
+        onConfirm={handleConfirmAbortMerge}
+      />
 
       <SettingsDialog
         open={settingsOpen}

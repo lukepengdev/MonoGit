@@ -5,7 +5,7 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
-use crate::git::branch::{BranchInfo, SyncResult};
+use crate::git::branch::{BranchInfo, MergeResult, MergeStrategy, SyncResult};
 use crate::git::diff::FileDiff;
 use crate::git::log::{CommitFileChange, CommitLogPage};
 use crate::git::stash::StashEntry;
@@ -330,10 +330,16 @@ pub async fn repo_log_page(
     path: String,
     skip: u32,
     limit: u32,
+    current_only: Option<bool>,
 ) -> Result<CommitLogPage, String> {
     state
         .git
-        .log_page(Path::new(path.trim()), skip, limit)
+        .log_page(
+            Path::new(path.trim()),
+            skip,
+            limit,
+            current_only.unwrap_or(false),
+        )
         .await
 }
 
@@ -392,15 +398,140 @@ pub async fn repo_create_branch(
     path: String,
     name: String,
     start_point: Option<String>,
+    checkout: Option<bool>,
 ) -> Result<(), String> {
     let trimmed = path.trim();
     let trimmed_name = name.trim();
+    let should_checkout = checkout.unwrap_or(true);
     state
         .git
-        .create_branch(Path::new(trimmed), trimmed_name, start_point.as_deref())
+        .create_branch(
+            Path::new(trimmed),
+            trimmed_name,
+            start_point.as_deref(),
+            should_checkout,
+        )
         .await?;
-    let _ = state.db.repo_update_head(trimmed, trimmed_name);
+    if should_checkout {
+        let _ = state.db.repo_update_head(trimmed, trimmed_name);
+    }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn repo_rename_branch(
+    state: State<'_, AppState>,
+    path: String,
+    old_name: String,
+    new_name: String,
+) -> Result<(), String> {
+    let trimmed = path.trim();
+    let old_trimmed = old_name.trim();
+    let new_trimmed = new_name.trim();
+    state
+        .git
+        .rename_branch(Path::new(trimmed), old_trimmed, new_trimmed)
+        .await?;
+    if let Ok(status) = state.git.status(Path::new(trimmed)).await {
+        if !status.branch.is_empty() {
+            let _ = state.db.repo_update_head(trimmed, &status.branch);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn repo_delete_branch(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+    force: bool,
+) -> Result<(), String> {
+    state
+        .git
+        .delete_branch(Path::new(path.trim()), &name, force)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_checkout_remote_branch(
+    state: State<'_, AppState>,
+    path: String,
+    remote_branch: String,
+    local_name: Option<String>,
+) -> Result<String, String> {
+    let trimmed = path.trim();
+    let checked = state
+        .git
+        .checkout_remote_branch(Path::new(trimmed), &remote_branch, local_name.as_deref())
+        .await?;
+    let _ = state.db.repo_update_head(trimmed, &checked);
+    Ok(checked)
+}
+
+#[tauri::command]
+pub async fn repo_delete_remote_branch(
+    state: State<'_, AppState>,
+    path: String,
+    remote_branch: String,
+) -> Result<SyncResult, String> {
+    state
+        .git
+        .delete_remote_branch(Path::new(path.trim()), &remote_branch)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_push_branch(
+    state: State<'_, AppState>,
+    path: String,
+    branch: String,
+) -> Result<SyncResult, String> {
+    state
+        .git
+        .push_branch(Path::new(path.trim()), &branch)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_checkout_commit(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+) -> Result<String, String> {
+    let trimmed = path.trim();
+    let short_hash = state
+        .git
+        .checkout_commit(Path::new(trimmed), &hash)
+        .await?;
+    let _ = state.db.repo_update_head(trimmed, &short_hash);
+    Ok(short_hash)
+}
+
+#[tauri::command]
+pub async fn repo_merge(
+    state: State<'_, AppState>,
+    path: String,
+    target: String,
+    strategy: Option<String>,
+) -> Result<MergeResult, String> {
+    let parsed_strategy = MergeStrategy::parse(strategy.as_deref().unwrap_or("")).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的合并策略",
+            "Unsupported merge strategy",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .merge_target(Path::new(path.trim()), &target, parsed_strategy)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_merge_abort(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    state.git.merge_abort(Path::new(path.trim())).await
 }
 
 #[tauri::command]

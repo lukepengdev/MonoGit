@@ -1,0 +1,718 @@
+import { useEffect, useMemo, useRef } from 'react'
+import { createPortal } from 'react-dom'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
+import {
+  ArrowRightLeft,
+  ArrowUp,
+  CloudDownload,
+  Copy,
+  GitBranch,
+  GitCommitHorizontal,
+  GitMerge,
+  Pencil,
+  Plus,
+  Trash2,
+} from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
+import { motionTransitions } from '@/lib/motion'
+import type { BranchInfo, CommitSummary } from '@/lib/tauri'
+import { cn } from '@/lib/utils'
+import { canDeleteLocalBranch } from './branch-helpers'
+import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
+
+export type GitContextMenuState =
+  | {
+      kind: 'branch'
+      branch: BranchInfo
+      left: number
+      top: number
+      triggerEl: HTMLElement | null
+    }
+  | {
+      kind: 'commit'
+      commit: CommitSummary
+      left: number
+      top: number
+      triggerEl: HTMLElement | null
+    }
+
+export interface GitContextMenuProps {
+  menu: GitContextMenuState | null
+  branches: readonly BranchInfo[]
+  currentBranch: string
+  isDetached: boolean
+  activeWorktreePath: string | null
+  headAncestors: ReadonlySet<string>
+  mutating: boolean
+  onClose: (restoreFocus: boolean) => void
+  onSwitchBranch: (branchName: string) => void
+  onSwitchWorktree: (worktreePath: string) => void
+  onRequestMerge: (target: MergeRequestTarget) => void
+  onRequestCreateBranch: (req: CreateBranchDialogRequest) => void
+  onRequestRenameBranch: (branch: BranchInfo) => void
+  onRequestDeleteBranch: (branch: BranchInfo) => void
+  onRequestCheckoutRemote: (branch: BranchInfo) => void
+  onPushBranch: (branchName: string) => void
+  onCopyBranchName: (branchName: string) => void
+  onCheckoutCommit: (commit: CommitSummary) => void
+  onCopyHash: (hash: string) => void
+  onCopySubject: (subject: string) => void
+}
+
+/**
+ * 统一的 Git 分支与提交节点右键菜单（MW-I3 / MW-C2）：
+ * - 复用同一套分支菜单给侧栏分支树、顶栏 BranchPopover 与历史分支 Tag；
+ * - 历史提交节点菜单聚焦合并、建分支、关联分支操作、分离头指针检出与复制；
+ * - 支持 ArrowUp/Down、Home/End、Esc 关闭并回焦触发元素。
+ */
+export function GitContextMenu({
+  menu,
+  branches,
+  currentBranch,
+  isDetached,
+  activeWorktreePath,
+  headAncestors,
+  mutating,
+  onClose,
+  onSwitchBranch,
+  onSwitchWorktree,
+  onRequestMerge,
+  onRequestCreateBranch,
+  onRequestRenameBranch,
+  onRequestDeleteBranch,
+  onRequestCheckoutRemote,
+  onPushBranch,
+  onCopyBranchName,
+  onCheckoutCommit,
+  onCopyHash,
+  onCopySubject,
+}: GitContextMenuProps) {
+  const { t } = useI18n()
+  const reducedMotion = useReducedMotion()
+  const menuRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  useEffect(() => {
+    if (!menu) return
+
+    const focusTimer = window.setTimeout(() => {
+      const firstItem = menuRef.current?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled])',
+      )
+      firstItem?.focus()
+    }, 0)
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        onCloseRef.current(false)
+      }
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onCloseRef.current(true)
+        return
+      }
+      if (!menuRef.current) return
+      const items = Array.from(
+        menuRef.current.querySelectorAll<HTMLButtonElement>(
+          '[role="menuitem"]:not([disabled])',
+        ),
+      )
+      if (items.length === 0) return
+      const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
+      if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        items[(currentIdx + 1) % items.length]?.focus()
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault()
+        items[(currentIdx - 1 + items.length) % items.length]?.focus()
+      } else if (event.key === 'Home') {
+        event.preventDefault()
+        items[0]?.focus()
+      } else if (event.key === 'End') {
+        event.preventDefault()
+        items[items.length - 1]?.focus()
+      }
+    }
+
+    const handleDismiss = () => {
+      onCloseRef.current(false)
+    }
+
+    document.addEventListener('pointerdown', handlePointerDown, true)
+    window.addEventListener('keydown', handleKeyDown, true)
+    window.addEventListener('scroll', handleDismiss, { capture: true, passive: true })
+    window.addEventListener('resize', handleDismiss, { passive: true })
+    window.addEventListener('blur', handleDismiss)
+
+    return () => {
+      window.clearTimeout(focusTimer)
+      document.removeEventListener('pointerdown', handlePointerDown, true)
+      window.removeEventListener('keydown', handleKeyDown, true)
+      window.removeEventListener('scroll', handleDismiss, true)
+      window.removeEventListener('resize', handleDismiss)
+      window.removeEventListener('blur', handleDismiss)
+    }
+  }, [menu])
+
+  const liveBranch = useMemo(() => {
+    if (!menu || menu.kind !== 'branch') return null
+    return (
+      branches.find(
+        (b) => b.isRemote === menu.branch.isRemote && b.name === menu.branch.name,
+      ) ?? menu.branch
+    )
+  }, [branches, menu])
+
+  const primaryCommitBranch = useMemo(() => {
+    if (!menu || menu.kind !== 'commit') return null
+    for (const ref of menu.commit.refs) {
+      if (ref.kind === 'local' || (ref.kind === 'head' && ref.name !== 'HEAD')) {
+        const matched = branches.find((b) => !b.isRemote && b.name === ref.name)
+        if (matched) return matched
+      }
+    }
+    return null
+  }, [branches, menu])
+
+  const targetBranchLabel = isDetached ? 'HEAD' : currentBranch || 'HEAD'
+
+  const itemClass =
+    'type-compact focus-ring flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40'
+  const dangerItemClass =
+    'type-compact focus-ring flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--danger)] transition-[background-color,color] duration-150 hover:bg-[var(--danger-soft)] disabled:cursor-not-allowed disabled:opacity-40'
+
+  const ariaLabel = menu
+    ? menu.kind === 'branch'
+      ? t('branch.menu.ariaLabel', { name: menu.branch.name })
+      : t('history.menu.ariaLabel', { hash: menu.commit.shortHash })
+    : ''
+
+  const menuTree = (
+    <AnimatePresence>
+      {menu && (
+        <motion.div
+          ref={menuRef}
+          role="menu"
+          aria-label={ariaLabel}
+          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+          animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+          transition={
+            reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy
+          }
+          style={{ top: `${menu.top}px`, left: `${menu.left}px` }}
+          className="fixed z-[75] min-w-[232px] max-w-[280px] rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
+        >
+          {menu.kind === 'branch' && liveBranch ? (
+            liveBranch.isRemote ? (
+              <>
+                <div className="type-meta-mono mb-1 truncate border-b border-[var(--border-subtle)] px-2.5 py-1.5 text-[var(--text-tertiary)]">
+                  {t('branch.menu.remoteHeader', { name: liveBranch.name })}
+                </div>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={mutating}
+                  onClick={() => {
+                    onClose(false)
+                    onRequestCheckoutRemote(liveBranch)
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <CloudDownload
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('branch.menu.checkoutRemote')}</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={mutating || isDetached}
+                  onClick={() => {
+                    onClose(false)
+                    onRequestMerge({
+                      kind: 'branch',
+                      ref: liveBranch.name,
+                      displayName: liveBranch.name,
+                      shortHash: liveBranch.commitHash || undefined,
+                    })
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <GitMerge
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">
+                      {t('branch.menu.mergeInto', { target: targetBranchLabel })}
+                    </span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={mutating}
+                  onClick={() => {
+                    onClose(false)
+                    onRequestCreateBranch({
+                      startPoint: liveBranch.name,
+                      startPointLabel: liveBranch.name,
+                    })
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Plus
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('branch.menu.createFromBranch')}</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onClose(false)
+                    onCopyBranchName(liveBranch.name)
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Copy
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('branch.menu.copyName')}</span>
+                  </span>
+                </button>
+
+                <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={mutating}
+                  onClick={() => {
+                    onClose(false)
+                    onRequestDeleteBranch(liveBranch)
+                  }}
+                  className={dangerItemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Trash2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                    <span className="truncate">{t('branch.menu.deleteRemote')}</span>
+                  </span>
+                </button>
+              </>
+            ) : (
+              (() => {
+                const occupiedElsewhere = Boolean(
+                  liveBranch.worktreePath &&
+                    (!activeWorktreePath || liveBranch.worktreePath !== activeWorktreePath),
+                )
+                const deleteGuard = canDeleteLocalBranch(liveBranch, activeWorktreePath)
+
+                return (
+                  <>
+                    <div className="type-meta-mono mb-1 truncate border-b border-[var(--border-subtle)] px-2.5 py-1.5 text-[var(--text-tertiary)]">
+                      {t('branch.menu.localHeader', { name: liveBranch.name })}
+                    </div>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating || liveBranch.isCurrent}
+                      onClick={() => {
+                        onClose(false)
+                        if (occupiedElsewhere && liveBranch.worktreePath) {
+                          onSwitchWorktree(liveBranch.worktreePath)
+                        } else {
+                          onSwitchBranch(liveBranch.name)
+                        }
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <ArrowRightLeft
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">
+                          {occupiedElsewhere
+                            ? t('branch.menu.jumpWorktree')
+                            : t('branch.menu.switch')}
+                        </span>
+                      </span>
+                      {liveBranch.isCurrent && (
+                        <span className="type-meta shrink-0 text-[var(--text-quaternary)]">
+                          {t('branch.menu.currentHint')}
+                        </span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating || liveBranch.isCurrent || isDetached}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestMerge({
+                          kind: 'branch',
+                          ref: liveBranch.name,
+                          displayName: liveBranch.name,
+                          shortHash: liveBranch.commitHash || undefined,
+                        })
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <GitMerge
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">
+                          {t('branch.menu.mergeInto', { target: targetBranchLabel })}
+                        </span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestCreateBranch({
+                          startPoint: liveBranch.name,
+                          startPointLabel: liveBranch.name,
+                        })
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Plus
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('branch.menu.createFromBranch')}</span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onPushBranch(liveBranch.name)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <ArrowUp
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('branch.menu.pushBranch')}</span>
+                      </span>
+                    </button>
+
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestRenameBranch(liveBranch)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Pencil
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('branch.menu.rename')}</span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onClose(false)
+                        onCopyBranchName(liveBranch.name)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Copy
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('branch.menu.copyName')}</span>
+                      </span>
+                    </button>
+
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating || !deleteGuard.allowed}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestDeleteBranch(liveBranch)
+                      }}
+                      className={dangerItemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Trash2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                        <span className="truncate">{t('branch.menu.deleteLocal')}</span>
+                      </span>
+                      {deleteGuard.reason === 'current' && (
+                        <span className="type-meta shrink-0">{t('branch.menu.currentHint')}</span>
+                      )}
+                      {deleteGuard.reason === 'worktree' && (
+                        <span className="type-meta shrink-0">{t('branch.menu.occupiedHint')}</span>
+                      )}
+                    </button>
+                  </>
+                )
+              })()
+            )
+          ) : menu.kind === 'commit' ? (
+            (() => {
+              const commit = menu.commit
+              const isAncestor = headAncestors.has(commit.hash)
+              const primaryDeleteGuard = primaryCommitBranch
+                ? canDeleteLocalBranch(primaryCommitBranch, activeWorktreePath)
+                : { allowed: false, reason: null }
+              const primaryOccupiedElsewhere = Boolean(
+                primaryCommitBranch?.worktreePath &&
+                  (!activeWorktreePath || primaryCommitBranch.worktreePath !== activeWorktreePath),
+              )
+
+              return (
+                <>
+                  <div className="mb-1 space-y-0.5 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
+                    <div className="type-meta-mono font-medium text-[var(--text-primary)]">
+                      {commit.shortHash}
+                    </div>
+                    <div className="type-meta truncate text-[var(--text-tertiary)]">
+                      {commit.subject}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating || isAncestor || isDetached}
+                    onClick={() => {
+                      onClose(false)
+                      onRequestMerge({
+                        kind: 'commit',
+                        ref: commit.hash,
+                        displayName: commit.shortHash,
+                        shortHash: commit.shortHash,
+                      })
+                    }}
+                    className={itemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <GitMerge
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">
+                        {t('history.menu.mergeCommitInto', { target: targetBranchLabel })}
+                      </span>
+                    </span>
+                    {isAncestor && (
+                      <span className="type-meta shrink-0 text-[var(--text-quaternary)]">
+                        {t('history.menu.alreadyMergedHint')}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating}
+                    onClick={() => {
+                      onClose(false)
+                      onRequestCreateBranch({
+                        startPoint: commit.hash,
+                        startPointLabel: t('branch.create.startCommitOption', {
+                          hash: commit.shortHash,
+                          subject: commit.subject,
+                        }),
+                      })
+                    }}
+                    className={itemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <GitBranch
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('history.menu.createFromCommit')}</span>
+                    </span>
+                  </button>
+
+                  {primaryCommitBranch && (
+                    <>
+                      <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      <div className="type-meta-mono truncate px-2.5 py-0.5 text-[var(--text-quaternary)]">
+                        {t('history.menu.relatedBranchLabel', { name: primaryCommitBranch.name })}
+                      </div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating || (primaryCommitBranch.isCurrent && !isDetached)}
+                        onClick={() => {
+                          onClose(false)
+                          if (primaryOccupiedElsewhere && primaryCommitBranch.worktreePath) {
+                            onSwitchWorktree(primaryCommitBranch.worktreePath)
+                          } else {
+                            onSwitchBranch(primaryCommitBranch.name)
+                          }
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <ArrowRightLeft
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('history.menu.switchBranch', { name: primaryCommitBranch.name })}
+                          </span>
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating || !primaryDeleteGuard.allowed}
+                        onClick={() => {
+                          onClose(false)
+                          onRequestDeleteBranch(primaryCommitBranch)
+                        }}
+                        className={dangerItemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Trash2
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('history.menu.deleteBranch', { name: primaryCommitBranch.name })}
+                          </span>
+                        </span>
+                      </button>
+                    </>
+                  )}
+
+                  <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating}
+                    onClick={() => {
+                      onClose(false)
+                      onCheckoutCommit(commit)
+                    }}
+                    className={itemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <GitCommitHorizontal
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('history.menu.checkoutDetached')}</span>
+                    </span>
+                  </button>
+
+                  <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onClose(false)
+                      onCopyHash(commit.hash)
+                    }}
+                    className={itemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Copy
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('history.menu.copyFullHash')}</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onClose(false)
+                      onCopySubject(commit.subject)
+                    }}
+                    className={cn(itemClass)}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Copy
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('history.menu.copySubject')}</span>
+                    </span>
+                  </button>
+                </>
+              )
+            })()
+          ) : null}
+        </motion.div>
+      )}
+    </AnimatePresence>
+  )
+
+  return typeof document !== 'undefined' ? createPortal(menuTree, document.body) : menuTree
+}

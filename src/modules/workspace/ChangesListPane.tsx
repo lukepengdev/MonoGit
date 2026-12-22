@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   ChevronDown,
@@ -7,11 +7,13 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Undo2,
 } from 'lucide-react'
-import { Button, CapsuleBadge, Textarea, Tooltip } from '@/components/ui'
+import { Button, CapsuleBadge, Eyebrow, Textarea, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type { RepoStatus, StatusFile } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import { buildDefaultMergeCommitMessage } from './branch-helpers'
 import { formatFileDir } from './diff-helpers'
 
 export interface ChangesListPaneProps {
@@ -26,6 +28,7 @@ export interface ChangesListPaneProps {
   onStagePaths: (paths: string[]) => void
   onUnstagePaths: (paths: string[]) => void
   onRequestDiscardFile: (file: StatusFile) => void
+  onRequestAbortMerge?: () => void
   onCommit: (message: string) => Promise<boolean>
 }
 
@@ -69,6 +72,7 @@ export function ChangesListPane({
   onStagePaths,
   onUnstagePaths,
   onRequestDiscardFile,
+  onRequestAbortMerge,
   onCommit,
 }: ChangesListPaneProps) {
   const { t } = useI18n()
@@ -76,9 +80,36 @@ export function ChangesListPane({
   const [stagedCollapsed, setStagedCollapsed] = useState(false)
   const [unstagedCollapsed, setUnstagedCollapsed] = useState(false)
   const [commitMessage, setCommitMessage] = useState('')
+  const prevMergingRef = useRef(false)
+  const autoMergeMessageRef = useRef<string | null>(null)
+
+  const isMerging = Boolean(status?.isMerging)
+
+  useEffect(() => {
+    if (isMerging && !prevMergingRef.current && status) {
+      if (commitMessage.trim().length === 0) {
+        const defaultMsg = buildDefaultMergeCommitMessage(status)
+        autoMergeMessageRef.current = defaultMsg
+        setCommitMessage(defaultMsg)
+      }
+    } else if (!isMerging && prevMergingRef.current) {
+      if (
+        autoMergeMessageRef.current &&
+        commitMessage.trim() === autoMergeMessageRef.current.trim()
+      ) {
+        setCommitMessage('')
+      }
+      autoMergeMessageRef.current = null
+    }
+    prevMergingRef.current = isMerging
+  }, [commitMessage, isMerging, status])
 
   const staged = useMemo(() => status?.staged ?? [], [status])
   const unstaged = useMemo(() => status?.unstaged ?? [], [status])
+  const unresolvedCount = useMemo(
+    () => unstaged.filter((file) => file.status === 'U').length,
+    [unstaged],
+  )
   const totalCount = staged.length + unstaged.length
 
   const flatRows = useMemo<FlatRow[]>(() => {
@@ -131,7 +162,12 @@ export function ChangesListPane({
     overscan: 12,
   })
 
-  const canCommit = staged.length > 0 && commitMessage.trim().length > 0 && !committing && !mutating
+  const canCommit =
+    (staged.length > 0 || isMerging) &&
+    unresolvedCount === 0 &&
+    commitMessage.trim().length > 0 &&
+    !committing &&
+    !mutating
 
   const handleCommitSubmit = async () => {
     if (!canCommit) return
@@ -176,6 +212,38 @@ export function ChangesListPane({
           </Tooltip>
         </div>
       </div>
+
+      {/* 合并进行中状态横幅（MERGE_HEAD） */}
+      {isMerging && (
+        <div className="mx-3 mt-3 shrink-0 space-y-2 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <Eyebrow className="text-[var(--warning)]">MERGE IN PROGRESS</Eyebrow>
+            {status?.mergeHead && (
+              <span className="type-meta-mono text-[var(--text-tertiary)]">
+                {status.mergeHead.slice(0, 7)}
+              </span>
+            )}
+          </div>
+          <p className="type-compact text-[var(--text-primary)]">
+            {unresolvedCount > 0
+              ? t('workspace.merge.inProgressDesc', { count: unresolvedCount })
+              : t('workspace.merge.allResolvedDesc')}
+          </p>
+          {onRequestAbortMerge && (
+            <div className="flex justify-end">
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={mutating || committing}
+                leftIcon={<Undo2 className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                onClick={onRequestAbortMerge}
+              >
+                {t('workspace.merge.abortAction')}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 虚拟滚动变更列表 */}
       <div
@@ -382,8 +450,8 @@ export function ChangesListPane({
         )}
       </div>
 
-      {/* 底部提交区：无变更且无草稿时收敛为紧凑提示条，有变更或草稿时展开完整表单 */}
-      {totalCount === 0 && commitMessage.trim().length === 0 ? (
+      {/* 底部提交区：无变更且无草稿且非合并态时收敛为紧凑提示条 */}
+      {totalCount === 0 && !isMerging && commitMessage.trim().length === 0 ? (
         <div className="flex h-11 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] px-4">
           <span className="type-meta text-[var(--text-quaternary)]">
             {t('workspace.changes.noCommitChanges')}
@@ -412,9 +480,13 @@ export function ChangesListPane({
             disabled={!canCommit}
             onClick={() => void handleCommitSubmit()}
           >
-            {t('workspace.changes.commitSummary', {
-              count: staged.length,
-            })}
+            {isMerging
+              ? unresolvedCount > 0
+                ? t('workspace.merge.unresolvedHint')
+                : t('workspace.merge.completeAction')
+              : t('workspace.changes.commitSummary', {
+                  count: staged.length,
+                })}
           </Button>
         </div>
       )}

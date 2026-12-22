@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import type { RepoGroupRecord, RepoRecord } from '@/lib/tauri'
+import type { BranchInfo, RepoGroupRecord, RepoRecord } from '@/lib/tauri'
 import { Sidebar, type SidebarReorderCommit, type WorkspaceViewId } from './Sidebar'
 import { TopBar } from './TopBar'
 
@@ -9,6 +9,9 @@ export interface AppShellProps {
   activeRepoId: string | null
   activeView: WorkspaceViewId
   worktreeCount?: number
+  branches?: readonly BranchInfo[]
+  isDetached?: boolean
+  activeWorktreePath?: string | null
   pageTitle: string
   branchLabel?: string | null
   branchSlot?: ReactNode
@@ -25,6 +28,17 @@ export interface AppShellProps {
   onRequestDeleteGroup: (group: RepoGroupRecord) => void
   onReorderCommit: (commit: SidebarReorderCommit) => void
   onSelectView: (view: WorkspaceViewId) => void
+  onSwitchBranch?: (branchName: string) => void
+  onSwitchWorktree?: (worktreePath: string) => void
+  onRequestCreateBranch?: () => void
+  onRequestCheckoutRemote?: (branch: BranchInfo) => void
+  onOpenBranchMenu?: (
+    branch: BranchInfo,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
+  onCloseExternalMenus?: () => void
   settingsOpen: boolean
   onOpenSettings: () => void
   children: ReactNode
@@ -40,6 +54,9 @@ export function AppShell({
   activeRepoId,
   activeView,
   worktreeCount,
+  branches,
+  isDetached,
+  activeWorktreePath,
   pageTitle,
   branchLabel,
   branchSlot,
@@ -56,6 +73,12 @@ export function AppShell({
   onRequestDeleteGroup,
   onReorderCommit,
   onSelectView,
+  onSwitchBranch,
+  onSwitchWorktree,
+  onRequestCreateBranch,
+  onRequestCheckoutRemote,
+  onOpenBranchMenu,
+  onCloseExternalMenus,
   settingsOpen,
   onOpenSettings,
   children,
@@ -79,6 +102,9 @@ export function AppShell({
         activeRepoId={activeRepoId}
         activeView={activeView}
         worktreeCount={worktreeCount}
+        branches={branches}
+        isDetached={isDetached}
+        activeWorktreePath={activeWorktreePath}
         onSelectRepo={onSelectRepo}
         onAddRepo={onAddRepo}
         onRemoveRepo={onRemoveRepo}
@@ -89,6 +115,12 @@ export function AppShell({
         onRequestDeleteGroup={onRequestDeleteGroup}
         onReorderCommit={onReorderCommit}
         onSelectView={onSelectView}
+        onSwitchBranch={onSwitchBranch}
+        onSwitchWorktree={onSwitchWorktree}
+        onRequestCreateBranch={onRequestCreateBranch}
+        onRequestCheckoutRemote={onRequestCheckoutRemote}
+        onOpenBranchMenu={onOpenBranchMenu}
+        onCloseExternalMenus={onCloseExternalMenus}
         settingsOpen={settingsOpen}
         onOpenSettings={onOpenSettings}
         mobileOpen={mobileOpen}

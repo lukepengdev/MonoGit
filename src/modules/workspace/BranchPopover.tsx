@@ -1,12 +1,23 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
-import { Check, ChevronDown, GitBranch, GitMerge, Loader2, Plus, Search } from 'lucide-react'
-import { Tooltip, useFloatingPopover } from '@/components/ui'
+import {
+  Check,
+  ChevronDown,
+  Cloud,
+  GitBranch,
+  Loader2,
+  MoreHorizontal,
+  Plus,
+  Search,
+} from 'lucide-react'
+import { Button, Kbd, Tooltip, useFloatingPopover } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import type { BranchInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import { partitionBranches, validateBranchNameClient } from './branch-helpers'
+import type { CreateBranchDialogRequest } from './BranchDialogs'
 
 export interface BranchPopoverProps {
   branchLabel: string
@@ -19,12 +30,19 @@ export interface BranchPopoverProps {
   onSwitchBranch: (name: string) => Promise<boolean>
   onSwitchWorktree?: (worktreePath: string) => void
   onCreateBranch: (name: string) => Promise<boolean>
-  onRequestMergeBranch: (name: string) => void
+  onRequestCreateBranch: (req?: CreateBranchDialogRequest) => void
+  onRequestCheckoutRemote: (branch: BranchInfo) => void
+  onOpenBranchMenu: (
+    branch: BranchInfo,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
 }
 
 /**
- * TopBar 分支切换、新建与合并浮层：
- * 遵循 Mono 2.0 16px 浮层圆角与 shadow-elevated，支持 Esc 关闭回焦、即时创建及跨 Worktree 跳转。
+ * TopBar 分支切换、新建与右键管理浮层（已确认决策 1 增强）：
+ * 遵循 Mono 2.0 16px 浮层圆角与 shadow-elevated，支持本地/远程分栏、显式新建入口与右键 CRUD 菜单。
  */
 export function BranchPopover({
   branchLabel,
@@ -37,12 +55,15 @@ export function BranchPopover({
   onSwitchBranch,
   onSwitchWorktree,
   onCreateBranch,
-  onRequestMergeBranch,
+  onRequestCreateBranch,
+  onRequestCheckoutRemote,
+  onOpenBranchMenu,
 }: BranchPopoverProps) {
   const { t } = useI18n()
   const reducedMotion = useReducedMotion()
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
+  const [tab, setTab] = useState<'local' | 'remote'>('local')
   const triggerRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -63,8 +84,8 @@ export function BranchPopover({
     align: 'start',
     preferredSide: 'bottom',
     sideOffset: 8,
-    preferredWidth: 320,
-    estimatedHeight: 320,
+    preferredWidth: 348,
+    estimatedHeight: 380,
   })
 
   useEffect(() => {
@@ -77,19 +98,25 @@ export function BranchPopover({
     }
   }, [open])
 
+  const { local: localBranches, remote: remoteBranches } = useMemo(
+    () => partitionBranches(branches),
+    [branches],
+  )
+
   const trimmedQuery = query.trim()
 
   const filteredBranches = useMemo(() => {
-    if (!trimmedQuery) return branches
+    const pool = tab === 'local' ? localBranches : remoteBranches
+    if (!trimmedQuery) return pool
     const lower = trimmedQuery.toLowerCase()
-    return branches.filter((b) => b.name.toLowerCase().includes(lower))
-  }, [branches, trimmedQuery])
+    return pool.filter((b) => b.name.toLowerCase().includes(lower))
+  }, [localBranches, remoteBranches, tab, trimmedQuery])
 
-  const canCreateBranch = useMemo(() => {
-    if (!trimmedQuery) return false
-    if (trimmedQuery.startsWith('-') || /\s/.test(trimmedQuery)) return false
-    return !branches.some((b) => b.name === trimmedQuery)
-  }, [branches, trimmedQuery])
+  const canQuickCreateBranch = useMemo(() => {
+    if (tab !== 'local' || !trimmedQuery) return false
+    if (!validateBranchNameClient(trimmedQuery).valid) return false
+    return !localBranches.some((b) => b.name === trimmedQuery)
+  }, [localBranches, tab, trimmedQuery])
 
   const handleToggle = () => {
     if (open) {
@@ -97,13 +124,20 @@ export function BranchPopover({
       return
     }
     setQuery('')
+    setTab('local')
     setOpen(true)
     onOpenPopover?.()
   }
 
   const handleSelectBranch = async (branch: BranchInfo) => {
     if (mutating) return
-    if (branch.isCurrent) {
+    if (branch.isRemote) {
+      setOpen(false)
+      setQuery('')
+      onRequestCheckoutRemote(branch)
+      return
+    }
+    if (branch.isCurrent && !isDetached) {
       setOpen(false)
       triggerRef.current?.focus()
       return
@@ -128,8 +162,8 @@ export function BranchPopover({
     }
   }
 
-  const handleCreate = async () => {
-    if (!canCreateBranch || mutating) return
+  const handleQuickCreate = async () => {
+    if (!canQuickCreateBranch || mutating) return
     const ok = await onCreateBranch(trimmedQuery)
     if (ok) {
       setOpen(false)
@@ -141,8 +175,8 @@ export function BranchPopover({
   const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'Enter') {
       event.preventDefault()
-      if (canCreateBranch) {
-        void handleCreate()
+      if (canQuickCreateBranch) {
+        void handleQuickCreate()
       } else if (filteredBranches.length === 1 && !filteredBranches[0].isCurrent) {
         void handleSelectBranch(filteredBranches[0])
       }
@@ -173,33 +207,75 @@ export function BranchPopover({
             transformOrigin: position?.transformOrigin ?? '0% 0%',
             visibility: position ? 'visible' : 'hidden',
           }}
-          className="fixed z-[65] flex w-[320px] flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-elevated)]"
+          className="fixed z-[65] flex w-[348px] flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-elevated)]"
         >
-          {/* 筛选与新建分支输入 */}
-          <div className="shrink-0 border-b border-[var(--border-subtle)] p-2">
-            <div className="flex h-8 items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] px-2.5 focus-within:border-[var(--border-hover)]">
-              <Search
-                aria-hidden="true"
-                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                strokeWidth={1.65}
-              />
-              <input
-                ref={inputRef}
-                type="text"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                onKeyDown={handleInputKeyDown}
-                placeholder={t('branch.searchPlaceholder')}
-                className="type-compact w-full bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] outline-none"
-              />
+          {/* 筛选、显式新建入口与本地/远程切换 */}
+          <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] p-2.5">
+            <div className="flex items-center gap-1.5">
+              <div className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] px-2.5 focus-within:border-[var(--border-hover)]">
+                <Search
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                  strokeWidth={1.65}
+                />
+                <input
+                  ref={inputRef}
+                  type="text"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  onKeyDown={handleInputKeyDown}
+                  placeholder={t('branch.searchPlaceholder')}
+                  className="type-compact w-full bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] outline-none"
+                />
+              </div>
+
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={mutating}
+                leftIcon={<Plus className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                onClick={() => {
+                  setOpen(false)
+                  onRequestCreateBranch(trimmedQuery ? { initialName: trimmedQuery } : undefined)
+                }}
+              >
+                {t('branch.createButton')}
+              </Button>
             </div>
 
-            {canCreateBranch && (
+            <div className="grid grid-cols-2 gap-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5">
+              <button
+                type="button"
+                onClick={() => setTab('local')}
+                className={cn(
+                  'type-meta focus-ring h-6 rounded-[var(--radius-xs)] font-medium transition-[background-color,color] duration-150 cursor-pointer',
+                  tab === 'local'
+                    ? 'bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                    : 'text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                {t('branch.localTab', { count: localBranches.length })}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('remote')}
+                className={cn(
+                  'type-meta focus-ring h-6 rounded-[var(--radius-xs)] font-medium transition-[background-color,color] duration-150 cursor-pointer',
+                  tab === 'remote'
+                    ? 'bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                    : 'text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                {t('branch.remoteTab', { count: remoteBranches.length })}
+              </button>
+            </div>
+
+            {canQuickCreateBranch && (
               <button
                 type="button"
                 disabled={mutating}
-                onClick={() => void handleCreate()}
-                className="focus-ring mt-1.5 flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] border border-dashed border-[var(--border-hover)] bg-[var(--surface-raised)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color,border-color] duration-150 hover:bg-[var(--surface-hover)] disabled:opacity-40 cursor-pointer"
+                onClick={() => void handleQuickCreate()}
+                className="focus-ring flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] border border-dashed border-[var(--border-hover)] bg-[var(--surface-raised)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color,border-color] duration-150 hover:bg-[var(--surface-hover)] disabled:opacity-40 cursor-pointer"
               >
                 <Plus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
                 <span className="type-compact-medium truncate">
@@ -209,7 +285,7 @@ export function BranchPopover({
             )}
           </div>
 
-          {/* 本地分支列表 */}
+          {/* 分支列表 */}
           <div className="min-h-0 flex-1 max-h-[264px] overflow-y-auto overscroll-contain p-1.5">
             {loading && branches.length === 0 ? (
               <div className="py-6 text-center">
@@ -220,7 +296,7 @@ export function BranchPopover({
             ) : filteredBranches.length === 0 ? (
               <div className="py-6 text-center">
                 <span className="type-compact text-[var(--text-tertiary)]">
-                  {t('branch.empty')}
+                  {tab === 'remote' ? t('branch.emptyRemote') : t('branch.empty')}
                 </span>
               </div>
             ) : (
@@ -231,35 +307,51 @@ export function BranchPopover({
                       activeWorktreePath &&
                       branch.worktreePath !== activeWorktreePath,
                   )
+                  const activeCurrent = branch.isCurrent && !isDetached
+
                   return (
-                    <li key={branch.name} className="group relative flex items-center">
+                    <li
+                      key={`${branch.isRemote ? 'r' : 'l'}:${branch.name}`}
+                      className="group relative flex items-center"
+                    >
                       <button
                         type="button"
                         disabled={mutating}
                         onClick={() => void handleSelectBranch(branch)}
+                        onContextMenu={(event) => {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          setOpen(false)
+                          onOpenBranchMenu(branch, event.clientX, event.clientY, triggerRef.current)
+                        }}
                         className={cn(
-                          'focus-ring flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 text-left cursor-pointer',
+                          'focus-ring flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 pr-8 text-left cursor-pointer',
                           'transition-[color,background-color] duration-150',
-                          !branch.isCurrent && 'pr-8',
-                          branch.isCurrent
+                          activeCurrent
                             ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
                             : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                         )}
                       >
                         <span className="flex min-w-0 items-center gap-2">
                           <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-                            {branch.isCurrent && (
+                            {activeCurrent ? (
                               <Check
                                 aria-hidden="true"
                                 className="h-3.5 w-3.5 text-[var(--text-primary)]"
                                 strokeWidth={1.85}
                               />
-                            )}
+                            ) : branch.isRemote ? (
+                              <Cloud
+                                aria-hidden="true"
+                                className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
+                                strokeWidth={1.65}
+                              />
+                            ) : null}
                           </span>
                           <span
                             className={cn(
                               'type-compact truncate font-mono',
-                              branch.isCurrent && 'font-medium',
+                              activeCurrent && 'font-medium',
                             )}
                           >
                             {branch.name}
@@ -293,31 +385,37 @@ export function BranchPopover({
                         </span>
                       </button>
 
-                      {!branch.isCurrent && (
-                        <Tooltip
-                          content={t('branch.mergeTooltip', { name: branch.name })}
-                          side="right"
+                      <Tooltip
+                        content={t('branch.moreActionsAria', { name: branch.name })}
+                        side="right"
+                      >
+                        <button
+                          type="button"
+                          disabled={mutating}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            const rect = event.currentTarget.getBoundingClientRect()
+                            setOpen(false)
+                            onOpenBranchMenu(branch, rect.right + 4, rect.bottom + 4, triggerRef.current)
+                          }}
+                          aria-label={t('branch.moreActionsAria', { name: branch.name })}
+                          className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-40 cursor-pointer"
                         >
-                          <button
-                            type="button"
-                            disabled={mutating}
-                            onClick={(event) => {
-                              event.stopPropagation()
-                              setOpen(false)
-                              onRequestMergeBranch(branch.name)
-                            }}
-                            aria-label={t('branch.mergeTooltip', { name: branch.name })}
-                            className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-40 cursor-pointer"
-                          >
-                            <GitMerge className="h-3.5 w-3.5" strokeWidth={1.65} />
-                          </button>
-                        </Tooltip>
-                      )}
+                          <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
+                        </button>
+                      </Tooltip>
                     </li>
                   )
                 })}
               </ul>
             )}
+          </div>
+
+          <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] px-3 py-1.5">
+            <span className="type-meta text-[var(--text-quaternary)]">
+              {t('branch.contextMenuHint')}
+            </span>
+            <Kbd>Esc</Kbd>
           </div>
         </motion.div>
       )}

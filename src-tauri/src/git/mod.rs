@@ -18,7 +18,10 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::i18n::{pick, AppLocale, LocaleState};
-use branch::{parse_branches_output, validate_branch_name, BranchInfo, SyncResult};
+use branch::{
+    parse_branches_output, parse_remote_branches_output, split_remote_branch_name,
+    validate_branch_name, validate_git_ref, BranchInfo, MergeResult, MergeStrategy, SyncResult,
+};
 use diff::{
     build_hunk_patch, build_untracked_file_diff, parse_unified_diff, FileDiff, MAX_DIFF_BYTES,
 };
@@ -205,6 +208,11 @@ impl GitService {
         }
         if status.branch.is_empty() {
             status.branch = "HEAD".to_string();
+        }
+        if let Some((merge_head, merge_message)) = self.read_merge_state(repo_path).await {
+            status.is_merging = true;
+            status.merge_head = Some(merge_head);
+            status.merge_message = merge_message;
         }
         Ok(status)
     }
@@ -424,6 +432,7 @@ impl GitService {
         repo_path: &Path,
         skip: u32,
         limit: u32,
+        current_only: bool,
     ) -> Result<CommitLogPage, String> {
         self.ensure_repo_dir(repo_path)?;
         let clamped_limit = limit.clamp(1, 200);
@@ -440,7 +449,18 @@ impl GitService {
             .await
             .is_ok();
 
-        let mut args = vec!["log", "--all"];
+        if current_only && !has_head {
+            return Ok(CommitLogPage {
+                commits: Vec::new(),
+                has_more: false,
+                next_skip: skip,
+            });
+        }
+
+        let mut args = vec!["log"];
+        if !current_only {
+            args.push("--all");
+        }
         if has_head {
             args.push("HEAD");
         }
@@ -586,6 +606,8 @@ impl GitService {
                     name: head_label,
                     is_current: true,
                     is_remote: false,
+                    remote_name: None,
+                    is_merged: false,
                     upstream: None,
                     ahead: 0,
                     behind: 0,
@@ -594,6 +616,26 @@ impl GitService {
                     worktree_path: None,
                     worktree_agent: None,
                 });
+            }
+        }
+
+        if let Ok(merged_bytes) = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["branch", "--merged", "HEAD", "--format=%(refname:short)"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+        {
+            let merged_set: std::collections::HashSet<String> =
+                String::from_utf8_lossy(&merged_bytes)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+            for branch in &mut branches {
+                branch.is_merged = merged_set.contains(&branch.name);
             }
         }
 
@@ -607,6 +649,24 @@ impl GitService {
                     branch.worktree_agent = Some(wt.agent.clone());
                 }
             }
+        }
+
+        let remotes = self.list_remotes(repo_path).await.unwrap_or_default();
+        if let Ok(remote_bytes) = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &[
+                    "for-each-ref",
+                    "--sort=-committerdate",
+                    "--format=%(refname)%1f%(refname:short)%1f%(objectname:short)%1f%(subject)%1e",
+                    "refs/remotes",
+                ],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+        {
+            let remote_raw = String::from_utf8_lossy(&remote_bytes);
+            branches.extend(parse_remote_branches_output(&remote_raw, &remotes));
         }
 
         Ok(branches)
@@ -654,12 +714,19 @@ impl GitService {
         repo_path: &Path,
         name: &str,
         start_point: Option<&str>,
+        checkout: bool,
     ) -> Result<(), String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let trimmed = name.trim();
         if !validate_branch_name(trimmed) {
             return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
+        }
+
+        if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+            if !validate_git_ref(sp) {
+                return Err(pick(locale, "非法的起始引用", "Invalid start point").to_string());
+            }
         }
 
         let has_head = self
@@ -673,6 +740,14 @@ impl GitService {
             .is_ok();
 
         if !has_head {
+            if !checkout {
+                return Err(pick(
+                    locale,
+                    "仓库尚无首次提交，无法在不切换分支的情况下创建",
+                    "Repository has no commits yet; cannot create a branch without switching",
+                )
+                .to_string());
+            }
             self.run_git(
                 Some(repo_path),
                 &["checkout", "-b", trimmed],
@@ -682,11 +757,12 @@ impl GitService {
             return Ok(());
         }
 
-        let mut args = vec!["switch", "-c", trimmed];
+        let mut args = if checkout {
+            vec!["switch", "-c", trimmed]
+        } else {
+            vec!["branch", trimmed]
+        };
         if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
-            if sp.starts_with('-') {
-                return Err(pick(locale, "非法的起始引用", "Invalid start point").to_string());
-            }
             args.push(sp);
         }
 
@@ -694,7 +770,182 @@ impl GitService {
         Ok(())
     }
 
-    pub async fn merge_branch(
+    pub async fn rename_branch(
+        &self,
+        repo_path: &Path,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let old_trimmed = old_name.trim();
+        let new_trimmed = new_name.trim();
+        if !validate_branch_name(old_trimmed) || !validate_branch_name(new_trimmed) {
+            return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
+        }
+        if old_trimmed == new_trimmed {
+            return Err(pick(
+                locale,
+                "新分支名称不能与原名称相同",
+                "New branch name must be different from the current name",
+            )
+            .to_string());
+        }
+
+        let canonical_current = std::fs::canonicalize(repo_path)
+            .unwrap_or_else(|_| repo_path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        if let Ok(worktrees) = self.list_worktrees_raw(repo_path).await {
+            if let Some(occupied) = worktrees.iter().find(|wt| {
+                wt.branch.as_deref() == Some(old_trimmed)
+                    && wt.exists
+                    && wt.path != canonical_current
+            }) {
+                return Err(match locale {
+                    AppLocale::ZhCn => format!(
+                        "分支 “{old_trimmed}” 已被工作树占用（{}），请切换至该工作树后再重命名",
+                        occupied.path
+                    ),
+                    AppLocale::En => format!(
+                        "Branch '{old_trimmed}' is checked out in another worktree ({}). Switch there before renaming.",
+                        occupied.path
+                    ),
+                });
+            }
+        }
+
+        self.run_git(
+            Some(repo_path),
+            &["branch", "-m", old_trimmed, new_trimmed],
+            GIT_IO_TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_branch(
+        &self,
+        repo_path: &Path,
+        name: &str,
+        force: bool,
+    ) -> Result<(), String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = name.trim();
+        if !validate_branch_name(trimmed) {
+            return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
+        }
+
+        let (head_label, is_detached) = self.resolve_head_label(repo_path).await;
+        if !is_detached && head_label == trimmed {
+            return Err(pick(
+                locale,
+                "无法删除当前正在使用的分支，请先切换至其他分支",
+                "Cannot delete the currently checked out branch",
+            )
+            .to_string());
+        }
+
+        if let Ok(worktrees) = self.list_worktrees_raw(repo_path).await {
+            if let Some(occupied) = worktrees
+                .iter()
+                .find(|wt| wt.branch.as_deref() == Some(trimmed) && wt.exists)
+            {
+                return Err(match locale {
+                    AppLocale::ZhCn => format!(
+                        "分支 “{trimmed}” 正在工作树中使用（{}），请先移除或切换该工作树",
+                        occupied.path
+                    ),
+                    AppLocale::En => format!(
+                        "Branch '{trimmed}' is checked out in worktree ({}). Remove or switch that worktree first.",
+                        occupied.path
+                    ),
+                });
+            }
+        }
+
+        let flag = if force { "-D" } else { "-d" };
+        self.run_git(Some(repo_path), &["branch", flag, trimmed], GIT_IO_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn checkout_remote_branch(
+        &self,
+        repo_path: &Path,
+        remote_branch: &str,
+        local_name: Option<&str>,
+    ) -> Result<String, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed_remote = remote_branch.trim();
+        let remotes = self.list_remotes(repo_path).await.unwrap_or_default();
+        let (_remote, default_local) = split_remote_branch_name(trimmed_remote, &remotes)
+            .ok_or_else(|| {
+                pick(locale, "非法的远程分支名称", "Invalid remote branch name").to_string()
+            })?;
+
+        let target_local = local_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_local);
+        if !validate_branch_name(target_local) {
+            return Err(pick(locale, "非法的本地分支名称", "Invalid local branch name").to_string());
+        }
+
+        self.run_git(
+            Some(repo_path),
+            &["switch", "-c", target_local, "--track", trimmed_remote],
+            GIT_IO_TIMEOUT,
+        )
+        .await?;
+        Ok(target_local.to_string())
+    }
+
+    pub async fn delete_remote_branch(
+        &self,
+        repo_path: &Path,
+        remote_branch: &str,
+    ) -> Result<SyncResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let remotes = self.list_remotes(repo_path).await?;
+        if remotes.is_empty() {
+            return Err(pick(
+                locale,
+                "当前仓库未配置远程仓库",
+                "No remote repository configured",
+            )
+            .to_string());
+        }
+
+        let trimmed = remote_branch.trim();
+        let (remote, branch_only) = split_remote_branch_name(trimmed, &remotes)
+            .filter(|(remote, _)| remotes.iter().any(|r| r == remote))
+            .ok_or_else(|| {
+                pick(locale, "非法的远程分支名称", "Invalid remote branch name").to_string()
+            })?;
+
+        let output = self
+            .run_git(
+                Some(repo_path),
+                &["push", &remote, "--delete", &branch_only],
+                GIT_NETWORK_TIMEOUT,
+            )
+            .await?;
+
+        let summary = summarize_sync_output(&output, || match locale {
+            AppLocale::ZhCn => format!("已删除远程分支 {trimmed}"),
+            AppLocale::En => format!("Deleted remote branch {trimmed}"),
+        });
+        Ok(SyncResult {
+            action: "delete-remote-branch".to_string(),
+            summary,
+        })
+    }
+
+    pub async fn push_branch(
         &self,
         repo_path: &Path,
         branch: &str,
@@ -705,29 +956,208 @@ impl GitService {
         if !validate_branch_name(trimmed) {
             return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
         }
+        let remotes = self.list_remotes(repo_path).await?;
+        if remotes.is_empty() {
+            return Err(pick(
+                locale,
+                "当前仓库未配置远程仓库",
+                "No remote repository configured",
+            )
+            .to_string());
+        }
 
-        let output = self
+        let upstream_query = format!("{trimmed}@{{u}}");
+        let upstream_out = self
             .run_git(
                 Some(repo_path),
-                &["merge", "--no-edit", trimmed],
-                GIT_IO_TIMEOUT,
+                &[
+                    "rev-parse",
+                    "--abbrev-ref",
+                    "--symbolic-full-name",
+                    &upstream_query,
+                ],
+                GIT_PROBE_TIMEOUT,
             )
-            .await?;
-        let summary = output
-            .lines()
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| match locale {
-                AppLocale::ZhCn => format!("已合并分支 {trimmed}"),
-                AppLocale::En => format!("Merged branch {trimmed}"),
-            });
+            .await;
 
+        let target_remote_branch = upstream_out
+            .ok()
+            .and_then(|upstream| split_remote_branch_name(upstream.trim(), &remotes))
+            .filter(|(remote, _)| remotes.iter().any(|r| r == remote));
+
+        let output = if let Some((remote, remote_branch)) = target_remote_branch {
+            let refspec = format!("{trimmed}:{remote_branch}");
+            self.run_git(
+                Some(repo_path),
+                &["push", &remote, &refspec],
+                GIT_NETWORK_TIMEOUT,
+            )
+            .await?
+        } else {
+            let target_remote = if remotes.iter().any(|r| r == "origin") {
+                "origin".to_string()
+            } else {
+                remotes[0].clone()
+            };
+            self.run_git(
+                Some(repo_path),
+                &["push", "-u", &target_remote, trimmed],
+                GIT_NETWORK_TIMEOUT,
+            )
+            .await?
+        };
+
+        let summary = summarize_sync_output(&output, || match locale {
+            AppLocale::ZhCn => format!("已推送分支 {trimmed}"),
+            AppLocale::En => format!("Pushed branch {trimmed}"),
+        });
         Ok(SyncResult {
-            action: "merge".to_string(),
+            action: "push".to_string(),
             summary,
         })
+    }
+
+    pub async fn checkout_commit(&self, repo_path: &Path, hash: &str) -> Result<String, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = hash.trim();
+        if !validate_commit_hash(trimmed) {
+            return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
+        }
+
+        self.run_git(
+            Some(repo_path),
+            &["switch", "--detach", trimmed],
+            GIT_IO_TIMEOUT,
+        )
+        .await?;
+
+        let short_hash = self
+            .run_git(
+                Some(repo_path),
+                &["rev-parse", "--short", "HEAD"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| trimmed.chars().take(7).collect());
+        Ok(short_hash)
+    }
+
+    pub async fn merge_target(
+        &self,
+        repo_path: &Path,
+        target: &str,
+        strategy: MergeStrategy,
+    ) -> Result<MergeResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = target.trim();
+        if !validate_git_ref(trimmed) {
+            return Err(pick(locale, "非法的合并目标引用", "Invalid merge target").to_string());
+        }
+
+        let mut args = vec!["merge"];
+        match strategy {
+            MergeStrategy::Default => {
+                args.push("--no-edit");
+            }
+            MergeStrategy::NoFf => {
+                args.push("--no-ff");
+                args.push("--no-edit");
+            }
+            MergeStrategy::FfOnly => {
+                args.push("--ff-only");
+                args.push("--no-edit");
+            }
+            MergeStrategy::Squash => {
+                args.push("--squash");
+            }
+        }
+        args.push(trimmed);
+
+        match self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await {
+            Ok(output) => {
+                let summary = summarize_sync_output(&output, || match (locale, strategy) {
+                    (AppLocale::ZhCn, MergeStrategy::Squash) => {
+                        format!("已将 {trimmed} 压缩暂存至工作区")
+                    }
+                    (AppLocale::En, MergeStrategy::Squash) => {
+                        format!("Squashed {trimmed} into staging area")
+                    }
+                    (AppLocale::ZhCn, _) => format!("已合并 {trimmed}"),
+                    (AppLocale::En, _) => format!("Merged {trimmed}"),
+                });
+                Ok(MergeResult {
+                    action: "merge".to_string(),
+                    summary,
+                    has_conflicts: false,
+                    conflicted_files: Vec::new(),
+                })
+            }
+            Err(err) => {
+                let (is_merging, conflicted_files) = match self.status(repo_path).await {
+                    Ok(status) => (
+                        status.is_merging,
+                        status
+                            .unstaged
+                            .into_iter()
+                            .filter(|f| f.status == "U")
+                            .map(|f| f.path)
+                            .collect::<Vec<_>>(),
+                    ),
+                    Err(_) => (false, Vec::new()),
+                };
+
+                if is_merging || !conflicted_files.is_empty() {
+                    let count = conflicted_files.len();
+                    let summary = match locale {
+                        AppLocale::ZhCn => {
+                            format!("合并 {trimmed} 产生 {count} 处冲突，请在变更视图解决后提交或中止合并")
+                        }
+                        AppLocale::En => {
+                            format!("Merging {trimmed} produced {count} conflict(s). Resolve and commit, or abort the merge.")
+                        }
+                    };
+                    return Ok(MergeResult {
+                        action: "merge".to_string(),
+                        summary,
+                        has_conflicts: true,
+                        conflicted_files,
+                    });
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn merge_branch(
+        &self,
+        repo_path: &Path,
+        branch: &str,
+    ) -> Result<SyncResult, String> {
+        let locale = self.locale.current();
+        let trimmed = branch.trim();
+        if !validate_branch_name(trimmed) {
+            return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
+        }
+        let res = self
+            .merge_target(repo_path, trimmed, MergeStrategy::Default)
+            .await?;
+        if res.has_conflicts {
+            return Err(res.summary);
+        }
+        Ok(SyncResult {
+            action: res.action,
+            summary: res.summary,
+        })
+    }
+
+    pub async fn merge_abort(&self, repo_path: &Path) -> Result<(), String> {
+        self.ensure_repo_dir(repo_path)?;
+        self.run_git(Some(repo_path), &["merge", "--abort"], GIT_IO_TIMEOUT)
+            .await?;
+        Ok(())
     }
 
     pub async fn fetch(&self, repo_path: &Path) -> Result<SyncResult, String> {
@@ -1177,6 +1607,63 @@ impl GitService {
             .to_string());
         }
         Ok(())
+    }
+
+    async fn read_merge_state(&self, repo_path: &Path) -> Option<(String, Option<String>)> {
+        let head_bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .ok()?;
+        let merge_head = String::from_utf8_lossy(&head_bytes).trim().to_string();
+        if merge_head.is_empty() {
+            return None;
+        }
+
+        let merge_message = match self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-parse", "--git-path", "MERGE_MSG"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(path_bytes) => {
+                let raw_path = String::from_utf8_lossy(&path_bytes).trim().to_string();
+                if raw_path.is_empty() {
+                    None
+                } else {
+                    let msg_path = {
+                        let p = PathBuf::from(&raw_path);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            repo_path.join(p)
+                        }
+                    };
+                    std::fs::read_to_string(&msg_path).ok().and_then(|text| {
+                        let cleaned: String = text
+                            .lines()
+                            .filter(|line| !line.trim_start().starts_with('#'))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .trim()
+                            .to_string();
+                        if cleaned.is_empty() {
+                            None
+                        } else {
+                            Some(cleaned)
+                        }
+                    })
+                }
+            }
+            Err(_) => None,
+        };
+
+        Some((merge_head, merge_message))
     }
 
     async fn resolve_head_label(&self, repo_root: &Path) -> (String, bool) {
@@ -1636,7 +2123,7 @@ mod tests {
         let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
         let git = GitService::with_locale(locale);
 
-        let unborn_page = git.log_page(dir.path(), 0, 100).await.unwrap();
+        let unborn_page = git.log_page(dir.path(), 0, 100, false).await.unwrap();
         assert!(unborn_page.commits.is_empty());
         assert!(!unborn_page.has_more);
 
@@ -1648,13 +2135,13 @@ mod tests {
         git.stage_paths(dir.path(), &[]).await.unwrap();
         let c2 = git.commit(dir.path(), "feat: second commit").await.unwrap();
 
-        let page1 = git.log_page(dir.path(), 0, 1).await.unwrap();
+        let page1 = git.log_page(dir.path(), 0, 1, false).await.unwrap();
         assert_eq!(page1.commits.len(), 1);
         assert!(page1.has_more);
         assert_eq!(page1.next_skip, 1);
         assert_eq!(page1.commits[0].short_hash, c2.hash);
 
-        let page2 = git.log_page(dir.path(), 1, 1).await.unwrap();
+        let page2 = git.log_page(dir.path(), 1, 1, false).await.unwrap();
         assert_eq!(page2.commits.len(), 1);
         assert!(!page2.has_more);
         assert_eq!(page2.commits[0].short_hash, c1.hash);
@@ -1683,7 +2170,9 @@ mod tests {
         git.stage_paths(dir.path(), &[]).await.unwrap();
         git.commit(dir.path(), "chore: base").await.unwrap();
 
-        git.create_branch(dir.path(), "feat/m2", None).await.unwrap();
+        git.create_branch(dir.path(), "feat/m2", None, true)
+            .await
+            .unwrap();
         std::fs::write(dir.path().join("feat.txt"), "feature line\n").unwrap();
         git.stage_paths(dir.path(), &[]).await.unwrap();
         git.commit(dir.path(), "feat: add feature file").await.unwrap();
@@ -1730,8 +2219,179 @@ mod tests {
         assert!(dir.path().join("feat.txt").exists());
 
         // 无效分支/储藏引用拦截
-        assert!(git.create_branch(dir.path(), "--bad", None).await.is_err());
+        assert!(git
+            .create_branch(dir.path(), "--bad", None, true)
+            .await
+            .is_err());
         assert!(git.stash_drop(dir.path(), "stash@{bad}").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn full_branch_crud_remote_ops_commit_merge_strategies_and_conflict_abort() {
+        let remote_dir = tempdir().expect("create bare remote");
+        assert!(StdCommand::new("git")
+            .args(["init", "--bare"])
+            .current_dir(remote_dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let dir = init_temp_repo();
+        let remote_url = remote_dir.path().to_string_lossy().into_owned();
+        assert!(StdCommand::new("git")
+            .args(["remote", "add", "origin", &remote_url])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let locale = Arc::new(LocaleState::new(AppLocale::En));
+        let git = GitService::with_locale(locale);
+
+        std::fs::write(dir.path().join("shared.txt"), "base\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let base = git.commit(dir.path(), "chore: base").await.unwrap();
+
+        // 在不切换分支的情况下基于提交哈希创建本地分支
+        git.create_branch(dir.path(), "feat/no-switch", Some(&base.hash), false)
+            .await
+            .unwrap();
+        let cur_status = git.status(dir.path()).await.unwrap();
+        assert_eq!(cur_status.branch, "main");
+
+        // 重命名并验证当前分支禁止删除
+        git.rename_branch(dir.path(), "feat/no-switch", "feat/renamed")
+            .await
+            .unwrap();
+        assert!(git.delete_branch(dir.path(), "main", false).await.is_err());
+
+        // 在 feat/renamed 制造未合并提交：-d 拦截，-D 强制删除成功
+        git.checkout_branch(dir.path(), "feat/renamed").await.unwrap();
+        std::fs::write(dir.path().join("unmerged.txt"), "wip\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: unmerged commit").await.unwrap();
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+
+        assert!(git
+            .delete_branch(dir.path(), "feat/renamed", false)
+            .await
+            .is_err());
+        git.delete_branch(dir.path(), "feat/renamed", true)
+            .await
+            .unwrap();
+
+        // 推送与远程分支 CRUD（列出、检出为本地分支、删除远程分支）
+        git.push_branch(dir.path(), "main").await.unwrap();
+        git.create_branch(dir.path(), "feat/remote-demo", None, true)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("remote.txt"), "remote\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let remote_tip = git.commit(dir.path(), "feat: remote tip").await.unwrap();
+        git.push_branch(dir.path(), "feat/remote-demo")
+            .await
+            .unwrap();
+
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+        git.delete_branch(dir.path(), "feat/remote-demo", true)
+            .await
+            .unwrap();
+
+        let listed = git.list_branches(dir.path()).await.unwrap();
+        assert!(listed
+            .iter()
+            .any(|b| b.is_remote && b.name == "origin/feat/remote-demo"));
+        assert!(!listed.iter().any(|b| b.name == "origin/HEAD"));
+
+        // 按当前分支过滤日志应不包含 remote_tip
+        let current_only_log = git.log_page(dir.path(), 0, 50, true).await.unwrap();
+        assert!(!current_only_log
+            .commits
+            .iter()
+            .any(|c| c.short_hash == remote_tip.hash));
+
+        // 检出远程分支为本地分支并验证跟踪关系
+        let checked_local = git
+            .checkout_remote_branch(dir.path(), "origin/feat/remote-demo", Some("local/tracked"))
+            .await
+            .unwrap();
+        assert_eq!(checked_local, "local/tracked");
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+
+        // 使用 --no-ff 合并历史提交点并验证当前分支已包含该提交
+        let no_ff_res = git
+            .merge_target(dir.path(), &remote_tip.hash, MergeStrategy::NoFf)
+            .await
+            .unwrap();
+        assert!(!no_ff_res.has_conflicts);
+        let after_merge_log = git.log_page(dir.path(), 0, 50, true).await.unwrap();
+        assert!(after_merge_log
+            .commits
+            .iter()
+            .any(|c| c.short_hash == remote_tip.hash));
+
+        // 合并后安全删除 (-d) 与删除远程分支
+        git.delete_branch(dir.path(), "local/tracked", false)
+            .await
+            .unwrap();
+        git.delete_remote_branch(dir.path(), "origin/feat/remote-demo")
+            .await
+            .unwrap();
+
+        // --squash 合并分支改动到暂存区
+        git.create_branch(dir.path(), "feat/squash-me", None, true)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("squashed.txt"), "sq\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: squash item").await.unwrap();
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+        let sq_res = git
+            .merge_target(dir.path(), "feat/squash-me", MergeStrategy::Squash)
+            .await
+            .unwrap();
+        assert!(!sq_res.has_conflicts);
+        let sq_status = git.status(dir.path()).await.unwrap();
+        assert!(sq_status.staged.iter().any(|f| f.path == "squashed.txt"));
+        git.commit(dir.path(), "feat: commit squashed").await.unwrap();
+
+        // 构造真实合并冲突 -> 验证 is_merging/merge_head/merge_message -> 中止合并
+        git.create_branch(dir.path(), "feat/conflict", Some(&base.hash), true)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("shared.txt"), "from-conflict-branch\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: conflict side").await.unwrap();
+
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+        std::fs::write(dir.path().join("shared.txt"), "from-main-branch\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: main side").await.unwrap();
+
+        let conflict_res = git
+            .merge_target(dir.path(), "feat/conflict", MergeStrategy::NoFf)
+            .await
+            .unwrap();
+        assert!(conflict_res.has_conflicts);
+        assert!(conflict_res
+            .conflicted_files
+            .contains(&"shared.txt".to_string()));
+
+        let merging_status = git.status(dir.path()).await.unwrap();
+        assert!(merging_status.is_merging);
+        assert!(merging_status.merge_head.is_some());
+        assert!(merging_status.merge_message.is_some());
+
+        git.merge_abort(dir.path()).await.unwrap();
+        let aborted_status = git.status(dir.path()).await.unwrap();
+        assert!(!aborted_status.is_merging);
+        assert!(aborted_status.merge_head.is_none());
+
+        // 检出历史提交（分离头指针）
+        let detached = git.checkout_commit(dir.path(), &base.hash).await.unwrap();
+        assert_eq!(detached, base.hash);
+        let detached_status = git.status(dir.path()).await.unwrap();
+        assert!(detached_status.is_detached);
     }
 
     #[tokio::test]
@@ -1855,7 +2515,7 @@ mod tests {
             .await
             .unwrap();
         let codex_log = git
-            .log_page(Path::new(&codex_wt.path), 0, 50)
+            .log_page(Path::new(&codex_wt.path), 0, 50, false)
             .await
             .unwrap();
         assert!(codex_log

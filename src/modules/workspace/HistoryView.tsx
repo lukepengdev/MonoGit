@@ -1,15 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Copy, GitCommitHorizontal, RefreshCw, Search, X } from 'lucide-react'
+import {
+  Copy,
+  GitBranch,
+  GitCommitHorizontal,
+  GitMerge,
+  MoreHorizontal,
+  RefreshCw,
+  Search,
+  X,
+} from 'lucide-react'
 import { Button, CapsuleBadge, EmptyState, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type {
+  BranchInfo,
   CommitFileChange,
   CommitRef,
   CommitSummary,
   FileDiff,
 } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import { computeCommitAncestors, resolveHeadCommitHash } from './branch-helpers'
+import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import {
   computeCommitGraph,
   formatRelativeTime,
@@ -26,10 +38,15 @@ import {
 
 export interface HistoryViewProps {
   repoPath: string
+  branches: readonly BranchInfo[]
+  currentBranch: string
+  isDetached: boolean
   commits: readonly CommitSummary[]
   hasMore: boolean
   loading: boolean
   loadingMore: boolean
+  mutating: boolean
+  historyCurrentOnly: boolean
   selectedCommit: CommitSummary | null
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
@@ -37,11 +54,26 @@ export interface HistoryViewProps {
   activeDiff: FileDiff | null
   loadingDiff: boolean
   diffMode: DiffViewMode
+  onHistoryScopeChange: (currentOnly: boolean) => void
   onRefresh: () => void
   onLoadMore: () => void
   onSelectCommit: (commit: CommitSummary) => void
   onSelectFile: (file: CommitFileChange) => void
   onDiffModeChange: (mode: DiffViewMode) => void
+  onRequestMergeCommit: (target: MergeRequestTarget) => void
+  onRequestCreateBranchFromCommit: (req: CreateBranchDialogRequest) => void
+  onOpenCommitMenu: (
+    commit: CommitSummary,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
+  onOpenBranchMenu: (
+    branch: BranchInfo,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
   onCopyHash: (hash: string) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
@@ -172,10 +204,15 @@ function formatCommitDate(unixSeconds: number, locale: 'zh-CN' | 'en'): string {
  */
 export function HistoryView({
   repoPath,
+  branches,
+  currentBranch,
+  isDetached,
   commits,
   hasMore,
   loading,
   loadingMore,
+  mutating,
+  historyCurrentOnly,
   selectedCommit,
   commitFiles,
   loadingCommitFiles,
@@ -183,11 +220,16 @@ export function HistoryView({
   activeDiff,
   loadingDiff,
   diffMode,
+  onHistoryScopeChange,
   onRefresh,
   onLoadMore,
   onSelectCommit,
   onSelectFile,
   onDiffModeChange,
+  onRequestMergeCommit,
+  onRequestCreateBranchFromCommit,
+  onOpenCommitMenu,
+  onOpenBranchMenu,
   onCopyHash,
   onCopyPath,
   onRevealPath,
@@ -198,6 +240,27 @@ export function HistoryView({
 
   const trimmedQuery = searchQuery.trim().toLowerCase()
   const isFiltered = trimmedQuery.length > 0
+
+  const headHash = useMemo(
+    () => resolveHeadCommitHash(commits, currentBranch, isDetached),
+    [commits, currentBranch, isDetached],
+  )
+  const headAncestors = useMemo(
+    () => computeCommitAncestors(commits, headHash),
+    [commits, headHash],
+  )
+
+  const findBranchForRef = (refItem: CommitRef): BranchInfo | null => {
+    if (refItem.kind === 'tag') return null
+    if (refItem.kind === 'head' && refItem.name === 'HEAD') return null
+    if (refItem.kind === 'remote') {
+      return branches.find((b) => b.isRemote && b.name === refItem.name) ?? null
+    }
+    return branches.find((b) => !b.isRemote && b.name === refItem.name) ?? null
+  }
+
+  const targetBranchLabel = isDetached ? 'HEAD' : currentBranch || 'HEAD'
+  const selectedIsAncestor = selectedCommit ? headAncestors.has(selectedCommit.hash) : true
 
   const visibleCommits = useMemo(() => {
     if (!isFiltered) return commits
@@ -268,7 +331,7 @@ export function HistoryView({
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       {/* 中栏：提交历史 + 1.5px 泳道分支图 */}
       <section className="flex w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:w-[340px] md:border-b-0 md:border-r xl:w-[380px]">
-        <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-4">
+        <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
           <div className="flex min-w-0 items-center gap-2">
             <span className="type-compact-medium truncate text-[var(--text-primary)]">
               {t('workspace.history.title')}
@@ -279,17 +342,46 @@ export function HistoryView({
             </CapsuleBadge>
           </div>
 
-          <Tooltip content={t('workspace.history.refreshTooltip')} side="bottom">
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              isLoading={loading}
-              aria-label={t('workspace.history.refreshTooltip')}
-              onClick={onRefresh}
-            >
-              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          </Tooltip>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] p-0.5">
+              <button
+                type="button"
+                onClick={() => onHistoryScopeChange(false)}
+                className={cn(
+                  'type-meta focus-ring rounded-[var(--radius-xs)] px-2 py-0.5 font-medium transition-[background-color,color] duration-150 cursor-pointer',
+                  !historyCurrentOnly
+                    ? 'bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                    : 'text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                {t('workspace.history.scopeAll')}
+              </button>
+              <button
+                type="button"
+                onClick={() => onHistoryScopeChange(true)}
+                className={cn(
+                  'type-meta focus-ring rounded-[var(--radius-xs)] px-2 py-0.5 font-medium transition-[background-color,color] duration-150 cursor-pointer',
+                  historyCurrentOnly
+                    ? 'bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                    : 'text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                {t('workspace.history.scopeCurrent')}
+              </button>
+            </div>
+
+            <Tooltip content={t('workspace.history.refreshTooltip')} side="bottom">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                isLoading={loading}
+                aria-label={t('workspace.history.refreshTooltip')}
+                onClick={onRefresh}
+              >
+                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </Button>
+            </Tooltip>
+          </div>
         </div>
 
         {/* 过滤栏 */}
@@ -392,13 +484,34 @@ export function HistoryView({
                       height: `${vItem.size}px`,
                       transform: `translateY(${vItem.start}px)`,
                     }}
+                    className="group relative flex items-center"
                   >
                     <button
                       type="button"
                       onClick={() => onSelectCommit(commit)}
+                      onContextMenu={(event) => {
+                        event.preventDefault()
+                        event.stopPropagation()
+                        onSelectCommit(commit)
+                        onOpenCommitMenu(commit, event.clientX, event.clientY, event.currentTarget)
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.shiftKey && event.key === 'F10') {
+                          event.preventDefault()
+                          onSelectCommit(commit)
+                          const rect = event.currentTarget.getBoundingClientRect()
+                          onOpenCommitMenu(
+                            commit,
+                            rect.right - 24,
+                            rect.bottom + 2,
+                            event.currentTarget,
+                          )
+                        }
+                      }}
+                      aria-haspopup="menu"
                       aria-current={isSelected ? 'true' : undefined}
                       className={cn(
-                        'focus-ring flex h-full w-full items-center gap-1.5 rounded-[var(--radius-sm)] border pr-2.5 text-left cursor-pointer',
+                        'focus-ring flex h-full w-full items-center gap-1.5 rounded-[var(--radius-sm)] border pr-8 text-left cursor-pointer',
                         'transition-[color,background-color,border-color] duration-150',
                         graphRow ? 'pl-1' : 'pl-2.5',
                         isSelected
@@ -421,17 +534,35 @@ export function HistoryView({
                           <span className="type-compact-medium min-w-0 flex-1 truncate text-[var(--text-primary)]">
                             {commit.subject}
                           </span>
-                          {visibleRefs.map((refItem) => (
-                            <span
-                              key={`${refItem.kind}:${refItem.name}`}
-                              className={cn(
-                                'type-badge shrink-0 max-w-[92px] truncate rounded-[var(--radius-xs)] border px-1.5 py-0 font-mono',
-                                refPillClasses(refItem.kind),
-                              )}
-                            >
-                              {refItem.name}
-                            </span>
-                          ))}
+                          {visibleRefs.map((refItem) => {
+                            const matchedBranch = findBranchForRef(refItem)
+                            return (
+                              <span
+                                key={`${refItem.kind}:${refItem.name}`}
+                                onContextMenu={
+                                  matchedBranch
+                                    ? (event) => {
+                                        event.preventDefault()
+                                        event.stopPropagation()
+                                        onOpenBranchMenu(
+                                          matchedBranch,
+                                          event.clientX,
+                                          event.clientY,
+                                          event.currentTarget,
+                                        )
+                                      }
+                                    : undefined
+                                }
+                                className={cn(
+                                  'type-badge shrink-0 max-w-[92px] truncate rounded-[var(--radius-xs)] border px-1.5 py-0 font-mono',
+                                  matchedBranch && 'cursor-context-menu hover:border-[var(--border-hover)]',
+                                  refPillClasses(refItem.kind),
+                                )}
+                              >
+                                {refItem.name}
+                              </span>
+                            )
+                          })}
                         </div>
 
                         <div className="flex items-center justify-between gap-2">
@@ -446,6 +577,31 @@ export function HistoryView({
                         </div>
                       </div>
                     </button>
+
+                    <Tooltip
+                      content={t('history.menu.ariaLabel', { hash: commit.shortHash })}
+                      side="right"
+                    >
+                      <button
+                        type="button"
+                        aria-haspopup="menu"
+                        aria-label={t('history.menu.ariaLabel', { hash: commit.shortHash })}
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          onSelectCommit(commit)
+                          const rect = event.currentTarget.getBoundingClientRect()
+                          onOpenCommitMenu(
+                            commit,
+                            rect.right + 4,
+                            rect.bottom + 4,
+                            event.currentTarget,
+                          )
+                        }}
+                        className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface-raised)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                      >
+                        <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
+                      </button>
+                    </Tooltip>
                   </div>
                 )
               })}
@@ -497,18 +653,63 @@ export function HistoryView({
                 )}
               </div>
 
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                 {selectedCommit.parents.length > 1 && (
                   <CapsuleBadge variant="subtle">
                     {t('workspace.history.mergeCommit')}
                   </CapsuleBadge>
                 )}
+
+                <Tooltip
+                  content={
+                    selectedIsAncestor
+                      ? t('workspace.history.alreadyAncestorTooltip')
+                      : t('history.menu.mergeCommitInto', { target: targetBranchLabel })
+                  }
+                  side="bottom"
+                >
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={mutating || selectedIsAncestor || isDetached}
+                    leftIcon={<GitMerge className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                    onClick={() =>
+                      onRequestMergeCommit({
+                        kind: 'commit',
+                        ref: selectedCommit.hash,
+                        displayName: selectedCommit.shortHash,
+                        shortHash: selectedCommit.shortHash,
+                      })
+                    }
+                  >
+                    {t('workspace.history.mergeAction', { target: targetBranchLabel })}
+                  </Button>
+                </Tooltip>
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={mutating}
+                  leftIcon={<GitBranch className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                  onClick={() =>
+                    onRequestCreateBranchFromCommit({
+                      startPoint: selectedCommit.hash,
+                      startPointLabel: t('branch.create.startCommitOption', {
+                        hash: selectedCommit.shortHash,
+                        subject: selectedCommit.subject,
+                      }),
+                    })
+                  }
+                >
+                  {t('workspace.history.createBranchAction')}
+                </Button>
+
                 <Tooltip content={t('workspace.history.copyHash')} side="bottom">
                   <button
                     type="button"
                     onClick={() => onCopyHash(selectedCommit.hash)}
                     aria-label={t('workspace.history.copyHash')}
-                    className="focus-ring type-meta-mono inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] px-2 text-[var(--text-secondary)] transition-[color,background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    className="focus-ring type-meta-mono inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] px-2.5 text-[var(--text-secondary)] transition-[color,background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
                     <span>{selectedCommit.shortHash}</span>
                     <Copy className="h-3 w-3" strokeWidth={1.65} />
@@ -535,17 +736,35 @@ export function HistoryView({
 
               {selectedCommit.refs.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1">
-                  {selectedCommit.refs.map((refItem) => (
-                    <span
-                      key={`detail-${refItem.kind}:${refItem.name}`}
-                      className={cn(
-                        'type-badge rounded-[var(--radius-xs)] border px-1.5 py-0 font-mono',
-                        refPillClasses(refItem.kind),
-                      )}
-                    >
-                      {refItem.name}
-                    </span>
-                  ))}
+                  {selectedCommit.refs.map((refItem) => {
+                    const matchedBranch = findBranchForRef(refItem)
+                    return (
+                      <span
+                        key={`detail-${refItem.kind}:${refItem.name}`}
+                        onContextMenu={
+                          matchedBranch
+                            ? (event) => {
+                                event.preventDefault()
+                                event.stopPropagation()
+                                onOpenBranchMenu(
+                                  matchedBranch,
+                                  event.clientX,
+                                  event.clientY,
+                                  event.currentTarget,
+                                )
+                              }
+                            : undefined
+                        }
+                        className={cn(
+                          'type-badge rounded-[var(--radius-xs)] border px-1.5 py-0 font-mono',
+                          matchedBranch && 'cursor-context-menu hover:border-[var(--border-hover)]',
+                          refPillClasses(refItem.kind),
+                        )}
+                      >
+                        {refItem.name}
+                      </span>
+                    )
+                  })}
                 </div>
               )}
             </div>

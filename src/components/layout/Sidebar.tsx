@@ -15,10 +15,12 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Cloud,
   FolderGit2,
   FolderPlus,
   Folders,
   FolderTree,
+  GitBranch,
   GitCommitHorizontal,
   GitPullRequestDraft,
   GripVertical,
@@ -35,8 +37,9 @@ import { Kbd, OverlayScrollArea, Tooltip } from '@/components/ui'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
-import type { RepoGroupRecord, RepoOrderItem, RepoRecord } from '@/lib/tauri'
+import type { BranchInfo, RepoGroupRecord, RepoOrderItem, RepoRecord } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import { partitionBranches } from '@/modules/workspace/branch-helpers'
 import { BrandMark } from './BrandMark'
 import {
   applyGroupDrop,
@@ -88,6 +91,9 @@ export interface SidebarProps {
   activeRepoId: string | null
   activeView: WorkspaceViewId
   worktreeCount?: number
+  branches?: readonly BranchInfo[]
+  isDetached?: boolean
+  activeWorktreePath?: string | null
   onSelectRepo: (id: string) => void
   onAddRepo: (groupId?: string | null) => void
   onRemoveRepo: (repo: RepoRecord) => void
@@ -98,6 +104,17 @@ export interface SidebarProps {
   onRequestDeleteGroup: (group: RepoGroupRecord) => void
   onReorderCommit: (commit: SidebarReorderCommit) => void
   onSelectView: (view: WorkspaceViewId) => void
+  onSwitchBranch?: (branchName: string) => void
+  onSwitchWorktree?: (worktreePath: string) => void
+  onRequestCreateBranch?: () => void
+  onRequestCheckoutRemote?: (branch: BranchInfo) => void
+  onOpenBranchMenu?: (
+    branch: BranchInfo,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
+  onCloseExternalMenus?: () => void
   settingsOpen: boolean
   onOpenSettings: () => void
   mobileOpen?: boolean
@@ -114,6 +131,9 @@ function SidebarContent({
   activeRepoId,
   activeView,
   worktreeCount = 0,
+  branches = [],
+  isDetached = false,
+  activeWorktreePath = null,
   onSelectRepo,
   onAddRepo,
   onRemoveRepo,
@@ -124,6 +144,12 @@ function SidebarContent({
   onRequestDeleteGroup,
   onReorderCommit,
   onSelectView,
+  onSwitchBranch,
+  onSwitchWorktree,
+  onRequestCreateBranch,
+  onRequestCheckoutRemote,
+  onOpenBranchMenu,
+  onCloseExternalMenus,
   settingsOpen,
   onOpenSettings,
   showCloseButton = false,
@@ -138,6 +164,9 @@ function SidebarContent({
   const [contextMenu, setContextMenu] = useState<SidebarContextMenuState | null>(null)
   const [creatingGroup, setCreatingGroup] = useState(false)
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null)
+  const [branchesCollapsed, setBranchesCollapsed] = useState(false)
+  const [localBranchesCollapsed, setLocalBranchesCollapsed] = useState(false)
+  const [remoteBranchesCollapsed, setRemoteBranchesCollapsed] = useState(false)
   const [liveAnnouncement, setLiveAnnouncement] = useState('')
 
   const treeRef = useRef<HTMLDivElement>(null)
@@ -149,6 +178,10 @@ function SidebarContent({
 
   const tree = useMemo(() => buildSidebarRepoTree(groups, repos), [groups, repos])
   const sortedGroups = useMemo(() => sortRepoGroups(groups), [groups])
+  const { local: localBranches, remote: remoteBranches } = useMemo(
+    () => partitionBranches(branches),
+    [branches],
+  )
 
   useEffect(() => {
     if (!contextMenu) return
@@ -356,6 +389,7 @@ function SidebarContent({
 
   const openRepoMenu = useCallback(
     (repo: RepoRecord, clientX: number, clientY: number, triggerEl: HTMLElement | null) => {
+      onCloseExternalMenus?.()
       const estimatedHeight = REPO_MENU_BASE_HEIGHT + groups.length * 30
       const pos = clampContextMenuPosition(
         clientX,
@@ -373,7 +407,7 @@ function SidebarContent({
         triggerEl,
       })
     },
-    [groups.length],
+    [groups.length, onCloseExternalMenus],
   )
 
   const openGroupMenu = useCallback(
@@ -383,6 +417,7 @@ function SidebarContent({
       clientY: number,
       triggerEl: HTMLElement | null,
     ) => {
+      onCloseExternalMenus?.()
       const pos = clampContextMenuPosition(
         clientX,
         clientY,
@@ -399,7 +434,7 @@ function SidebarContent({
         triggerEl,
       })
     },
-    [],
+    [onCloseExternalMenus],
   )
 
   const commitInlineCreate = useCallback(
@@ -1093,6 +1128,318 @@ function SidebarContent({
               })}
             </ul>
           </div>
+
+          {/* 分支折叠树（已确认决策 1：本地 + 远程 + 右键 CRUD） */}
+          {activeRepoId && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between px-2">
+                <button
+                  type="button"
+                  onClick={() => setBranchesCollapsed((prev) => !prev)}
+                  aria-expanded={!branchesCollapsed}
+                  className="focus-ring inline-flex min-w-0 items-center gap-1 rounded-[var(--radius-xs)] px-1 py-0.5 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  {branchesCollapsed ? (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                  )}
+                  <span className="type-meta truncate font-medium">
+                    {t('shell.sidebar.branchesTitle')}
+                  </span>
+                  <span className="type-meta-mono text-[var(--text-quaternary)]">
+                    {localBranches.length}
+                  </span>
+                </button>
+
+                {onRequestCreateBranch && (
+                  <Tooltip content={t('shell.sidebar.newBranchTooltip')} side="right">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenu(null)
+                        onRequestCreateBranch()
+                        onClose?.()
+                      }}
+                      aria-label={t('shell.sidebar.newBranchTooltip')}
+                      className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <Plus className="h-3.5 w-3.5" strokeWidth={1.65} />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+
+              {!branchesCollapsed && (
+                localBranches.length === 0 && remoteBranches.length === 0 ? (
+                  <div className="px-3 py-1.5">
+                    <span className="type-meta text-[var(--text-quaternary)]">
+                      {t('shell.sidebar.emptyBranches')}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="space-y-2 pl-1">
+                    {/* 本地分支 */}
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => setLocalBranchesCollapsed((prev) => !prev)}
+                        aria-expanded={!localBranchesCollapsed}
+                        className="focus-ring flex w-full items-center justify-between rounded-[var(--radius-xs)] px-2 py-0.5 text-[var(--text-quaternary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-secondary)] cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-1">
+                          {localBranchesCollapsed ? (
+                            <ChevronRight className="h-3 w-3 shrink-0" strokeWidth={1.65} />
+                          ) : (
+                            <ChevronDown className="h-3 w-3 shrink-0" strokeWidth={1.65} />
+                          )}
+                          <span className="type-meta">{t('shell.sidebar.localBranches')}</span>
+                        </span>
+                        <span className="type-meta-mono">{localBranches.length}</span>
+                      </button>
+
+                      {!localBranchesCollapsed && (
+                        <ul className="mt-0.5 space-y-0.5" role="list">
+                          {localBranches.map((branch) => {
+                            const isCur = branch.isCurrent && !isDetached
+                            const occupiedElsewhere = Boolean(
+                              branch.worktreePath &&
+                                activeWorktreePath &&
+                                branch.worktreePath !== activeWorktreePath,
+                            )
+
+                            return (
+                              <li key={`sb-l:${branch.name}`} className="group relative flex items-center">
+                                <button
+                                  type="button"
+                                  aria-haspopup="menu"
+                                  aria-current={isCur ? 'true' : undefined}
+                                  onClick={() => {
+                                    setContextMenu(null)
+                                    if (isCur) {
+                                      onClose?.()
+                                      return
+                                    }
+                                    if (occupiedElsewhere && branch.worktreePath) {
+                                      onSwitchWorktree?.(branch.worktreePath)
+                                    } else {
+                                      onSwitchBranch?.(branch.name)
+                                    }
+                                    onClose?.()
+                                  }}
+                                  onKeyDown={(event) => {
+                                    if (event.shiftKey && event.key === 'F10') {
+                                      event.preventDefault()
+                                      setContextMenu(null)
+                                      const rect = event.currentTarget.getBoundingClientRect()
+                                      onOpenBranchMenu?.(
+                                        branch,
+                                        rect.right + 4,
+                                        rect.bottom + 4,
+                                        event.currentTarget,
+                                      )
+                                    }
+                                  }}
+                                  onContextMenu={(event) => {
+                                    event.preventDefault()
+                                    event.stopPropagation()
+                                    setContextMenu(null)
+                                    onOpenBranchMenu?.(
+                                      branch,
+                                      event.clientX,
+                                      event.clientY,
+                                      event.currentTarget,
+                                    )
+                                  }}
+                                  className={cn(
+                                    'focus-ring flex h-8 w-full items-center justify-between gap-1.5 rounded-[var(--radius-sm)] border px-2 pr-7 text-left cursor-pointer',
+                                    'transition-[color,background-color,border-color] duration-150',
+                                    isCur
+                                      ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                                      : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                                  )}
+                                >
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    {isCur ? (
+                                      <Check
+                                        aria-hidden="true"
+                                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]"
+                                        strokeWidth={1.8}
+                                      />
+                                    ) : (
+                                      <GitBranch
+                                        aria-hidden="true"
+                                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                                        strokeWidth={1.65}
+                                      />
+                                    )}
+                                    <span
+                                      className={cn(
+                                        'type-compact truncate font-mono',
+                                        isCur && 'font-medium',
+                                      )}
+                                    >
+                                      {branch.name}
+                                    </span>
+                                  </span>
+
+                                  <span className="flex shrink-0 items-center gap-1">
+                                    {occupiedElsewhere && (
+                                      <span className="type-badge rounded-[var(--radius-2xs)] border border-[var(--info-border)] bg-[var(--info-soft)] px-1 text-[var(--info)]">
+                                        WT
+                                      </span>
+                                    )}
+                                    {(branch.ahead > 0 || branch.behind > 0) && (
+                                      <span className="type-meta-mono text-[var(--text-tertiary)]">
+                                        {branch.ahead > 0 ? `↑${branch.ahead}` : ''}
+                                        {branch.behind > 0 ? `↓${branch.behind}` : ''}
+                                      </span>
+                                    )}
+                                  </span>
+                                </button>
+
+                                <Tooltip
+                                  content={t('shell.sidebar.branchActionsAria', {
+                                    name: branch.name,
+                                  })}
+                                  side="right"
+                                >
+                                  <button
+                                    type="button"
+                                    aria-haspopup="menu"
+                                    aria-label={t('shell.sidebar.branchActionsAria', {
+                                      name: branch.name,
+                                    })}
+                                    onClick={(event) => {
+                                      event.stopPropagation()
+                                      setContextMenu(null)
+                                      const rect = event.currentTarget.getBoundingClientRect()
+                                      onOpenBranchMenu?.(
+                                        branch,
+                                        rect.right + 4,
+                                        rect.bottom + 4,
+                                        event.currentTarget,
+                                      )
+                                    }}
+                                    className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                                  >
+                                    <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
+                                  </button>
+                                </Tooltip>
+                              </li>
+                            )
+                          })}
+                        </ul>
+                      )}
+                    </div>
+
+                    {/* 远程分支 */}
+                    {remoteBranches.length > 0 && (
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setRemoteBranchesCollapsed((prev) => !prev)}
+                          aria-expanded={!remoteBranchesCollapsed}
+                          className="focus-ring flex w-full items-center justify-between rounded-[var(--radius-xs)] px-2 py-0.5 text-[var(--text-quaternary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-secondary)] cursor-pointer"
+                        >
+                          <span className="inline-flex items-center gap-1">
+                            {remoteBranchesCollapsed ? (
+                              <ChevronRight className="h-3 w-3 shrink-0" strokeWidth={1.65} />
+                            ) : (
+                              <ChevronDown className="h-3 w-3 shrink-0" strokeWidth={1.65} />
+                            )}
+                            <span className="type-meta">{t('shell.sidebar.remoteBranches')}</span>
+                          </span>
+                          <span className="type-meta-mono">{remoteBranches.length}</span>
+                        </button>
+
+                        {!remoteBranchesCollapsed && (
+                          <ul className="mt-0.5 space-y-0.5" role="list">
+                            {remoteBranches.map((branch) => (
+                              <li key={`sb-r:${branch.name}`} className="group relative flex items-center">
+                                <button
+                                  type="button"
+                                  aria-haspopup="menu"
+                                  onClick={() => {
+                                    setContextMenu(null)
+                                    onRequestCheckoutRemote?.(branch)
+                                    onClose?.()
+                                  }}
+                                  onKeyDown={(event) => {
+                                    if (event.shiftKey && event.key === 'F10') {
+                                      event.preventDefault()
+                                      setContextMenu(null)
+                                      const rect = event.currentTarget.getBoundingClientRect()
+                                      onOpenBranchMenu?.(
+                                        branch,
+                                        rect.right + 4,
+                                        rect.bottom + 4,
+                                        event.currentTarget,
+                                      )
+                                    }
+                                  }}
+                                  onContextMenu={(event) => {
+                                    event.preventDefault()
+                                    event.stopPropagation()
+                                    setContextMenu(null)
+                                    onOpenBranchMenu?.(
+                                      branch,
+                                      event.clientX,
+                                      event.clientY,
+                                      event.currentTarget,
+                                    )
+                                  }}
+                                  className="focus-ring flex h-8 w-full items-center gap-1.5 rounded-[var(--radius-sm)] border border-transparent px-2 pr-7 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                                >
+                                  <Cloud
+                                    aria-hidden="true"
+                                    className="h-3.5 w-3.5 shrink-0"
+                                    strokeWidth={1.65}
+                                  />
+                                  <span className="type-compact truncate font-mono">
+                                    {branch.name}
+                                  </span>
+                                </button>
+
+                                <Tooltip
+                                  content={t('shell.sidebar.branchActionsAria', {
+                                    name: branch.name,
+                                  })}
+                                  side="right"
+                                >
+                                  <button
+                                    type="button"
+                                    aria-haspopup="menu"
+                                    aria-label={t('shell.sidebar.branchActionsAria', {
+                                      name: branch.name,
+                                    })}
+                                    onClick={(event) => {
+                                      event.stopPropagation()
+                                      setContextMenu(null)
+                                      const rect = event.currentTarget.getBoundingClientRect()
+                                      onOpenBranchMenu?.(
+                                        branch,
+                                        rect.right + 4,
+                                        rect.bottom + 4,
+                                        event.currentTarget,
+                                      )
+                                    }}
+                                    className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                                  >
+                                    <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
+                                  </button>
+                                </Tooltip>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              )}
+            </div>
+          )}
         </div>
       </OverlayScrollArea>
 
@@ -1562,6 +1909,9 @@ export function Sidebar({
   activeRepoId,
   activeView,
   worktreeCount,
+  branches,
+  isDetached,
+  activeWorktreePath,
   onSelectRepo,
   onAddRepo,
   onRemoveRepo,
@@ -1572,6 +1922,12 @@ export function Sidebar({
   onRequestDeleteGroup,
   onReorderCommit,
   onSelectView,
+  onSwitchBranch,
+  onSwitchWorktree,
+  onRequestCreateBranch,
+  onRequestCheckoutRemote,
+  onOpenBranchMenu,
+  onCloseExternalMenus,
   settingsOpen,
   onOpenSettings,
   mobileOpen = false,
@@ -1587,6 +1943,9 @@ export function Sidebar({
           activeRepoId={activeRepoId}
           activeView={activeView}
           worktreeCount={worktreeCount}
+          branches={branches}
+          isDetached={isDetached}
+          activeWorktreePath={activeWorktreePath}
           onSelectRepo={onSelectRepo}
           onAddRepo={onAddRepo}
           onRemoveRepo={onRemoveRepo}
@@ -1597,6 +1956,12 @@ export function Sidebar({
           onRequestDeleteGroup={onRequestDeleteGroup}
           onReorderCommit={onReorderCommit}
           onSelectView={onSelectView}
+          onSwitchBranch={onSwitchBranch}
+          onSwitchWorktree={onSwitchWorktree}
+          onRequestCreateBranch={onRequestCreateBranch}
+          onRequestCheckoutRemote={onRequestCheckoutRemote}
+          onOpenBranchMenu={onOpenBranchMenu}
+          onCloseExternalMenus={onCloseExternalMenus}
           settingsOpen={settingsOpen}
           onOpenSettings={onOpenSettings}
         />
@@ -1617,6 +1982,9 @@ export function Sidebar({
               activeRepoId={activeRepoId}
               activeView={activeView}
               worktreeCount={worktreeCount}
+              branches={branches}
+              isDetached={isDetached}
+              activeWorktreePath={activeWorktreePath}
               onSelectRepo={onSelectRepo}
               onAddRepo={onAddRepo}
               onRemoveRepo={onRemoveRepo}
@@ -1627,6 +1995,12 @@ export function Sidebar({
               onRequestDeleteGroup={onRequestDeleteGroup}
               onReorderCommit={onReorderCommit}
               onSelectView={onSelectView}
+              onSwitchBranch={onSwitchBranch}
+              onSwitchWorktree={onSwitchWorktree}
+              onRequestCreateBranch={onRequestCreateBranch}
+              onRequestCheckoutRemote={onRequestCheckoutRemote}
+              onOpenBranchMenu={onOpenBranchMenu}
+              onCloseExternalMenus={onCloseExternalMenus}
               settingsOpen={settingsOpen}
               onOpenSettings={onOpenSettings}
               showCloseButton

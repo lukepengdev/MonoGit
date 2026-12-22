@@ -64,6 +64,9 @@ export interface RepoStatus {
   branch: string
   isDetached: boolean
   isInitialCommit: boolean
+  isMerging: boolean
+  mergeHead: string | null
+  mergeMessage: string | null
   upstream: string | null
   ahead: number
   behind: number
@@ -145,6 +148,8 @@ export interface BranchInfo {
   name: string
   isCurrent: boolean
   isRemote: boolean
+  remoteName: string | null
+  isMerged: boolean
   upstream: string | null
   ahead: number
   behind: number
@@ -152,6 +157,15 @@ export interface BranchInfo {
   commitSubject: string
   worktreePath: string | null
   worktreeAgent: string | null
+}
+
+export type MergeStrategy = 'default' | 'no-ff' | 'ff-only' | 'squash'
+
+export interface MergeResult {
+  action: string
+  summary: string
+  hasConflicts: boolean
+  conflictedFiles: string[]
 }
 
 export type WorktreeAgent = 'main' | 'codex' | 'antigravity' | 'claude' | 'cursor' | 'linked'
@@ -566,6 +580,9 @@ export async function repoStatus(path: string): Promise<RepoStatus> {
       branch: 'main',
       isDetached: false,
       isInitialCommit: false,
+      isMerging: false,
+      mergeHead: null,
+      mergeMessage: null,
       upstream: null,
       ahead: 0,
       behind: 0,
@@ -654,11 +671,17 @@ export async function repoLogPage(
   path: string,
   skip: number,
   limit = 100,
+  currentOnly = false,
 ): Promise<CommitLogPage> {
   if (!isTauriRuntime()) {
     return { commits: [], hasMore: false, nextSkip: skip }
   }
-  return invoke<CommitLogPage>('repo_log_page', { path, skip, limit })
+  return invoke<CommitLogPage>('repo_log_page', {
+    path,
+    skip,
+    limit,
+    currentOnly,
+  })
 }
 
 export async function repoCommitFiles(
@@ -701,6 +724,8 @@ export async function repoBranches(path: string): Promise<BranchInfo[]> {
         name: 'main',
         isCurrent: true,
         isRemote: false,
+        remoteName: null,
+        isMerged: false,
         upstream: null,
         ahead: 0,
         behind: 0,
@@ -723,20 +748,88 @@ export async function repoCreateBranch(
   path: string,
   name: string,
   startPoint?: string,
+  checkout = true,
 ): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_create_branch', {
     path,
     name,
     startPoint: startPoint ?? null,
+    checkout,
   })
 }
 
-export async function repoMergeBranch(path: string, branch: string): Promise<SyncResult> {
+export async function repoRenameBranch(
+  path: string,
+  oldName: string,
+  newName: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_rename_branch', { path, oldName, newName })
+}
+
+export async function repoDeleteBranch(
+  path: string,
+  name: string,
+  force = false,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_delete_branch', { path, name, force })
+}
+
+export async function repoCheckoutRemoteBranch(
+  path: string,
+  remoteBranch: string,
+  localName?: string,
+): Promise<string> {
   if (!isTauriRuntime()) {
-    return { action: 'merge', summary: '' }
+    return localName?.trim() || remoteBranch.replace(/^[^/]+\//, '')
   }
-  return invoke<SyncResult>('repo_merge_branch', { path, branch })
+  return invoke<string>('repo_checkout_remote_branch', {
+    path,
+    remoteBranch,
+    localName: localName ?? null,
+  })
+}
+
+export async function repoDeleteRemoteBranch(
+  path: string,
+  remoteBranch: string,
+): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'delete-remote-branch', summary: '' }
+  }
+  return invoke<SyncResult>('repo_delete_remote_branch', { path, remoteBranch })
+}
+
+export async function repoPushBranch(path: string, branch: string): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'push', summary: '' }
+  }
+  return invoke<SyncResult>('repo_push_branch', { path, branch })
+}
+
+export async function repoCheckoutCommit(path: string, hash: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    return hash.slice(0, 7)
+  }
+  return invoke<string>('repo_checkout_commit', { path, hash })
+}
+
+export async function repoMerge(
+  path: string,
+  target: string,
+  strategy: MergeStrategy = 'default',
+): Promise<MergeResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'merge', summary: '', hasConflicts: false, conflictedFiles: [] }
+  }
+  return invoke<MergeResult>('repo_merge', { path, target, strategy })
+}
+
+export async function repoMergeAbort(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_merge_abort', { path })
 }
 
 export async function repoFetch(path: string): Promise<SyncResult> {

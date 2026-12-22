@@ -17,6 +17,7 @@ import type {
   WorktreeAddMode,
   WorktreeInfo,
 } from '@/lib/tauri'
+import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import { ChangesListPane } from './ChangesListPane'
 import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
 import { HistoryView } from './HistoryView'
@@ -46,7 +47,6 @@ export interface WorkspaceViewProps {
   stashes: readonly StashEntry[]
   loadingStashes: boolean
   pendingDropStash: StashEntry | null
-  pendingMergeBranch: string | null
   worktrees: readonly WorktreeInfo[]
   loadingWorktrees: boolean
   pendingRemoveWorktree: WorktreeInfo | null
@@ -55,6 +55,7 @@ export interface WorkspaceViewProps {
   historyHasMore: boolean
   loadingHistory: boolean
   loadingMoreHistory: boolean
+  historyCurrentOnly: boolean
   selectedCommit: CommitSummary | null
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
@@ -82,8 +83,7 @@ export interface WorkspaceViewProps {
   onRequestDropStash: (entry: StashEntry) => void
   onConfirmDropStash: () => Promise<void>
   onCancelDropStash: () => void
-  onConfirmMergeBranch: () => Promise<void>
-  onCancelMergeBranch: () => void
+  onRequestAbortMerge: () => void
   onRefreshWorktrees: () => void
   onSelectWorktree: (worktreePath: string) => void
   onCreateWorktree: (params: {
@@ -95,10 +95,25 @@ export interface WorkspaceViewProps {
   onConfirmRemoveWorktree: () => Promise<void>
   onCancelRemoveWorktree: () => void
   onPruneWorktrees: () => Promise<void>
+  onHistoryScopeChange: (currentOnly: boolean) => void
   onRefreshHistory: () => void
   onLoadMoreHistory: () => void
   onSelectCommit: (commit: CommitSummary) => void
   onSelectHistoryFile: (file: CommitFileChange) => void
+  onRequestMergeCommit: (target: MergeRequestTarget) => void
+  onRequestCreateBranchFromCommit: (req: CreateBranchDialogRequest) => void
+  onOpenCommitMenu: (
+    commit: CommitSummary,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
+  onOpenBranchMenu: (
+    branch: BranchInfo,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
   onCopyHash: (hash: string) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
@@ -128,7 +143,6 @@ export function WorkspaceView({
   stashes,
   loadingStashes,
   pendingDropStash,
-  pendingMergeBranch,
   worktrees,
   loadingWorktrees,
   pendingRemoveWorktree,
@@ -137,6 +151,7 @@ export function WorkspaceView({
   historyHasMore,
   loadingHistory,
   loadingMoreHistory,
+  historyCurrentOnly,
   selectedCommit,
   commitFiles,
   loadingCommitFiles,
@@ -164,8 +179,7 @@ export function WorkspaceView({
   onRequestDropStash,
   onConfirmDropStash,
   onCancelDropStash,
-  onConfirmMergeBranch,
-  onCancelMergeBranch,
+  onRequestAbortMerge,
   onRefreshWorktrees,
   onSelectWorktree,
   onCreateWorktree,
@@ -173,10 +187,15 @@ export function WorkspaceView({
   onConfirmRemoveWorktree,
   onCancelRemoveWorktree,
   onPruneWorktrees,
+  onHistoryScopeChange,
   onRefreshHistory,
   onLoadMoreHistory,
   onSelectCommit,
   onSelectHistoryFile,
+  onRequestMergeCommit,
+  onRequestCreateBranchFromCommit,
+  onOpenCommitMenu,
+  onOpenBranchMenu,
   onCopyHash,
   onCopyPath,
   onRevealPath,
@@ -250,10 +269,15 @@ export function WorkspaceView({
       {activeView === 'history' ? (
         <HistoryView
           repoPath={effectiveRepoPath}
+          branches={branches}
+          currentBranch={currentBranchLabel}
+          isDetached={Boolean(status?.isDetached)}
           commits={commits}
           hasMore={historyHasMore}
           loading={loadingHistory}
           loadingMore={loadingMoreHistory}
+          mutating={mutating}
+          historyCurrentOnly={historyCurrentOnly}
           selectedCommit={selectedCommit}
           commitFiles={commitFiles}
           loadingCommitFiles={loadingCommitFiles}
@@ -261,11 +285,16 @@ export function WorkspaceView({
           activeDiff={historyDiff}
           loadingDiff={loadingHistoryDiff}
           diffMode={diffMode}
+          onHistoryScopeChange={onHistoryScopeChange}
           onRefresh={onRefreshHistory}
           onLoadMore={onLoadMoreHistory}
           onSelectCommit={onSelectCommit}
           onSelectFile={onSelectHistoryFile}
           onDiffModeChange={onDiffModeChange}
+          onRequestMergeCommit={onRequestMergeCommit}
+          onRequestCreateBranchFromCommit={onRequestCreateBranchFromCommit}
+          onOpenCommitMenu={onOpenCommitMenu}
+          onOpenBranchMenu={onOpenBranchMenu}
           onCopyHash={onCopyHash}
           onCopyPath={onCopyPath}
           onRevealPath={onRevealPath}
@@ -314,6 +343,7 @@ export function WorkspaceView({
             onStagePaths={onStagePaths}
             onUnstagePaths={onUnstagePaths}
             onRequestDiscardFile={onRequestDiscardFile}
+            onRequestAbortMerge={onRequestAbortMerge}
             onCommit={onCommit}
           />
 
@@ -392,27 +422,6 @@ export function WorkspaceView({
         destructive
         isLoading={mutating}
         onConfirm={onConfirmDropStash}
-      />
-
-      {/* 分支合并确认弹窗 */}
-      <ConfirmDialog
-        open={pendingMergeBranch !== null}
-        onOpenChange={(open) => {
-          if (!open && !mutating) onCancelMergeBranch()
-        }}
-        title={t('branch.mergeConfirmTitle')}
-        description={
-          pendingMergeBranch
-            ? t('branch.mergeConfirmDesc', {
-                source: pendingMergeBranch,
-                target: currentBranchLabel,
-              })
-            : ''
-        }
-        confirmText={t('branch.mergeConfirmAction')}
-        destructive={false}
-        isLoading={mutating}
-        onConfirm={onConfirmMergeBranch}
       />
 
       {/* 移除 Worktree 确认弹窗（脏工作树强制提示） */}
