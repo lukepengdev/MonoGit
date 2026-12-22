@@ -21,8 +21,10 @@ use tokio::time::timeout;
 use crate::i18n::{pick, AppLocale, LocaleState};
 use blob::{BlobSource, MAX_BLOB_BYTES};
 use branch::{
-    parse_branches_output, parse_remote_branches_output, split_remote_branch_name,
-    validate_branch_name, validate_git_ref, BranchInfo, MergeResult, MergeStrategy, SyncResult,
+    parse_branches_output, parse_local_upstreams_output, parse_push_porcelain_output,
+    parse_remote_branches_output, split_remote_branch_name, validate_branch_name, validate_git_ref,
+    BranchInfo, MergeResult, MergeStrategy, PushBranchFailure, PushBranchesResult, PushRefOutcome,
+    SyncResult,
 };
 use diff::{
     build_hunk_patch, build_untracked_file_diff, parse_unified_diff, FileDiff, MAX_DIFF_BYTES,
@@ -38,6 +40,7 @@ use worktree::{count_porcelain_v1_z_changes, parse_worktree_list_porcelain_z, Wo
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_REFSPECS_PER_PUSH: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1309,6 +1312,267 @@ impl GitService {
         })
     }
 
+    pub async fn push_branches(
+        &self,
+        repo_path: &Path,
+        branches: &[String],
+    ) -> Result<PushBranchesResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+
+        let mut unique_branches = Vec::new();
+        let mut seen_branches = std::collections::HashSet::new();
+        for raw in branches {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen_branches.insert(trimmed.to_string()) {
+                unique_branches.push(trimmed.to_string());
+            }
+        }
+
+        if unique_branches.is_empty() {
+            return Err(pick(
+                locale,
+                "请至少选择一个本地分支",
+                "Select at least one local branch",
+            )
+            .to_string());
+        }
+
+        for branch in &unique_branches {
+            if !validate_branch_name(branch) {
+                return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
+            }
+        }
+
+        let remotes = self.list_remotes(repo_path).await?;
+        if remotes.is_empty() {
+            return Err(pick(
+                locale,
+                "当前仓库未配置远程仓库",
+                "No remote repository configured",
+            )
+            .to_string());
+        }
+
+        let default_remote = if remotes.iter().any(|r| r == "origin") {
+            "origin".to_string()
+        } else {
+            remotes[0].clone()
+        };
+
+        let upstream_bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &[
+                    "for-each-ref",
+                    "--format=%(refname:short)%1f%(upstream)%1e",
+                    "refs/heads",
+                ],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?;
+        let local_upstreams =
+            parse_local_upstreams_output(&String::from_utf8_lossy(&upstream_bytes));
+
+        struct PushTargetSpec {
+            local_branch: String,
+            remote_branch: String,
+            needs_set_upstream: bool,
+        }
+        struct PushBatch {
+            remote: String,
+            allow_set_upstream: bool,
+            items: Vec<PushTargetSpec>,
+        }
+
+        let mut outcomes: std::collections::HashMap<String, PushRefOutcome> =
+            std::collections::HashMap::new();
+        let mut batches: Vec<PushBatch> = Vec::new();
+        let mut batch_index: std::collections::HashMap<(String, bool), usize> =
+            std::collections::HashMap::new();
+
+        for branch in &unique_branches {
+            let Some(raw_upstream) = local_upstreams.get(branch.as_str()) else {
+                outcomes.insert(
+                    branch.clone(),
+                    PushRefOutcome::Failed(
+                        pick(
+                            locale,
+                            "本地分支不存在或尚无提交",
+                            "Local branch does not exist or has no commits yet",
+                        )
+                        .to_string(),
+                    ),
+                );
+                continue;
+            };
+
+            let (remote, remote_branch, needs_set_upstream, tracks_local_branch) =
+                if let Some(rel) = raw_upstream.strip_prefix("refs/remotes/") {
+                    if let Some((remote, remote_branch)) =
+                        split_remote_branch_name(rel, &remotes)
+                            .filter(|(remote, _)| remotes.iter().any(|r| r == remote))
+                    {
+                        (remote, remote_branch, false, false)
+                    } else {
+                        (default_remote.clone(), branch.clone(), true, false)
+                    }
+                } else if raw_upstream.is_empty() {
+                    (default_remote.clone(), branch.clone(), true, false)
+                } else if raw_upstream.starts_with("refs/heads/") {
+                    // 已显式跟踪本地分支时拆出独立批次且不覆盖其本地跟踪配置
+                    (default_remote.clone(), branch.clone(), false, true)
+                } else {
+                    (default_remote.clone(), branch.clone(), true, false)
+                };
+
+            let allow_set_upstream = !tracks_local_branch;
+            let key = (remote.clone(), allow_set_upstream);
+            let idx = match batch_index.get(&key) {
+                Some(&existing) => existing,
+                None => {
+                    let next = batches.len();
+                    batch_index.insert(key, next);
+                    batches.push(PushBatch {
+                        remote,
+                        allow_set_upstream,
+                        items: Vec::new(),
+                    });
+                    next
+                }
+            };
+            batches[idx].items.push(PushTargetSpec {
+                local_branch: branch.clone(),
+                remote_branch,
+                needs_set_upstream,
+            });
+        }
+
+        for batch in batches {
+            for chunk in batch.items.chunks(MAX_REFSPECS_PER_PUSH) {
+                let refspecs: Vec<String> = chunk
+                    .iter()
+                    .map(|item| format!("refs/heads/{}:refs/heads/{}", item.local_branch, item.remote_branch))
+                    .collect();
+                let mut args: Vec<&str> = vec!["push", "--porcelain"];
+                if batch.allow_set_upstream && chunk.iter().any(|item| item.needs_set_upstream) {
+                    args.push("-u");
+                }
+                args.push(&batch.remote);
+                for refspec in &refspecs {
+                    args.push(refspec);
+                }
+
+                match self
+                    .run_git_output_inner(Some(repo_path), false, &args, None, GIT_NETWORK_TIMEOUT)
+                    .await
+                {
+                    Err(exec_err) => {
+                        for item in chunk {
+                            outcomes.insert(
+                                item.local_branch.clone(),
+                                PushRefOutcome::Failed(exec_err.clone()),
+                            );
+                        }
+                    }
+                    Ok(output) => {
+                        let stdout_text = String::from_utf8_lossy(&output.stdout);
+                        for status in parse_push_porcelain_output(&stdout_text) {
+                            outcomes.insert(status.local_branch, status.outcome);
+                        }
+
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                        let stdout_trimmed = stdout_text.trim().to_string();
+                        let fallback_err = if !stderr.is_empty() {
+                            stderr
+                        } else if !stdout_trimmed.is_empty() {
+                            stdout_trimmed
+                        } else {
+                            pick(locale, "Git 命令执行失败", "Git command failed").to_string()
+                        };
+
+                        for item in chunk {
+                            if !outcomes.contains_key(&item.local_branch) {
+                                let outcome = if output.status.success() {
+                                    PushRefOutcome::UpToDate
+                                } else {
+                                    PushRefOutcome::Failed(fallback_err.clone())
+                                };
+                                outcomes.insert(item.local_branch.clone(), outcome);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pushed = Vec::new();
+        let mut up_to_date = Vec::new();
+        let mut failed = Vec::new();
+
+        for branch in &unique_branches {
+            match outcomes.remove(branch) {
+                Some(PushRefOutcome::Pushed) => pushed.push(branch.clone()),
+                Some(PushRefOutcome::UpToDate) => up_to_date.push(branch.clone()),
+                Some(PushRefOutcome::Failed(reason)) => {
+                    failed.push(PushBranchFailure {
+                        branch: branch.clone(),
+                        reason,
+                    });
+                }
+                None => {
+                    failed.push(PushBranchFailure {
+                        branch: branch.clone(),
+                        reason: pick(locale, "推送结果未知", "Unknown push result").to_string(),
+                    });
+                }
+            }
+        }
+
+        if !failed.is_empty() && pushed.is_empty() && up_to_date.is_empty() {
+            let first_reason = failed[0].reason.trim();
+            if failed.len() > 1
+                && !first_reason.is_empty()
+                && failed.iter().all(|item| item.reason.trim() == first_reason)
+            {
+                return Err(first_reason.to_string());
+            }
+            if failed.len() == 1 {
+                let item = &failed[0];
+                if item.reason.contains(&item.branch) {
+                    return Err(item.reason.clone());
+                }
+                return Err(format!("{}: {}", item.branch, item.reason));
+            }
+            let preview: Vec<String> = failed
+                .iter()
+                .take(3)
+                .map(|item| format!("{}: {}", item.branch, item.reason))
+                .collect();
+            let suffix = if failed.len() > 3 {
+                match locale {
+                    AppLocale::ZhCn => " 等",
+                    AppLocale::En => ", ...",
+                }
+            } else {
+                ""
+            };
+            return Err(format!("{}{}", preview.join("; "), suffix));
+        }
+
+        let summary = format_push_branches_summary(locale, &pushed, &up_to_date, &failed);
+        Ok(PushBranchesResult {
+            action: "push".to_string(),
+            pushed,
+            up_to_date,
+            failed,
+            summary,
+        })
+    }
+
     pub async fn stash_list(&self, repo_path: &Path) -> Result<Vec<StashEntry>, String> {
         self.ensure_repo_dir(repo_path)?;
         let raw = self
@@ -1872,6 +2136,33 @@ impl GitService {
         limit: Duration,
     ) -> Result<Vec<u8>, String> {
         let locale = self.locale.current();
+        let output = self
+            .run_git_output_inner(cwd, no_optional_locks, args, stdin_bytes, limit)
+            .await?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(if detail.is_empty() {
+                pick(locale, "Git 命令执行失败", "Git command failed").to_string()
+            } else {
+                detail
+            });
+        }
+
+        Ok(output.stdout)
+    }
+
+    async fn run_git_output_inner(
+        &self,
+        cwd: Option<&Path>,
+        no_optional_locks: bool,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+        limit: Duration,
+    ) -> Result<std::process::Output, String> {
+        let locale = self.locale.current();
         let mut cmd = Command::new("git");
         cmd.arg("-c").arg("core.quotepath=false");
         if no_optional_locks {
@@ -1915,7 +2206,7 @@ impl GitService {
             }
         }
 
-        let output = timeout(limit, child.wait_with_output())
+        timeout(limit, child.wait_with_output())
             .await
             .map_err(|_| {
                 pick(
@@ -1928,20 +2219,78 @@ impl GitService {
             .map_err(|err| match locale {
                 AppLocale::ZhCn => format!("等待 git 进程失败: {err}"),
                 AppLocale::En => format!("Failed waiting on git process: {err}"),
-            })?;
+            })
+    }
+}
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(if detail.is_empty() {
-                pick(locale, "Git 命令执行失败", "Git command failed").to_string()
-            } else {
-                detail
-            });
+fn format_push_branches_summary(
+    locale: AppLocale,
+    pushed: &[String],
+    up_to_date: &[String],
+    failed: &[PushBranchFailure],
+) -> String {
+    if failed.is_empty() {
+        return match (locale, pushed.len(), up_to_date.len()) {
+            (AppLocale::ZhCn, 1, 0) => format!("已推送分支 {}", pushed[0]),
+            (AppLocale::En, 1, 0) => format!("Pushed branch {}", pushed[0]),
+            (AppLocale::ZhCn, 0, 1) => format!("分支 {} 已是最新", up_to_date[0]),
+            (AppLocale::En, 0, 1) => format!("Branch {} is already up to date", up_to_date[0]),
+            (AppLocale::ZhCn, p, 0) => format!("已推送 {p} 个分支"),
+            (AppLocale::En, p, 0) => format!("Pushed {p} branches"),
+            (AppLocale::ZhCn, 0, u) => format!("所选 {u} 个分支均已是最新"),
+            (AppLocale::En, 0, u) => format!("All {u} selected branches are already up to date"),
+            (AppLocale::ZhCn, p, u) => format!("已推送 {p} 个分支，{u} 个已是最新"),
+            (AppLocale::En, p, u) => {
+                let unit = if p == 1 { "branch" } else { "branches" };
+                format!("Pushed {p} {unit}, {u} already up to date")
+            }
+        };
+    }
+
+    let failed_preview = failed
+        .iter()
+        .take(2)
+        .map(|item| format!("{}: {}", item.branch, item.reason))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let failed_suffix = if failed.len() > 2 {
+        match locale {
+            AppLocale::ZhCn => " 等",
+            AppLocale::En => ", ...",
         }
+    } else {
+        ""
+    };
 
-        Ok(output.stdout)
+    match locale {
+        AppLocale::ZhCn => {
+            let mut parts = Vec::new();
+            if !pushed.is_empty() {
+                parts.push(format!("已推送 {} 个", pushed.len()));
+            }
+            if !up_to_date.is_empty() {
+                parts.push(format!("{} 个已是最新", up_to_date.len()));
+            }
+            parts.push(format!(
+                "{} 个失败：{failed_preview}{failed_suffix}",
+                failed.len()
+            ));
+            parts.join("，")
+        }
+        AppLocale::En => {
+            let mut parts = Vec::new();
+            if !pushed.is_empty() {
+                parts.push(format!("{} pushed", pushed.len()));
+            }
+            if !up_to_date.is_empty() {
+                parts.push(format!("{} up to date", up_to_date.len()));
+            }
+            parts.push(format!(
+                "{} failed: {failed_preview}{failed_suffix}",
+                failed.len()
+            ));
+            parts.join(", ")
+        }
     }
 }
 
@@ -2557,6 +2906,173 @@ mod tests {
         assert_eq!(pull_res.action, "pull");
         let synced_text = std::fs::read_to_string(local_b.path().join("sync.txt")).unwrap();
         assert_eq!(synced_text, "hello world\n");
+    }
+
+    #[tokio::test]
+    async fn push_branches_handles_multiple_branches_up_to_date_new_and_partial_rejection() {
+        let origin_dir = tempdir().expect("create bare origin dir");
+        let mirror_dir = tempdir().expect("create bare mirror dir");
+        for bare in [origin_dir.path(), mirror_dir.path()] {
+            assert!(StdCommand::new("git")
+                .args(["init", "--bare"])
+                .current_dir(bare)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let local = init_temp_repo();
+        let origin_url = origin_dir.path().to_string_lossy().into_owned();
+        let mirror_url = mirror_dir.path().to_string_lossy().into_owned();
+        for (name, url) in [("origin", &origin_url), ("mirror", &mirror_url)] {
+            assert!(StdCommand::new("git")
+                .args(["remote", "add", name, url])
+                .current_dir(local.path())
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let locale = Arc::new(LocaleState::new(AppLocale::En));
+        let git = GitService::with_locale(locale);
+
+        // 1. 准备 main（领先待快进）、feat/synced（已同步）、feat/new（未发布）、feat/behind（分叉被拒）
+        std::fs::write(local.path().join("base.txt"), "base\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "chore: base").await.unwrap();
+        git.push_branch(local.path(), "main").await.unwrap();
+
+        git.create_branch(local.path(), "feat/synced", None, true)
+            .await
+            .unwrap();
+        std::fs::write(local.path().join("synced.txt"), "s1\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "feat: synced").await.unwrap();
+        git.push_branch(local.path(), "feat/synced").await.unwrap();
+
+        git.create_branch(local.path(), "feat/behind", None, true)
+            .await
+            .unwrap();
+        std::fs::write(local.path().join("behind.txt"), "remote-ahead\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "feat: remote ahead").await.unwrap();
+        git.push_branch(local.path(), "feat/behind").await.unwrap();
+        // 本地回退并分叉，制造非快进拒绝
+        assert!(StdCommand::new("git")
+            .args(["reset", "--hard", "HEAD~1"])
+            .current_dir(local.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(local.path().join("behind-local.txt"), "diverged\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "feat: diverged local")
+            .await
+            .unwrap();
+
+        git.checkout_branch(local.path(), "main").await.unwrap();
+        std::fs::write(local.path().join("base.txt"), "main-v2\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "feat: main advance").await.unwrap();
+
+        git.create_branch(local.path(), "feat/new", None, true)
+            .await
+            .unwrap();
+        std::fs::write(local.path().join("new.txt"), "n1\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "feat: new branch").await.unwrap();
+
+        // 单次请求批量推送 4 个分支（含部分成功与部分拒绝），同时校验未发布分支自动绑定上游
+        let res = git
+            .push_branches(
+                local.path(),
+                &[
+                    "main".to_string(),
+                    "feat/synced".to_string(),
+                    "feat/new".to_string(),
+                    "feat/behind".to_string(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.action, "push");
+        assert_eq!(res.pushed, vec!["main".to_string(), "feat/new".to_string()]);
+        assert_eq!(res.up_to_date, vec!["feat/synced".to_string()]);
+        assert_eq!(res.failed.len(), 1);
+        assert_eq!(res.failed[0].branch, "feat/behind");
+        assert!(res.summary.contains("2 pushed"));
+        assert!(res.summary.contains("1 up to date"));
+        assert!(res.summary.contains("1 failed"));
+
+        let new_upstream = StdCommand::new("git")
+            .args([
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "feat/new@{u}",
+            ])
+            .current_dir(local.path())
+            .output()
+            .unwrap();
+        assert!(new_upstream.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&new_upstream.stdout).trim(),
+            "origin/feat/new"
+        );
+
+        // 2. 跨不同远端（origin 与 mirror）的分支在同一次调用中分别按批次推送成功
+        git.create_branch(local.path(), "feat/mirror", Some("main"), true)
+            .await
+            .unwrap();
+        std::fs::write(local.path().join("mirror.txt"), "m1\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "feat: mirror commit")
+            .await
+            .unwrap();
+        assert!(StdCommand::new("git")
+            .args(["push", "-u", "mirror", "feat/mirror"])
+            .current_dir(local.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(local.path().join("mirror.txt"), "m2\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "feat: mirror advance")
+            .await
+            .unwrap();
+
+        git.checkout_branch(local.path(), "main").await.unwrap();
+        std::fs::write(local.path().join("base.txt"), "main-v3\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "feat: main v3").await.unwrap();
+
+        let multi_remote_res = git
+            .push_branches(
+                local.path(),
+                &["main".to_string(), "feat/mirror".to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(multi_remote_res.failed.is_empty());
+        assert_eq!(
+            multi_remote_res.pushed,
+            vec!["main".to_string(), "feat/mirror".to_string()]
+        );
+
+        // 3. 空列表、非法分支名、不存在分支与全失败返回 Err
+        assert!(git.push_branches(local.path(), &[]).await.is_err());
+        assert!(git
+            .push_branches(local.path(), &["--bad".to_string()])
+            .await
+            .is_err());
+        assert!(git
+            .push_branches(local.path(), &["no-such-branch".to_string()])
+            .await
+            .is_err());
+        assert!(git
+            .push_branches(local.path(), &["feat/behind".to_string()])
+            .await
+            .is_err());
     }
 
     #[tokio::test]

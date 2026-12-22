@@ -47,6 +47,7 @@ import {
   repoPull,
   repoPush,
   repoPushBranch,
+  repoPushBranches,
   repoRemove,
   repoRenameBranch,
   repoReorder,
@@ -1270,7 +1271,7 @@ function MonoGitWorkspace() {
   }, [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast])
 
   const handleSync = useCallback(
-    async (action: SyncAction) => {
+    async (action: SyncAction, selectedBranches?: string[]) => {
       if (!effectiveRepoPath || syncingAction) return
       setSyncingAction(action)
       const actionLabel =
@@ -1280,18 +1281,37 @@ function MonoGitWorkspace() {
             ? t('topbar.pull')
             : t('topbar.push')
       try {
-        const res =
-          action === 'fetch'
-            ? await repoFetch(effectiveRepoPath)
-            : action === 'pull'
-              ? await repoPull(effectiveRepoPath)
-              : await repoPush(effectiveRepoPath)
-        toast({
-          title: t('topbar.syncDone', { action: actionLabel }),
-          description: res.summary || undefined,
-          variant: 'success',
-          duration: 2400,
-        })
+        if (action === 'push' && selectedBranches && selectedBranches.length > 0) {
+          const res = await repoPushBranches(effectiveRepoPath, selectedBranches)
+          if (res.failed.length > 0) {
+            toast({
+              title: t('topbar.pushPartialDone'),
+              description: res.summary || undefined,
+              variant: 'warning',
+              duration: 4800,
+            })
+          } else {
+            toast({
+              title: t('topbar.syncDone', { action: actionLabel }),
+              description: res.summary || undefined,
+              variant: 'success',
+              duration: 2400,
+            })
+          }
+        } else {
+          const res =
+            action === 'fetch'
+              ? await repoFetch(effectiveRepoPath)
+              : action === 'pull'
+                ? await repoPull(effectiveRepoPath)
+                : await repoPush(effectiveRepoPath)
+          toast({
+            title: t('topbar.syncDone', { action: actionLabel }),
+            description: res.summary || undefined,
+            variant: 'success',
+            duration: 2400,
+          })
+        }
         await Promise.all([
           refreshRepoStatus(effectiveRepoPath),
           loadBranches(effectiveRepoPath),
@@ -1321,9 +1341,9 @@ function MonoGitWorkspace() {
   )
 
   const handleConfirmSync = useCallback(
-    (action: SyncAction) => {
+    (action: SyncAction, selectedBranches?: string[]) => {
       setPendingSyncAction(null)
-      void handleSync(action)
+      void handleSync(action, selectedBranches)
     },
     [handleSync],
   )
@@ -2072,7 +2092,12 @@ function MonoGitWorkspace() {
               isLoading={syncingAction === 'push'}
               disabled={syncingAction !== null}
               leftIcon={<ArrowUp className="h-3.5 w-3.5" strokeWidth={1.65} />}
-              onClick={() => setPendingSyncAction('push')}
+              onClick={() => {
+                if (effectiveRepoPath) {
+                  void loadBranches(effectiveRepoPath, true)
+                }
+                setPendingSyncAction('push')
+              }}
             >
               {t('topbar.push')}
             </Button>
@@ -2300,6 +2325,7 @@ function MonoGitWorkspace() {
       <SyncConfirmDialog
         action={pendingSyncAction}
         context={syncContext}
+        branches={branches}
         onCancel={() => setPendingSyncAction(null)}
         onConfirm={handleConfirmSync}
       />

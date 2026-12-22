@@ -1,4 +1,5 @@
 import type { MessageKey, TranslationParams } from '@/lib/i18n'
+import type { BranchInfo } from '@/lib/tauri'
 
 export type SyncAction = 'fetch' | 'pull' | 'push'
 
@@ -28,7 +29,13 @@ export interface SyncConfirmContent {
 
 export type SyncTranslateFn = (key: MessageKey, params?: TranslationParams) => string
 
-function formatRepoDisplay(ctx: SyncContext): string {
+export interface PushSelectionSummary {
+  primaryText: string
+  secondaryText: string | null
+  warning: string | null
+}
+
+export function formatRepoDisplay(ctx: SyncContext): string {
   return ctx.worktreeLabel ? `${ctx.repoName} · ${ctx.worktreeLabel}` : ctx.repoName
 }
 
@@ -166,5 +173,248 @@ export function buildSyncConfirmContent(
       ctx.upstream && ctx.behind > 0
         ? t('sync.confirm.pushBehindWarning', { count: ctx.behind })
         : null,
+  }
+}
+
+/** 按「当前分支 → 待推送/未发布分支 → 已同步分支」稳定排序可推送的本地分支。 */
+export function sortPushableBranches(
+  branches: readonly BranchInfo[],
+  isDetached: boolean,
+): BranchInfo[] {
+  const current: BranchInfo[] = []
+  const needsPush: BranchInfo[] = []
+  const synced: BranchInfo[] = []
+
+  for (const branch of branches) {
+    if (branch.isRemote) continue
+    if (!isDetached && branch.isCurrent) {
+      current.push(branch)
+    } else if (branch.ahead > 0 || !branch.upstream) {
+      needsPush.push(branch)
+    } else {
+      synced.push(branch)
+    }
+  }
+
+  return [...current, ...needsPush, ...synced]
+}
+
+/** 按分支名或上游分支名不区分大小写筛选本地分支。 */
+export function filterPushableBranches(
+  branches: readonly BranchInfo[],
+  query: string,
+): BranchInfo[] {
+  const trimmed = query.trim().toLowerCase()
+  if (!trimmed) return [...branches]
+  return branches.filter(
+    (branch) =>
+      branch.name.toLowerCase().includes(trimmed) ||
+      (branch.upstream ?? '').toLowerCase().includes(trimmed),
+  )
+}
+
+/** 计算弹窗打开时的默认选中分支（常规状态默认仅选当前分支，分离头指针默认空选）。 */
+export function getDefaultSelectedPushBranches(
+  localBranches: readonly BranchInfo[],
+  isDetached: boolean,
+): string[] {
+  if (isDetached) return []
+  const current = localBranches.find((branch) => !branch.isRemote && branch.isCurrent)
+  return current ? [current.name] : []
+}
+
+/** 计算当前可见列表的全选三态（none / partial / all）。 */
+export function computeSelectAllState(
+  visibleBranches: readonly BranchInfo[],
+  selected: ReadonlySet<string>,
+): 'none' | 'partial' | 'all' {
+  if (visibleBranches.length === 0) return 'none'
+  let count = 0
+  for (const branch of visibleBranches) {
+    if (selected.has(branch.name)) {
+      count += 1
+    }
+  }
+  if (count === 0) return 'none'
+  if (count === visibleBranches.length) return 'all'
+  return 'partial'
+}
+
+/** 切换当前可见分支列表的全选状态，保留列表外既有选择。 */
+export function toggleSelectAllVisible(
+  visibleBranches: readonly BranchInfo[],
+  selected: ReadonlySet<string>,
+): Set<string> {
+  const next = new Set(selected)
+  if (visibleBranches.length === 0) return next
+
+  const allVisibleSelected = visibleBranches.every((branch) => selected.has(branch.name))
+  for (const branch of visibleBranches) {
+    if (allVisibleSelected) {
+      next.delete(branch.name)
+    } else {
+      next.add(branch.name)
+    }
+  }
+  return next
+}
+
+/** 单击切换或 Shift+单击按区间批量切换可见分支选中态。 */
+export function toggleRangeBranchSelection(
+  visibleBranches: readonly BranchInfo[],
+  selected: ReadonlySet<string>,
+  anchorIndex: number | null,
+  targetIndex: number,
+): Set<string> {
+  const next = new Set(selected)
+  if (targetIndex < 0 || targetIndex >= visibleBranches.length) {
+    return next
+  }
+
+  const target = visibleBranches[targetIndex]
+  const shouldSelect = !selected.has(target.name)
+
+  if (anchorIndex === null || anchorIndex < 0 || anchorIndex >= visibleBranches.length) {
+    if (shouldSelect) {
+      next.add(target.name)
+    } else {
+      next.delete(target.name)
+    }
+    return next
+  }
+
+  const start = Math.min(anchorIndex, targetIndex)
+  const end = Math.max(anchorIndex, targetIndex)
+  for (let i = start; i <= end; i += 1) {
+    const branch = visibleBranches[i]
+    if (shouldSelect) {
+      next.add(branch.name)
+    } else {
+      next.delete(branch.name)
+    }
+  }
+  return next
+}
+
+/** 检测仓库中是否存在多个远程名称，用于决定是否常驻展示上游映射。 */
+export function detectMultipleRemotes(branches: readonly BranchInfo[]): boolean {
+  const remotes = new Set<string>()
+  for (const branch of branches) {
+    if (branch.isRemote && branch.remoteName) {
+      remotes.add(branch.remoteName)
+    } else if (!branch.isRemote && branch.upstream) {
+      const slashIdx = branch.upstream.indexOf('/')
+      if (slashIdx > 0) {
+        remotes.add(branch.upstream.slice(0, slashIdx))
+      }
+    }
+    if (remotes.size > 1) return true
+  }
+  return false
+}
+
+/** 仅在存在多远端或远程分支名与本地分支名不一致时展示上游目标标签。 */
+export function hasNonDefaultUpstreamDisplay(
+  branch: BranchInfo,
+  hasMultipleRemotes: boolean,
+): boolean {
+  if (!branch.upstream) return false
+  if (hasMultipleRemotes) return true
+  const slashIdx = branch.upstream.indexOf('/')
+  if (slashIdx === -1) return true
+  const remoteBranchSuffix = branch.upstream.slice(slashIdx + 1)
+  return remoteBranchSuffix !== branch.name
+}
+
+/** 生成推送弹窗底部的已选分支摘要文案与落后预警。 */
+export function buildPushSelectionSummary(
+  selectedBranches: readonly BranchInfo[],
+  t: SyncTranslateFn,
+): PushSelectionSummary {
+  if (selectedBranches.length === 0) {
+    return {
+      primaryText: t('sync.push.emptySelectionHint'),
+      secondaryText: null,
+      warning: null,
+    }
+  }
+
+  if (selectedBranches.length === 1) {
+    const branch = selectedBranches[0]
+    const primaryText = branch.upstream
+      ? t('sync.confirm.pushTargetUpstream', {
+          branch: branch.name,
+          upstream: branch.upstream,
+        })
+      : t('sync.confirm.pushTargetPublish', { branch: branch.name })
+
+    const secondaryText = !branch.upstream
+      ? t('sync.confirm.pushCommitsPublish')
+      : branch.ahead > 0
+        ? t('sync.confirm.pushCommitsAhead', { count: branch.ahead })
+        : t('sync.confirm.pushCommitsUpToDate')
+
+    const warning =
+      branch.upstream && branch.behind > 0
+        ? t('sync.confirm.pushBranchBehindWarning', {
+            branch: branch.name,
+            count: branch.behind,
+          })
+        : null
+
+    return { primaryText, secondaryText, warning }
+  }
+
+  let totalAhead = 0
+  let publishCount = 0
+  const behindBranches: BranchInfo[] = []
+
+  for (const branch of selectedBranches) {
+    if (!branch.upstream) {
+      publishCount += 1
+    } else {
+      totalAhead += branch.ahead
+      if (branch.behind > 0) {
+        behindBranches.push(branch)
+      }
+    }
+  }
+
+  const secondaryParts: string[] = []
+  if (totalAhead > 0) {
+    secondaryParts.push(t('sync.push.multiAheadPart', { count: totalAhead }))
+  }
+  if (publishCount > 0) {
+    secondaryParts.push(t('sync.push.multiPublishPart', { count: publishCount }))
+  }
+  if (secondaryParts.length === 0) {
+    secondaryParts.push(t('sync.confirm.pushCommitsUpToDate'))
+  }
+
+  let warning: string | null = null
+  if (behindBranches.length === 1) {
+    warning = t('sync.confirm.pushBranchBehindWarning', {
+      branch: behindBranches[0].name,
+      count: behindBranches[0].behind,
+    })
+  } else if (behindBranches.length > 1) {
+    const previewNames = behindBranches
+      .slice(0, 3)
+      .map((branch) => branch.name)
+      .join(', ')
+    const branchesDisplay =
+      behindBranches.length > 3
+        ? t('sync.push.andMoreBranches', { names: previewNames })
+        : previewNames
+    warning = t('sync.confirm.pushMultiBehindWarning', {
+      count: behindBranches.length,
+      branches: branchesDisplay,
+    })
+  }
+
+  return {
+    primaryText: t('sync.push.multiSummary', { count: selectedBranches.length }),
+    secondaryText: secondaryParts.join(' · '),
+    warning,
   }
 }

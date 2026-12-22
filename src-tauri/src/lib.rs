@@ -115,6 +115,7 @@ pub fn run() {
             commands::repo_checkout_remote_branch,
             commands::repo_delete_remote_branch,
             commands::repo_push_branch,
+            commands::repo_push_branches,
             commands::repo_checkout_commit,
             commands::repo_merge,
             commands::repo_merge_abort,

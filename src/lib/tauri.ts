@@ -202,6 +202,19 @@ export interface SyncResult {
   summary: string
 }
 
+export interface PushBranchFailure {
+  branch: string
+  reason: string
+}
+
+export interface PushBranchesResult {
+  action: string
+  pushed: string[]
+  upToDate: string[]
+  failed: PushBranchFailure[]
+  summary: string
+}
+
 export interface StashEntry {
   index: number
   reference: string
@@ -833,6 +846,16 @@ export async function repoPushBranch(path: string, branch: string): Promise<Sync
     return { action: 'push', summary: '' }
   }
   return invoke<SyncResult>('repo_push_branch', { path, branch })
+}
+
+export async function repoPushBranches(
+  path: string,
+  branches: string[],
+): Promise<PushBranchesResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'push', pushed: [...branches], upToDate: [], failed: [], summary: '' }
+  }
+  return invoke<PushBranchesResult>('repo_push_branches', { path, branches })
 }
 
 export async function repoCheckoutCommit(path: string, hash: string): Promise<string> {

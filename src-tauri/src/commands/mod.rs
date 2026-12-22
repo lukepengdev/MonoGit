@@ -6,7 +6,9 @@ use tauri::{AppHandle, State};
 
 use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
 use crate::git::blob::BlobSource;
-use crate::git::branch::{BranchInfo, MergeResult, MergeStrategy, SyncResult};
+use crate::git::branch::{
+    BranchInfo, MergeResult, MergeStrategy, PushBranchesResult, SyncResult,
+};
 use crate::git::diff::FileDiff;
 use crate::git::log::{CommitFileChange, CommitLogPage};
 use crate::git::stash::StashEntry;
@@ -515,6 +517,18 @@ pub async fn repo_push_branch(
     state
         .git
         .push_branch(Path::new(path.trim()), &branch)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_push_branches(
+    state: State<'_, AppState>,
+    path: String,
+    branches: Vec<String>,
+) -> Result<PushBranchesResult, String> {
+    state
+        .git
+        .push_branches(Path::new(path.trim()), &branches)
         .await
 }
 

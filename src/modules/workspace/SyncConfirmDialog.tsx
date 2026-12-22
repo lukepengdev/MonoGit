@@ -1,42 +1,250 @@
-import { useRef } from 'react'
-import { Button, Dialog, Eyebrow } from '@/components/ui'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
+import { Check, Minus, Search, X } from 'lucide-react'
+import { Button, CapsuleBadge, Dialog, Eyebrow } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import type { BranchInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import {
+  buildPushSelectionSummary,
   buildSyncConfirmContent,
+  computeSelectAllState,
+  detectMultipleRemotes,
+  filterPushableBranches,
+  formatRepoDisplay,
+  getDefaultSelectedPushBranches,
+  hasNonDefaultUpstreamDisplay,
+  sortPushableBranches,
+  toggleRangeBranchSelection,
+  toggleSelectAllVisible,
   type SyncAction,
   type SyncConfirmContent,
   type SyncContext,
 } from './sync-helpers'
 
+const BRANCH_ROW_HEIGHT = 36
+const BRANCH_LIST_MAX_HEIGHT = 268
+
 export interface SyncConfirmDialogProps {
   action: SyncAction | null
   context: SyncContext | null
+  branches?: readonly BranchInfo[]
   onCancel: () => void
-  onConfirm: (action: SyncAction) => void
+  onConfirm: (action: SyncAction, selectedBranches?: string[]) => void
+}
+
+function MonoCheckbox({ state }: { state: 'none' | 'partial' | 'all' }) {
+  const checked = state !== 'none'
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border transition-[background-color,border-color,color] duration-150',
+        checked
+          ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]'
+          : 'border-[var(--border-hover)] bg-[var(--surface)] text-transparent',
+      )}
+    >
+      {state === 'all' ? (
+        <Check className="h-3 w-3" strokeWidth={2.25} />
+      ) : state === 'partial' ? (
+        <Minus className="h-3 w-3" strokeWidth={2.25} />
+      ) : null}
+    </span>
+  )
 }
 
 /**
  * 顶栏 获取 / 拉取 / 推送 二次确认弹窗（MW-L3 / MW-L4）：
- * 默认焦点落在「取消」按钮以防止误回车触发远端操作；展示目标分支、流向、提交差异与必要警告。
+ * - 默认焦点落在「取消」按钮以防止误回车触发远端操作；
+ * - 推送模式在存在本地分支时提供可筛选、全选、Shift 区间多选的虚拟滚动分支列表。
  */
 export function SyncConfirmDialog({
   action,
   context,
+  branches = [],
   onCancel,
   onConfirm,
 }: SyncConfirmDialogProps) {
   const { t } = useI18n()
   const cancelRef = useRef<HTMLButtonElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const listScrollRef = useRef<HTMLDivElement>(null)
+
+  const lastActionRef = useRef<SyncAction | null>(null)
+  const lastContextRef = useRef<SyncContext | null>(null)
+  const lastBranchesRef = useRef<readonly BranchInfo[]>([])
   const lastContentRef = useRef<SyncConfirmContent | null>(null)
 
+  const open = action !== null && context !== null
+  if (open) {
+    lastActionRef.current = action
+    lastContextRef.current = context
+    lastBranchesRef.current = branches
+  }
+
+  const displayAction = action ?? lastActionRef.current
+  const displayContext = context ?? lastContextRef.current
+  const displayBranches = open ? branches : lastBranchesRef.current
+
+  const [selectedNames, setSelectedNames] = useState<Set<string>>(() => new Set())
+  const [query, setQuery] = useState('')
+  const hasUserInteractedRef = useRef(false)
+  const lastClickedIndexRef = useRef<number | null>(null)
+  const wasOpenRef = useRef(false)
+
+  const sortedLocalBranches = useMemo(() => {
+    if (displayAction !== 'push') return []
+    return sortPushableBranches(displayBranches, Boolean(displayContext?.isDetached))
+  }, [displayAction, displayBranches, displayContext?.isDetached])
+
+  const hasMultipleRemotes = useMemo(() => {
+    if (displayAction !== 'push') return false
+    return detectMultipleRemotes(displayBranches)
+  }, [displayAction, displayBranches])
+
+  const isMultiPushMode = displayAction === 'push' && sortedLocalBranches.length > 0
+
+  useEffect(() => {
+    const becameOpen = open && !wasOpenRef.current
+    wasOpenRef.current = open
+    if (!open) return
+
+    if (becameOpen) {
+      setQuery('')
+      hasUserInteractedRef.current = false
+      lastClickedIndexRef.current = null
+      if (action === 'push') {
+        const defaults = getDefaultSelectedPushBranches(
+          sortedLocalBranches,
+          Boolean(context?.isDetached),
+        )
+        setSelectedNames(new Set(defaults))
+      } else {
+        setSelectedNames(new Set())
+      }
+      return
+    }
+
+    if (action !== 'push') return
+
+    const validNames = new Set(sortedLocalBranches.map((branch) => branch.name))
+    setSelectedNames((prev) => {
+      if (!hasUserInteractedRef.current && prev.size === 0) {
+        const defaults = getDefaultSelectedPushBranches(
+          sortedLocalBranches,
+          Boolean(context?.isDetached),
+        )
+        return defaults.length > 0 ? new Set(defaults) : prev
+      }
+      let changed = false
+      const next = new Set<string>()
+      for (const name of prev) {
+        if (validNames.has(name)) {
+          next.add(name)
+        } else {
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [action, context?.isDetached, open, sortedLocalBranches])
+
+  const filteredBranches = useMemo(
+    () => filterPushableBranches(sortedLocalBranches, query),
+    [sortedLocalBranches, query],
+  )
+
+  const selectAllState = useMemo(
+    () => computeSelectAllState(filteredBranches, selectedNames),
+    [filteredBranches, selectedNames],
+  )
+
+  const visibleSelectedCount = useMemo(
+    () =>
+      filteredBranches.reduce(
+        (count, branch) => (selectedNames.has(branch.name) ? count + 1 : count),
+        0,
+      ),
+    [filteredBranches, selectedNames],
+  )
+
+  const selectedBranchInfos = useMemo(
+    () => sortedLocalBranches.filter((branch) => selectedNames.has(branch.name)),
+    [sortedLocalBranches, selectedNames],
+  )
+
+  const orderedSelectedNames = useMemo(
+    () => selectedBranchInfos.map((branch) => branch.name),
+    [selectedBranchInfos],
+  )
+
+  const selectionSummary = useMemo(
+    () => buildPushSelectionSummary(selectedBranchInfos, t),
+    [selectedBranchInfos, t],
+  )
+
+  const virtualizer = useVirtualizer({
+    count: isMultiPushMode ? filteredBranches.length : 0,
+    getScrollElement: () => listScrollRef.current,
+    estimateSize: () => BRANCH_ROW_HEIGHT,
+    overscan: 8,
+    paddingStart: 4,
+    paddingEnd: 4,
+  })
+
+  useEffect(() => {
+    if (!open || !isMultiPushMode) return
+    virtualizer.measure()
+  }, [open, isMultiPushMode, filteredBranches.length, virtualizer])
+
+  useEffect(() => {
+    lastClickedIndexRef.current = null
+    if (listScrollRef.current) {
+      listScrollRef.current.scrollTop = 0
+    }
+  }, [query])
+
   const currentContent =
-    action && context ? buildSyncConfirmContent(action, context, t) : null
+    !isMultiPushMode && displayAction && displayContext
+      ? buildSyncConfirmContent(displayAction, displayContext, t)
+      : null
   if (currentContent) {
     lastContentRef.current = currentContent
   }
   const content = currentContent ?? lastContentRef.current
-  const open = action !== null && context !== null
+
+  const handleToggleBranch = (index: number, shiftKey: boolean) => {
+    hasUserInteractedRef.current = true
+    setSelectedNames((prev) =>
+      toggleRangeBranchSelection(
+        filteredBranches,
+        prev,
+        shiftKey ? lastClickedIndexRef.current : null,
+        index,
+      ),
+    )
+    lastClickedIndexRef.current = index
+  }
+
+  const handleToggleSelectAll = () => {
+    hasUserInteractedRef.current = true
+    lastClickedIndexRef.current = null
+    setSelectedNames((prev) => toggleSelectAllVisible(filteredBranches, prev))
+  }
+
+  const handleClearSelection = () => {
+    hasUserInteractedRef.current = true
+    lastClickedIndexRef.current = null
+    setSelectedNames(new Set())
+  }
+
+  const confirmDisabled = isMultiPushMode && orderedSelectedNames.length === 0
+  const confirmLabel = isMultiPushMode
+    ? orderedSelectedNames.length > 1
+      ? t('sync.push.confirmCount', { count: orderedSelectedNames.length })
+      : t('topbar.push')
+    : (content?.confirmLabel ?? t('ui.confirm'))
 
   return (
     <Dialog
@@ -44,8 +252,11 @@ export function SyncConfirmDialog({
       onOpenChange={(next) => {
         if (!next) onCancel()
       }}
-      title={content?.title ?? ''}
-      size="sm"
+      title={isMultiPushMode ? t('sync.confirm.pushBranchesTitle') : (content?.title ?? '')}
+      description={
+        isMultiPushMode && displayContext ? formatRepoDisplay(displayContext) : undefined
+      }
+      size={isMultiPushMode ? 'md' : 'sm'}
       initialFocusRef={cancelRef}
       footer={
         <>
@@ -60,45 +271,279 @@ export function SyncConfirmDialog({
           <Button
             variant="primary"
             size="md"
+            disabled={confirmDisabled}
             onClick={() => {
-              if (action) onConfirm(action)
+              if (!action) return
+              if (isMultiPushMode) {
+                if (orderedSelectedNames.length === 0) return
+                onConfirm('push', orderedSelectedNames)
+              } else {
+                onConfirm(action)
+              }
             }}
           >
-            {content?.confirmLabel ?? t('ui.confirm')}
+            {confirmLabel}
           </Button>
         </>
       }
     >
-      {content && (
+      {isMultiPushMode ? (
         <div className="space-y-3">
-          <dl className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
-            {content.rows.map((row) => (
-              <div
-                key={row.label}
-                className="flex items-start justify-between gap-4 px-3.5 py-2.5"
-              >
-                <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
-                  {row.label}
-                </dt>
-                <dd
-                  className={cn(
-                    'min-w-0 break-words text-right text-[var(--text-primary)]',
-                    row.mono ? 'type-meta-mono tabular-nums' : 'type-compact-medium',
-                  )}
-                >
-                  {row.value}
-                </dd>
+          <div className="overflow-hidden rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)]">
+            {sortedLocalBranches.length > 1 && (
+              <div className="flex h-9 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface)] px-3">
+                <Search
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                  strokeWidth={1.65}
+                />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape' && query.length > 0) {
+                      event.preventDefault()
+                      event.stopPropagation()
+                      setQuery('')
+                    }
+                  }}
+                  placeholder={t('sync.push.searchPlaceholder')}
+                  aria-label={t('sync.push.searchPlaceholder')}
+                  className="type-compact min-w-0 flex-1 bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] outline-none"
+                />
+                {query.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery('')
+                      searchInputRef.current?.focus()
+                    }}
+                    aria-label={t('sync.push.clearSearch')}
+                    className="focus-ring inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  </button>
+                )}
               </div>
-            ))}
-          </dl>
+            )}
 
-          {content.warning && (
+            <div className="flex h-9 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={
+                  selectAllState === 'all'
+                    ? true
+                    : selectAllState === 'partial'
+                      ? 'mixed'
+                      : false
+                }
+                disabled={filteredBranches.length === 0}
+                onClick={handleToggleSelectAll}
+                className="focus-ring inline-flex min-w-0 items-center gap-2.5 rounded-[var(--radius-xs)] py-0.5 text-left text-[var(--text-primary)] transition-opacity duration-150 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+              >
+                <MonoCheckbox state={selectAllState} />
+                <span className="type-compact-medium truncate">
+                  {query.trim() ? t('sync.push.selectFiltered') : t('sync.push.selectAll')}
+                </span>
+              </button>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {selectedNames.size > 0 && visibleSelectedCount === 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClearSelection}
+                    className="focus-ring type-meta rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    {t('sync.push.clearSelection')}
+                  </button>
+                )}
+                <span className="type-meta-mono tabular-nums text-[var(--text-tertiary)]">
+                  {t('sync.push.selectedCount', {
+                    selected: selectedNames.size,
+                    total: sortedLocalBranches.length,
+                  })}
+                </span>
+              </div>
+            </div>
+
+            {filteredBranches.length === 0 ? (
+              <div className="flex h-[104px] items-center justify-center bg-[var(--surface)] px-4 text-center">
+                <span className="type-compact text-[var(--text-tertiary)]">
+                  {t('branch.empty')}
+                </span>
+              </div>
+            ) : (
+              <div
+                ref={listScrollRef}
+                role="group"
+                aria-label={t('sync.confirm.pushBranchesTitle')}
+                style={{
+                  height: Math.min(
+                    filteredBranches.length * BRANCH_ROW_HEIGHT + 8,
+                    BRANCH_LIST_MAX_HEIGHT,
+                  ),
+                }}
+                className="overflow-y-auto overscroll-contain bg-[var(--surface)]"
+              >
+                <div
+                  className="relative w-full"
+                  style={{ height: `${virtualizer.getTotalSize()}px` }}
+                >
+                  {virtualizer.getVirtualItems().map((vItem) => {
+                    const branch = filteredBranches[vItem.index]
+                    if (!branch) return null
+                    const checked = selectedNames.has(branch.name)
+                    const isCurrent = branch.isCurrent && !displayContext?.isDetached
+                    const showUpstream = hasNonDefaultUpstreamDisplay(
+                      branch,
+                      hasMultipleRemotes,
+                    )
+                    const isUnpublished = !branch.upstream
+
+                    return (
+                      <div
+                        key={branch.name}
+                        style={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          width: '100%',
+                          height: `${vItem.size}px`,
+                          transform: `translateY(${vItem.start}px)`,
+                        }}
+                        className="flex items-center px-1.5"
+                      >
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked={checked}
+                          onClick={(event) =>
+                            handleToggleBranch(vItem.index, event.shiftKey)
+                          }
+                          className={cn(
+                            'focus-ring flex h-[34px] w-full items-center justify-between gap-2.5 rounded-[var(--radius-sm)] px-2 text-left cursor-pointer',
+                            'transition-[background-color,color] duration-150',
+                            checked
+                              ? 'bg-[var(--selected)] text-[var(--text-primary)]'
+                              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                          )}
+                        >
+                          <span className="flex min-w-0 items-center gap-2.5">
+                            <MonoCheckbox state={checked ? 'all' : 'none'} />
+                            <span
+                              className={cn(
+                                'type-compact truncate font-mono',
+                                checked && 'font-medium text-[var(--text-primary)]',
+                              )}
+                            >
+                              {branch.name}
+                            </span>
+                            {isCurrent && (
+                              <CapsuleBadge variant="subtle" className="shrink-0">
+                                {t('branch.currentBadge')}
+                              </CapsuleBadge>
+                            )}
+                          </span>
+
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            {showUpstream && branch.upstream && (
+                              <span className="type-meta-mono max-w-[140px] truncate text-[var(--text-tertiary)]">
+                                → {branch.upstream}
+                              </span>
+                            )}
+                            {isUnpublished && (
+                              <CapsuleBadge variant="dashed" className="shrink-0">
+                                {t('sync.push.unpublishedBadge')}
+                              </CapsuleBadge>
+                            )}
+                            {branch.ahead > 0 && (
+                              <span className="type-meta-mono tabular-nums text-[var(--info)]">
+                                ↑{branch.ahead}
+                              </span>
+                            )}
+                            {branch.behind > 0 && (
+                              <span className="type-meta-mono tabular-nums text-[var(--warning)]">
+                                ↓{branch.behind}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {selectedBranchInfos.length === 0 ? (
+            <p className="type-compact px-1 text-[var(--text-tertiary)]">
+              {selectionSummary.primaryText}
+            </p>
+          ) : (
+            <div className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3.5 py-2.5">
+              <span
+                className={cn(
+                  'min-w-0 truncate text-[var(--text-primary)]',
+                  selectedBranchInfos.length === 1
+                    ? 'type-meta-mono'
+                    : 'type-compact-medium',
+                )}
+              >
+                {selectionSummary.primaryText}
+              </span>
+              {selectionSummary.secondaryText && (
+                <span className="type-meta shrink-0 text-[var(--text-tertiary)]">
+                  {selectionSummary.secondaryText}
+                </span>
+              )}
+            </div>
+          )}
+
+          {selectionSummary.warning && (
             <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
               <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
-              <p className="type-compact text-[var(--text-primary)]">{content.warning}</p>
+              <p className="type-compact text-[var(--text-primary)]">
+                {selectionSummary.warning}
+              </p>
             </div>
           )}
         </div>
+      ) : (
+        content && (
+          <div className="space-y-3">
+            <dl className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
+              {content.rows.map((row) => (
+                <div
+                  key={row.label}
+                  className="flex items-start justify-between gap-4 px-3.5 py-2.5"
+                >
+                  <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
+                    {row.label}
+                  </dt>
+                  <dd
+                    className={cn(
+                      'min-w-0 break-words text-right text-[var(--text-primary)]',
+                      row.mono ? 'type-meta-mono tabular-nums' : 'type-compact-medium',
+                    )}
+                  >
+                    {row.value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+
+            {content.warning && (
+              <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+                <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
+                <p className="type-compact text-[var(--text-primary)]">{content.warning}</p>
+              </div>
+            )}
+          </div>
+        )
       )}
     </Dialog>
   )
