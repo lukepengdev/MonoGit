@@ -30,9 +30,27 @@ export interface RepoRecord {
   path: string
   name: string
   headLabel: string | null
+  groupId: string | null
+  sortOrder: number
   pinnedAt: number | null
   lastOpenedAt: number
   createdAt: number
+}
+
+export interface RepoGroupRecord {
+  id: string
+  name: string
+  sortOrder: number
+  collapsed: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+export interface RepoOrderItem {
+  id: string
+  groupId: string | null
+  sortOrder: number
+  pinnedAt: number | null
 }
 
 export interface StatusFile {
@@ -179,6 +197,7 @@ export interface RepoChangedEvent {
 
 const BROWSER_KV_PREFIX = 'monogit.kv.'
 const BROWSER_REPOS_KEY = 'monogit.repos'
+const BROWSER_REPO_GROUPS_KEY = 'monogit.repoGroups'
 
 /** 检测当前是否运行在 Tauri 2 桌面宿主内 */
 export function isTauriRuntime(): boolean {
@@ -236,7 +255,21 @@ function readBrowserRepos(): RepoRecord[] {
     const raw = localStorage.getItem(BROWSER_REPOS_KEY)
     if (!raw) return []
     const parsed = JSON.parse(raw) as unknown
-    return Array.isArray(parsed) ? (parsed as RepoRecord[]) : []
+    if (!Array.isArray(parsed)) return []
+    return parsed.map((item, idx) => {
+      const record = item as Partial<RepoRecord>
+      return {
+        id: String(record.id ?? `preview-${idx}`),
+        path: String(record.path ?? ''),
+        name: String(record.name ?? ''),
+        headLabel: record.headLabel ?? null,
+        groupId: typeof record.groupId === 'string' ? record.groupId : null,
+        sortOrder: typeof record.sortOrder === 'number' ? record.sortOrder : idx,
+        pinnedAt: typeof record.pinnedAt === 'number' ? record.pinnedAt : null,
+        lastOpenedAt: typeof record.lastOpenedAt === 'number' ? record.lastOpenedAt : 0,
+        createdAt: typeof record.createdAt === 'number' ? record.createdAt : 0,
+      }
+    })
   } catch {
     return []
   }
@@ -245,6 +278,36 @@ function readBrowserRepos(): RepoRecord[] {
 function writeBrowserRepos(repos: RepoRecord[]): void {
   try {
     localStorage.setItem(BROWSER_REPOS_KEY, JSON.stringify(repos))
+  } catch {
+    // ignore
+  }
+}
+
+function readBrowserRepoGroups(): RepoGroupRecord[] {
+  try {
+    const raw = localStorage.getItem(BROWSER_REPO_GROUPS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    return parsed.map((item, idx) => {
+      const group = item as Partial<RepoGroupRecord>
+      return {
+        id: String(group.id ?? `group-${idx}`),
+        name: String(group.name ?? ''),
+        sortOrder: typeof group.sortOrder === 'number' ? group.sortOrder : idx,
+        collapsed: Boolean(group.collapsed),
+        createdAt: typeof group.createdAt === 'number' ? group.createdAt : 0,
+        updatedAt: typeof group.updatedAt === 'number' ? group.updatedAt : 0,
+      }
+    })
+  } catch {
+    return []
+  }
+}
+
+function writeBrowserRepoGroups(groups: RepoGroupRecord[]): void {
+  try {
+    localStorage.setItem(BROWSER_REPO_GROUPS_KEY, JSON.stringify(groups))
   } catch {
     // ignore
   }
@@ -316,20 +379,43 @@ export async function repoList(): Promise<RepoRecord[]> {
   return invoke<RepoRecord[]>('repo_list')
 }
 
-export async function repoAdd(path: string): Promise<RepoRecord> {
+export async function repoAdd(path: string, groupId?: string | null): Promise<RepoRecord> {
   if (!isTauriRuntime()) {
     const trimmed = path.trim()
     const name = trimmed.split('/').filter(Boolean).pop() ?? trimmed
     const now = Date.now()
     const existing = readBrowserRepos()
     const prev = existing.find((item) => item.path === trimmed)
+    const targetGroupId = groupId ?? null
+    const minUngrouped = existing
+      .filter((item) => item.pinnedAt === null && item.groupId === null)
+      .reduce((min, item) => Math.min(min, item.sortOrder), 1)
+    const maxInGroup = targetGroupId
+      ? existing
+          .filter((item) => item.pinnedAt === null && item.groupId === targetGroupId)
+          .reduce((max, item) => Math.max(max, item.sortOrder), -1)
+      : 0
+
     const record: RepoRecord = prev
-      ? { ...prev, name, lastOpenedAt: now }
+      ? {
+          ...prev,
+          name,
+          lastOpenedAt: now,
+          groupId: targetGroupId ?? prev.groupId,
+          pinnedAt: targetGroupId ? null : prev.pinnedAt,
+          sortOrder: targetGroupId
+            ? maxInGroup + 1
+            : prev.groupId === null && prev.pinnedAt === null
+              ? minUngrouped - 1
+              : prev.sortOrder,
+        }
       : {
           id: `preview-${now}`,
           path: trimmed,
           name,
           headLabel: 'main',
+          groupId: targetGroupId,
+          sortOrder: targetGroupId ? maxInGroup + 1 : minUngrouped - 1,
           pinnedAt: null,
           lastOpenedAt: now,
           createdAt: now,
@@ -337,7 +423,7 @@ export async function repoAdd(path: string): Promise<RepoRecord> {
     writeBrowserRepos([record, ...existing.filter((item) => item.path !== trimmed)])
     return record
   }
-  return invoke<RepoRecord>('repo_add', { path })
+  return invoke<RepoRecord>('repo_add', { path, groupId: groupId ?? null })
 }
 
 export async function repoRemove(id: string): Promise<void> {
@@ -347,6 +433,131 @@ export async function repoRemove(id: string): Promise<void> {
     return
   }
   await invoke<void>('repo_remove', { id })
+}
+
+export async function repoSetPinned(id: string, pinned: boolean): Promise<RepoRecord> {
+  if (!isTauriRuntime()) {
+    const repos = readBrowserRepos()
+    const target = repos.find((item) => item.id === id)
+    if (!target) {
+      throw new Error(t('error.actionFailed'))
+    }
+    const minSort = repos
+      .filter((item) => (pinned ? item.pinnedAt !== null : item.pinnedAt === null && item.groupId === target.groupId))
+      .reduce((min, item) => Math.min(min, item.sortOrder), 1)
+    const updated: RepoRecord = {
+      ...target,
+      pinnedAt: pinned ? Date.now() : null,
+      sortOrder: minSort - 1,
+    }
+    writeBrowserRepos(repos.map((item) => (item.id === id ? updated : item)))
+    return updated
+  }
+  return invoke<RepoRecord>('repo_set_pinned', { id, pinned })
+}
+
+export async function repoGroupList(): Promise<RepoGroupRecord[]> {
+  if (!isTauriRuntime()) {
+    return readBrowserRepoGroups().sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt)
+  }
+  return invoke<RepoGroupRecord[]>('repo_group_list')
+}
+
+export async function repoGroupCreate(name: string): Promise<RepoGroupRecord> {
+  if (!isTauriRuntime()) {
+    const trimmed = name.trim()
+    const groups = readBrowserRepoGroups()
+    if (!trimmed || groups.some((g) => g.name.toLowerCase() === trimmed.toLowerCase())) {
+      throw new Error(t('error.actionFailed'))
+    }
+    const now = Date.now()
+    const maxOrder = groups.reduce((max, g) => Math.max(max, g.sortOrder), -1)
+    const created: RepoGroupRecord = {
+      id: `group-${now}`,
+      name: trimmed,
+      sortOrder: maxOrder + 1,
+      collapsed: false,
+      createdAt: now,
+      updatedAt: now,
+    }
+    writeBrowserRepoGroups([...groups, created])
+    return created
+  }
+  return invoke<RepoGroupRecord>('repo_group_create', { name })
+}
+
+export async function repoGroupRename(id: string, name: string): Promise<RepoGroupRecord> {
+  if (!isTauriRuntime()) {
+    const trimmed = name.trim()
+    const groups = readBrowserRepoGroups()
+    const target = groups.find((g) => g.id === id)
+    if (!target || !trimmed || groups.some((g) => g.id !== id && g.name.toLowerCase() === trimmed.toLowerCase())) {
+      throw new Error(t('error.actionFailed'))
+    }
+    const updated: RepoGroupRecord = { ...target, name: trimmed, updatedAt: Date.now() }
+    writeBrowserRepoGroups(groups.map((g) => (g.id === id ? updated : g)))
+    return updated
+  }
+  return invoke<RepoGroupRecord>('repo_group_rename', { id, name })
+}
+
+export async function repoGroupToggleCollapse(id: string, collapsed: boolean): Promise<void> {
+  if (!isTauriRuntime()) {
+    const groups = readBrowserRepoGroups()
+    writeBrowserRepoGroups(
+      groups.map((g) => (g.id === id ? { ...g, collapsed, updatedAt: Date.now() } : g)),
+    )
+    return
+  }
+  await invoke<void>('repo_group_toggle_collapse', { id, collapsed })
+}
+
+export async function repoGroupDelete(id: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    writeBrowserRepoGroups(readBrowserRepoGroups().filter((g) => g.id !== id))
+    const repos = readBrowserRepos()
+    let nextOrder = repos
+      .filter((r) => r.pinnedAt === null && r.groupId === null)
+      .reduce((max, r) => Math.max(max, r.sortOrder), -1) + 1
+    const updatedRepos = repos.map((r) => {
+      if (r.groupId !== id) return r
+      if (r.pinnedAt !== null) return { ...r, groupId: null }
+      const next = { ...r, groupId: null, sortOrder: nextOrder }
+      nextOrder += 1
+      return next
+    })
+    writeBrowserRepos(updatedRepos)
+    return
+  }
+  await invoke<void>('repo_group_delete', { id })
+}
+
+export async function repoReorder(
+  groupIds: string[],
+  repoOrders: RepoOrderItem[],
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    const now = Date.now()
+    const orderById = new Map(groupIds.map((gid, idx) => [gid, idx]))
+    writeBrowserRepoGroups(
+      readBrowserRepoGroups().map((g) =>
+        orderById.has(g.id)
+          ? { ...g, sortOrder: orderById.get(g.id)!, updatedAt: now }
+          : g,
+      ),
+    )
+    const repoMap = new Map(repoOrders.map((item) => [item.id, item]))
+    writeBrowserRepos(
+      readBrowserRepos().map((r) => {
+        const next = repoMap.get(r.id)
+        return next
+          ? { ...r, groupId: next.groupId, sortOrder: next.sortOrder, pinnedAt: next.pinnedAt }
+          : r
+      }),
+    )
+    return
+  }
+  await invoke<void>('repo_reorder', { groupIds, repoOrders })
 }
 
 export async function repoStatus(path: string): Promise<RepoStatus> {

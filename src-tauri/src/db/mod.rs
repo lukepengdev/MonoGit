@@ -40,7 +40,57 @@ CREATE TABLE repositories (
 CREATE INDEX idx_repositories_order ON repositories(pinned_at DESC, last_opened_at DESC);
 "#;
 
-const MIGRATIONS: &[(i64, &str, &str)] = &[(1, "001_initial_schema", MIGRATION_001_INITIAL)];
+const MIGRATION_002_REPO_GROUPS_AND_ORDER: &str = r#"
+CREATE TABLE repo_groups (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    collapsed INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+ALTER TABLE repositories ADD COLUMN group_id TEXT REFERENCES repo_groups(id) ON DELETE SET NULL;
+ALTER TABLE repositories ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+
+UPDATE repositories
+SET sort_order = (
+    SELECT COUNT(*)
+    FROM repositories AS r2
+    WHERE
+        (r2.pinned_at IS NOT NULL) > (repositories.pinned_at IS NOT NULL)
+        OR (
+            (r2.pinned_at IS NOT NULL) = (repositories.pinned_at IS NOT NULL)
+            AND COALESCE(r2.pinned_at, 0) > COALESCE(repositories.pinned_at, 0)
+        )
+        OR (
+            (r2.pinned_at IS NOT NULL) = (repositories.pinned_at IS NOT NULL)
+            AND COALESCE(r2.pinned_at, 0) = COALESCE(repositories.pinned_at, 0)
+            AND r2.last_opened_at > repositories.last_opened_at
+        )
+        OR (
+            (r2.pinned_at IS NOT NULL) = (repositories.pinned_at IS NOT NULL)
+            AND COALESCE(r2.pinned_at, 0) = COALESCE(repositories.pinned_at, 0)
+            AND r2.last_opened_at = repositories.last_opened_at
+            AND (
+                r2.created_at > repositories.created_at
+                OR (r2.created_at = repositories.created_at AND r2.id < repositories.id)
+            )
+        )
+);
+
+CREATE INDEX idx_repo_groups_order ON repo_groups(sort_order ASC, created_at ASC);
+CREATE INDEX idx_repositories_group_order ON repositories(group_id, sort_order ASC);
+"#;
+
+const MIGRATIONS: &[(i64, &str, &str)] = &[
+    (1, "001_initial_schema", MIGRATION_001_INITIAL),
+    (
+        2,
+        "002_repo_groups_and_order",
+        MIGRATION_002_REPO_GROUPS_AND_ORDER,
+    ),
+];
 
 #[derive(Debug)]
 pub enum DbError {
@@ -106,9 +156,57 @@ pub struct RepoRecord {
     pub path: String,
     pub name: String,
     pub head_label: Option<String>,
+    pub group_id: Option<String>,
+    pub sort_order: i64,
     pub pinned_at: Option<i64>,
     pub last_opened_at: i64,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoGroupRecord {
+    pub id: String,
+    pub name: String,
+    pub sort_order: i64,
+    pub collapsed: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoOrderItem {
+    pub id: String,
+    pub group_id: Option<String>,
+    pub sort_order: i64,
+    pub pinned_at: Option<i64>,
+}
+
+fn map_repo_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoRecord> {
+    Ok(RepoRecord {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        name: row.get(2)?,
+        head_label: row.get(3)?,
+        group_id: row.get(4)?,
+        sort_order: row.get(5)?,
+        pinned_at: row.get(6)?,
+        last_opened_at: row.get(7)?,
+        created_at: row.get(8)?,
+    })
+}
+
+fn map_repo_group_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoGroupRecord> {
+    let collapsed: i64 = row.get(3)?;
+    Ok(RepoGroupRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        sort_order: row.get(2)?,
+        collapsed: collapsed != 0,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
 }
 
 pub struct Database {
@@ -248,21 +346,11 @@ impl Database {
     pub fn repo_list(&self) -> Result<Vec<RepoRecord>, DbError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, path, name, head_label, pinned_at, last_opened_at, created_at
+            "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
              FROM repositories
-             ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC, last_opened_at DESC, created_at DESC",
+             ORDER BY (pinned_at IS NOT NULL) DESC, sort_order ASC, pinned_at DESC, last_opened_at DESC, created_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(RepoRecord {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                name: row.get(2)?,
-                head_label: row.get(3)?,
-                pinned_at: row.get(4)?,
-                last_opened_at: row.get(5)?,
-                created_at: row.get(6)?,
-            })
-        })?;
+        let rows = stmt.query_map([], map_repo_row)?;
 
         let mut items = Vec::new();
         for row in rows {
@@ -276,6 +364,16 @@ impl Database {
         path: &str,
         name: &str,
         head_label: &str,
+    ) -> Result<RepoRecord, DbError> {
+        self.repo_upsert_in_group(path, name, head_label, None)
+    }
+
+    pub fn repo_upsert_in_group(
+        &self,
+        path: &str,
+        name: &str,
+        head_label: &str,
+        group_id: Option<&str>,
     ) -> Result<RepoRecord, DbError> {
         let trimmed_path = path.trim();
         if trimmed_path.is_empty() {
@@ -292,41 +390,95 @@ impl Database {
             trimmed_name
         };
         let effective_head = head_label.trim();
+        let target_group_id = group_id.map(str::trim).filter(|s| !s.is_empty());
 
         let conn = self.lock_conn()?;
-        let now = now_unix_millis();
-        let new_id = Uuid::new_v4().to_string();
+        if let Some(gid) = target_group_id {
+            ensure_group_exists(&conn, self.locale(), gid)?;
+        }
 
-        conn.execute(
-            "INSERT INTO repositories (id, path, name, head_label, pinned_at, last_opened_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5)
-             ON CONFLICT(path) DO UPDATE SET
-               name = excluded.name,
-               head_label = excluded.head_label,
-               last_opened_at = CASE
-                 WHEN excluded.last_opened_at <= repositories.last_opened_at
-                   THEN repositories.last_opened_at + 1
-                 ELSE excluded.last_opened_at
-               END",
-            params![new_id, trimmed_path, effective_name, effective_head, now],
-        )?;
+        let now = now_unix_millis();
+        let existing: Option<RepoRecord> = conn
+            .query_row(
+                "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
+                 FROM repositories
+                 WHERE path = ?1",
+                params![trimmed_path],
+                map_repo_row,
+            )
+            .optional()?;
+
+        if let Some(prev) = existing {
+            let next_opened = if now <= prev.last_opened_at {
+                prev.last_opened_at + 1
+            } else {
+                now
+            };
+            let (next_group_id, next_pinned_at, next_sort_order) = match target_group_id {
+                Some(gid) => {
+                    if prev.group_id.as_deref() == Some(gid) && prev.pinned_at.is_none() {
+                        (Some(gid.to_string()), None, prev.sort_order)
+                    } else {
+                        let next_sort = next_group_append_order(&conn, Some(gid))?;
+                        (Some(gid.to_string()), None, next_sort)
+                    }
+                }
+                None => {
+                    let next_sort = if prev.group_id.is_none() && prev.pinned_at.is_none() {
+                        next_bucket_prepend_order(&conn, None, false)?
+                    } else {
+                        prev.sort_order
+                    };
+                    (prev.group_id, prev.pinned_at, next_sort)
+                }
+            };
+
+            conn.execute(
+                "UPDATE repositories
+                 SET name = ?1,
+                     head_label = ?2,
+                     group_id = ?3,
+                     sort_order = ?4,
+                     pinned_at = ?5,
+                     last_opened_at = ?6
+                 WHERE id = ?7",
+                params![
+                    effective_name,
+                    effective_head,
+                    next_group_id,
+                    next_sort_order,
+                    next_pinned_at,
+                    next_opened,
+                    prev.id
+                ],
+            )?;
+        } else {
+            let new_id = Uuid::new_v4().to_string();
+            let sort_order = match target_group_id {
+                Some(gid) => next_group_append_order(&conn, Some(gid))?,
+                None => next_bucket_prepend_order(&conn, None, false)?,
+            };
+            conn.execute(
+                "INSERT INTO repositories (id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)",
+                params![
+                    new_id,
+                    trimmed_path,
+                    effective_name,
+                    effective_head,
+                    target_group_id,
+                    sort_order,
+                    now
+                ],
+            )?;
+        }
 
         let record = conn.query_row(
-            "SELECT id, path, name, head_label, pinned_at, last_opened_at, created_at
+            "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
              FROM repositories
              WHERE path = ?1",
             params![trimmed_path],
-            |row| {
-                Ok(RepoRecord {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    name: row.get(2)?,
-                    head_label: row.get(3)?,
-                    pinned_at: row.get(4)?,
-                    last_opened_at: row.get(5)?,
-                    created_at: row.get(6)?,
-                })
-            },
+            map_repo_row,
         )?;
 
         Ok(record)
@@ -351,6 +503,325 @@ impl Database {
         )?;
         Ok(())
     }
+
+    pub fn repo_set_pinned(&self, id: &str, pinned: bool) -> Result<RepoRecord, DbError> {
+        let conn = self.lock_conn()?;
+        let existing: Option<RepoRecord> = conn
+            .query_row(
+                "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
+                 FROM repositories
+                 WHERE id = ?1",
+                params![id],
+                map_repo_row,
+            )
+            .optional()?;
+
+        let current = existing.ok_or_else(|| {
+            DbError::InvalidInput(
+                pick(self.locale(), "目标仓库不存在", "Repository does not exist").to_string(),
+            )
+        })?;
+
+        if current.pinned_at.is_some() == pinned {
+            return Ok(current);
+        }
+
+        let (next_pinned_at, next_sort_order) = if pinned {
+            (
+                Some(now_unix_millis()),
+                next_bucket_prepend_order(&conn, None, true)?,
+            )
+        } else {
+            (
+                None,
+                next_bucket_prepend_order(&conn, current.group_id.as_deref(), false)?,
+            )
+        };
+
+        conn.execute(
+            "UPDATE repositories SET pinned_at = ?1, sort_order = ?2 WHERE id = ?3",
+            params![next_pinned_at, next_sort_order, id],
+        )?;
+
+        let updated = conn.query_row(
+            "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
+             FROM repositories
+             WHERE id = ?1",
+            params![id],
+            map_repo_row,
+        )?;
+
+        Ok(updated)
+    }
+
+    pub fn repo_group_list(&self) -> Result<Vec<RepoGroupRecord>, DbError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, sort_order, collapsed, created_at, updated_at
+             FROM repo_groups
+             ORDER BY sort_order ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], map_repo_group_row)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn repo_group_create(&self, name: &str) -> Result<RepoGroupRecord, DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidInput(
+                pick(self.locale(), "分组名称不能为空", "Group name cannot be empty")
+                    .to_string(),
+            ));
+        }
+
+        let conn = self.lock_conn()?;
+        let duplicate: Option<String> = conn
+            .query_row(
+                "SELECT id FROM repo_groups WHERE LOWER(name) = LOWER(?1)",
+                params![trimmed],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if duplicate.is_some() {
+            return Err(DbError::InvalidInput(
+                pick(
+                    self.locale(),
+                    "分组名称已存在",
+                    "A group with this name already exists",
+                )
+                .to_string(),
+            ));
+        }
+
+        let next_order: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM repo_groups",
+            [],
+            |row| row.get(0),
+        )?;
+        let id = Uuid::new_v4().to_string();
+        let now = now_unix_millis();
+
+        conn.execute(
+            "INSERT INTO repo_groups (id, name, sort_order, collapsed, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+            params![id, trimmed, next_order, now],
+        )?;
+
+        let created = conn.query_row(
+            "SELECT id, name, sort_order, collapsed, created_at, updated_at
+             FROM repo_groups
+             WHERE id = ?1",
+            params![id],
+            map_repo_group_row,
+        )?;
+        Ok(created)
+    }
+
+    pub fn repo_group_rename(&self, id: &str, name: &str) -> Result<RepoGroupRecord, DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidInput(
+                pick(self.locale(), "分组名称不能为空", "Group name cannot be empty")
+                    .to_string(),
+            ));
+        }
+
+        let conn = self.lock_conn()?;
+        ensure_group_exists(&conn, self.locale(), id)?;
+
+        let duplicate: Option<String> = conn
+            .query_row(
+                "SELECT id FROM repo_groups WHERE LOWER(name) = LOWER(?1) AND id != ?2",
+                params![trimmed, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if duplicate.is_some() {
+            return Err(DbError::InvalidInput(
+                pick(
+                    self.locale(),
+                    "分组名称已存在",
+                    "A group with this name already exists",
+                )
+                .to_string(),
+            ));
+        }
+
+        let now = now_unix_millis();
+        conn.execute(
+            "UPDATE repo_groups SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![trimmed, now, id],
+        )?;
+
+        let updated = conn.query_row(
+            "SELECT id, name, sort_order, collapsed, created_at, updated_at
+             FROM repo_groups
+             WHERE id = ?1",
+            params![id],
+            map_repo_group_row,
+        )?;
+        Ok(updated)
+    }
+
+    pub fn repo_group_toggle_collapse(&self, id: &str, collapsed: bool) -> Result<(), DbError> {
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE repo_groups SET collapsed = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i64::from(collapsed), now_unix_millis(), id],
+        )?;
+        if affected == 0 {
+            return Err(DbError::InvalidInput(
+                pick(self.locale(), "目标分组不存在", "Target group does not exist")
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn repo_group_delete(&self, id: &str) -> Result<(), DbError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+
+        let unpinned_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM repositories
+                 WHERE group_id = ?1 AND pinned_at IS NULL
+                 ORDER BY sort_order ASC, last_opened_at DESC, created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![id], |row| row.get(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+
+        if !unpinned_ids.is_empty() {
+            let base_order: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1
+                 FROM repositories
+                 WHERE pinned_at IS NULL AND group_id IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            for (idx, repo_id) in unpinned_ids.iter().enumerate() {
+                tx.execute(
+                    "UPDATE repositories SET group_id = NULL, sort_order = ?1 WHERE id = ?2",
+                    params![base_order + idx as i64, repo_id],
+                )?;
+            }
+        }
+
+        tx.execute("DELETE FROM repo_groups WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn repo_reorder(
+        &self,
+        group_ids: &[String],
+        repo_orders: &[RepoOrderItem],
+    ) -> Result<(), DbError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let now = now_unix_millis();
+
+        for (idx, gid) in group_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE repo_groups SET sort_order = ?1, updated_at = ?2 WHERE id = ?3",
+                params![idx as i64, now, gid],
+            )?;
+        }
+
+        for item in repo_orders {
+            if let Some(ref gid) = item.group_id {
+                ensure_group_exists(&tx, self.locale(), gid)?;
+            }
+            tx.execute(
+                "UPDATE repositories
+                 SET group_id = ?1, sort_order = ?2, pinned_at = ?3
+                 WHERE id = ?4",
+                params![item.group_id, item.sort_order, item.pinned_at, item.id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn ensure_group_exists(conn: &Connection, locale: AppLocale, id: &str) -> Result<(), DbError> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT id FROM repo_groups WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if found.is_none() {
+        return Err(DbError::InvalidInput(
+            pick(locale, "目标分组不存在", "Target group does not exist").to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn next_bucket_prepend_order(
+    conn: &Connection,
+    group_id: Option<&str>,
+    pinned: bool,
+) -> Result<i64, DbError> {
+    let order = if pinned {
+        conn.query_row(
+            "SELECT COALESCE(MIN(sort_order), 1) - 1
+             FROM repositories
+             WHERE pinned_at IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?
+    } else if let Some(gid) = group_id {
+        conn.query_row(
+            "SELECT COALESCE(MIN(sort_order), 1) - 1
+             FROM repositories
+             WHERE pinned_at IS NULL AND group_id = ?1",
+            params![gid],
+            |row| row.get(0),
+        )?
+    } else {
+        conn.query_row(
+            "SELECT COALESCE(MIN(sort_order), 1) - 1
+             FROM repositories
+             WHERE pinned_at IS NULL AND group_id IS NULL",
+            [],
+            |row| row.get(0),
+        )?
+    };
+    Ok(order)
+}
+
+fn next_group_append_order(conn: &Connection, group_id: Option<&str>) -> Result<i64, DbError> {
+    let order = if let Some(gid) = group_id {
+        conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1
+             FROM repositories
+             WHERE pinned_at IS NULL AND group_id = ?1",
+            params![gid],
+            |row| row.get(0),
+        )?
+    } else {
+        conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1
+             FROM repositories
+             WHERE pinned_at IS NULL AND group_id IS NULL",
+            [],
+            |row| row.get(0),
+        )?
+    };
+    Ok(order)
 }
 
 fn run_migrations(conn: &mut Connection) -> Result<(), DbError> {
@@ -403,7 +874,7 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
 
-        for expected in ["schema_migrations", "app_kv", "repositories"] {
+        for expected in ["schema_migrations", "app_kv", "repositories", "repo_groups"] {
             assert!(
                 tables.contains(&expected.to_string()),
                 "missing table {expected}, got {tables:?}"
@@ -419,14 +890,139 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
 
-        assert!(indexes.contains(&"idx_repositories_order".to_string()));
+        for expected_idx in [
+            "idx_repositories_order",
+            "idx_repo_groups_order",
+            "idx_repositories_group_order",
+        ] {
+            assert!(
+                indexes.contains(&expected_idx.to_string()),
+                "missing index {expected_idx}, got {indexes:?}"
+            );
+        }
 
         let applied_version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(applied_version, 1);
+        assert_eq!(applied_version, 2);
+    }
+
+    #[test]
+    fn migration_001_to_002_backfills_sort_order() {
+        let dir = tempdir().expect("create temp dir");
+        let db_file = dir.path().join("legacy.sqlite");
+
+        {
+            let conn = Connection::open(&db_file).expect("open legacy sqlite");
+            conn.execute_batch(SCHEMA_MIGRATIONS_DDL).unwrap();
+            conn.execute_batch(MIGRATION_001_INITIAL).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, '001_initial_schema', 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO repositories (id, path, name, head_label, pinned_at, last_opened_at, created_at)
+                 VALUES ('r1', '/tmp/r1', 'r1', 'main', NULL, 200, 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO repositories (id, path, name, head_label, pinned_at, last_opened_at, created_at)
+                 VALUES ('r2', '/tmp/r2', 'r2', 'dev', 500, 150, 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO repositories (id, path, name, head_label, pinned_at, last_opened_at, created_at)
+                 VALUES ('r3', '/tmp/r3', 'r3', 'feat', NULL, 300, 100)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_file).expect("upgrade to v2");
+        let list = db.repo_list().unwrap();
+        assert_eq!(
+            list.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r2", "r3", "r1"]
+        );
+        assert_eq!(list[0].sort_order, 0);
+        assert_eq!(list[1].sort_order, 1);
+        assert_eq!(list[2].sort_order, 2);
+        assert!(list.iter().all(|r| r.group_id.is_none()));
+    }
+
+    #[test]
+    fn repo_groups_pinning_reorder_and_safe_delete() {
+        let db = Database::open_in_memory().unwrap();
+
+        let core = db.repo_group_create("Core").unwrap();
+        let tools = db.repo_group_create("Tools").unwrap();
+        assert!(db.repo_group_create("core").is_err());
+        assert!(db.repo_group_create("   ").is_err());
+
+        let renamed = db.repo_group_rename(&tools.id, "DevTools").unwrap();
+        assert_eq!(renamed.name, "DevTools");
+        assert!(db.repo_group_rename(&tools.id, "CORE").is_err());
+
+        db.repo_group_toggle_collapse(&core.id, true).unwrap();
+        let groups = db.repo_group_list().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups[0].collapsed);
+
+        let a = db
+            .repo_upsert_in_group("/repos/a", "a", "main", Some(&core.id))
+            .unwrap();
+        let b = db
+            .repo_upsert_in_group("/repos/b", "b", "dev", Some(&core.id))
+            .unwrap();
+        assert_eq!(a.group_id.as_deref(), Some(core.id.as_str()));
+        assert_eq!(b.group_id.as_deref(), Some(core.id.as_str()));
+
+        // Pinning keeps group_id intact; unpinning keeps it in the original group
+        let pinned_a = db.repo_set_pinned(&a.id, true).unwrap();
+        assert!(pinned_a.pinned_at.is_some());
+        assert_eq!(pinned_a.group_id.as_deref(), Some(core.id.as_str()));
+
+        let unpinned_a = db.repo_set_pinned(&a.id, false).unwrap();
+        assert!(unpinned_a.pinned_at.is_none());
+        assert_eq!(unpinned_a.group_id.as_deref(), Some(core.id.as_str()));
+
+        // Atomic reorder across groups & repos
+        db.repo_reorder(
+            &[tools.id.clone(), core.id.clone()],
+            &[
+                RepoOrderItem {
+                    id: b.id.clone(),
+                    group_id: Some(tools.id.clone()),
+                    sort_order: 0,
+                    pinned_at: None,
+                },
+                RepoOrderItem {
+                    id: a.id.clone(),
+                    group_id: Some(core.id.clone()),
+                    sort_order: 0,
+                    pinned_at: Some(999),
+                },
+            ],
+        )
+        .unwrap();
+
+        let reordered_groups = db.repo_group_list().unwrap();
+        assert_eq!(reordered_groups[0].id, tools.id);
+        assert_eq!(reordered_groups[1].id, core.id);
+
+        // Deleting a group preserves repositories and returns them to ungrouped
+        db.repo_group_delete(&tools.id).unwrap();
+        db.repo_group_delete(&core.id).unwrap();
+        assert!(db.repo_group_list().unwrap().is_empty());
+
+        let final_repos = db.repo_list().unwrap();
+        assert_eq!(final_repos.len(), 2);
+        assert!(final_repos.iter().all(|r| r.group_id.is_none()));
     }
 
     #[test]

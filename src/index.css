@@ -13,6 +13,46 @@
   -webkit-app-region: no-drag;
 }
 
+/* 侧栏仓库拖拽插入指示线（2px 实线 + 左侧 6px 圆形锚点） */
+.mono-drop-line {
+  position: relative;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent);
+  pointer-events: none;
+}
+
+.mono-drop-line::before {
+  content: '';
+  position: absolute;
+  left: -2px;
+  top: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent);
+}
+
+@keyframes mono-expand-progress {
+  from {
+    width: 0%;
+  }
+  to {
+    width: 100%;
+  }
+}
+
+.mono-expand-bar {
+  animation: mono-expand-progress 450ms linear forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mono-expand-bar {
+    animation: none;
+    width: 100%;
+  }
+}
+
 /* Mono 2.0 桌面端 14 档排版工具类（Web 与桌面端指南第 2.2 节） */
 @utility type-page-title {
   font-family: var(--font-sans);

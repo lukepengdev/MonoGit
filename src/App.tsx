@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MotionConfig } from 'framer-motion'
 import { ArrowDown, ArrowUp, Download, FolderPlus } from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
-import type { WorkspaceViewId } from '@/components/layout/Sidebar'
+import type { SidebarReorderCommit, WorkspaceViewId } from '@/components/layout/Sidebar'
 import { Button, ConfirmDialog, ToastProvider, Tooltip, hasOpenDialog, useToast } from '@/components/ui'
 import { installNativeContextMenuGuard } from '@/lib/desktop-behavior'
 import { I18nProvider, useI18n } from '@/lib/i18n'
@@ -24,12 +24,19 @@ import {
   repoDiffFile,
   repoDiscard,
   repoFetch,
+  repoGroupCreate,
+  repoGroupDelete,
+  repoGroupList,
+  repoGroupRename,
+  repoGroupToggleCollapse,
   repoList,
   repoLogPage,
   repoMergeBranch,
   repoPull,
   repoPush,
   repoRemove,
+  repoReorder,
+  repoSetPinned,
   repoStage,
   repoStashApply,
   repoStashDrop,
@@ -51,6 +58,7 @@ import {
   type DiffHunk,
   type FileDiff,
   type GitEnvironment,
+  type RepoGroupRecord,
   type RepoRecord,
   type RepoStatus,
   type StashEntry,
@@ -104,10 +112,13 @@ function MonoGitWorkspace() {
   const { t } = useI18n()
   const { toast } = useToast()
 
+  const [groups, setGroups] = useState<RepoGroupRecord[]>([])
   const [repos, setRepos] = useState<RepoRecord[]>([])
   const [activeRepoId, setActiveRepoId] = useState<string | null>(null)
   const [pendingRemoveRepo, setPendingRemoveRepo] = useState<RepoRecord | null>(null)
   const [removingRepo, setRemovingRepo] = useState(false)
+  const [pendingDeleteGroup, setPendingDeleteGroup] = useState<RepoGroupRecord | null>(null)
+  const [deletingGroup, setDeletingGroup] = useState(false)
   const [activeWorktreePath, setActiveWorktreePath] = useState<string | null>(null)
   const [activeView, setActiveView] = useState<WorkspaceViewId>('changes')
   const [gitEnv, setGitEnv] = useState<GitEnvironment | null>(null)
@@ -215,7 +226,8 @@ function MonoGitWorkspace() {
 
   const loadRepos = useCallback(async () => {
     try {
-      const list = await repoList()
+      const [groupItems, list] = await Promise.all([repoGroupList(), repoList()])
+      setGroups(groupItems)
       setRepos(list)
       setActiveRepoId((current) => {
         if (current && list.some((item) => item.id === current)) return current
@@ -1252,33 +1264,240 @@ function MonoGitWorkspace() {
     }
   }, [effectiveRepoPath, loadStashes, pendingDropStash, t, toast])
 
-  const handleOpenRepo = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      toast({
-        title: t('workspace.toast.browserDialogHint'),
-        variant: 'info',
-      })
-      return
-    }
+  const handleToggleGroupCollapse = useCallback(
+    async (id: string, collapsed: boolean) => {
+      setGroups((current) =>
+        current.map((item) => (item.id === id ? { ...item, collapsed } : item)),
+      )
+      try {
+        await repoGroupToggleCollapse(id, collapsed)
+      } catch (err) {
+        setGroups((current) =>
+          current.map((item) => (item.id === id ? { ...item, collapsed: !collapsed } : item)),
+        )
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
+  )
+
+  const handleOpenRepo = useCallback(
+    async (groupId?: string | null) => {
+      if (!isTauriRuntime()) {
+        toast({
+          title: t('workspace.toast.browserDialogHint'),
+          variant: 'info',
+        })
+        return
+      }
+      try {
+        const selected = await openDirectoryDialog()
+        if (!selected) return
+        const added = await repoAdd(selected, groupId ?? null)
+        setRepos((prev) => [added, ...prev.filter((item) => item.id !== added.id)])
+        setActiveRepoId(added.id)
+        if (groupId) {
+          const targetGroup = groups.find((g) => g.id === groupId)
+          if (targetGroup?.collapsed) {
+            void handleToggleGroupCollapse(groupId, false)
+          }
+        }
+        toast({
+          title: t('workspace.toast.repoAdded', { name: added.name }),
+          variant: 'success',
+          duration: 2400,
+        })
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.repoAddFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [groups, handleToggleGroupCollapse, t, toast],
+  )
+
+  const handleTogglePinRepo = useCallback(
+    async (repo: RepoRecord) => {
+      const nextPinned = repo.pinnedAt === null
+      try {
+        const updated = await repoSetPinned(repo.id, nextPinned)
+        setRepos((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
+        toast({
+          title: t(
+            nextPinned ? 'shell.sidebar.repoPinnedToast' : 'shell.sidebar.repoUnpinnedToast',
+            { name: repo.name },
+          ),
+          variant: 'neutral',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
+  )
+
+  const handleCreateGroup = useCallback(
+    async (name: string): Promise<RepoGroupRecord | null> => {
+      const trimmed = name.trim()
+      if (!trimmed) return null
+      if (groups.some((g) => g.name.toLowerCase() === trimmed.toLowerCase())) {
+        toast({
+          title: t('shell.sidebar.groupDuplicateError', { name: trimmed }),
+          variant: 'warning',
+        })
+        return null
+      }
+      try {
+        const created = await repoGroupCreate(trimmed)
+        setGroups((prev) => [...prev, created])
+        toast({
+          title: t('shell.sidebar.groupCreatedToast', { name: created.name }),
+          variant: 'success',
+          duration: 2000,
+        })
+        return created
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return null
+      }
+    },
+    [groups, t, toast],
+  )
+
+  const handleRenameGroup = useCallback(
+    async (id: string, name: string): Promise<boolean> => {
+      const trimmed = name.trim()
+      if (!trimmed) return false
+      if (groups.some((g) => g.id !== id && g.name.toLowerCase() === trimmed.toLowerCase())) {
+        toast({
+          title: t('shell.sidebar.groupDuplicateError', { name: trimmed }),
+          variant: 'warning',
+        })
+        return false
+      }
+      try {
+        const updated = await repoGroupRename(id, trimmed)
+        setGroups((prev) => prev.map((item) => (item.id === id ? updated : item)))
+        toast({
+          title: t('shell.sidebar.groupRenamedToast', { name: updated.name }),
+          variant: 'success',
+          duration: 2000,
+        })
+        return true
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      }
+    },
+    [groups, t, toast],
+  )
+
+  const handleRequestDeleteGroup = useCallback(
+    async (group: RepoGroupRecord) => {
+      const memberCount = repos.filter((r) => r.groupId === group.id).length
+      if (memberCount === 0) {
+        try {
+          await repoGroupDelete(group.id)
+          setGroups((prev) => prev.filter((item) => item.id !== group.id))
+          toast({
+            title: t('shell.sidebar.groupDeletedToast', { name: group.name }),
+            variant: 'neutral',
+            duration: 2000,
+          })
+        } catch (err) {
+          toast({
+            title: t('error.actionFailed'),
+            description: formatInvokeError(err),
+            variant: 'danger',
+          })
+        }
+        return
+      }
+      setPendingDeleteGroup(group)
+    },
+    [repos, t, toast],
+  )
+
+  const handleConfirmDeleteGroup = useCallback(async () => {
+    const target = pendingDeleteGroup
+    if (!target || deletingGroup) return
+    setDeletingGroup(true)
     try {
-      const selected = await openDirectoryDialog()
-      if (!selected) return
-      const added = await repoAdd(selected)
-      setRepos((prev) => [added, ...prev.filter((item) => item.id !== added.id)])
-      setActiveRepoId(added.id)
+      await repoGroupDelete(target.id)
+      const [nextGroups, nextRepos] = await Promise.all([repoGroupList(), repoList()])
+      setGroups(nextGroups)
+      setRepos(nextRepos)
+      setPendingDeleteGroup(null)
       toast({
-        title: t('workspace.toast.repoAdded', { name: added.name }),
-        variant: 'success',
+        title: t('shell.sidebar.groupDeletedWithReposToast', { name: target.name }),
+        variant: 'neutral',
         duration: 2400,
       })
     } catch (err) {
       toast({
-        title: t('workspace.toast.repoAddFailed'),
+        title: t('error.actionFailed'),
         description: formatInvokeError(err),
         variant: 'danger',
       })
+    } finally {
+      setDeletingGroup(false)
     }
-  }, [t, toast])
+  }, [deletingGroup, pendingDeleteGroup, t, toast])
+
+  const handleReorderCommit = useCallback(
+    async (commit: SidebarReorderCommit) => {
+      const prevGroups = groups
+      const prevRepos = repos
+      if (commit.nextGroups) {
+        setGroups(commit.nextGroups)
+      }
+      if (commit.nextRepos) {
+        setRepos(commit.nextRepos)
+      }
+      if (commit.toastMessage) {
+        toast({
+          title: commit.toastMessage,
+          variant: 'neutral',
+          duration: 1800,
+        })
+      }
+      try {
+        await repoReorder(commit.groupIds ?? [], commit.repoOrders ?? [])
+      } catch (err) {
+        if (commit.nextGroups) {
+          setGroups(prevGroups)
+        }
+        if (commit.nextRepos) {
+          setRepos(prevRepos)
+        }
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [groups, repos, t, toast],
+  )
 
   const handleConfirmRemoveRepo = useCallback(async () => {
     const target = pendingRemoveRepo
@@ -1424,6 +1643,15 @@ function MonoGitWorkspace() {
   }
   const displayRemoveRepo = pendingRemoveRepo ?? lastPendingRemoveRepoRef.current
 
+  const lastPendingDeleteGroupRef = useRef<RepoGroupRecord | null>(null)
+  if (pendingDeleteGroup) {
+    lastPendingDeleteGroupRef.current = pendingDeleteGroup
+  }
+  const displayDeleteGroup = pendingDeleteGroup ?? lastPendingDeleteGroupRef.current
+  const displayDeleteGroupRepoCount = displayDeleteGroup
+    ? repos.filter((r) => r.groupId === displayDeleteGroup.id).length
+    : 0
+
   const pageTitle = activeRepo
     ? activeRepo.name
     : activeView === 'changes'
@@ -1558,6 +1786,7 @@ function MonoGitWorkspace() {
   return (
     <>
       <AppShell
+        groups={groups}
         repos={repos}
         activeRepoId={activeRepoId}
         activeView={activeView}
@@ -1569,8 +1798,14 @@ function MonoGitWorkspace() {
         behind={status?.behind}
         headerActions={headerActions}
         onSelectRepo={setActiveRepoId}
-        onAddRepo={() => void handleOpenRepo()}
+        onAddRepo={(groupId) => void handleOpenRepo(groupId)}
         onRemoveRepo={setPendingRemoveRepo}
+        onTogglePinRepo={(repo) => void handleTogglePinRepo(repo)}
+        onCreateGroup={handleCreateGroup}
+        onRenameGroup={handleRenameGroup}
+        onToggleGroupCollapse={(id, collapsed) => void handleToggleGroupCollapse(id, collapsed)}
+        onRequestDeleteGroup={(group) => void handleRequestDeleteGroup(group)}
+        onReorderCommit={(commit) => void handleReorderCommit(commit)}
         onSelectView={setActiveView}
         settingsOpen={settingsOpen}
         onOpenSettings={() => setSettingsOpen(true)}
@@ -1683,6 +1918,27 @@ function MonoGitWorkspace() {
         destructive
         isLoading={removingRepo}
         onConfirm={handleConfirmRemoveRepo}
+      />
+
+      <ConfirmDialog
+        open={pendingDeleteGroup !== null}
+        onOpenChange={(open) => {
+          if (!open && !deletingGroup) setPendingDeleteGroup(null)
+        }}
+        title={
+          displayDeleteGroup
+            ? t('shell.sidebar.deleteGroupConfirmTitle', { name: displayDeleteGroup.name })
+            : ''
+        }
+        description={
+          displayDeleteGroup
+            ? t('shell.sidebar.deleteGroupConfirmDesc', { count: displayDeleteGroupRepoCount })
+            : ''
+        }
+        confirmText={t('shell.sidebar.deleteGroupConfirmAction')}
+        destructive
+        isLoading={deletingGroup}
+        onConfirm={handleConfirmDeleteGroup}
       />
     </>
   )

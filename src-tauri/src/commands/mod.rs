@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
-use crate::db::{KvEntry, RepoRecord};
+use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
 use crate::git::branch::{BranchInfo, SyncResult};
 use crate::git::diff::FileDiff;
 use crate::git::log::{CommitFileChange, CommitLogPage};
@@ -122,14 +122,19 @@ pub fn repo_list(state: State<'_, AppState>) -> Result<Vec<RepoRecord>, String> 
 }
 
 #[tauri::command]
-pub async fn repo_add(state: State<'_, AppState>, path: String) -> Result<RepoRecord, String> {
+pub async fn repo_add(
+    state: State<'_, AppState>,
+    path: String,
+    group_id: Option<String>,
+) -> Result<RepoRecord, String> {
     let inspection = state.git.inspect_repo(Path::new(path.trim())).await?;
     state
         .db
-        .repo_upsert(
+        .repo_upsert_in_group(
             &inspection.root_path,
             &inspection.name,
             &inspection.head_label,
+            group_id.as_deref(),
         )
         .map_err(|e| e.to_localized_string(state.locale.current()))
 }
@@ -139,6 +144,81 @@ pub fn repo_remove(state: State<'_, AppState>, id: String) -> Result<(), String>
     state
         .db
         .repo_remove(&id)
+        .map_err(|e| e.to_localized_string(state.locale.current()))
+}
+
+#[tauri::command]
+pub fn repo_set_pinned(
+    state: State<'_, AppState>,
+    id: String,
+    pinned: bool,
+) -> Result<RepoRecord, String> {
+    state
+        .db
+        .repo_set_pinned(&id, pinned)
+        .map_err(|e| e.to_localized_string(state.locale.current()))
+}
+
+#[tauri::command]
+pub fn repo_group_list(state: State<'_, AppState>) -> Result<Vec<RepoGroupRecord>, String> {
+    state
+        .db
+        .repo_group_list()
+        .map_err(|e| e.to_localized_string(state.locale.current()))
+}
+
+#[tauri::command]
+pub fn repo_group_create(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<RepoGroupRecord, String> {
+    state
+        .db
+        .repo_group_create(&name)
+        .map_err(|e| e.to_localized_string(state.locale.current()))
+}
+
+#[tauri::command]
+pub fn repo_group_rename(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<RepoGroupRecord, String> {
+    state
+        .db
+        .repo_group_rename(&id, &name)
+        .map_err(|e| e.to_localized_string(state.locale.current()))
+}
+
+#[tauri::command]
+pub fn repo_group_toggle_collapse(
+    state: State<'_, AppState>,
+    id: String,
+    collapsed: bool,
+) -> Result<(), String> {
+    state
+        .db
+        .repo_group_toggle_collapse(&id, collapsed)
+        .map_err(|e| e.to_localized_string(state.locale.current()))
+}
+
+#[tauri::command]
+pub fn repo_group_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state
+        .db
+        .repo_group_delete(&id)
+        .map_err(|e| e.to_localized_string(state.locale.current()))
+}
+
+#[tauri::command]
+pub fn repo_reorder(
+    state: State<'_, AppState>,
+    group_ids: Vec<String>,
+    repo_orders: Vec<RepoOrderItem>,
+) -> Result<(), String> {
+    state
+        .db
+        .repo_reorder(&group_ids, &repo_orders)
         .map_err(|e| e.to_localized_string(state.locale.current()))
 }
 

@@ -1,9 +1,10 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import type { RepoRecord } from '@/lib/tauri'
-import { Sidebar, type WorkspaceViewId } from './Sidebar'
+import type { RepoGroupRecord, RepoRecord } from '@/lib/tauri'
+import { Sidebar, type SidebarReorderCommit, type WorkspaceViewId } from './Sidebar'
 import { TopBar } from './TopBar'
 
 export interface AppShellProps {
+  groups: readonly RepoGroupRecord[]
   repos: readonly RepoRecord[]
   activeRepoId: string | null
   activeView: WorkspaceViewId
@@ -15,8 +16,14 @@ export interface AppShellProps {
   behind?: number
   headerActions?: ReactNode
   onSelectRepo: (id: string) => void
-  onAddRepo: () => void
+  onAddRepo: (groupId?: string | null) => void
   onRemoveRepo: (repo: RepoRecord) => void
+  onTogglePinRepo: (repo: RepoRecord) => void
+  onCreateGroup: (name: string) => Promise<RepoGroupRecord | null>
+  onRenameGroup: (id: string, name: string) => Promise<boolean>
+  onToggleGroupCollapse: (id: string, collapsed: boolean) => void
+  onRequestDeleteGroup: (group: RepoGroupRecord) => void
+  onReorderCommit: (commit: SidebarReorderCommit) => void
   onSelectView: (view: WorkspaceViewId) => void
   settingsOpen: boolean
   onOpenSettings: () => void
@@ -28,6 +35,7 @@ export interface AppShellProps {
  * 左侧 232px 仓库与视图栏 + 右侧 56px 顶栏 + 视口锁定双栏工作区画布。
  */
 export function AppShell({
+  groups,
   repos,
   activeRepoId,
   activeView,
@@ -41,6 +49,12 @@ export function AppShell({
   onSelectRepo,
   onAddRepo,
   onRemoveRepo,
+  onTogglePinRepo,
+  onCreateGroup,
+  onRenameGroup,
+  onToggleGroupCollapse,
+  onRequestDeleteGroup,
+  onReorderCommit,
   onSelectView,
   settingsOpen,
   onOpenSettings,
@@ -60,6 +74,7 @@ export function AppShell({
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg)] text-[var(--text-primary)]">
       <Sidebar
+        groups={groups}
         repos={repos}
         activeRepoId={activeRepoId}
         activeView={activeView}
@@ -67,6 +82,12 @@ export function AppShell({
         onSelectRepo={onSelectRepo}
         onAddRepo={onAddRepo}
         onRemoveRepo={onRemoveRepo}
+        onTogglePinRepo={onTogglePinRepo}
+        onCreateGroup={onCreateGroup}
+        onRenameGroup={onRenameGroup}
+        onToggleGroupCollapse={onToggleGroupCollapse}
+        onRequestDeleteGroup={onRequestDeleteGroup}
+        onReorderCommit={onReorderCommit}
         onSelectView={onSelectView}
         settingsOpen={settingsOpen}
         onOpenSettings={onOpenSettings}
