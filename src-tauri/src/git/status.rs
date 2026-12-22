@@ -1,0 +1,248 @@
+use serde::Serialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusFile {
+    pub path: String,
+    pub orig_path: Option<String>,
+    pub status: String,
+    pub staged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoStatus {
+    pub branch: String,
+    pub is_detached: bool,
+    pub is_initial_commit: bool,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub staged: Vec<StatusFile>,
+    pub unstaged: Vec<StatusFile>,
+}
+
+fn normalize_status_char(ch: char) -> String {
+    match ch {
+        'M' | 'T' => "M".to_string(),
+        'A' => "A".to_string(),
+        'D' => "D".to_string(),
+        'R' => "R".to_string(),
+        'C' => "C".to_string(),
+        'U' => "U".to_string(),
+        '?' => "?".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 解析 `git status --porcelain=v2 --branch -z -uall` 字节输出。
+/// 严格按 NUL 分隔消费重命名/复制条目紧随其后的原路径，天然支持中文与特殊字符路径。
+pub fn parse_porcelain_v2_z(bytes: &[u8]) -> RepoStatus {
+    let mut branch = String::new();
+    let mut is_detached = false;
+    let mut is_initial_commit = false;
+    let mut upstream: Option<String> = None;
+    let mut ahead: u32 = 0;
+    let mut behind: u32 = 0;
+    let mut staged: Vec<StatusFile> = Vec::new();
+    let mut unstaged: Vec<StatusFile> = Vec::new();
+
+    let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut i = 0;
+
+    while i < parts.len() {
+        let raw = parts[i];
+        i += 1;
+        if raw.is_empty() {
+            continue;
+        }
+
+        let entry = String::from_utf8_lossy(raw);
+
+        if let Some(rest) = entry.strip_prefix("# ") {
+            if rest == "branch.oid (initial)" {
+                is_initial_commit = true;
+            } else if let Some(head) = rest.strip_prefix("branch.head ") {
+                if head == "(detached)" {
+                    is_detached = true;
+                } else {
+                    branch = head.to_string();
+                }
+            } else if let Some(up) = rest.strip_prefix("branch.upstream ") {
+                if !up.is_empty() {
+                    upstream = Some(up.to_string());
+                }
+            } else if let Some(ab) = rest.strip_prefix("branch.ab ") {
+                for token in ab.split_whitespace() {
+                    if let Some(plus) = token.strip_prefix('+') {
+                        ahead = plus.parse::<u32>().unwrap_or(0);
+                    } else if let Some(minus) = token.strip_prefix('-') {
+                        behind = minus.parse::<u32>().unwrap_or(0);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if entry.starts_with("1 ") {
+            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+            let fields: Vec<&str> = entry.splitn(9, ' ').collect();
+            if fields.len() == 9 {
+                let mut xy = fields[1].chars();
+                let x = xy.next().unwrap_or('.');
+                let y = xy.next().unwrap_or('.');
+                let path = fields[8].to_string();
+
+                if x != '.' {
+                    staged.push(StatusFile {
+                        path: path.clone(),
+                        orig_path: None,
+                        status: normalize_status_char(x),
+                        staged: true,
+                    });
+                }
+                if y != '.' {
+                    unstaged.push(StatusFile {
+                        path,
+                        orig_path: None,
+                        status: normalize_status_char(y),
+                        staged: false,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if entry.starts_with("2 ") {
+            // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <Xscore> <path>\0<origPath>
+            let fields: Vec<&str> = entry.splitn(10, ' ').collect();
+            let orig_path = if i < parts.len() && !parts[i].is_empty() {
+                let orig = String::from_utf8_lossy(parts[i]).into_owned();
+                i += 1;
+                Some(orig)
+            } else {
+                None
+            };
+
+            if fields.len() == 10 {
+                let mut xy = fields[1].chars();
+                let x = xy.next().unwrap_or('.');
+                let y = xy.next().unwrap_or('.');
+                let path = fields[9].to_string();
+
+                if x != '.' {
+                    staged.push(StatusFile {
+                        path: path.clone(),
+                        orig_path,
+                        status: normalize_status_char(x),
+                        staged: true,
+                    });
+                }
+                if y != '.' {
+                    unstaged.push(StatusFile {
+                        path,
+                        orig_path: None,
+                        status: normalize_status_char(y),
+                        staged: false,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if entry.starts_with("u ") {
+            // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+            let fields: Vec<&str> = entry.splitn(11, ' ').collect();
+            if fields.len() == 11 {
+                unstaged.push(StatusFile {
+                    path: fields[10].to_string(),
+                    orig_path: None,
+                    status: "U".to_string(),
+                    staged: false,
+                });
+            }
+            continue;
+        }
+
+        if let Some(path) = entry.strip_prefix("? ") {
+            unstaged.push(StatusFile {
+                path: path.to_string(),
+                orig_path: None,
+                status: "?".to_string(),
+                staged: false,
+            });
+        }
+    }
+
+    staged.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.status.cmp(&b.status)));
+    unstaged.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.status.cmp(&b.status)));
+
+    RepoStatus {
+        branch,
+        is_detached,
+        is_initial_commit,
+        upstream,
+        ahead,
+        behind,
+        staged,
+        unstaged,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_initial_branch_dual_changes_rename_conflict_and_chinese_paths() {
+        let records = [
+            "# branch.oid (initial)",
+            "# branch.head main",
+            "# branch.upstream origin/main",
+            "# branch.ab +2 -1",
+            "1 MM N... 100644 100644 100644 abcdef0 1234567 src/文档 说明.md",
+            "2 R. N... 100644 100644 100644 abcdef0 1234567 R100 src/新名字.ts",
+            "src/旧名字.ts",
+            "u UU N... 100644 100644 100644 100644 aaa bbb ccc src/conflict.rs",
+            "? notes/草稿.txt",
+        ];
+        let mut raw = Vec::new();
+        for rec in records {
+            raw.extend_from_slice(rec.as_bytes());
+            raw.push(0);
+        }
+
+        let status = parse_porcelain_v2_z(&raw);
+        assert_eq!(status.branch, "main");
+        assert!(!status.is_detached);
+        assert!(status.is_initial_commit);
+        assert_eq!(status.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(status.ahead, 2);
+        assert_eq!(status.behind, 1);
+
+        assert_eq!(status.staged.len(), 2);
+        assert_eq!(status.staged[0].path, "src/文档 说明.md");
+        assert_eq!(status.staged[0].status, "M");
+        assert!(status.staged[0].staged);
+        assert_eq!(status.staged[1].path, "src/新名字.ts");
+        assert_eq!(status.staged[1].orig_path.as_deref(), Some("src/旧名字.ts"));
+        assert_eq!(status.staged[1].status, "R");
+
+        assert_eq!(status.unstaged.len(), 3);
+        assert_eq!(status.unstaged[0].path, "notes/草稿.txt");
+        assert_eq!(status.unstaged[0].status, "?");
+        assert_eq!(status.unstaged[1].path, "src/conflict.rs");
+        assert_eq!(status.unstaged[1].status, "U");
+        assert_eq!(status.unstaged[2].path, "src/文档 说明.md");
+        assert_eq!(status.unstaged[2].status, "M");
+        assert!(!status.unstaged[2].staged);
+    }
+
+    #[test]
+    fn parses_detached_head() {
+        let raw = b"# branch.oid 1234567890\0# branch.head (detached)\0";
+        let status = parse_porcelain_v2_z(raw);
+        assert!(status.is_detached);
+        assert_eq!(status.branch, "");
+    }
+}

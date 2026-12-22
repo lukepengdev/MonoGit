@@ -1,0 +1,377 @@
+use serde::Serialize;
+
+pub const MAX_DIFF_BYTES: usize = 1_048_576;
+pub const MAX_DIFF_LINES: usize = 15_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiffLineKind {
+    Context,
+    Add,
+    Delete,
+    NoNewline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffHunk {
+    pub id: String,
+    pub header: String,
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub raw_patch: String,
+    pub lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiff {
+    pub path: String,
+    pub orig_path: Option<String>,
+    pub staged: bool,
+    pub is_untracked: bool,
+    pub is_binary: bool,
+    pub too_large: bool,
+    pub byte_size: usize,
+    pub additions: u32,
+    pub deletions: u32,
+    pub file_header: String,
+    pub hunks: Vec<DiffHunk>,
+}
+
+fn empty_diff(path: &str, staged: bool, is_untracked: bool, byte_size: usize) -> FileDiff {
+    FileDiff {
+        path: path.to_string(),
+        orig_path: None,
+        staged,
+        is_untracked,
+        is_binary: false,
+        too_large: false,
+        byte_size,
+        additions: 0,
+        deletions: 0,
+        file_header: String::new(),
+        hunks: Vec::new(),
+    }
+}
+
+fn parse_range_token(token: &str) -> Option<(u32, u32)> {
+    if let Some((start_s, count_s)) = token.split_once(',') {
+        let start = start_s.parse::<u32>().ok()?;
+        let count = count_s.parse::<u32>().ok()?;
+        Some((start, count))
+    } else {
+        let start = token.parse::<u32>().ok()?;
+        Some((start, 1))
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
+    let trimmed = line.strip_suffix('\n').unwrap_or(line).strip_suffix('\r').unwrap_or(line);
+    let after_prefix = trimmed.strip_prefix("@@ ")?;
+    let end_marker = after_prefix.find(" @@")?;
+    let range_part = &after_prefix[..end_marker];
+    let mut parts = range_part.split_whitespace();
+    let old_tok = parts.next()?.strip_prefix('-')?;
+    let new_tok = parts.next()?.strip_prefix('+')?;
+    let (old_start, old_lines) = parse_range_token(old_tok)?;
+    let (new_start, new_lines) = parse_range_token(new_tok)?;
+    Some((old_start, old_lines, new_start, new_lines))
+}
+
+fn display_line_content(raw_line: &str) -> String {
+    let no_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+    no_lf.strip_suffix('\r').unwrap_or(no_lf).to_string()
+}
+
+/// 解析 `git diff --no-ext-diff --no-color --unified=3` 输出，保留完整 file_header 与各 hunk 的 raw_patch。
+pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
+    let byte_size = raw.len();
+    if byte_size > MAX_DIFF_BYTES {
+        let mut out = empty_diff(path, staged, false, byte_size);
+        out.too_large = true;
+        return out;
+    }
+
+    let mut file_header = String::new();
+    let mut orig_path: Option<String> = None;
+    let mut hunks: Vec<DiffHunk> = Vec::new();
+    let mut additions: u32 = 0;
+    let mut deletions: u32 = 0;
+    let mut total_lines: usize = 0;
+
+    let mut current_hunk: Option<(DiffHunk, u32, u32)> = None;
+
+    for raw_line in raw.split_inclusive('\n') {
+        let clean_line = display_line_content(raw_line);
+
+        if current_hunk.is_none()
+            && !clean_line.starts_with("@@ ")
+            && (clean_line.starts_with("Binary files ") || clean_line == "GIT binary patch")
+        {
+            let mut out = empty_diff(path, staged, false, byte_size);
+            out.orig_path = orig_path;
+            out.is_binary = true;
+            return out;
+        }
+
+        if let Some((old_start, old_lines, new_start, new_lines)) = parse_hunk_header(&clean_line) {
+            if let Some((prev, _, _)) = current_hunk.take() {
+                hunks.push(prev);
+            }
+            let hunk_idx = hunks.len();
+            let hunk = DiffHunk {
+                id: format!("hunk-{hunk_idx}-{old_start}-{new_start}"),
+                header: clean_line,
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                raw_patch: raw_line.to_string(),
+                lines: Vec::new(),
+            };
+            current_hunk = Some((hunk, old_start, new_start));
+            continue;
+        }
+
+        if let Some((ref mut hunk, ref mut old_cur, ref mut new_cur)) = current_hunk {
+            total_lines += 1;
+            if total_lines > MAX_DIFF_LINES {
+                let mut out = empty_diff(path, staged, false, byte_size);
+                out.orig_path = orig_path;
+                out.too_large = true;
+                return out;
+            }
+
+            hunk.raw_patch.push_str(raw_line);
+
+            if let Some(rest) = clean_line.strip_prefix('+') {
+                let line_num = *new_cur;
+                *new_cur += 1;
+                additions += 1;
+                hunk.lines.push(DiffLine {
+                    kind: DiffLineKind::Add,
+                    old_line: None,
+                    new_line: Some(line_num),
+                    content: rest.to_string(),
+                });
+            } else if let Some(rest) = clean_line.strip_prefix('-') {
+                let line_num = *old_cur;
+                *old_cur += 1;
+                deletions += 1;
+                hunk.lines.push(DiffLine {
+                    kind: DiffLineKind::Delete,
+                    old_line: Some(line_num),
+                    new_line: None,
+                    content: rest.to_string(),
+                });
+            } else if clean_line.starts_with('\\') {
+                hunk.lines.push(DiffLine {
+                    kind: DiffLineKind::NoNewline,
+                    old_line: None,
+                    new_line: None,
+                    content: clean_line,
+                });
+            } else {
+                let rest = clean_line.strip_prefix(' ').unwrap_or(&clean_line);
+                let old_num = *old_cur;
+                let new_num = *new_cur;
+                *old_cur += 1;
+                *new_cur += 1;
+                hunk.lines.push(DiffLine {
+                    kind: DiffLineKind::Context,
+                    old_line: Some(old_num),
+                    new_line: Some(new_num),
+                    content: rest.to_string(),
+                });
+            }
+        } else {
+            if let Some(renamed_from) = clean_line.strip_prefix("rename from ") {
+                orig_path = Some(renamed_from.to_string());
+            }
+            file_header.push_str(raw_line);
+        }
+    }
+
+    if let Some((last, _, _)) = current_hunk.take() {
+        hunks.push(last);
+    }
+
+    FileDiff {
+        path: path.to_string(),
+        orig_path,
+        staged,
+        is_untracked: false,
+        is_binary: false,
+        too_large: false,
+        byte_size,
+        additions,
+        deletions,
+        file_header,
+        hunks,
+    }
+}
+
+/// 将未跟踪文本文件构造为全量新增 Diff；若包含空字节或超限则安全拦截。
+pub fn build_untracked_file_diff(bytes: &[u8], path: &str) -> FileDiff {
+    let byte_size = bytes.len();
+    if byte_size > MAX_DIFF_BYTES {
+        let mut out = empty_diff(path, false, true, byte_size);
+        out.too_large = true;
+        return out;
+    }
+
+    let probe_len = byte_size.min(8192);
+    if bytes[..probe_len].contains(&0) {
+        let mut out = empty_diff(path, false, true, byte_size);
+        out.is_binary = true;
+        return out;
+    }
+
+    let text = String::from_utf8_lossy(bytes);
+    let raw_lines: Vec<&str> = text.lines().collect();
+    if raw_lines.is_empty() {
+        return empty_diff(path, false, true, byte_size);
+    }
+
+    if raw_lines.len() > MAX_DIFF_LINES {
+        let mut out = empty_diff(path, false, true, byte_size);
+        out.too_large = true;
+        return out;
+    }
+
+    let line_count = raw_lines.len() as u32;
+    let mut lines = Vec::with_capacity(raw_lines.len());
+    let mut raw_patch = format!("@@ -0,0 +1,{line_count} @@\n");
+
+    for (idx, line) in raw_lines.iter().enumerate() {
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        raw_patch.push('+');
+        raw_patch.push_str(clean);
+        raw_patch.push('\n');
+        lines.push(DiffLine {
+            kind: DiffLineKind::Add,
+            old_line: None,
+            new_line: Some((idx + 1) as u32),
+            content: clean.to_string(),
+        });
+    }
+
+    let hunk = DiffHunk {
+        id: "hunk-0-0-1".to_string(),
+        header: format!("@@ -0,0 +1,{line_count} @@"),
+        old_start: 0,
+        old_lines: 0,
+        new_start: 1,
+        new_lines: line_count,
+        raw_patch,
+        lines,
+    };
+
+    FileDiff {
+        path: path.to_string(),
+        orig_path: None,
+        staged: false,
+        is_untracked: true,
+        is_binary: false,
+        too_large: false,
+        byte_size,
+        additions: line_count,
+        deletions: 0,
+        file_header: String::new(),
+        hunks: vec![hunk],
+    }
+}
+
+/// 拼装可直接传入 `git apply` 的单 Hunk 补丁文本。
+pub fn build_hunk_patch(file_header: &str, hunk_raw_patch: &str) -> String {
+    let mut patch = String::with_capacity(file_header.len() + hunk_raw_patch.len() + 2);
+    patch.push_str(file_header.trim_end_matches('\n'));
+    patch.push('\n');
+    patch.push_str(hunk_raw_patch.trim_end_matches('\n'));
+    patch.push('\n');
+    patch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_multi_hunk_diff_and_omitted_counts_and_no_newline() {
+        let raw = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1111111..2222222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@ fn init()
+-let a = 1;
++let a = 2;
++let b = 3;
+@@ -10,2 +11,2 @@ fn tail()
+ let x = 10;
+-let y = 20;
++let y = 21;
+\\ No newline at end of file
+";
+        let diff = parse_unified_diff(raw, "src/lib.rs", false);
+        assert!(!diff.is_binary);
+        assert!(!diff.too_large);
+        assert_eq!(diff.additions, 3);
+        assert_eq!(diff.deletions, 2);
+        assert_eq!(diff.hunks.len(), 2);
+
+        let h0 = &diff.hunks[0];
+        assert_eq!(h0.old_start, 1);
+        assert_eq!(h0.old_lines, 1);
+        assert_eq!(h0.new_start, 1);
+        assert_eq!(h0.new_lines, 2);
+        assert_eq!(h0.lines[0].old_line, Some(1));
+        assert_eq!(h0.lines[1].new_line, Some(1));
+        assert_eq!(h0.lines[2].new_line, Some(2));
+
+        let h1 = &diff.hunks[1];
+        assert_eq!(h1.lines.last().unwrap().kind, DiffLineKind::NoNewline);
+
+        let patch = build_hunk_patch(&diff.file_header, &h1.raw_patch);
+        assert!(patch.starts_with("diff --git a/src/lib.rs b/src/lib.rs\n"));
+        assert!(patch.contains("@@ -10,2 +11,2 @@ fn tail()"));
+        assert!(patch.ends_with("\\ No newline at end of file\n"));
+    }
+
+    #[test]
+    fn detects_binary_and_size_guardrails() {
+        let bin_raw = "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n";
+        let bin_diff = parse_unified_diff(bin_raw, "img.png", false);
+        assert!(bin_diff.is_binary);
+
+        let huge = "a".repeat(MAX_DIFF_BYTES + 10);
+        let huge_diff = parse_unified_diff(&huge, "huge.txt", false);
+        assert!(huge_diff.too_large);
+    }
+
+    #[test]
+    fn builds_untracked_text_and_binary_diffs() {
+        let text_diff = build_untracked_file_diff("第一行\r\n第二行\n".as_bytes(), "notes/中文.md");
+        assert!(text_diff.is_untracked);
+        assert!(!text_diff.is_binary);
+        assert_eq!(text_diff.additions, 2);
+        assert_eq!(text_diff.hunks[0].lines[0].content, "第一行");
+        assert_eq!(text_diff.hunks[0].lines[1].content, "第二行");
+
+        let bin_diff = build_untracked_file_diff(&[0x89, 0x50, 0x4e, 0x47, 0x00, 0x01], "pic.png");
+        assert!(bin_diff.is_binary);
+        assert!(bin_diff.is_untracked);
+    }
+}

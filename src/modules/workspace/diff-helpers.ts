@@ -1,0 +1,338 @@
+import type { DiffHunk, DiffLine, DiffLineKind, FileDiff } from '@/lib/tauri'
+
+export interface WordSegment {
+  text: string
+  emphasized: boolean
+}
+
+export type UnifiedRow =
+  | {
+      type: 'hunk-header'
+      key: string
+      hunk: DiffHunk
+    }
+  | {
+      type: 'line'
+      key: string
+      kind: DiffLineKind
+      oldLine: number | null
+      newLine: number | null
+      content: string
+      segments?: WordSegment[]
+    }
+
+export interface SplitCell {
+  kind: DiffLineKind
+  lineNumber: number | null
+  content: string
+  segments?: WordSegment[]
+}
+
+export type SplitRow =
+  | {
+      type: 'hunk-header'
+      key: string
+      hunk: DiffHunk
+    }
+  | {
+      type: 'split-line'
+      key: string
+      left: SplitCell | null
+      right: SplitCell | null
+    }
+
+const MAX_WORD_DIFF_CHARS = 500
+const MAX_WORD_DIFF_TOKENS = 160
+
+function tokenizeForWordDiff(text: string): string[] {
+  return text.match(/\s+|[A-Za-z0-9_]+|./g) ?? []
+}
+
+function mergeSegments(tokens: readonly string[], matched: readonly boolean[]): WordSegment[] {
+  if (tokens.length === 0) return []
+  const segments: WordSegment[] = []
+  let currentEmph = !matched[0]
+  let currentText = tokens[0]
+
+  for (let i = 1; i < tokens.length; i += 1) {
+    const emph = !matched[i]
+    if (emph === currentEmph) {
+      currentText += tokens[i]
+    } else {
+      segments.push({ text: currentText, emphasized: currentEmph })
+      currentEmph = emph
+      currentText = tokens[i]
+    }
+  }
+  segments.push({ text: currentText, emphasized: currentEmph })
+  return segments
+}
+
+/**
+ * 基于 token 级别 LCS 计算相邻删改行的词级差异高亮；超长行直接降级以免阻塞主线程。
+ */
+export function computeWordDiff(
+  oldText: string,
+  newText: string,
+): { oldSegments: WordSegment[]; newSegments: WordSegment[] } {
+  if (
+    oldText.length > MAX_WORD_DIFF_CHARS ||
+    newText.length > MAX_WORD_DIFF_CHARS
+  ) {
+    return {
+      oldSegments: oldText ? [{ text: oldText, emphasized: false }] : [],
+      newSegments: newText ? [{ text: newText, emphasized: false }] : [],
+    }
+  }
+
+  const oldTokens = tokenizeForWordDiff(oldText)
+  const newTokens = tokenizeForWordDiff(newText)
+
+  if (
+    oldTokens.length > MAX_WORD_DIFF_TOKENS ||
+    newTokens.length > MAX_WORD_DIFF_TOKENS
+  ) {
+    return {
+      oldSegments: oldText ? [{ text: oldText, emphasized: false }] : [],
+      newSegments: newText ? [{ text: newText, emphasized: false }] : [],
+    }
+  }
+
+  const n = oldTokens.length
+  const m = newTokens.length
+  const cols = m + 1
+  const dp = new Uint16Array((n + 1) * cols)
+
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      if (oldTokens[i] === newTokens[j]) {
+        dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1
+      } else {
+        const down = dp[(i + 1) * cols + j]
+        const right = dp[i * cols + (j + 1)]
+        dp[i * cols + j] = down >= right ? down : right
+      }
+    }
+  }
+
+  const oldMatched = new Array<boolean>(n).fill(false)
+  const newMatched = new Array<boolean>(m).fill(false)
+  let i = 0
+  let j = 0
+  while (i < n && j < m) {
+    if (oldTokens[i] === newTokens[j]) {
+      oldMatched[i] = true
+      newMatched[j] = true
+      i += 1
+      j += 1
+    } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+      i += 1
+    } else {
+      j += 1
+    }
+  }
+
+  return {
+    oldSegments: mergeSegments(oldTokens, oldMatched),
+    newSegments: mergeSegments(newTokens, newMatched),
+  }
+}
+
+interface PairedBlocks {
+  deleteLines: DiffLine[]
+  addLines: DiffLine[]
+  nextIndex: number
+}
+
+function consumeChangeBlocks(lines: readonly DiffLine[], startIndex: number): PairedBlocks {
+  const deleteLines: DiffLine[] = []
+  const addLines: DiffLine[] = []
+  let idx = startIndex
+
+  while (idx < lines.length && lines[idx].kind === 'delete') {
+    deleteLines.push(lines[idx])
+    idx += 1
+  }
+  while (idx < lines.length && lines[idx].kind === 'add') {
+    addLines.push(lines[idx])
+    idx += 1
+  }
+
+  return { deleteLines, addLines, nextIndex: idx }
+}
+
+/** 将结构化 FileDiff 展平为虚拟滚动统一视图行序列（含相邻删改行的词级高亮）。 */
+export function buildUnifiedRows(diff: FileDiff): UnifiedRow[] {
+  const rows: UnifiedRow[] = []
+
+  for (const hunk of diff.hunks) {
+    rows.push({
+      type: 'hunk-header',
+      key: `${hunk.id}-header`,
+      hunk,
+    })
+
+    let idx = 0
+    while (idx < hunk.lines.length) {
+      const line = hunk.lines[idx]
+      if (line.kind === 'delete' || line.kind === 'add') {
+        const block = consumeChangeBlocks(hunk.lines, idx)
+        const pairCount = Math.min(block.deleteLines.length, block.addLines.length)
+        const delSegments = new Array<WordSegment[] | undefined>(block.deleteLines.length)
+        const addSegments = new Array<WordSegment[] | undefined>(block.addLines.length)
+
+        for (let k = 0; k < pairCount; k += 1) {
+          const wordDiff = computeWordDiff(
+            block.deleteLines[k].content,
+            block.addLines[k].content,
+          )
+          delSegments[k] = wordDiff.oldSegments
+          addSegments[k] = wordDiff.newSegments
+        }
+
+        for (let d = 0; d < block.deleteLines.length; d += 1) {
+          const dl = block.deleteLines[d]
+          rows.push({
+            type: 'line',
+            key: `${hunk.id}-d-${idx}-${d}`,
+            kind: dl.kind,
+            oldLine: dl.oldLine,
+            newLine: dl.newLine,
+            content: dl.content,
+            segments: delSegments[d],
+          })
+        }
+
+        for (let a = 0; a < block.addLines.length; a += 1) {
+          const al = block.addLines[a]
+          rows.push({
+            type: 'line',
+            key: `${hunk.id}-a-${idx}-${a}`,
+            kind: al.kind,
+            oldLine: al.oldLine,
+            newLine: al.newLine,
+            content: al.content,
+            segments: addSegments[a],
+          })
+        }
+
+        idx = block.nextIndex
+        continue
+      }
+
+      rows.push({
+        type: 'line',
+        key: `${hunk.id}-c-${idx}`,
+        kind: line.kind,
+        oldLine: line.oldLine,
+        newLine: line.newLine,
+        content: line.content,
+      })
+      idx += 1
+    }
+  }
+
+  return rows
+}
+
+/** 将结构化 FileDiff 展平为虚拟滚动左右分栏视图行序列。 */
+export function buildSplitRows(diff: FileDiff): SplitRow[] {
+  const rows: SplitRow[] = []
+
+  for (const hunk of diff.hunks) {
+    rows.push({
+      type: 'hunk-header',
+      key: `${hunk.id}-header`,
+      hunk,
+    })
+
+    let idx = 0
+    while (idx < hunk.lines.length) {
+      const line = hunk.lines[idx]
+      if (line.kind === 'delete' || line.kind === 'add') {
+        const block = consumeChangeBlocks(hunk.lines, idx)
+        const maxRows = Math.max(block.deleteLines.length, block.addLines.length)
+
+        for (let k = 0; k < maxRows; k += 1) {
+          const dl = block.deleteLines[k]
+          const al = block.addLines[k]
+          let oldSegments: WordSegment[] | undefined
+          let newSegments: WordSegment[] | undefined
+
+          if (dl && al) {
+            const wordDiff = computeWordDiff(dl.content, al.content)
+            oldSegments = wordDiff.oldSegments
+            newSegments = wordDiff.newSegments
+          }
+
+          rows.push({
+            type: 'split-line',
+            key: `${hunk.id}-s-${idx}-${k}`,
+            left: dl
+              ? {
+                  kind: dl.kind,
+                  lineNumber: dl.oldLine,
+                  content: dl.content,
+                  segments: oldSegments,
+                }
+              : null,
+            right: al
+              ? {
+                  kind: al.kind,
+                  lineNumber: al.newLine,
+                  content: al.content,
+                  segments: newSegments,
+                }
+              : null,
+          })
+        }
+
+        idx = block.nextIndex
+        continue
+      }
+
+      if (line.kind === 'noNewline') {
+        rows.push({
+          type: 'split-line',
+          key: `${hunk.id}-nn-${idx}`,
+          left: {
+            kind: 'noNewline',
+            lineNumber: null,
+            content: line.content,
+          },
+          right: null,
+        })
+      } else {
+        rows.push({
+          type: 'split-line',
+          key: `${hunk.id}-c-${idx}`,
+          left: {
+            kind: line.kind,
+            lineNumber: line.oldLine,
+            content: line.content,
+          },
+          right: {
+            kind: line.kind,
+            lineNumber: line.newLine,
+            content: line.content,
+          },
+        })
+      }
+      idx += 1
+    }
+  }
+
+  return rows
+}
+
+/** 拆分仓库相对路径为文件名与父目录路径，便于紧凑列表展示。 */
+export function formatFileDir(filePath: string): { fileName: string; dirPath: string } {
+  const slashIdx = filePath.lastIndexOf('/')
+  if (slashIdx === -1) {
+    return { fileName: filePath, dirPath: '' }
+  }
+  return {
+    fileName: filePath.slice(slashIdx + 1),
+    dirPath: filePath.slice(0, slashIdx),
+  }
+}

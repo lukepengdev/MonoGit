@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.developerdawn.monogit</string>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh-Hans</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>zh-Hans</string>
+    <string>zh_CN</string>
+    <string>en</string>
+  </array>
+  <key>CFBundleAllowMixedLocalizations</key>
+  <true/>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>MonoGit 需要访问您的“文稿”文件夹，以便浏览并打开本地 Git 仓库。</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>MonoGit 需要访问您的“桌面”文件夹，以便浏览并打开本地 Git 仓库。</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>MonoGit 需要访问您的“下载”文件夹，以便浏览并打开本地 Git 仓库。</string>
+</dict>
+</plist>

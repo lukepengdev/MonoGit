@@ -1,0 +1,872 @@
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import { createPortal } from 'react-dom'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
+import {
+  ArrowRight,
+  Check,
+  Copy,
+  Cpu,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  X,
+  type LucideIcon,
+} from 'lucide-react'
+import {
+  Button,
+  CapsuleBadge,
+  CardDivider,
+  EmptyState,
+  Eyebrow,
+  SectionHeader,
+  Select,
+  SettingCard,
+  SettingRow,
+  Switch,
+  Tooltip,
+  isTopMostDialog,
+  registerOpenDialog,
+  useToast,
+} from '@/components/ui'
+import {
+  DESKTOP_CLOSE_TO_TRAY_KEY,
+  DESKTOP_HIDE_DOCK_WHEN_CLOSED_KEY,
+  getCloseToTrayPreference,
+  getHideDockWhenClosedPreference,
+  isMacDesktopPlatform,
+  parseBooleanPreference,
+  writeLocalBoolPreference,
+} from '@/lib/desktop-behavior'
+import {
+  SUPPORTED_LOCALES,
+  resolveGitTerm,
+  useI18n,
+  type GitTermMode,
+  type Locale,
+  type LocalePreference,
+} from '@/lib/i18n'
+import { motionTransitions } from '@/lib/motion'
+import {
+  appInfo,
+  copyText,
+  formatInvokeError,
+  gitEnvironment,
+  isTauriRuntime,
+  kvGet,
+  kvSet,
+  type AppInfo,
+  type GitEnvironment,
+} from '@/lib/tauri'
+import { useTheme, type ThemeMode } from '@/lib/theme'
+import { cn } from '@/lib/utils'
+
+export type SettingsSectionId = 'general' | 'environment'
+
+export interface SettingsDialogProps {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  activeSection: SettingsSectionId
+  onSectionChange: (section: SettingsSectionId) => void
+  gitEnv: GitEnvironment | null
+  onGitEnvRefresh: () => Promise<void>
+}
+
+interface SettingsSearchItem {
+  id: string
+  section: SettingsSectionId
+  sectionLabel: string
+  title: string
+  description: string
+  keywords: string[]
+}
+
+const SECTION_ICONS: Record<SettingsSectionId, LucideIcon> = {
+  general: SlidersHorizontal,
+  environment: Cpu,
+}
+
+/**
+ * MonoGit 居中双栏设置弹窗（⌘,）：
+ * 左栏搜索与分类导航，右栏承载通用设置（主题 / 语言 / Git 术语 / 桌面驻留）与环境诊断。
+ */
+export function SettingsDialog({
+  open,
+  onOpenChange,
+  activeSection,
+  onSectionChange,
+  gitEnv,
+  onGitEnvRefresh,
+}: SettingsDialogProps) {
+  const {
+    preference,
+    locale,
+    systemLocale,
+    gitTermMode,
+    setPreference,
+    setGitTermMode,
+    t,
+  } = useI18n()
+  const { mode, setMode } = useTheme()
+  const { toast } = useToast()
+  const reducedMotion = useReducedMotion()
+  const desktopRuntime = isTauriRuntime()
+  const macDesktop = isMacDesktopPlatform()
+
+  const dialogId = useId()
+  const headingId = `${dialogId}-heading`
+  const panelRef = useRef<HTMLDivElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
+
+  const [searchQuery, setSearchQuery] = useState('')
+  const [closeToTray, setCloseToTray] = useState(() => getCloseToTrayPreference())
+  const [hideDockWhenClosed, setHideDockWhenClosed] = useState(() =>
+    getHideDockWhenClosedPreference(),
+  )
+  const [envInfo, setEnvInfo] = useState<AppInfo | null>(null)
+  const [refreshingGit, setRefreshingGit] = useState(false)
+  const [localGitEnv, setLocalGitEnv] = useState<GitEnvironment | null>(gitEnv)
+  const [copiedKey, setCopiedKey] = useState<string | null>(null)
+
+  useEffect(() => {
+    setLocalGitEnv(gitEnv)
+  }, [gitEnv])
+
+  useEffect(() => {
+    if (!open) {
+      setSearchQuery('')
+      return
+    }
+    let active = true
+    void appInfo()
+      .then((info) => {
+        if (active) setEnvInfo(info)
+      })
+      .catch(() => {
+        // ignore in preview
+      })
+
+    if (desktopRuntime) {
+      void Promise.all([
+        kvGet(DESKTOP_CLOSE_TO_TRAY_KEY),
+        kvGet(DESKTOP_HIDE_DOCK_WHEN_CLOSED_KEY),
+      ])
+        .then(([closeEntry, hideDockEntry]) => {
+          if (!active) return
+          if (closeEntry) {
+            const val = parseBooleanPreference(closeEntry.value, true)
+            setCloseToTray(val)
+            writeLocalBoolPreference(DESKTOP_CLOSE_TO_TRAY_KEY, val)
+          }
+          if (hideDockEntry) {
+            const val = parseBooleanPreference(hideDockEntry.value, false)
+            setHideDockWhenClosed(val)
+            writeLocalBoolPreference(DESKTOP_HIDE_DOCK_WHEN_CLOSED_KEY, val)
+          }
+        })
+        .catch(() => {
+          // keep localStorage fallback
+        })
+    }
+
+    return () => {
+      active = false
+    }
+  }, [open, desktopRuntime])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    return registerOpenDialog(dialogId)
+  }, [open, dialogId])
+
+  useEffect(() => {
+    if (!open) return
+    previousFocusRef.current = document.activeElement as HTMLElement | null
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    const timer = window.setTimeout(() => panelRef.current?.focus(), 0)
+    return () => {
+      window.clearTimeout(timer)
+      document.body.style.overflow = prevOverflow
+      previousFocusRef.current?.focus()
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isTopMostDialog(dialogId) || event.defaultPrevented) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        if (searchQuery.trim() !== '') {
+          setSearchQuery('')
+        } else {
+          onOpenChange(false)
+        }
+        return
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault()
+        searchInputRef.current?.focus()
+        searchInputRef.current?.select()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [open, dialogId, searchQuery, onOpenChange])
+
+  const handleCloseToTrayChange = useCallback((enabled: boolean) => {
+    setCloseToTray(enabled)
+    writeLocalBoolPreference(DESKTOP_CLOSE_TO_TRAY_KEY, enabled)
+    void kvSet(DESKTOP_CLOSE_TO_TRAY_KEY, enabled ? 'true' : 'false', true).catch(() => {})
+  }, [])
+
+  const handleHideDockChange = useCallback((enabled: boolean) => {
+    setHideDockWhenClosed(enabled)
+    writeLocalBoolPreference(DESKTOP_HIDE_DOCK_WHEN_CLOSED_KEY, enabled)
+    void kvSet(DESKTOP_HIDE_DOCK_WHEN_CLOSED_KEY, enabled ? 'true' : 'false', true).catch(
+      () => {},
+    )
+  }, [])
+
+  const handleRefreshGit = async () => {
+    setRefreshingGit(true)
+    try {
+      await onGitEnvRefresh()
+      const fresh = await gitEnvironment()
+      setLocalGitEnv(fresh)
+    } finally {
+      setRefreshingGit(false)
+    }
+  }
+
+  const handleCopy = async (key: string, label: string, value: string) => {
+    try {
+      await copyText(value)
+      setCopiedKey(key)
+      toast({ title: t('settings.env.copySuccess', { label }), variant: 'success', duration: 2200 })
+      window.setTimeout(() => {
+        setCopiedKey((cur) => (cur === key ? null : cur))
+      }, 1800)
+    } catch (err) {
+      toast({
+        title: t('error.actionFailed'),
+        description: formatInvokeError(err),
+        variant: 'danger',
+      })
+    }
+  }
+
+  const sections = useMemo<
+    readonly { id: SettingsSectionId; label: string; description: string }[]
+  >(
+    () => [
+      {
+        id: 'general',
+        label: t('settings.cat.general.label'),
+        description: t('settings.cat.general.desc'),
+      },
+      {
+        id: 'environment',
+        label: t('settings.cat.environment.label'),
+        description: t('settings.cat.environment.desc'),
+      },
+    ],
+    [t],
+  )
+
+  const searchItems = useMemo<readonly SettingsSearchItem[]>(
+    () => [
+      {
+        id: 'appearance',
+        section: 'general',
+        sectionLabel: t('settings.cat.general.label'),
+        title: t('settings.appearance.label'),
+        description: t('settings.appearance.desc'),
+        keywords: ['theme', 'dark', 'light', '主题', '深色', '浅色', '外观'],
+      },
+      {
+        id: 'language',
+        section: 'general',
+        sectionLabel: t('settings.cat.general.label'),
+        title: t('settings.language.label'),
+        description: t('settings.language.sectionTitle'),
+        keywords: ['language', 'chinese', 'english', '语言', '中文', '英文'],
+      },
+      {
+        id: 'termMode',
+        section: 'general',
+        sectionLabel: t('settings.cat.general.label'),
+        title: t('settings.termMode.label'),
+        description: `${t('settings.termMode.zh')} / ${t('settings.termMode.enVerbs')}`,
+        keywords: ['git', 'term', 'stage', 'rebase', '术语', '暂存', '变基'],
+      },
+      {
+        id: 'closeToTray',
+        section: 'general',
+        sectionLabel: t('settings.cat.general.label'),
+        title: t('settings.desktop.closeToTrayTitle'),
+        description: t('settings.desktop.closeToTrayDesc'),
+        keywords: ['tray', 'close', 'background', '托盘', '后台', '关闭'],
+      },
+      {
+        id: 'gitCli',
+        section: 'environment',
+        sectionLabel: t('settings.cat.environment.label'),
+        title: t('settings.env.gitSection'),
+        description: t('settings.cat.environment.desc'),
+        keywords: ['git', 'cli', 'version', 'path', '版本', '路径'],
+      },
+      {
+        id: 'sqlite',
+        section: 'environment',
+        sectionLabel: t('settings.cat.environment.label'),
+        title: t('settings.env.dbPathLabel'),
+        description: t('settings.env.appSection'),
+        keywords: ['sqlite', 'db', 'database', '数据库', '版本'],
+      },
+    ],
+    [t],
+  )
+
+  const trimmedQuery = searchQuery.trim().toLowerCase()
+  const isSearching = trimmedQuery.length > 0
+  const searchResults = useMemo(() => {
+    if (!isSearching) return []
+    return searchItems.filter(
+      (item) =>
+        item.title.toLowerCase().includes(trimmedQuery) ||
+        item.description.toLowerCase().includes(trimmedQuery) ||
+        item.keywords.some((kw) => kw.includes(trimmedQuery)),
+    )
+  }, [isSearching, searchItems, trimmedQuery])
+
+  const themeOptions = useMemo(
+    () => [
+      { value: 'system', label: t('settings.appearance.system') },
+      { value: 'light', label: t('settings.appearance.light') },
+      { value: 'dark', label: t('settings.appearance.dark') },
+    ],
+    [t],
+  )
+
+  const languageOptions = useMemo(
+    () => [
+      { value: 'system', label: t('settings.language.followSystem') },
+      ...SUPPORTED_LOCALES.map((loc: Locale) => ({
+        value: loc,
+        label: t(`settings.language.autonym.${loc}`),
+      })),
+    ],
+    [t],
+  )
+
+  const termModeOptions = useMemo(
+    () => [
+      { value: 'zh', label: t('settings.termMode.zh') },
+      { value: 'en-verbs', label: t('settings.termMode.enVerbs') },
+    ],
+    [t],
+  )
+
+  const termPreview = useMemo(() => {
+    const sampleKeys = ['stage', 'stash', 'rebase'] as const
+    return sampleKeys.map((k) => resolveGitTerm(locale, gitTermMode, k)).join(' / ')
+  }, [locale, gitTermMode])
+
+  const activeDescriptor = sections.find((s) => s.id === activeSection) ?? sections[0]
+  const transition = reducedMotion ? motionTransitions.reduced : motionTransitions.easeSoft
+
+  const renderRightContent = () => {
+    if (isSearching) {
+      return (
+        <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+          {searchResults.length === 0 ? (
+            <EmptyState
+              eyebrow="NO MATCHES"
+              title={t('settings.search.emptyTitle')}
+              description={t('settings.search.emptyDescription')}
+              className="rounded-[var(--radius-subpanel)]"
+            />
+          ) : (
+            <SettingCard className="rounded-[var(--radius-subpanel)]">
+              {searchResults.map((item, idx) => (
+                <div key={item.id}>
+                  {idx > 0 && <CardDivider inset />}
+                  <div className="flex items-center justify-between gap-4 px-5 py-3.5 transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="type-body-medium text-[var(--text-primary)]">
+                          {item.title}
+                        </span>
+                        <CapsuleBadge variant="subtle">{item.sectionLabel}</CapsuleBadge>
+                      </div>
+                      <p className="type-meta mt-0.5 truncate text-[var(--text-tertiary)]">
+                        {item.description}
+                      </p>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setSearchQuery('')
+                        onSectionChange(item.section)
+                      }}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>{t('settings.search.goTo')}</span>
+                        <ArrowRight aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
+                      </span>
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </SettingCard>
+          )}
+        </div>
+      )
+    }
+
+    if (activeSection === 'general') {
+      return (
+        <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+          <div>
+            <SectionHeader eyebrow="APPEARANCE" title={t('settings.appearance.sectionTitle')} />
+            <SettingCard className="rounded-[var(--radius-subpanel)]">
+              <SettingRow
+                label={t('settings.appearance.label')}
+                description={t('settings.appearance.desc')}
+              >
+                <Select
+                  value={mode}
+                  options={themeOptions}
+                  ariaLabel={t('settings.appearance.label')}
+                  onChange={(next) => {
+                    if (next === 'system' || next === 'light' || next === 'dark') {
+                      setMode(next as ThemeMode)
+                    }
+                  }}
+                  className="w-44"
+                />
+              </SettingRow>
+            </SettingCard>
+          </div>
+
+          <div>
+            <SectionHeader eyebrow="LANGUAGE" title={t('settings.language.sectionTitle')} />
+            <SettingCard className="rounded-[var(--radius-subpanel)]">
+              <SettingRow
+                label={t('settings.language.label')}
+                description={
+                  preference === 'system'
+                    ? t('settings.language.systemDesc', {
+                        resolved: t(`settings.language.autonym.${systemLocale}`),
+                      })
+                    : t('settings.language.fixedDesc', {
+                        resolved: t(`settings.language.autonym.${locale}`),
+                      })
+                }
+              >
+                <Select
+                  value={preference}
+                  options={languageOptions}
+                  ariaLabel={t('settings.language.ariaLabel')}
+                  onChange={(next) => {
+                    if (next === 'system' || next === 'zh-CN' || next === 'en') {
+                      setPreference(next as LocalePreference)
+                    }
+                  }}
+                  className="w-44"
+                />
+              </SettingRow>
+
+              <CardDivider inset />
+
+              <SettingRow
+                label={t('settings.termMode.label')}
+                description={
+                  locale === 'en'
+                    ? t('settings.termMode.enDisabledDesc')
+                    : t('settings.termMode.desc', { preview: termPreview })
+                }
+              >
+                <Select
+                  value={gitTermMode}
+                  options={termModeOptions}
+                  disabled={locale === 'en'}
+                  ariaLabel={t('settings.termMode.ariaLabel')}
+                  onChange={(next) => {
+                    if (next === 'zh' || next === 'en-verbs') {
+                      setGitTermMode(next as GitTermMode)
+                    }
+                  }}
+                  className="w-48"
+                />
+              </SettingRow>
+            </SettingCard>
+          </div>
+
+          <div>
+            <SectionHeader eyebrow="DESKTOP BEHAVIOR" title={t('settings.desktop.sectionTitle')} />
+            <SettingCard className="rounded-[var(--radius-subpanel)]">
+              <SettingRow
+                label={t('settings.desktop.closeToTrayTitle')}
+                description={t('settings.desktop.closeToTrayDesc')}
+              >
+                <Switch
+                  checked={closeToTray}
+                  onCheckedChange={handleCloseToTrayChange}
+                  aria-label={t('settings.desktop.closeToTrayTitle')}
+                />
+              </SettingRow>
+
+              {macDesktop && (
+                <>
+                  <CardDivider inset />
+                  <SettingRow
+                    label={t('settings.desktop.hideDockTitle')}
+                    description={
+                      closeToTray
+                        ? t('settings.desktop.hideDockDesc')
+                        : t('settings.desktop.hideDockNeedTray')
+                    }
+                  >
+                    <Switch
+                      checked={hideDockWhenClosed}
+                      disabled={!closeToTray}
+                      onCheckedChange={handleHideDockChange}
+                      aria-label={t('settings.desktop.hideDockTitle')}
+                    />
+                  </SettingRow>
+                </>
+              )}
+            </SettingCard>
+          </div>
+        </div>
+      )
+    }
+
+    return (
+      <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+        <div>
+          <SectionHeader
+            eyebrow="GIT CLI"
+            title={t('settings.env.gitSection')}
+            action={
+              <Button
+                variant="secondary"
+                size="sm"
+                isLoading={refreshingGit}
+                leftIcon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                onClick={() => void handleRefreshGit()}
+              >
+                {t('settings.env.gitRefresh')}
+              </Button>
+            }
+          />
+          <SettingCard className="rounded-[var(--radius-subpanel)]">
+            <SettingRow
+              label={t('settings.env.gitStatusLabel')}
+              description={localGitEnv?.message}
+            >
+              {localGitEnv ? (
+                <CapsuleBadge variant={localGitEnv.available ? 'success' : 'warning'} dot>
+                  {localGitEnv.available
+                    ? t('settings.env.gitReadyBadge')
+                    : t('settings.env.gitUnavailableBadge')}
+                </CapsuleBadge>
+              ) : (
+                <CapsuleBadge variant="subtle" dot>
+                  {t('settings.env.gitCheckingBadge')}
+                </CapsuleBadge>
+              )}
+            </SettingRow>
+
+            <CardDivider inset />
+
+            <SettingRow label={t('settings.env.gitVersionLabel')}>
+              <span className="type-meta-mono text-[var(--text-secondary)]">
+                {localGitEnv?.version ?? t('settings.env.unknown')}
+              </span>
+            </SettingRow>
+
+            <CardDivider inset />
+
+            <SettingRow label={t('settings.env.gitPathLabel')}>
+              <span className="type-meta-mono max-w-[300px] truncate text-[var(--text-secondary)]">
+                {localGitEnv?.executablePath ?? t('settings.env.unknown')}
+              </span>
+            </SettingRow>
+          </SettingCard>
+        </div>
+
+        <div>
+          <SectionHeader eyebrow="RUNTIME" title={t('settings.env.appSection')} />
+          <SettingCard className="rounded-[var(--radius-subpanel)]">
+            <SettingRow label={t('settings.env.runtimeLabel')}>
+              <CapsuleBadge variant={desktopRuntime ? 'success' : 'subtle'} dot>
+                {desktopRuntime ? t('runtime.desktop') : t('runtime.browser')}
+              </CapsuleBadge>
+            </SettingRow>
+
+            <CardDivider inset />
+
+            <SettingRow label={t('settings.env.versionLabel')}>
+              <span className="type-meta-mono tabular-nums text-[var(--text-secondary)]">
+                v{envInfo?.version ?? '0.1.0'}
+              </span>
+            </SettingRow>
+
+            <CardDivider inset />
+
+            <SettingRow label={t('settings.env.dbPathLabel')}>
+              <div className="flex items-center gap-2">
+                <span className="type-meta-mono max-w-[240px] truncate text-[var(--text-secondary)]">
+                  {envInfo?.dbPath ?? 'monogit.sqlite'}
+                </span>
+                {envInfo?.dbPath && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    leftIcon={
+                      copiedKey === 'dbPath' ? (
+                        <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" strokeWidth={1.65} />
+                      )
+                    }
+                    onClick={() =>
+                      void handleCopy('dbPath', t('settings.env.dbPathLabel'), envInfo.dbPath)
+                    }
+                  >
+                    {copiedKey === 'dbPath' ? t('settings.env.copied') : t('settings.env.copy')}
+                  </Button>
+                )}
+              </div>
+            </SettingRow>
+          </SettingCard>
+        </div>
+      </div>
+    )
+  }
+
+  const dialogTree = (
+    <AnimatePresence>
+      {open && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6">
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={transition}
+            onClick={() => onOpenChange(false)}
+            className="fixed inset-0 bg-[var(--overlay-backdrop)] backdrop-blur-[6px]"
+          />
+
+          <motion.div
+            ref={panelRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={headingId}
+            tabIndex={-1}
+            initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.97 }}
+            animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+            exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.97 }}
+            transition={transition}
+            className="relative z-10 flex h-[min(600px,85vh)] w-full max-w-[820px] flex-col overflow-hidden rounded-[var(--radius-dialog)] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-elevated)] outline-none md:flex-row"
+          >
+            {/* 桌面端左栏（224px）：搜索 + 分类导航 + 版本锚点 */}
+            <aside className="hidden w-[224px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg)] select-none md:flex">
+              <div className="p-3 pb-2">
+                <div className="relative flex items-center">
+                  <Search
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[var(--text-tertiary)]"
+                    strokeWidth={1.75}
+                  />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={searchQuery}
+                    onChange={(event) => setSearchQuery(event.target.value)}
+                    placeholder={t('settings.search.placeholder')}
+                    aria-label={t('settings.search.ariaLabel')}
+                    className="type-compact focus-ring h-8 w-full rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface)] pl-8 pr-8 text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] transition-[border-color] duration-150 hover:border-[var(--border-hover)]"
+                  />
+                  {isSearching && (
+                    <div className="absolute right-1.5">
+                      <Tooltip content={t('settings.search.clear')} side="bottom">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery('')
+                            searchInputRef.current?.focus()
+                          }}
+                          aria-label={t('settings.search.clear')}
+                          className="focus-ring inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[var(--radius-pill)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <X className="h-3 w-3" strokeWidth={1.85} />
+                        </button>
+                      </Tooltip>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <nav
+                aria-label={t('settings.nav.ariaLabel')}
+                className="flex-1 space-y-1 overflow-y-auto px-2.5 py-1.5"
+              >
+                <Eyebrow className="px-2.5 pt-1">SETTINGS</Eyebrow>
+                <ul className="space-y-0.5" role="list">
+                  {sections.map((item) => {
+                    const Icon = SECTION_ICONS[item.id]
+                    const active = !isSearching && activeSection === item.id
+                    return (
+                      <li key={item.id}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery('')
+                            onSectionChange(item.id)
+                          }}
+                          aria-current={active ? 'page' : undefined}
+                          className={cn(
+                            'focus-ring flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-control)] border px-2.5 text-left transition-[color,background-color,border-color] duration-150',
+                            active
+                              ? 'type-compact-medium border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                              : 'type-compact border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                          )}
+                        >
+                          <Icon
+                            aria-hidden="true"
+                            strokeWidth={1.65}
+                            className={cn(
+                              'h-4 w-4 shrink-0',
+                              active ? 'text-[var(--text-primary)]' : 'text-[var(--text-tertiary)]',
+                            )}
+                          />
+                          <span className="truncate">{item.label}</span>
+                        </button>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </nav>
+
+              <div className="mt-auto border-t border-[var(--border-subtle)] px-3 py-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('')
+                    onSectionChange('environment')
+                  }}
+                  aria-label={t('settings.footerRuntimeAria')}
+                  className="focus-ring flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-control)] px-2 py-1.5 text-left transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)]"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        'h-2 w-2 shrink-0 rounded-[var(--radius-pill)]',
+                        localGitEnv?.available ? 'bg-[var(--success)]' : 'bg-[var(--text-tertiary)]',
+                      )}
+                    />
+                    <span className="type-meta truncate text-[var(--text-secondary)]">
+                      {desktopRuntime ? t('runtime.desktop') : t('runtime.browser')}
+                    </span>
+                  </span>
+                  <span className="type-meta-mono tabular-nums text-[var(--text-tertiary)]">
+                    v{envInfo?.version ?? '0.1.0'}
+                  </span>
+                </button>
+              </div>
+            </aside>
+
+            {/* 窄屏顶部切换条（<768px，MW-L1） */}
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg)] px-4 py-2.5 md:hidden">
+              <div
+                role="tablist"
+                aria-label={t('settings.nav.ariaLabel')}
+                className="flex items-center gap-1 overflow-x-auto whitespace-nowrap"
+              >
+                {sections.map((item) => {
+                  const active = !isSearching && activeSection === item.id
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => {
+                        setSearchQuery('')
+                        onSectionChange(item.id)
+                      }}
+                      className={cn(
+                        'focus-ring inline-flex h-7 shrink-0 cursor-pointer items-center rounded-[var(--radius-pill)] border px-3 transition-[color,background-color,border-color] duration-150',
+                        active
+                          ? 'type-meta border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                          : 'type-meta border-transparent bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                      )}
+                    >
+                      {item.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            {/* 右栏内容视图 */}
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--surface)]">
+              <div className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] px-6 py-4">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 id={headingId} className="type-dialog-title truncate text-[var(--text-primary)]">
+                      {isSearching ? t('settings.search.resultsTitle') : activeDescriptor.label}
+                    </h2>
+                    {isSearching && (
+                      <CapsuleBadge variant="subtle" mono>
+                        {t('settings.search.countBadge', { count: searchResults.length })}
+                      </CapsuleBadge>
+                    )}
+                  </div>
+                  <p className="type-meta mt-0.5 max-w-[65ch] truncate text-[var(--text-tertiary)]">
+                    {isSearching
+                      ? t('settings.search.resultsDescription', {
+                          query: searchQuery.trim(),
+                          count: searchResults.length,
+                        })
+                      : activeDescriptor.description}
+                  </p>
+                </div>
+
+                <Tooltip content={t('settings.closeTooltip')} side="left">
+                  <button
+                    type="button"
+                    onClick={() => onOpenChange(false)}
+                    aria-label={t('settings.closeAria')}
+                    className="focus-ring inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-4 w-4" strokeWidth={1.65} />
+                  </button>
+                </Tooltip>
+              </div>
+
+              {renderRightContent()}
+            </div>
+          </motion.div>
+        </div>
+      )}
+    </AnimatePresence>
+  )
+
+  return typeof document !== 'undefined' ? createPortal(dialogTree, document.body) : dialogTree
+}

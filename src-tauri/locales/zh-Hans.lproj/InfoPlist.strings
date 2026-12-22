@@ -1,0 +1,3 @@
+"NSDocumentsFolderUsageDescription" = "MonoGit 需要访问您的“文稿”文件夹，以便浏览并打开本地 Git 仓库。";
+"NSDesktopFolderUsageDescription" = "MonoGit 需要访问您的“桌面”文件夹，以便浏览并打开本地 Git 仓库。";
+"NSDownloadsFolderUsageDescription" = "MonoGit 需要访问您的“下载”文件夹，以便浏览并打开本地 Git 仓库。";

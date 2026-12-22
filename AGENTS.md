@@ -1,0 +1,85 @@
+# AGENTS.md
+
+本文件是 MonoGit 的开发协作入口。技术约束以当前源码、工程配置与本文件为准。
+
+## 项目定位
+
+`MonoGit` 是面向开源的极简黑白桌面 Git 客户端，专为 AI 编程时代的代码审阅与仓库掌控打造，采用 Tauri 2 + Rust + SQLite + React 18 + TypeScript + Vite 6 + Tailwind CSS 4 + Framer Motion：
+
+- 界面默认跟随系统主题（支持跟随系统 / 浅色 / 深色切换）与系统语言（支持跟随系统 / 简体中文 / English，并在中文环境下可选「全中文」或「中文界面 + 英文核心 Git 动词」双术语模式）。
+- 采用单主窗口桌面架构，支持关闭窗口退居后台与顶部状态栏常驻图标（含原生右键菜单，不包含状态栏悬浮小窗）。
+- 依赖由 `package-lock.json` 与 `src-tauri/Cargo.lock` 锁定；无外网 CDN、无本地 Node 桥接服务。
+
+## 设计风格与 UI 规范
+
+UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵循**以下共享指南（项目入口不重复抄写完整条款）：
+
+- **Web 与桌面端主规范（优先）**：[Mono设计风格指南-Web与桌面端](DevelopDocument/开发指南/Mono设计风格指南-Web与桌面端.md)（`MW-*` 审计规则、`20px` 卡片圆角、`14px` 桌面字阶、键鼠六态、弹层与表格范式及 Web CSS Variables 模板）。
+- **共享内核（色板与通用原则）**：[Mono设计风格指南](DevelopDocument/开发指南/Mono设计风格指南.md)（36 色基础色板、核心哲学 `MP1–MP4`、五色图表映射与中文混排边界）。
+- **Git 场景适配与例外登记**：[产品设计文档](docs/PRODUCT_DESIGN.md) 与 `src/styles/tokens.css` 头部例外登记表是唯一权威记录；除已登记的高密度列表收敛、Diff 内部语法/词级高亮及 `--chart-1..5` 分支泳道外，禁止硬编码 hex/rgb 与 Tailwind 裸彩色类。
+
+## 版本号与发布
+
+版本规划、发版、构建号分配、应用内版本日志与对外发布说明维护前，**必须读取并遵循** [版本号管理指南](DevelopDocument/开发指南/版本号管理指南.md)（含第 7 节版本日志与发布说明编写规范）。本应用采用产品里程碑规则：
+
+- **版本号配置落位**：`package.json`（`version`）、`src-tauri/tauri.conf.json`（`version` 与 `bundle.macOS.bundleVersion` 构建号）、`src-tauri/Cargo.toml`（`package.version`）与 `CHANGELOG.md` 保持同步。
+- **日志文本底线**：维护应用内版本日志或对外发布说明时严守共享指南底线：**单条一句话（中文约 15~30 字）、一条只说一件事、允许省略次要改动、不写工程术语与菜单路径、分类严格对应「新增 / 优化 / 修复」**。
+
+## 架构、数据与性能红线
+
+- **本地 SQLite 持久化**：生产数据库位于 Tauri `app_data_dir()` 下的 `monogit.sqlite`，通过版本化迁移表 `schema_migrations` 演进（当前包含 `app_kv`、`repositories`）；测试使用内存库（`:memory:`）或临时目录，不读写用户真实数据。
+- **Rust Git CLI 执行约束**：
+  - 统一经由 `src-tauri/src/git/mod.rs` 使用 `tokio::process::Command` 异步调用本机 `git`，强制附加 `-c core.quotepath=false`（保证中文路径不转义）与环境变量 `GIT_TERMINAL_PROMPT=0`（防止交互提示挂死子进程）。
+  - 所有命令强制携带执行超时与双语错误映射，禁止在主线程或 UI 线程同步阻塞调用。
+- **低内存与低 CPU 红线（目标稳态 `< 200 MB`）**：
+  - 严禁将万级提交历史或大文件 Diff 全量渲染进 DOM；M1/M2 起历史列表与 Diff 行必须采用前端虚拟滚动（`@tanstack/react-virtual`）配合后端分页/按文件懒加载。
+  - M2 引入仓库文件监听（`notify` + `notify-debouncer-mini`）时，必须配置 `300–500ms` 防抖与窗口失焦降频策略，避免 AI 高频修改工作区时后台空转飙升 CPU。
+- **Rust / Tauri 后端（17 个 Commands）**：
+  - 应用与键值配置：`app_info`、`set_app_locale`、`kv_get`、`kv_set`、`kv_get_all`、`kv_delete`。
+  - Git 环境与仓库书签：`git_environment`、`repo_list`、`repo_add`、`repo_remove`。
+  - 工作区变更与提交（M1）：`repo_status`、`repo_diff_file`、`repo_stage`、`repo_unstage`、`repo_discard`、`repo_apply_hunk`、`repo_commit`。
+- **无外网 CDN 与无 Node 桥接**：字体（`src/assets/fonts/JetBrainsMono-*.woff2`）与前端库均通过本地依赖打包，禁止在 `index.html` 或源码中引入外网 CDN；Vite 开发服务器固定端口 **`1421`**。
+
+## 目录结构
+
+| 位置 | 职责 |
+| --- | --- |
+| `index.html`、`vite.config.ts`、`vitest.config.ts`、`tsconfig*.json` | 前端入口（零 CDN + 首帧主题/语言脚本）、Vite 6（端口 `1421`）、Vitest 与 TypeScript 严格模式配置 |
+| `LICENSE`、`CHANGELOG.md`、`README.md`、`docs/` | MIT 协议、更新日志、项目说明、产品设计文档（`PRODUCT_DESIGN.md`）与架构文档（`ARCHITECTURE.md`） |
+| `DevelopDocument` | 相对软链接至 `../SharedDevelopDocument`，提供共享设计指南与版本号管理规范 |
+| `src/styles/tokens.css`、`src/index.css` | Mono 2.0 桌面端设计令牌（含 Git 例外登记表）与 14 档桌面字阶样式 |
+| `src/components/layout/`、`src/components/ui/` | 三栏壳层（`AppShell`/`Sidebar`/`TopBar`/`BrandMark`）与精简 Mono 2.0 共享组件库 |
+| `src/lib/`、`src/lib/i18n/` | Tauri IPC 封装、主题、动效曲线、前后端同步双语 i18n 与 Git 术语风格 |
+| `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台（`WorkspaceView`/`ChangesListPane`/`DiffViewerPane`/`diff-helpers`/`syntax`）与居中双栏设置弹窗 |
+| `src-tauri/src/lib.rs`、`commands/mod.rs`、`tray.rs` | Tauri 2 应用启动、原生插件注册、17 个 IPC Commands 与状态栏/窗口驻留生命周期 |
+| `src-tauri/src/db/mod.rs`、`git/{mod,status,diff}.rs`、`i18n.rs` | SQLite WAL 持久化与迁移、异步 Git CLI 与状态/Diff 解析、Rust 双语状态与本地化 |
+| `src-tauri/tauri.conf.json`、`capabilities/default.json` | 窗口元数据（`Overlay` 标题栏）、本地 CSP 与最小权限集 |
+
+`node_modules/`、`dist/`、`src-tauri/target/` 属于生成产物，已被 Git 忽略，禁止直接修改构建产物。
+
+## 本地开发与验证
+
+在项目根目录执行：
+
+```bash
+npm install
+npm run test
+npm run build
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo build --manifest-path src-tauri/Cargo.toml
+npm run verify
+npm run tauri:dev
+npm run tauri:build
+```
+
+- `npm run verify`：一键串行执行前端单元测试、TypeScript 类型检查与 Vite 构建、Rust 单元测试及 Clippy 零告警检查。
+- `npm run tauri:dev`：启动 Tauri 2 桌面开发环境（Vite 端口 `1421`）。
+
+## 工作方式
+
+- 默认使用简体中文沟通；需要代码署名时使用 `DeveloperDawn`。
+- 动手前核对 `git status`、源码与配置文件，保留用户已有未提交改动；存在需求歧义时先澄清，多步任务先说明计划与验证标准。
+- 只做与当前需求直接相关的最小改动，遵循既有代码与令牌风格；不顺手重构、格式化或删除无关代码，只清理本次改动产生的孤立内容。
+- 只在用户明确要求时执行 `git commit`、`git push` 或发布操作；提交信息使用中文并符合 Conventional Commits 风格（如 `chore(工程): 初始化仓库与骨架`），不使用 emoji。
+- 不在文档中固定测试数量或覆盖率；完成后分别如实说明构建、自动化测试与交互验收的实际执行范围，未执行的验证不得宣称已通过。

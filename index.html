@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <script>
+      // 首帧前根据本机偏好设置主题与语言（默认跟随系统），避免闪烁；键名与前端主题/语言模块保持一致
+      try {
+        var mode = localStorage.getItem('monogit.theme') || 'system'
+        var isDark =
+          mode === 'dark' ||
+          (mode !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+        document.documentElement.classList.toggle('dark', isDark)
+        document.documentElement.dataset.theme = isDark ? 'dark' : 'light'
+        document.documentElement.style.colorScheme = isDark ? 'dark' : 'light'
+
+        var localePref = localStorage.getItem('monogit.locale') || 'system'
+        var resolvedLocale = 'zh-CN'
+        if (localePref === 'zh-CN' || localePref === 'en') {
+          resolvedLocale = localePref
+        } else {
+          var langs =
+            Array.isArray(navigator.languages) && navigator.languages.length > 0
+              ? navigator.languages
+              : [navigator.language || '']
+          var firstLang = String(langs[0] || '').trim().toLowerCase()
+          resolvedLocale =
+            firstLang === 'zh' || firstLang.indexOf('zh-') === 0 || firstLang.indexOf('zh_') === 0
+              ? 'zh-CN'
+              : 'en'
+        }
+        document.documentElement.lang = resolvedLocale
+      } catch (e) {}
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MonoGit</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

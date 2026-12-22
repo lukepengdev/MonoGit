@@ -1,0 +1,395 @@
+import { invoke } from '@tauri-apps/api/core'
+import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { revealItemInDir } from '@tauri-apps/plugin-opener'
+import { t } from '@/lib/i18n/locales'
+import type { Locale } from '@/lib/i18n/types'
+
+export interface AppInfo {
+  name: string
+  version: string
+  dbPath: string
+  dataDir: string
+}
+
+export interface KvEntry {
+  value: string
+  isRaw: boolean
+}
+
+export interface GitEnvironment {
+  available: boolean
+  version: string | null
+  executablePath: string | null
+  message: string
+}
+
+export interface RepoRecord {
+  id: string
+  path: string
+  name: string
+  headLabel: string | null
+  pinnedAt: number | null
+  lastOpenedAt: number
+  createdAt: number
+}
+
+export interface StatusFile {
+  path: string
+  origPath: string | null
+  status: string
+  staged: boolean
+}
+
+export interface RepoStatus {
+  branch: string
+  isDetached: boolean
+  isInitialCommit: boolean
+  upstream: string | null
+  ahead: number
+  behind: number
+  staged: StatusFile[]
+  unstaged: StatusFile[]
+}
+
+export type DiffLineKind = 'context' | 'add' | 'delete' | 'noNewline'
+
+export interface DiffLine {
+  kind: DiffLineKind
+  oldLine: number | null
+  newLine: number | null
+  content: string
+}
+
+export interface DiffHunk {
+  id: string
+  header: string
+  oldStart: number
+  oldLines: number
+  newStart: number
+  newLines: number
+  rawPatch: string
+  lines: DiffLine[]
+}
+
+export interface FileDiff {
+  path: string
+  origPath: string | null
+  staged: boolean
+  isUntracked: boolean
+  isBinary: boolean
+  tooLarge: boolean
+  byteSize: number
+  additions: number
+  deletions: number
+  fileHeader: string
+  hunks: DiffHunk[]
+}
+
+export interface CommitResult {
+  hash: string
+  branch: string
+}
+
+export type HunkAction = 'stage' | 'unstage' | 'discard'
+
+const BROWSER_KV_PREFIX = 'monogit.kv.'
+const BROWSER_REPOS_KEY = 'monogit.repos'
+
+/** 检测当前是否运行在 Tauri 2 桌面宿主内 */
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+function readBrowserKv(key: string): KvEntry | null {
+  try {
+    const serialized = localStorage.getItem(`${BROWSER_KV_PREFIX}${key}`)
+    if (serialized === null) return null
+    const parsed = JSON.parse(serialized) as Partial<KvEntry>
+    if (typeof parsed.value !== 'string' || typeof parsed.isRaw !== 'boolean') {
+      return null
+    }
+    return { value: parsed.value, isRaw: parsed.isRaw }
+  } catch {
+    return null
+  }
+}
+
+function writeBrowserKv(key: string, value: string, isRaw: boolean): void {
+  try {
+    localStorage.setItem(`${BROWSER_KV_PREFIX}${key}`, JSON.stringify({ value, isRaw }))
+  } catch {
+    // 浏览器隐私模式存储不可用时静默降级
+  }
+}
+
+function readAllBrowserKv(): Record<string, KvEntry> {
+  const result: Record<string, KvEntry> = {}
+  try {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const storageKey = localStorage.key(i)
+      if (!storageKey || !storageKey.startsWith(BROWSER_KV_PREFIX)) continue
+      const key = storageKey.slice(BROWSER_KV_PREFIX.length)
+      const entry = readBrowserKv(key)
+      if (entry) result[key] = entry
+    }
+  } catch {
+    // ignore
+  }
+  return result
+}
+
+function deleteBrowserKv(key: string): void {
+  try {
+    localStorage.removeItem(`${BROWSER_KV_PREFIX}${key}`)
+  } catch {
+    // ignore
+  }
+}
+
+function readBrowserRepos(): RepoRecord[] {
+  try {
+    const raw = localStorage.getItem(BROWSER_REPOS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    return Array.isArray(parsed) ? (parsed as RepoRecord[]) : []
+  } catch {
+    return []
+  }
+}
+
+function writeBrowserRepos(repos: RepoRecord[]): void {
+  try {
+    localStorage.setItem(BROWSER_REPOS_KEY, JSON.stringify(repos))
+  } catch {
+    // ignore
+  }
+}
+
+export async function appInfo(): Promise<AppInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      name: 'MonoGit',
+      version: '0.1.0',
+      dbPath: t('runtime.browserDbPath'),
+      dataDir: t('runtime.browserDataDir'),
+    }
+  }
+  return invoke<AppInfo>('app_info')
+}
+
+export async function setAppLocale(locale: Locale): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('set_app_locale', { locale })
+}
+
+export async function kvGet(key: string): Promise<KvEntry | null> {
+  if (!isTauriRuntime()) {
+    return readBrowserKv(key)
+  }
+  return invoke<KvEntry | null>('kv_get', { key })
+}
+
+export async function kvSet(key: string, value: string, isRaw: boolean): Promise<void> {
+  if (!isTauriRuntime()) {
+    writeBrowserKv(key, value, isRaw)
+    return
+  }
+  await invoke<void>('kv_set', { key, value, isRaw })
+}
+
+export async function kvGetAll(): Promise<Record<string, KvEntry>> {
+  if (!isTauriRuntime()) {
+    return readAllBrowserKv()
+  }
+  return invoke<Record<string, KvEntry>>('kv_get_all')
+}
+
+export async function kvDelete(key: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    deleteBrowserKv(key)
+    return
+  }
+  await invoke<void>('kv_delete', { key })
+}
+
+export async function gitEnvironment(): Promise<GitEnvironment> {
+  if (!isTauriRuntime()) {
+    return {
+      available: false,
+      version: null,
+      executablePath: null,
+      message: t('runtime.browserGitMessage'),
+    }
+  }
+  return invoke<GitEnvironment>('git_environment')
+}
+
+export async function repoList(): Promise<RepoRecord[]> {
+  if (!isTauriRuntime()) {
+    return readBrowserRepos()
+  }
+  return invoke<RepoRecord[]>('repo_list')
+}
+
+export async function repoAdd(path: string): Promise<RepoRecord> {
+  if (!isTauriRuntime()) {
+    const trimmed = path.trim()
+    const name = trimmed.split('/').filter(Boolean).pop() ?? trimmed
+    const now = Date.now()
+    const existing = readBrowserRepos()
+    const prev = existing.find((item) => item.path === trimmed)
+    const record: RepoRecord = prev
+      ? { ...prev, name, lastOpenedAt: now }
+      : {
+          id: `preview-${now}`,
+          path: trimmed,
+          name,
+          headLabel: 'main',
+          pinnedAt: null,
+          lastOpenedAt: now,
+          createdAt: now,
+        }
+    writeBrowserRepos([record, ...existing.filter((item) => item.path !== trimmed)])
+    return record
+  }
+  return invoke<RepoRecord>('repo_add', { path })
+}
+
+export async function repoRemove(id: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    const remaining = readBrowserRepos().filter((item) => item.id !== id)
+    writeBrowserRepos(remaining)
+    return
+  }
+  await invoke<void>('repo_remove', { id })
+}
+
+export async function repoStatus(path: string): Promise<RepoStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      branch: 'main',
+      isDetached: false,
+      isInitialCommit: false,
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      staged: [],
+      unstaged: [],
+    }
+  }
+  return invoke<RepoStatus>('repo_status', { path })
+}
+
+export async function repoDiffFile(
+  path: string,
+  filePath: string,
+  staged: boolean,
+  isUntracked: boolean,
+): Promise<FileDiff> {
+  if (!isTauriRuntime()) {
+    return {
+      path: filePath,
+      origPath: null,
+      staged,
+      isUntracked,
+      isBinary: false,
+      tooLarge: false,
+      byteSize: 0,
+      additions: 0,
+      deletions: 0,
+      fileHeader: '',
+      hunks: [],
+    }
+  }
+  return invoke<FileDiff>('repo_diff_file', {
+    path,
+    filePath,
+    staged,
+    isUntracked,
+  })
+}
+
+export async function repoStage(path: string, paths: string[]): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_stage', { path, paths })
+}
+
+export async function repoUnstage(path: string, paths: string[]): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_unstage', { path, paths })
+}
+
+export async function repoDiscard(
+  path: string,
+  trackedPaths: string[],
+  untrackedPaths: string[],
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_discard', {
+    path,
+    trackedPaths,
+    untrackedPaths,
+  })
+}
+
+export async function repoApplyHunk(
+  path: string,
+  fileHeader: string,
+  hunkRawPatch: string,
+  action: HunkAction,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_apply_hunk', {
+    path,
+    fileHeader,
+    hunkRawPatch,
+    action,
+  })
+}
+
+export async function repoCommit(path: string, message: string): Promise<CommitResult> {
+  if (!isTauriRuntime()) {
+    return { hash: 'preview', branch: 'main' }
+  }
+  return invoke<CommitResult>('repo_commit', { path, message })
+}
+
+export async function openDirectoryDialog(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  const selected = await openDialog({
+    directory: true,
+    multiple: false,
+    title: t('dialog.chooseRepoTitle'),
+  })
+  return typeof selected === 'string' ? selected : null
+}
+
+export async function revealInFileManager(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await revealItemInDir(path)
+}
+
+export async function copyText(text: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await writeClipboardText(text)
+    return
+  }
+  if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+    throw new Error(t('error.actionFailed'))
+  }
+  await navigator.clipboard.writeText(text)
+}
+
+/** 统一提取 Tauri/JS 异常的可读文案 */
+export function formatInvokeError(err: unknown): string {
+  if (typeof err === 'string' && err.trim().length > 0) return err
+  if (err instanceof Error && err.message.trim().length > 0) return err.message
+  if (typeof err === 'object' && err !== null && 'message' in err) {
+    const message = (err as { message?: unknown }).message
+    if (typeof message === 'string' && message.trim().length > 0) return message
+  }
+  return t('error.actionFailed')
+}

@@ -1,0 +1,295 @@
+/* =============================================================================
+   MonoGit Design Tokens — Mono 2.0 (Web & Desktop Edition)
+   Authority: DevelopDocument/开发指南/Mono设计风格指南-Web与桌面端.md (MW-*)
+              DevelopDocument/开发指南/Mono设计风格指南.md (36-color base palette)
+
+   【Mono 2.0 项目例外登记表（按第 8 节登记制）】
+   1. 场景：macOS 窗口标题栏交通灯安全区与顶部拖拽区（titleBarStyle: Overlay）
+      偏离项：左侧边栏顶部预留 38px 空白拖拽区，主内容区 56px 顶栏标记 data-tauri-drag-region
+      理由：原生 Tauri 2 macOS 沉浸式窗口需避让系统交通灯并允许顶部拖拽移动窗口
+      底线：交互控件禁止标记拖拽区并保留标准悬停/焦点态，内容区卡片与控件严格遵循 MW-*
+   2. 场景：左侧边栏当前选中项（仓库切换与视图导航）
+      偏离项：激活项采用 var(--surface) 底 + 1px var(--border) + 圆角 + var(--shadow-subtle)
+      理由：强化左侧工作台导航当前页与当前仓库辨识度，同时保持纯中性 Zinc 灰阶与无彩色污染
+      底线：画布静态卡片（Panel / SettingCard）仍严格遵守零阴影、零渐变
+   3. 场景：侧栏品牌几何徽标（BrandMark）
+      偏离项：24x24 几何 SVG 图标用于应用身份标识
+      理由：macOS 桌面主工作台需要简洁的品牌锚点
+      底线：仅使用 var(--accent) 与 var(--on-accent) 黑白反相色，不引入任何未登记色值
+   4. 场景：Git 高频列表密度收敛（仓库列表、变更文件树、提交历史列表）
+      偏离项：列表单行高度收敛至 28–34px，选中/悬停圆角使用 6px / 8px（radius-xs / radius-sm）
+      理由：Git 变更文件与提交历史属于高频扫读场景，需控制垂直密度以保留充足预览空间
+      底线：外层容器（Panel / EmptyState / SettingsDialog）仍严格维持 20px / 24px 圆角与呼吸感
+   5. 场景：代码 Diff 审阅画布与 Commit Graph 分支泳道（M1/M2）
+      偏离项：Diff 内部开放低饱和代码语法着色与词级增删高亮；分支泳道图使用 --chart-1..5
+      理由：代码差异对比与多分支拓扑必须依赖克制的语义染色以保证可读性
+      底线：外层审阅容器仍严格使用 var(--surface-raised) + 1px var(--border) + 16px 圆角
+   ============================================================================= */
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('../assets/fonts/JetBrainsMono-Regular.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('../assets/fonts/JetBrainsMono-Medium.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('../assets/fonts/JetBrainsMono-SemiBold.woff2') format('woff2');
+}
+
+:root,
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* 外壳中性色（主指南 13 + 桌面增量 surface-hover / accent-soft） */
+  --bg: #FAFAFA;
+  --surface: #FFFFFF;
+  --surface-raised: #F1F1F2;
+  --surface-hover: #F4F4F5;
+  --border: #E4E4E7;
+  --border-hover: #D4D4D8;
+  --border-subtle: #EDEDEF;
+  --text-primary: #0A0A0A;
+  --text-secondary: #52525B;
+  --text-tertiary: #71717A;
+  --text-quaternary: #A1A1AA;
+  --dissolve-particle: #71717A;
+  --accent: #0A0A0A;
+  --on-accent: #FAFAFA;
+  --accent-soft: rgba(10, 10, 10, 0.05);
+
+  /* 语义状态色（主指南 danger/dangerSoft + 10 扩展，共 12） */
+  --danger: #DC2626;
+  --danger-soft: rgba(220, 38, 38, 0.08);
+  --danger-border: rgba(220, 38, 38, 0.24);
+  --success: #059669;
+  --success-soft: rgba(16, 185, 129, 0.10);
+  --success-border: rgba(16, 185, 129, 0.24);
+  --warning: #D97706;
+  --warning-soft: rgba(245, 158, 11, 0.11);
+  --warning-border: rgba(245, 158, 11, 0.28);
+  --info: #2563EB;
+  --info-soft: rgba(59, 130, 246, 0.10);
+  --info-border: rgba(59, 130, 246, 0.24);
+
+  /* 五色图表色板（主指南 11，复用于 Commit Graph 分支泳道） */
+  --chart-1: #3B82F6;
+  --chart-2: #10B981;
+  --chart-3: #F59E0B;
+  --chart-4: #8B5CF6;
+  --chart-5: #F43F5E;
+  --chart-other: #A1A1AA;
+  --chart-1-soft: rgba(59, 130, 246, 0.13);
+  --chart-2-soft: rgba(16, 185, 129, 0.13);
+  --chart-3-soft: rgba(245, 158, 11, 0.14);
+  --chart-4-soft: rgba(139, 92, 246, 0.13);
+  --chart-5-soft: rgba(244, 63, 94, 0.12);
+
+  /* Diff 词级高亮与低饱和语法着色（登记于例外 #5） */
+  --diff-add-word: rgba(16, 185, 129, 0.24);
+  --diff-del-word: rgba(220, 38, 38, 0.22);
+  --syn-keyword: #7C3AED;
+  --syn-string: #047857;
+  --syn-number: #B45309;
+  --syn-comment: #8A8A90;
+  --syn-type: #1D4ED8;
+  --syn-function: #0F766E;
+  --syn-attr: #9A3412;
+
+  /* 桌面焦点环、遮罩与浮层阴影（4） */
+  --focus-ring: rgba(59, 130, 246, 0.45);
+  --overlay-backdrop: rgba(10, 10, 10, 0.36);
+  --shadow-subtle: 0 1px 2px rgba(15, 15, 20, 0.06), 0 0 0 1px rgba(15, 15, 20, 0.04);
+  --shadow-elevated: 0 12px 32px -8px rgba(15, 15, 20, 0.14), 0 0 0 1px rgba(15, 15, 20, 0.05);
+
+  /* 桌面圆角阶梯（8） */
+  --radius-2xs: 4px;
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-control: 12px;
+  --radius-subpanel: 16px;
+  --radius-card: 20px;
+  --radius-dialog: 24px;
+  --radius-pill: 9999px;
+
+  /* 字体栈 */
+  --font-sans: 'Geist', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+
+  /* 工作台尺寸令牌 */
+  --sidebar-width: 232px;
+  --topbar-height: 56px;
+  --traffic-light-safe-height: 38px;
+}
+
+.dark,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg: #111113;
+  --surface: #1C1C1F;
+  --surface-raised: #18181A;
+  --surface-hover: #222226;
+  --border: #29292C;
+  --border-hover: #343438;
+  --border-subtle: #232326;
+  --text-primary: #F2F2F3;
+  --text-secondary: #A1A1A6;
+  --text-tertiary: #8A8A90;
+  --text-quaternary: #55555B;
+  --dissolve-particle: #55555B;
+  --accent: #F2F2F3;
+  --on-accent: #111113;
+  --accent-soft: rgba(242, 242, 243, 0.06);
+
+  --danger: #F87171;
+  --danger-soft: rgba(248, 113, 113, 0.10);
+  --danger-border: rgba(248, 113, 113, 0.28);
+  --success: #34D399;
+  --success-soft: rgba(52, 211, 153, 0.14);
+  --success-border: rgba(52, 211, 153, 0.28);
+  --warning: #FBBF24;
+  --warning-soft: rgba(251, 191, 36, 0.14);
+  --warning-border: rgba(251, 191, 36, 0.30);
+  --info: #60A5FA;
+  --info-soft: rgba(96, 165, 250, 0.14);
+  --info-border: rgba(96, 165, 250, 0.28);
+
+  --chart-1: #60A5FA;
+  --chart-2: #34D399;
+  --chart-3: #FBBF24;
+  --chart-4: #A78BFA;
+  --chart-5: #FB7185;
+  --chart-other: #52525B;
+  --chart-1-soft: rgba(96, 165, 250, 0.18);
+  --chart-2-soft: rgba(52, 211, 153, 0.18);
+  --chart-3-soft: rgba(251, 191, 36, 0.18);
+  --chart-4-soft: rgba(167, 139, 250, 0.18);
+  --chart-5-soft: rgba(251, 113, 133, 0.18);
+
+  --focus-ring: rgba(96, 165, 250, 0.50);
+  --overlay-backdrop: rgba(0, 0, 0, 0.68);
+  --shadow-subtle: 0 1px 2px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(242, 242, 243, 0.03);
+  --shadow-elevated: 0 16px 40px -8px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(242, 242, 243, 0.05);
+
+  /* Diff 词级高亮与低饱和语法着色（登记于例外 #5） */
+  --diff-add-word: rgba(52, 211, 153, 0.28);
+  --diff-del-word: rgba(248, 113, 113, 0.28);
+  --syn-keyword: #C4B5FD;
+  --syn-string: #6EE7B7;
+  --syn-number: #FCD34D;
+  --syn-comment: #6E6E76;
+  --syn-type: #93C5FD;
+  --syn-function: #5EEAD4;
+  --syn-attr: #FDBA74;
+}
+
+/* Tooltip 轻量入场动画（连续悬停热身态下跳过以保持即时响应） */
+@keyframes mono-tooltip-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.mono-tooltip-animate {
+  animation: mono-tooltip-in 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mono-tooltip-animate {
+    animation: none;
+  }
+}
+
+/* 细滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: var(--radius-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-hover);
+}
+
+/* 隐藏原生滚动条（配合 OverlayScrollArea 悬浮细指示条使用） */
+.scrollbar-hidden {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.scrollbar-hidden::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+/* Diff 代码画布内部语法着色（仅引用 --syn-* 令牌） */
+.mono-code .hljs-keyword,
+.mono-code .hljs-built_in,
+.mono-code .hljs-selector-tag,
+.mono-code .hljs-meta-keyword {
+  color: var(--syn-keyword);
+}
+
+.mono-code .hljs-string,
+.mono-code .hljs-regexp,
+.mono-code .hljs-symbol {
+  color: var(--syn-string);
+}
+
+.mono-code .hljs-number,
+.mono-code .hljs-literal,
+.mono-code .hljs-boolean {
+  color: var(--syn-number);
+}
+
+.mono-code .hljs-comment,
+.mono-code .hljs-doctag {
+  color: var(--syn-comment);
+}
+
+.mono-code .hljs-title.class_,
+.mono-code .hljs-type,
+.mono-code .hljs-class .hljs-title {
+  color: var(--syn-type);
+}
+
+.mono-code .hljs-title.function_,
+.mono-code .hljs-function .hljs-title,
+.mono-code .hljs-section {
+  color: var(--syn-function);
+}
+
+.mono-code .hljs-attr,
+.mono-code .hljs-attribute,
+.mono-code .hljs-property,
+.mono-code .hljs-variable {
+  color: var(--syn-attr);
+}

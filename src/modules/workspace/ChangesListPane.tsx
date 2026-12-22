@@ -1,0 +1,417 @@
+import { useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useVirtualizer } from '@tanstack/react-virtual'
+import {
+  ChevronDown,
+  ChevronRight,
+  Minus,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+} from 'lucide-react'
+import { Button, CapsuleBadge, EmptyState, Textarea, Tooltip } from '@/components/ui'
+import { useI18n } from '@/lib/i18n'
+import type { RepoStatus, StatusFile } from '@/lib/tauri'
+import { cn } from '@/lib/utils'
+import { formatFileDir } from './diff-helpers'
+
+export interface ChangesListPaneProps {
+  status: RepoStatus | null
+  loading: boolean
+  mutating: boolean
+  committing: boolean
+  selectedFile: StatusFile | null
+  onSelectFile: (file: StatusFile) => void
+  onRefresh: () => void
+  onStagePaths: (paths: string[]) => void
+  onUnstagePaths: (paths: string[]) => void
+  onRequestDiscardFile: (file: StatusFile) => void
+  onCommit: (message: string) => Promise<boolean>
+}
+
+type FlatRow =
+  | {
+      type: 'header'
+      key: string
+      group: 'staged' | 'unstaged'
+      count: number
+      collapsed: boolean
+    }
+  | {
+      type: 'file'
+      key: string
+      file: StatusFile
+    }
+
+const STATUS_BADGE_CLASSES: Record<string, string> = {
+  M: 'text-[var(--warning)]',
+  A: 'text-[var(--success)]',
+  D: 'text-[var(--danger)]',
+  R: 'text-[var(--info)]',
+  C: 'text-[var(--info)]',
+  U: 'text-[var(--danger)]',
+  '?': 'text-[var(--text-tertiary)]',
+}
+
+/**
+ * 中栏工作区变更列表与提交区：
+ * 采用 @tanstack/react-virtual 虚拟滚动，严格收敛列表行高至 32px（tokens.css 例外 #4）。
+ */
+export function ChangesListPane({
+  status,
+  loading,
+  mutating,
+  committing,
+  selectedFile,
+  onSelectFile,
+  onRefresh,
+  onStagePaths,
+  onUnstagePaths,
+  onRequestDiscardFile,
+  onCommit,
+}: ChangesListPaneProps) {
+  const { t, term } = useI18n()
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const [stagedCollapsed, setStagedCollapsed] = useState(false)
+  const [unstagedCollapsed, setUnstagedCollapsed] = useState(false)
+  const [commitMessage, setCommitMessage] = useState('')
+
+  const staged = useMemo(() => status?.staged ?? [], [status])
+  const unstaged = useMemo(() => status?.unstaged ?? [], [status])
+  const totalCount = staged.length + unstaged.length
+
+  const flatRows = useMemo<FlatRow[]>(() => {
+    const rows: FlatRow[] = []
+    if (staged.length > 0) {
+      rows.push({
+        type: 'header',
+        key: 'header-staged',
+        group: 'staged',
+        count: staged.length,
+        collapsed: stagedCollapsed,
+      })
+      if (!stagedCollapsed) {
+        for (const file of staged) {
+          rows.push({
+            type: 'file',
+            key: `staged:${file.path}`,
+            file,
+          })
+        }
+      }
+    }
+
+    if (unstaged.length > 0) {
+      rows.push({
+        type: 'header',
+        key: 'header-unstaged',
+        group: 'unstaged',
+        count: unstaged.length,
+        collapsed: unstagedCollapsed,
+      })
+      if (!unstagedCollapsed) {
+        for (const file of unstaged) {
+          rows.push({
+            type: 'file',
+            key: `unstaged:${file.path}`,
+            file,
+          })
+        }
+      }
+    }
+
+    return rows
+  }, [staged, unstaged, stagedCollapsed, unstagedCollapsed])
+
+  const virtualizer = useVirtualizer({
+    count: flatRows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 32,
+    overscan: 12,
+  })
+
+  const canCommit = staged.length > 0 && commitMessage.trim().length > 0 && !committing && !mutating
+
+  const handleCommitSubmit = async () => {
+    if (!canCommit) return
+    const ok = await onCommit(commitMessage)
+    if (ok) {
+      setCommitMessage('')
+    }
+  }
+
+  const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault()
+      void handleCommitSubmit()
+    }
+  }
+
+  return (
+    <section className="flex w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
+      {/* 头部 */}
+      <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="type-compact-medium truncate text-[var(--text-primary)]">
+            {t('workspace.changes.title')}
+          </span>
+          <CapsuleBadge variant="subtle" mono>
+            {totalCount}
+          </CapsuleBadge>
+        </div>
+
+        <Tooltip content={t('workspace.changes.refreshTooltip')} side="bottom">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            isLoading={loading}
+            aria-label={t('workspace.changes.refreshTooltip')}
+            onClick={onRefresh}
+          >
+            <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
+          </Button>
+        </Tooltip>
+      </div>
+
+      {/* 虚拟滚动变更列表 */}
+      <div
+        ref={scrollRef}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 py-2"
+      >
+        {loading && !status ? (
+          <div className="flex h-full items-center justify-center p-4">
+            <span className="type-compact text-[var(--text-tertiary)]">
+              {t('workspace.changes.loading')}
+            </span>
+          </div>
+        ) : totalCount === 0 ? (
+          <div className="flex h-full items-center justify-center p-2">
+            <EmptyState
+              eyebrow="CLEAN"
+              title={t('workspace.changes.cleanTitle')}
+              description={t('workspace.changes.cleanDesc')}
+              className="px-4 py-8"
+            />
+          </div>
+        ) : (
+          <div
+            className="relative w-full"
+            style={{ height: `${virtualizer.getTotalSize()}px` }}
+          >
+            {virtualizer.getVirtualItems().map((vItem) => {
+              const row = flatRows[vItem.index]
+              if (!row) return null
+
+              if (row.type === 'header') {
+                const isStagedGroup = row.group === 'staged'
+                const bulkLabel = isStagedGroup
+                  ? t('workspace.changes.unstageAll', { term: term('unstage') })
+                  : t('workspace.changes.stageAll', { term: term('stage') })
+
+                return (
+                  <div
+                    key={row.key}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      height: `${vItem.size}px`,
+                      transform: `translateY(${vItem.start}px)`,
+                    }}
+                    className="flex items-center justify-between gap-1 px-1.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        isStagedGroup
+                          ? setStagedCollapsed((prev) => !prev)
+                          : setUnstagedCollapsed((prev) => !prev)
+                      }
+                      className="focus-ring inline-flex min-w-0 items-center gap-1 rounded-[var(--radius-xs)] px-1 py-0.5 text-left text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      {row.collapsed ? (
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                      )}
+                      <span className="type-compact-medium truncate">
+                        {isStagedGroup
+                          ? t('workspace.changes.stagedGroup')
+                          : t('workspace.changes.unstagedGroup')}
+                      </span>
+                      <span className="type-meta-mono text-[var(--text-tertiary)]">
+                        {row.count}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={mutating}
+                      onClick={() =>
+                        isStagedGroup
+                          ? onUnstagePaths([])
+                          : onStagePaths([])
+                      }
+                      className="type-meta focus-ring shrink-0 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+                    >
+                      {bulkLabel}
+                    </button>
+                  </div>
+                )
+              }
+
+              const { file } = row
+              const isSelected =
+                selectedFile?.path === file.path && selectedFile?.staged === file.staged
+              const { fileName, dirPath } = formatFileDir(file.path)
+              const statusColor =
+                STATUS_BADGE_CLASSES[file.status] ?? 'text-[var(--text-tertiary)]'
+
+              return (
+                <div
+                  key={row.key}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    height: `${vItem.size}px`,
+                    transform: `translateY(${vItem.start}px)`,
+                  }}
+                  className="group relative flex items-center"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectFile(file)}
+                    aria-current={isSelected ? 'true' : undefined}
+                    className={cn(
+                      'focus-ring flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] border px-2 text-left cursor-pointer',
+                      'transition-[color,background-color,border-color] duration-150',
+                      file.staged ? 'pr-8' : 'pr-14',
+                      isSelected
+                        ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                        : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'type-badge w-3.5 shrink-0 text-center font-mono',
+                        statusColor,
+                      )}
+                    >
+                      {file.status}
+                    </span>
+
+                    <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+                      <span className="type-compact shrink-0 truncate max-w-[65%] text-[var(--text-primary)]">
+                        {fileName}
+                      </span>
+                      {dirPath && (
+                        <span className="type-meta min-w-0 truncate text-[var(--text-quaternary)]">
+                          {dirPath}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+
+                  {/* 悬停快捷操作 */}
+                  <div className="absolute right-1.5 flex items-center gap-0.5 opacity-0 transition-[opacity] duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+                    {file.staged ? (
+                      <Tooltip
+                        content={t('workspace.changes.unstageFile', { term: term('unstage') })}
+                        side="top"
+                      >
+                        <button
+                          type="button"
+                          disabled={mutating}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            onUnstagePaths([file.path])
+                          }}
+                          aria-label={t('workspace.changes.unstageFile', {
+                            term: term('unstage'),
+                          })}
+                          className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+                        >
+                          <Minus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </button>
+                      </Tooltip>
+                    ) : (
+                      <>
+                        <Tooltip
+                          content={t('workspace.changes.discardFile', { term: term('discard') })}
+                          side="top"
+                        >
+                          <button
+                            type="button"
+                            disabled={mutating}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              onRequestDiscardFile(file)
+                            }}
+                            aria-label={t('workspace.changes.discardFile', {
+                              term: term('discard'),
+                            })}
+                            className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:opacity-40 cursor-pointer"
+                          >
+                            <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                          </button>
+                        </Tooltip>
+                        <Tooltip
+                          content={t('workspace.changes.stageFile', { term: term('stage') })}
+                          side="top"
+                        >
+                          <button
+                            type="button"
+                            disabled={mutating}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              onStagePaths([file.path])
+                            }}
+                            aria-label={t('workspace.changes.stageFile', {
+                              term: term('stage'),
+                            })}
+                            className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+                          >
+                            <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          </button>
+                        </Tooltip>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* 底部极简提交区 */}
+      <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-3">
+        <Textarea
+          rows={3}
+          value={commitMessage}
+          disabled={committing}
+          onChange={(event) => setCommitMessage(event.target.value)}
+          onKeyDown={handleTextareaKeyDown}
+          placeholder={t('workspace.changes.commitPlaceholder')}
+          aria-label={t('workspace.changes.commitPlaceholder')}
+          className="type-compact min-h-[72px] resize-none"
+        />
+        <Button
+          variant="primary"
+          size="sm"
+          fullWidth
+          isLoading={committing}
+          disabled={!canCommit}
+          onClick={() => void handleCommitSubmit()}
+        >
+          {t('workspace.changes.commitSummary', {
+            term: term('commit'),
+            count: staged.length,
+          })}
+        </Button>
+      </div>
+    </section>
+  )
+}

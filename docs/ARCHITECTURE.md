@@ -1,0 +1,116 @@
+# MonoGit 架构与工程规范文档
+
+## 1. 总体架构
+
+MonoGit 采用前后端职责清晰分离的 Tauri 2 桌面架构：前端专注虚拟化渲染与 Mono 2.0 交互状态，Rust 后端负责异步调度系统 `git` CLI、SQLite 本地持久化、文件监听与系统托盘生命周期。
+
+```mermaid
+flowchart LR
+  subgraph Frontend["Frontend (React 18 + Tailwind 4 + Vite :1421)"]
+    Shell["AppShell 三栏壳层\nSidebar / TopBar / Workspace"]
+    Settings["SettingsDialog (⌘,)"]
+    I18n["I18nProvider\nzh-CN / en + gitTermMode"]
+    Theme["ThemeProvider\nsystem / light / dark"]
+    IPC["src/lib/tauri.ts\n类型化 invoke + 浏览器降级"]
+  end
+
+  subgraph Backend["Backend (Tauri 2 + Rust)"]
+    Commands["commands/mod.rs\n17 个 IPC Commands"]
+    Git["git/mod.rs\nGitService (tokio::process)"]
+    DB["db/mod.rs\nSQLite WAL + schema_migrations"]
+    Locale["i18n.rs\nAtomicU8 LocaleState"]
+    Tray["tray.rs\n状态栏托盘 + DesktopBehavior"]
+  end
+
+  Shell --> IPC
+  Settings --> IPC
+  I18n --> IPC
+  Theme --> IPC
+  IPC <--> Commands
+  Commands --> Git
+  Commands --> DB
+  Commands --> Locale
+  Commands --> Tray
+```
+
+---
+
+## 2. Rust Git CLI 执行引擎设计（`src-tauri/src/git/mod.rs`）
+
+### 2.1 为什么先用异步 `git` CLI 而不是直接重度依赖 `libgit2` / `gix`
+1. **零配置兼容**：系统 `git` 天然继承用户的 `~/.ssh/config`、SSH Agent、GPG/SSH 签名、Git LFS、Credential Helper 与所有仓库 Hooks，无需在初期重复实现复杂的底层鉴权。
+2. **演进路径清晰**：M0–M2 统一通过 `GitService` 封装所有 `git` 命令；未来若在数十万提交的大仓库中遇到高频只读读取瓶颈，仅需在 `GitService` 内部将只读路径局部替换为纯 Rust 的 `gix`（`gitoxide`），前端与 IPC 契约完全无感。
+
+### 2.2 工程安全与中文环境强制约束
+每次调用 `tokio::process::Command::new("git")` 必须满足：
+- **强制禁用八进制路径转义**：参数头部固定注入 `-c core.quotepath=false`，确保中文文件名与路径直接以 UTF-8 原文返回；
+- **强制禁止终端交互阻塞**：环境变量固定注入 `GIT_TERMINAL_PROMPT=0`；
+- **强制执行超时与并发保护**：所有命令包裹 `tokio::time::timeout`（M0 探测默认 `10s`），避免坏网络或异常锁文件导致后台任务无限挂起；
+- **未出生分支（Unborn HEAD）安全处理**：对于刚 `git init` 且尚无任何 commit 的仓库，`git rev-parse --abbrev-ref HEAD` 会报错；`inspect_repo` 采用「先 `git symbolic-ref --short HEAD`，再 `git rev-parse --short HEAD`，最终兜底 `"HEAD"`」的三级策略。
+
+---
+
+## 3. 低内存（`< 200 MB`）与低 CPU 红线
+
+为了彻底避免传统桌面客户端动辄占用数 GB 内存和后台空转吃满 CPU 的问题，后续模块开发必须严守以下四条红线：
+
+1. **DOM 虚拟化**：超过 100 行的变更文件列表、提交历史列表与大文件 Diff 行视图，一律通过 `@tanstack/react-virtual` 进行窗口化虚拟渲染，严禁全量挂载 DOM 节点。
+2. **后端分页与懒加载**：提交历史按页拉取（默认每页 `100` 条）；大文件（例如 `> 1 MB` 或超长单行产物）默认拦截预览或分片按需加载，不在切换仓库时预加载全部 Diff。
+3. **非阻塞异步调度**：所有仓库探测与 Git 命令均在 `async` 命令中异步执行，避免卡死主线程或 WebView 渲染帧。
+4. **受控的文件监听（M2 接入）**：
+   - 使用 `notify` + `notify-debouncer-mini` 对当前激活仓库建立监听；
+   - 默认屏蔽 `.git/objects/` 与高频临时路径噪声，设置 **300–500ms 防抖窗口**；
+   - 主窗口失去焦点或隐藏到后台时自动降频为低开销脏标记，仅在窗口重新聚焦时合并刷新一次，根治 AI 编码高频写入文件导致的 CPU 飙升。
+
+---
+
+## 4. SQLite 数据模型（`monogit.sqlite`）
+
+数据库位于 Tauri `app_data_dir()` 下，开启 `PRAGMA journal_mode = WAL`、`PRAGMA foreign_keys = ON` 与 `PRAGMA busy_timeout = 5000`，由 `schema_migrations` 管理版本化增量迁移：
+
+| 表名 | 用途 | 核心字段 |
+| :--- | :--- | :--- |
+| `schema_migrations` | 版本化迁移记录 | `version` (PK), `name`, `applied_at` |
+| `app_kv` | 主题、语言、术语风格、后台驻留等键值配置 | `key` (PK), `value`, `is_raw`, `updated_at` |
+| `repositories` | 本地 Git 仓库书签与最近访问排序 | `id` (PK), `path` (UNIQUE), `name`, `head_label`, `pinned_at`, `last_opened_at`, `created_at` |
+
+---
+
+## 5. IPC 契约清单
+
+### 5.1 已落地 Commands（M0 + M1，共 17 个）
+
+| Command | 参数 | 返回值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `app_info` | 无 | `AppInfo` | 返回应用名、版本号、数据库路径与数据目录 |
+| `set_app_locale` | `locale: String` | `()` | 同步前端已解析语言至 Rust 与系统托盘菜单 |
+| `kv_get` | `key: String` | `Option<KvEntry>` | 读取单项键值配置 |
+| `kv_set` | `key, value, isRaw` | `()` | 写入配置并同步桌面驻留/语言原子状态 |
+| `kv_get_all` | 无 | `HashMap<String, KvEntry>` | 读取全部键值配置 |
+| `kv_delete` | `key: String` | `()` | 删除配置项并重置对应运行态偏好 |
+| `git_environment` | 无 | `GitEnvironment` | 检测本机 `git` 可用性、版本号与路径 |
+| `repo_list` | 无 | `Vec<RepoRecord>` | 按置顶与最近打开时间排序返回仓库列表 |
+| `repo_add` | `path: String` | `RepoRecord` | 校验并解析 Git 仓库根路径与分支后入库 |
+| `repo_remove` | `id: String` | `()` | 移除本地仓库书签（不删除磁盘文件） |
+| `repo_status` | `path: String` | `RepoStatus` | 解析 `git status --porcelain=v2 --branch -z -uall` 并同步 HEAD |
+| `repo_diff_file` | `path, filePath, staged, isUntracked` | `FileDiff` | 结构化解析文件 Hunk 与行号，支持未跟踪文本文件预览及二进制/大文件保护 |
+| `repo_stage` | `path, paths` | `()` | 暂存指定路径或全部变更 |
+| `repo_unstage` | `path, paths` | `()` | 取消暂存（兼容无初始提交的 unborn HEAD 仓库） |
+| `repo_discard` | `path, trackedPaths, untrackedPaths` | `()` | 还原工作区已跟踪文件或删除经安全校验的未跟踪路径 |
+| `repo_apply_hunk` | `path, fileHeader, hunkRawPatch, action` | `()` | 通过 `git apply` 按 Hunk 执行 `stage / unstage / discard` |
+| `repo_commit` | `path, message` | `CommitResult` | 通过标准输入流提交并更新仓库 HEAD 记录 |
+
+### 5.2 M2 预留扩展接口（规划）
+- **M2**：`repo_log_page(repoPath, cursor, limit)`、`repo_branches(repoPath)`、`repo_checkout(repoPath, target)`、`repo_watch_start / stop`
+
+---
+
+## 6. 依赖分期清单
+
+为保证 M0 阶段零冗余依赖与 `cargo clippy -- -D warnings` 洁净，重型渲染与监听库按阶段接入：
+
+| 阶段 | Rust 新增依赖 | 前端新增依赖 | 接入触发条件 |
+| :--- | :--- | :--- | :--- |
+| **M0** | `tauri`、`tauri-plugin-{dialog,clipboard-manager,opener}`、`rusqlite`、`tokio`、`serde`、`serde_json`、`uuid` | `react`、`react-dom`、`framer-motion`、`lucide-react`、`clsx`、`tailwind-merge`、`tailwindcss` | 基础壳层、持久化与仓库管理 |
+| **M1（当前）** | 启用 `tokio` `io-util`（标准输入管道，零新增 crate） | `@tanstack/react-virtual`、`highlight.js`（按需子集注册） | 变更文件列表、Unified/Split 虚拟化 Diff 与 Hunk 级操作 |
+| **M2** | `notify`、`notify-debouncer-mini` | 复用 `@tanstack/react-virtual` | 工作区自动刷新与万级提交历史图落地时 |
