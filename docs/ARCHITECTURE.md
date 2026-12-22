@@ -15,8 +15,8 @@ flowchart LR
   end
 
   subgraph Backend["Backend (Tauri 2 + Rust)"]
-    Commands["commands/mod.rs\n34 个 IPC Commands"]
-    Git["git/{mod,status,diff,log,branch,stash}.rs\nGitService (tokio::process)"]
+    Commands["commands/mod.rs\n38 个 IPC Commands"]
+    Git["git/{mod,status,diff,log,branch,stash,worktree}.rs\nGitService (tokio::process)"]
     Watcher["git/watcher.rs\nnotify-debouncer-mini (400ms)"]
     DB["db/mod.rs\nSQLite WAL + schema_migrations"]
     Locale["i18n.rs\nAtomicU8 LocaleState"]
@@ -48,6 +48,7 @@ flowchart LR
 - **强制禁用八进制路径转义**：参数头部固定注入 `-c core.quotepath=false`，确保中文文件名与路径直接以 UTF-8 原文返回；
 - **强制禁止终端交互阻塞**：环境变量固定注入 `GIT_TERMINAL_PROMPT=0`；
 - **强制执行超时与并发保护**：所有命令包裹 `tokio::time::timeout`（M0 探测默认 `10s`），避免坏网络或异常锁文件导致后台任务无限挂起；
+- **多 Agent Worktree 与 Detached HEAD 兼容**：对只读历史/分支/工作树探测命令统一注入 `--no-optional-locks` 避免与外部 AI Agent（Codex / Antigravity / Claude / Cursor）并发争抢 `.git/index.lock`；`repo_log_page` 使用 `git log --all HEAD` 让 Codex detached HEAD 上的提交在历史视图可见；当分支已被其他工作树占用时直接切换 MonoGit 活跃工作区上下文而非执行必败的 `git switch`。
 - **未出生分支（Unborn HEAD）安全处理**：对于刚 `git init` 且尚无任何 commit 的仓库，`git rev-parse --abbrev-ref HEAD` 会报错；`inspect_repo` 采用「先 `git symbolic-ref --short HEAD`，再 `git rev-parse --short HEAD`，最终兜底 `"HEAD"`」的三级策略。
 
 ---
@@ -80,7 +81,7 @@ flowchart LR
 
 ## 5. IPC 契约清单
 
-### 5.1 已落地 Commands（M0 + M1 + M2，共 34 个）
+### 5.1 已落地 Commands（M0 + M1 + M2 + Worktree，共 38 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -118,9 +119,13 @@ flowchart LR
 | `repo_stash_drop` | `path, reference` | `()` | 校验 `stash@{N}` 后删除储藏 |
 | `repo_watch_start` | `path: String` | `()` | 启动 `notify-debouncer-mini`（400ms 防抖 + 失焦降频）监听 |
 | `repo_watch_stop` | 无 | `()` | 停止当前仓库文件监听 |
+| `repo_worktrees` | `path: String` | `Vec<WorktreeInfo>` | 枚举全部主/外部 Agent 工作树（识别 Codex / Antigravity / Claude / Cursor 与各目录脏状态） |
+| `repo_worktree_add` | `path, targetPath, mode, branchName, startPoint` | `WorktreeInfo` | 支持新建分支、检出未占用分支与 Detached HEAD 创建工作树 |
+| `repo_worktree_remove` | `path, worktreePath, force` | `()` | 安全移除工作树（禁止主工作树，拒绝锁定工作树，脏目录支持确认后 `--force`） |
+| `repo_worktree_prune` | `path: String` | `()` | 清理已丢失磁盘目录的失效 Worktree 元数据 |
 
-### 5.2 M3 预留扩展接口（规划）
-- **M3**：Worktree 枚举与创建/清理、三方冲突块解析、本地 AI 提交摘要与变更审阅命令
+### 5.2 M3 后续预留扩展接口（规划）
+- **M3 后续**：三方冲突块解析、本地 AI 提交摘要与变更审阅命令
 
 ---
 

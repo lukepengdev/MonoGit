@@ -113,6 +113,10 @@ pub fn run() {
             commands::repo_stash_drop,
             commands::repo_watch_start,
             commands::repo_watch_stop,
+            commands::repo_worktrees,
+            commands::repo_worktree_add,
+            commands::repo_worktree_remove,
+            commands::repo_worktree_prune,
         ])
         .build(tauri::generate_context!())
         .expect("构建 MonoGit 桌面应用失败")

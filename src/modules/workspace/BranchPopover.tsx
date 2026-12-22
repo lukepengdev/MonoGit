@@ -10,27 +10,31 @@ import { cn } from '@/lib/utils'
 export interface BranchPopoverProps {
   branchLabel: string
   isDetached?: boolean
+  activeWorktreePath?: string | null
   branches: readonly BranchInfo[]
   loading: boolean
   mutating: boolean
   onOpenPopover?: () => void
   onSwitchBranch: (name: string) => Promise<boolean>
+  onSwitchWorktree?: (worktreePath: string) => void
   onCreateBranch: (name: string) => Promise<boolean>
   onRequestMergeBranch: (name: string) => void
 }
 
 /**
  * TopBar 分支切换、新建与合并浮层：
- * 遵循 Mono 2.0 16px 浮层圆角与 shadow-elevated，支持 Esc 关闭回焦与即时创建。
+ * 遵循 Mono 2.0 16px 浮层圆角与 shadow-elevated，支持 Esc 关闭回焦、即时创建及跨 Worktree 跳转。
  */
 export function BranchPopover({
   branchLabel,
   isDetached = false,
+  activeWorktreePath,
   branches,
   loading,
   mutating,
   onOpenPopover,
   onSwitchBranch,
+  onSwitchWorktree,
   onCreateBranch,
   onRequestMergeBranch,
 }: BranchPopoverProps) {
@@ -97,6 +101,18 @@ export function BranchPopover({
     if (mutating) return
     if (branch.isCurrent) {
       setOpen(false)
+      triggerRef.current?.focus()
+      return
+    }
+    if (
+      branch.worktreePath &&
+      activeWorktreePath &&
+      branch.worktreePath !== activeWorktreePath &&
+      onSwitchWorktree
+    ) {
+      onSwitchWorktree(branch.worktreePath)
+      setOpen(false)
+      setQuery('')
       triggerRef.current?.focus()
       return
     }
@@ -236,78 +252,97 @@ export function BranchPopover({
                 </div>
               ) : (
                 <ul className="space-y-0.5" role="list">
-                  {filteredBranches.map((branch) => (
-                    <li key={branch.name} className="group relative flex items-center">
-                      <button
-                        type="button"
-                        disabled={mutating}
-                        onClick={() => void handleSelectBranch(branch)}
-                        className={cn(
-                          'focus-ring flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 text-left cursor-pointer',
-                          'transition-[color,background-color] duration-150',
-                          !branch.isCurrent && 'pr-8',
-                          branch.isCurrent
-                            ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
-                            : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
-                        )}
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-                            {branch.isCurrent && (
-                              <Check
-                                aria-hidden="true"
-                                className="h-3.5 w-3.5 text-[var(--text-primary)]"
-                                strokeWidth={1.85}
-                              />
-                            )}
-                          </span>
-                          <span
-                            className={cn(
-                              'type-compact truncate font-mono',
-                              branch.isCurrent && 'font-medium',
-                            )}
-                          >
-                            {branch.name}
-                          </span>
-                        </span>
-
-                        <span className="flex shrink-0 items-center gap-1.5">
-                          {(branch.ahead > 0 || branch.behind > 0) && (
-                            <span className="type-meta-mono text-[var(--text-tertiary)]">
-                              {branch.ahead > 0 ? `↑${branch.ahead}` : ''}
-                              {branch.behind > 0 ? `↓${branch.behind}` : ''}
-                            </span>
+                  {filteredBranches.map((branch) => {
+                    const occupiedElsewhere = Boolean(
+                      branch.worktreePath &&
+                        activeWorktreePath &&
+                        branch.worktreePath !== activeWorktreePath,
+                    )
+                    return (
+                      <li key={branch.name} className="group relative flex items-center">
+                        <button
+                          type="button"
+                          disabled={mutating}
+                          onClick={() => void handleSelectBranch(branch)}
+                          className={cn(
+                            'focus-ring flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 text-left cursor-pointer',
+                            'transition-[color,background-color] duration-150',
+                            !branch.isCurrent && 'pr-8',
+                            branch.isCurrent
+                              ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                           )}
-                          {branch.commitHash && (
-                            <span className="type-meta-mono text-[var(--text-quaternary)]">
-                              {branch.commitHash}
-                            </span>
-                          )}
-                        </span>
-                      </button>
-
-                      {!branch.isCurrent && (
-                        <Tooltip
-                          content={t('branch.mergeTooltip', { name: branch.name })}
-                          side="right"
                         >
-                          <button
-                            type="button"
-                            disabled={mutating}
-                            onClick={(event) => {
-                              event.stopPropagation()
-                              setOpen(false)
-                              onRequestMergeBranch(branch.name)
-                            }}
-                            aria-label={t('branch.mergeTooltip', { name: branch.name })}
-                            className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-40 cursor-pointer"
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                              {branch.isCurrent && (
+                                <Check
+                                  aria-hidden="true"
+                                  className="h-3.5 w-3.5 text-[var(--text-primary)]"
+                                  strokeWidth={1.85}
+                                />
+                              )}
+                            </span>
+                            <span
+                              className={cn(
+                                'type-compact truncate font-mono',
+                                branch.isCurrent && 'font-medium',
+                              )}
+                            >
+                              {branch.name}
+                            </span>
+                          </span>
+
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            {occupiedElsewhere && branch.worktreePath && (
+                              <Tooltip
+                                content={t('branch.jumpToWorktreeTooltip', {
+                                  path: branch.worktreePath,
+                                })}
+                                side="right"
+                              >
+                                <span className="type-badge rounded-[var(--radius-xs)] border border-[var(--info-border)] bg-[var(--info-soft)] px-1.5 py-0 text-[var(--info)]">
+                                  {t('branch.inWorktreeBadge')}
+                                </span>
+                              </Tooltip>
+                            )}
+                            {(branch.ahead > 0 || branch.behind > 0) && (
+                              <span className="type-meta-mono text-[var(--text-tertiary)]">
+                                {branch.ahead > 0 ? `↑${branch.ahead}` : ''}
+                                {branch.behind > 0 ? `↓${branch.behind}` : ''}
+                              </span>
+                            )}
+                            {branch.commitHash && (
+                              <span className="type-meta-mono text-[var(--text-quaternary)]">
+                                {branch.commitHash}
+                              </span>
+                            )}
+                          </span>
+                        </button>
+
+                        {!branch.isCurrent && (
+                          <Tooltip
+                            content={t('branch.mergeTooltip', { name: branch.name })}
+                            side="right"
                           >
-                            <GitMerge className="h-3.5 w-3.5" strokeWidth={1.65} />
-                          </button>
-                        </Tooltip>
-                      )}
-                    </li>
-                  ))}
+                            <button
+                              type="button"
+                              disabled={mutating}
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                setOpen(false)
+                                onRequestMergeBranch(branch.name)
+                              }}
+                              aria-label={t('branch.mergeTooltip', { name: branch.name })}
+                              className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-40 cursor-pointer"
+                            >
+                              <GitMerge className="h-3.5 w-3.5" strokeWidth={1.65} />
+                            </button>
+                          </Tooltip>
+                        )}
+                      </li>
+                    )
+                  })}
                 </ul>
               )}
             </div>

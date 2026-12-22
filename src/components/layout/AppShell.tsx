@@ -7,6 +7,7 @@ export interface AppShellProps {
   repos: readonly RepoRecord[]
   activeRepoId: string | null
   activeView: WorkspaceViewId
+  worktreeCount?: number
   pageTitle: string
   branchLabel?: string | null
   branchSlot?: ReactNode
@@ -30,6 +31,7 @@ export function AppShell({
   repos,
   activeRepoId,
   activeView,
+  worktreeCount,
   pageTitle,
   branchLabel,
   branchSlot,
@@ -61,6 +63,7 @@ export function AppShell({
         repos={repos}
         activeRepoId={activeRepoId}
         activeView={activeView}
+        worktreeCount={worktreeCount}
         onSelectRepo={onSelectRepo}
         onAddRepo={onAddRepo}
         onRemoveRepo={onRemoveRepo}

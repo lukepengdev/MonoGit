@@ -3,6 +3,7 @@ import type { WorkspaceViewId } from '@/components/layout/Sidebar'
 import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type {
+  BranchInfo,
   CommitFileChange,
   CommitSummary,
   DiffHunk,
@@ -12,11 +13,14 @@ import type {
   RepoStatus,
   StashEntry,
   StatusFile,
+  WorktreeAddMode,
+  WorktreeInfo,
 } from '@/lib/tauri'
 import { ChangesListPane } from './ChangesListPane'
 import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
 import { HistoryView } from './HistoryView'
 import { StashPopover } from './StashPopover'
+import { WorktreesView } from './WorktreesView'
 
 export type PendingDiscard =
   | { type: 'file'; file: StatusFile }
@@ -24,6 +28,8 @@ export type PendingDiscard =
 
 export interface WorkspaceViewProps {
   activeRepo: RepoRecord | null
+  effectiveRepoPath: string | null
+  mainRepoPath: string | null
   activeView: WorkspaceViewId
   gitEnv: GitEnvironment | null
   checkingGit: boolean
@@ -40,6 +46,10 @@ export interface WorkspaceViewProps {
   loadingStashes: boolean
   pendingDropStash: StashEntry | null
   pendingMergeBranch: string | null
+  worktrees: readonly WorktreeInfo[]
+  loadingWorktrees: boolean
+  pendingRemoveWorktree: WorktreeInfo | null
+  branches: readonly BranchInfo[]
   commits: readonly CommitSummary[]
   historyHasMore: boolean
   loadingHistory: boolean
@@ -72,6 +82,17 @@ export interface WorkspaceViewProps {
   onCancelDropStash: () => void
   onConfirmMergeBranch: () => Promise<void>
   onCancelMergeBranch: () => void
+  onRefreshWorktrees: () => void
+  onSelectWorktree: (worktreePath: string) => void
+  onCreateWorktree: (params: {
+    targetPath: string
+    mode: WorktreeAddMode
+    branchName?: string
+  }) => Promise<boolean>
+  onRequestRemoveWorktree: (wt: WorktreeInfo) => void
+  onConfirmRemoveWorktree: () => Promise<void>
+  onCancelRemoveWorktree: () => void
+  onPruneWorktrees: () => Promise<void>
   onRefreshHistory: () => void
   onLoadMoreHistory: () => void
   onSelectCommit: (commit: CommitSummary) => void
@@ -84,10 +105,12 @@ export interface WorkspaceViewProps {
 /**
  * MonoGit 三栏工作区视图：
  * - 未打开仓库时居中展示 Mono 2.0 EmptyState；
- * - 已打开仓库时承载「变更」与「历史」双视图以及破坏性/分支合并确认弹窗。
+ * - 已打开仓库时承载「变更」「历史」「工作树」三视图以及各类确认弹窗。
  */
 export function WorkspaceView({
   activeRepo,
+  effectiveRepoPath,
+  mainRepoPath,
   activeView,
   gitEnv,
   checkingGit,
@@ -104,6 +127,10 @@ export function WorkspaceView({
   loadingStashes,
   pendingDropStash,
   pendingMergeBranch,
+  worktrees,
+  loadingWorktrees,
+  pendingRemoveWorktree,
+  branches,
   commits,
   historyHasMore,
   loadingHistory,
@@ -136,6 +163,13 @@ export function WorkspaceView({
   onCancelDropStash,
   onConfirmMergeBranch,
   onCancelMergeBranch,
+  onRefreshWorktrees,
+  onSelectWorktree,
+  onCreateWorktree,
+  onRequestRemoveWorktree,
+  onConfirmRemoveWorktree,
+  onCancelRemoveWorktree,
+  onPruneWorktrees,
   onRefreshHistory,
   onLoadMoreHistory,
   onSelectCommit,
@@ -168,7 +202,7 @@ export function WorkspaceView({
     )
   })()
 
-  if (!activeRepo) {
+  if (!activeRepo || !effectiveRepoPath) {
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center p-6">
         <div className="w-full max-w-[540px] space-y-4">
@@ -206,7 +240,7 @@ export function WorkspaceView({
     <>
       {activeView === 'history' ? (
         <HistoryView
-          repoPath={activeRepo.path}
+          repoPath={effectiveRepoPath}
           commits={commits}
           hasMore={historyHasMore}
           loading={loadingHistory}
@@ -224,6 +258,22 @@ export function WorkspaceView({
           onSelectFile={onSelectHistoryFile}
           onDiffModeChange={onDiffModeChange}
           onCopyHash={onCopyHash}
+          onCopyPath={onCopyPath}
+          onRevealPath={onRevealPath}
+        />
+      ) : activeView === 'worktrees' ? (
+        <WorktreesView
+          mainRepoPath={mainRepoPath ?? effectiveRepoPath}
+          activeWorktreePath={effectiveRepoPath}
+          worktrees={worktrees}
+          branches={branches}
+          loading={loadingWorktrees}
+          mutating={mutating}
+          onRefresh={onRefreshWorktrees}
+          onSelectWorktree={onSelectWorktree}
+          onCreateWorktree={onCreateWorktree}
+          onRequestRemoveWorktree={onRequestRemoveWorktree}
+          onPruneWorktrees={onPruneWorktrees}
           onCopyPath={onCopyPath}
           onRevealPath={onRevealPath}
         />
@@ -257,7 +307,7 @@ export function WorkspaceView({
           />
 
           <DiffViewerPane
-            repoPath={activeRepo.path}
+            repoPath={effectiveRepoPath}
             selectedFile={selectedFile}
             diff={activeDiff}
             loading={loadingDiff}
@@ -343,6 +393,37 @@ export function WorkspaceView({
         destructive={false}
         isLoading={mutating}
         onConfirm={onConfirmMergeBranch}
+      />
+
+      {/* 移除 Worktree 确认弹窗（脏工作树强制提示） */}
+      <ConfirmDialog
+        open={pendingRemoveWorktree !== null}
+        onOpenChange={(open) => {
+          if (!open && !mutating) onCancelRemoveWorktree()
+        }}
+        title={t('worktree.remove.title')}
+        description={
+          pendingRemoveWorktree
+            ? pendingRemoveWorktree.isPrunable || !pendingRemoveWorktree.exists
+              ? t('worktree.remove.descPrunable', { path: pendingRemoveWorktree.path })
+              : pendingRemoveWorktree.isDirty
+                ? t('worktree.remove.descDirty', {
+                    path: pendingRemoveWorktree.path,
+                    count: pendingRemoveWorktree.changeCount,
+                  })
+                : t('worktree.remove.descClean', { path: pendingRemoveWorktree.path })
+            : ''
+        }
+        confirmText={
+          pendingRemoveWorktree?.isPrunable || (pendingRemoveWorktree && !pendingRemoveWorktree.exists)
+            ? t('worktree.remove.confirmPrune')
+            : pendingRemoveWorktree?.isDirty
+              ? t('worktree.remove.confirmForce')
+              : t('worktree.remove.confirmClean')
+        }
+        destructive
+        isLoading={mutating}
+        onConfirm={onConfirmRemoveWorktree}
       />
     </>
   )

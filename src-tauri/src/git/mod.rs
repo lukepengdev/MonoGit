@@ -4,6 +4,7 @@ pub mod log;
 pub mod stash;
 pub mod status;
 pub mod watcher;
+pub mod worktree;
 
 use std::env;
 use std::path::{Component, Path, PathBuf};
@@ -26,6 +27,7 @@ use log::{
 };
 use stash::{parse_stash_list, validate_stash_ref, StashEntry};
 use status::{parse_porcelain_v2_z, RepoStatus};
+use worktree::{count_porcelain_v1_z_changes, parse_worktree_list_porcelain_z, WorktreeInfo};
 
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -429,22 +431,32 @@ impl GitService {
         let skip_arg = format!("--skip={skip}");
         let max_arg = format!("--max-count={fetch_limit}");
 
-        let output = self
-            .run_git(
+        let has_head = self
+            .run_git_raw_no_locks(
                 Some(repo_path),
-                &[
-                    "log",
-                    "--all",
-                    "--topo-order",
-                    "--date-order",
-                    "--decorate=full",
-                    &skip_arg,
-                    &max_arg,
-                    "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b%x1e",
-                ],
-                GIT_IO_TIMEOUT,
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                GIT_PROBE_TIMEOUT,
             )
-            .await;
+            .await
+            .is_ok();
+
+        let mut args = vec!["log", "--all"];
+        if has_head {
+            args.push("HEAD");
+        }
+        args.extend([
+            "--topo-order",
+            "--date-order",
+            "--decorate=full",
+            &skip_arg,
+            &max_arg,
+            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b%x1e",
+        ]);
+
+        let output = self
+            .run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT)
+            .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
 
         let raw = match output {
             Ok(text) => text,
@@ -551,8 +563,8 @@ impl GitService {
 
     pub async fn list_branches(&self, repo_path: &Path) -> Result<Vec<BranchInfo>, String> {
         self.ensure_repo_dir(repo_path)?;
-        let raw = self
-            .run_git(
+        let raw_bytes = self
+            .run_git_raw_no_locks(
                 Some(repo_path),
                 &[
                     "for-each-ref",
@@ -564,6 +576,7 @@ impl GitService {
                 GIT_PROBE_TIMEOUT,
             )
             .await?;
+        let raw = String::from_utf8_lossy(&raw_bytes);
 
         let mut branches = parse_branches_output(&raw);
         if branches.is_empty() {
@@ -578,7 +591,21 @@ impl GitService {
                     behind: 0,
                     commit_hash: String::new(),
                     commit_subject: String::new(),
+                    worktree_path: None,
+                    worktree_agent: None,
                 });
+            }
+        }
+
+        if let Ok(worktrees) = self.list_worktrees_raw(repo_path).await {
+            for branch in &mut branches {
+                if let Some(wt) = worktrees
+                    .iter()
+                    .find(|w| w.branch.as_deref() == Some(branch.name.as_str()))
+                {
+                    branch.worktree_path = Some(wt.path.clone());
+                    branch.worktree_agent = Some(wt.agent.clone());
+                }
             }
         }
 
@@ -591,6 +618,30 @@ impl GitService {
         let trimmed = branch.trim();
         if !validate_branch_name(trimmed) {
             return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
+        }
+
+        let canonical_current = std::fs::canonicalize(repo_path)
+            .unwrap_or_else(|_| repo_path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+
+        if let Ok(worktrees) = self.list_worktrees_raw(repo_path).await {
+            if let Some(occupied) = worktrees.iter().find(|wt| {
+                wt.branch.as_deref() == Some(trimmed)
+                    && wt.exists
+                    && wt.path != canonical_current
+            }) {
+                return Err(match locale {
+                    AppLocale::ZhCn => format!(
+                        "分支 “{trimmed}” 已被工作树占用（{}），请直接切换至对应工作树查看",
+                        occupied.path
+                    ),
+                    AppLocale::En => format!(
+                        "Branch '{trimmed}' is already checked out in another worktree ({}). Switch to that worktree directly instead.",
+                        occupied.path
+                    ),
+                });
+            }
         }
 
         self.run_git(Some(repo_path), &["switch", trimmed], GIT_IO_TIMEOUT)
@@ -845,6 +896,264 @@ impl GitService {
         Ok(())
     }
 
+    async fn list_worktrees_raw(&self, repo_path: &Path) -> Result<Vec<WorktreeInfo>, String> {
+        let bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["worktree", "list", "--porcelain", "-z"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?;
+
+        let mut worktrees = parse_worktree_list_porcelain_z(&bytes);
+        for wt in &mut worktrees {
+            let dir = Path::new(&wt.raw_path);
+            let exists = dir.is_dir();
+            wt.exists = exists;
+            if exists {
+                if let Ok(canon) = std::fs::canonicalize(dir) {
+                    wt.path = canon.to_string_lossy().into_owned();
+                }
+            }
+        }
+        Ok(worktrees)
+    }
+
+    pub async fn list_worktrees(&self, repo_path: &Path) -> Result<Vec<WorktreeInfo>, String> {
+        self.ensure_repo_dir(repo_path)?;
+        let mut worktrees = self.list_worktrees_raw(repo_path).await?;
+
+        for wt in &mut worktrees {
+            if !wt.exists || wt.is_bare || wt.is_prunable {
+                continue;
+            }
+            if let Ok(status_bytes) = self
+                .run_git_raw_no_locks(
+                    Some(Path::new(&wt.path)),
+                    &["status", "--porcelain=v1", "-z", "-uall"],
+                    Duration::from_secs(5),
+                )
+                .await
+            {
+                let count = count_porcelain_v1_z_changes(&status_bytes);
+                wt.change_count = count;
+                wt.is_dirty = count > 0;
+            }
+        }
+
+        Ok(worktrees)
+    }
+
+    pub async fn add_worktree(
+        &self,
+        repo_path: &Path,
+        target_path: &str,
+        mode: &str,
+        branch_name: Option<&str>,
+        start_point: Option<&str>,
+    ) -> Result<WorktreeInfo, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+
+        let trimmed_target = target_path.trim();
+        if trimmed_target.is_empty() || trimmed_target.starts_with('-') {
+            return Err(pick(locale, "非法的目标工作树路径", "Invalid worktree target path").to_string());
+        }
+
+        let target = Path::new(trimmed_target);
+        if target.exists() {
+            if !target.is_dir() {
+                return Err(pick(
+                    locale,
+                    "目标路径已存在且不是目录",
+                    "Target path already exists and is not a directory",
+                )
+                .to_string());
+            }
+            let non_empty = std::fs::read_dir(target)
+                .map_err(|err| match locale {
+                    AppLocale::ZhCn => format!("检查目标目录失败: {err}"),
+                    AppLocale::En => format!("Failed to inspect target directory: {err}"),
+                })?
+                .next()
+                .is_some();
+            if non_empty {
+                return Err(pick(
+                    locale,
+                    "目标工作树目录非空，请换用空白或未创建的路径",
+                    "Target worktree directory is not empty; choose an empty or new path",
+                )
+                .to_string());
+            }
+        } else if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|err| match locale {
+                    AppLocale::ZhCn => format!("创建父目录失败: {err}"),
+                    AppLocale::En => format!("Failed to create parent directory: {err}"),
+                })?;
+            }
+        }
+
+        let cleaned_start = start_point.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sp) = cleaned_start {
+            if sp.starts_with('-') {
+                return Err(pick(locale, "非法的起始引用", "Invalid start point").to_string());
+            }
+        }
+
+        let mut args = vec!["worktree", "add"];
+        match mode.trim() {
+            "new-branch" => {
+                let branch = branch_name.map(str::trim).unwrap_or_default();
+                if !validate_branch_name(branch) {
+                    return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
+                }
+                args.push("-b");
+                args.push(branch);
+                args.push(trimmed_target);
+                if let Some(sp) = cleaned_start {
+                    args.push(sp);
+                }
+            }
+            "existing-branch" => {
+                let branch = branch_name.map(str::trim).unwrap_or_default();
+                if !validate_branch_name(branch) {
+                    return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
+                }
+                if let Ok(existing) = self.list_worktrees_raw(repo_path).await {
+                    if let Some(occupied) = existing
+                        .iter()
+                        .find(|wt| wt.branch.as_deref() == Some(branch) && wt.exists)
+                    {
+                        return Err(match locale {
+                            AppLocale::ZhCn => format!(
+                                "分支 “{branch}” 已被其他工作树检出（{}）",
+                                occupied.path
+                            ),
+                            AppLocale::En => format!(
+                                "Branch '{branch}' is already checked out at {}",
+                                occupied.path
+                            ),
+                        });
+                    }
+                }
+                args.push(trimmed_target);
+                args.push(branch);
+            }
+            "detach" => {
+                args.push("--detach");
+                args.push(trimmed_target);
+                if let Some(sp) = cleaned_start {
+                    args.push(sp);
+                }
+            }
+            _ => {
+                return Err(pick(
+                    locale,
+                    "不支持的工作树创建模式",
+                    "Unsupported worktree creation mode",
+                )
+                .to_string());
+            }
+        }
+
+        self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await?;
+
+        let canon_target = std::fs::canonicalize(target)
+            .unwrap_or_else(|_| target.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let all = self.list_worktrees(repo_path).await?;
+        all.into_iter()
+            .find(|wt| wt.path == canon_target || wt.raw_path == trimmed_target)
+            .ok_or_else(|| {
+                pick(
+                    locale,
+                    "已创建工作树但未能读取其元数据",
+                    "Created worktree but failed to resolve its metadata",
+                )
+                .to_string()
+            })
+    }
+
+    pub async fn remove_worktree(
+        &self,
+        repo_path: &Path,
+        worktree_path: &str,
+        force: bool,
+    ) -> Result<(), String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = worktree_path.trim();
+        if trimmed.is_empty() {
+            return Err(pick(locale, "工作树路径不能为空", "Worktree path cannot be empty").to_string());
+        }
+
+        let canon_req = std::fs::canonicalize(Path::new(trimmed))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+
+        let worktrees = self.list_worktrees_raw(repo_path).await?;
+        let target = worktrees
+            .iter()
+            .find(|wt| {
+                wt.path == trimmed
+                    || wt.raw_path == trimmed
+                    || canon_req.as_deref() == Some(wt.path.as_str())
+            })
+            .ok_or_else(|| {
+                pick(
+                    locale,
+                    "未找到指定的工作树条目",
+                    "Target worktree entry not found",
+                )
+                .to_string()
+            })?;
+
+        if target.is_main {
+            return Err(pick(
+                locale,
+                "不能移除仓库的主工作树",
+                "Cannot remove the main repository worktree",
+            )
+            .to_string());
+        }
+
+        if target.is_locked {
+            return Err(match (&target.lock_reason, locale) {
+                (Some(reason), AppLocale::ZhCn) => {
+                    format!("工作树处于锁定状态，已拒绝移除（原因: {reason}）")
+                }
+                (Some(reason), AppLocale::En) => {
+                    format!("Worktree is locked and cannot be removed ({reason})")
+                }
+                (None, AppLocale::ZhCn) => "工作树处于锁定状态，请先解锁后再移除".to_string(),
+                (None, AppLocale::En) => "Worktree is locked; unlock it before removing".to_string(),
+            });
+        }
+
+        if target.is_prunable || !target.exists {
+            self.run_git(Some(repo_path), &["worktree", "prune"], GIT_IO_TIMEOUT)
+                .await?;
+            return Ok(());
+        }
+
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.push(&target.raw_path);
+        self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await?;
+        Ok(())
+    }
+
+    pub async fn prune_worktrees(&self, repo_path: &Path) -> Result<(), String> {
+        self.ensure_repo_dir(repo_path)?;
+        self.run_git(Some(repo_path), &["worktree", "prune"], GIT_IO_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
     async fn list_remotes(&self, repo_path: &Path) -> Result<Vec<String>, String> {
         let raw = self
             .run_git(Some(repo_path), &["remote"], GIT_PROBE_TIMEOUT)
@@ -989,9 +1298,33 @@ impl GitService {
         stdin_bytes: Option<&[u8]>,
         limit: Duration,
     ) -> Result<Vec<u8>, String> {
+        self.run_git_raw_inner(cwd, false, args, stdin_bytes, limit)
+            .await
+    }
+
+    async fn run_git_raw_no_locks(
+        &self,
+        cwd: Option<&Path>,
+        args: &[&str],
+        limit: Duration,
+    ) -> Result<Vec<u8>, String> {
+        self.run_git_raw_inner(cwd, true, args, None, limit).await
+    }
+
+    async fn run_git_raw_inner(
+        &self,
+        cwd: Option<&Path>,
+        no_optional_locks: bool,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+        limit: Duration,
+    ) -> Result<Vec<u8>, String> {
         let locale = self.locale.current();
         let mut cmd = Command::new("git");
         cmd.arg("-c").arg("core.quotepath=false");
+        if no_optional_locks {
+            cmd.arg("--no-optional-locks");
+        }
         cmd.args(args);
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         cmd.stdout(Stdio::piped());
@@ -1453,5 +1786,119 @@ mod tests {
         assert_eq!(pull_res.action, "pull");
         let synced_text = std::fs::read_to_string(local_b.path().join("sync.txt")).unwrap();
         assert_eq!(synced_text, "hello world\n");
+    }
+
+    #[tokio::test]
+    async fn worktree_multi_agent_list_occupation_detached_log_and_safe_remove() {
+        let root_parent = tempdir().expect("create parent temp dir");
+        let main_dir = root_parent.path().join("main-repo");
+        std::fs::create_dir_all(&main_dir).unwrap();
+
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "MonoGit Test"],
+            vec!["config", "user.email", "test@monogit.local"],
+        ] {
+            assert!(StdCommand::new("git")
+                .args(&args)
+                .current_dir(&main_dir)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        std::fs::write(main_dir.join("base.txt"), "base\n").unwrap();
+        git.stage_paths(&main_dir, &[]).await.unwrap();
+        git.commit(&main_dir, "chore: base").await.unwrap();
+
+        let antigravity_wt_path = root_parent
+            .path()
+            .join(".gemini/antigravity/worktrees/demo/feat-wt");
+        let antigravity_wt = git
+            .add_worktree(
+                &main_dir,
+                antigravity_wt_path.to_str().unwrap(),
+                "new-branch",
+                Some("feat/wt"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(antigravity_wt.agent, "antigravity");
+        assert_eq!(antigravity_wt.branch.as_deref(), Some("feat/wt"));
+
+        let codex_wt_path = root_parent.path().join(".codex/worktrees/99aa/main-repo");
+        let codex_wt = git
+            .add_worktree(
+                &main_dir,
+                codex_wt_path.to_str().unwrap(),
+                "detach",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(codex_wt.agent, "codex");
+        assert_eq!(codex_wt.name, "99aa");
+        assert!(codex_wt.is_detached);
+
+        // 在 detached 的 Codex worktree 提交一次提交，验证 history 对 detached HEAD 可见
+        std::fs::write(Path::new(&codex_wt.path).join("codex.txt"), "codex commit\n").unwrap();
+        git.stage_paths(Path::new(&codex_wt.path), &[])
+            .await
+            .unwrap();
+        let codex_commit = git
+            .commit(Path::new(&codex_wt.path), "feat: codex detached commit")
+            .await
+            .unwrap();
+        let codex_log = git
+            .log_page(Path::new(&codex_wt.path), 0, 50)
+            .await
+            .unwrap();
+        assert!(codex_log
+            .commits
+            .iter()
+            .any(|c| c.short_hash == codex_commit.hash));
+
+        // 在 Antigravity worktree 制造一条未提交变更，验证 list_worktrees 脏状态统计
+        std::fs::write(Path::new(&antigravity_wt.path).join("wip.txt"), "dirty\n").unwrap();
+
+        let listed = git.list_worktrees(&main_dir).await.unwrap();
+        assert_eq!(listed.len(), 3);
+        let listed_ag = listed.iter().find(|w| w.path == antigravity_wt.path).unwrap();
+        assert!(listed_ag.is_dirty);
+        assert_eq!(listed_ag.change_count, 1);
+
+        // 分支列表反查工作树占用，且从主工作树 checkout 已占用分支会返回清晰错误
+        let branches = git.list_branches(&main_dir).await.unwrap();
+        let occupied_branch = branches.iter().find(|b| b.name == "feat/wt").unwrap();
+        assert_eq!(
+            occupied_branch.worktree_path.as_deref(),
+            Some(antigravity_wt.path.as_str())
+        );
+        assert_eq!(occupied_branch.worktree_agent.as_deref(), Some("antigravity"));
+        assert!(git.checkout_branch(&main_dir, "feat/wt").await.is_err());
+
+        // 禁止移除主工作树；脏 linked worktree 需 force 才能移除
+        assert!(git
+            .remove_worktree(&main_dir, &listed[0].path, false)
+            .await
+            .is_err());
+        assert!(git
+            .remove_worktree(&main_dir, &antigravity_wt.path, false)
+            .await
+            .is_err());
+        git.remove_worktree(&main_dir, &antigravity_wt.path, true)
+            .await
+            .unwrap();
+
+        // 外部直接删除 Codex 目录后，通过 prune_worktrees 自动清理残留记录
+        std::fs::remove_dir_all(&codex_wt.path).unwrap();
+        git.prune_worktrees(&main_dir).await.unwrap();
+        let final_list = git.list_worktrees(&main_dir).await.unwrap();
+        assert_eq!(final_list.len(), 1);
     }
 }

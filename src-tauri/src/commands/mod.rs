@@ -10,6 +10,7 @@ use crate::git::diff::FileDiff;
 use crate::git::log::{CommitFileChange, CommitLogPage};
 use crate::git::stash::StashEntry;
 use crate::git::status::RepoStatus;
+use crate::git::worktree::WorktreeInfo;
 use crate::git::{CommitResult, GitEnvironment, HunkAction};
 use crate::i18n::{pick, LocaleState, KEY_LOCALE};
 use crate::tray;
@@ -429,4 +430,54 @@ pub fn repo_watch_start(
 #[tauri::command]
 pub fn repo_watch_stop(state: State<'_, AppState>) {
     state.watcher.stop();
+}
+
+#[tauri::command]
+pub async fn repo_worktrees(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<WorktreeInfo>, String> {
+    state.git.list_worktrees(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_worktree_add(
+    state: State<'_, AppState>,
+    path: String,
+    target_path: String,
+    mode: String,
+    branch_name: Option<String>,
+    start_point: Option<String>,
+) -> Result<WorktreeInfo, String> {
+    state
+        .git
+        .add_worktree(
+            Path::new(path.trim()),
+            &target_path,
+            &mode,
+            branch_name.as_deref(),
+            start_point.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_worktree_remove(
+    state: State<'_, AppState>,
+    path: String,
+    worktree_path: String,
+    force: bool,
+) -> Result<(), String> {
+    state
+        .git
+        .remove_worktree(Path::new(path.trim()), &worktree_path, force)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_worktree_prune(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    state.git.prune_worktrees(Path::new(path.trim())).await
 }

@@ -132,6 +132,31 @@ export interface BranchInfo {
   behind: number
   commitHash: string
   commitSubject: string
+  worktreePath: string | null
+  worktreeAgent: string | null
+}
+
+export type WorktreeAgent = 'main' | 'codex' | 'antigravity' | 'claude' | 'cursor' | 'linked'
+export type WorktreeAddMode = 'new-branch' | 'existing-branch' | 'detach'
+
+export interface WorktreeInfo {
+  path: string
+  rawPath: string
+  name: string
+  agent: WorktreeAgent
+  head: string
+  shortHead: string
+  branch: string | null
+  isMain: boolean
+  isDetached: boolean
+  isBare: boolean
+  isLocked: boolean
+  lockReason: string | null
+  isPrunable: boolean
+  pruneReason: string | null
+  exists: boolean
+  changeCount: number
+  isDirty: boolean
 }
 
 export interface SyncResult {
@@ -470,6 +495,8 @@ export async function repoBranches(path: string): Promise<BranchInfo[]> {
         behind: 0,
         commitHash: 'preview',
         commitSubject: '',
+        worktreePath: null,
+        worktreeAgent: null,
       },
     ]
   }
@@ -565,6 +592,88 @@ export async function repoWatchStart(path: string): Promise<void> {
 export async function repoWatchStop(): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_watch_stop')
+}
+
+export async function repoWorktrees(path: string): Promise<WorktreeInfo[]> {
+  if (!isTauriRuntime()) {
+    const trimmed = path.trim()
+    const name = trimmed.split('/').filter(Boolean).pop() ?? trimmed
+    return [
+      {
+        path: trimmed,
+        rawPath: trimmed,
+        name,
+        agent: 'main',
+        head: 'preview',
+        shortHead: 'preview',
+        branch: 'main',
+        isMain: true,
+        isDetached: false,
+        isBare: false,
+        isLocked: false,
+        lockReason: null,
+        isPrunable: false,
+        pruneReason: null,
+        exists: true,
+        changeCount: 0,
+        isDirty: false,
+      },
+    ]
+  }
+  return invoke<WorktreeInfo[]>('repo_worktrees', { path })
+}
+
+export async function repoWorktreeAdd(
+  path: string,
+  targetPath: string,
+  mode: WorktreeAddMode,
+  branchName?: string,
+  startPoint?: string,
+): Promise<WorktreeInfo> {
+  if (!isTauriRuntime()) {
+    const trimmed = targetPath.trim()
+    const name = trimmed.split('/').filter(Boolean).pop() ?? trimmed
+    return {
+      path: trimmed,
+      rawPath: trimmed,
+      name,
+      agent: 'linked',
+      head: 'preview',
+      shortHead: 'preview',
+      branch: mode === 'detach' ? null : (branchName ?? null),
+      isMain: false,
+      isDetached: mode === 'detach',
+      isBare: false,
+      isLocked: false,
+      lockReason: null,
+      isPrunable: false,
+      pruneReason: null,
+      exists: true,
+      changeCount: 0,
+      isDirty: false,
+    }
+  }
+  return invoke<WorktreeInfo>('repo_worktree_add', {
+    path,
+    targetPath,
+    mode,
+    branchName: branchName ?? null,
+    startPoint: startPoint ?? null,
+  })
+}
+
+export async function repoWorktreeRemove(
+  path: string,
+  worktreePath: string,
+  force = false,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_worktree_remove', { path, worktreePath, force })
+}
+
+export async function repoWorktreePrune(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_worktree_prune', { path })
 }
 
 export async function onRepoChanged(

@@ -1,6 +1,7 @@
 import {
   FolderGit2,
   FolderPlus,
+  FolderTree,
   GitCommitHorizontal,
   GitPullRequestDraft,
   Monitor,
@@ -17,12 +18,13 @@ import { useTheme, type ThemeMode } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import { BrandMark } from './BrandMark'
 
-export type WorkspaceViewId = 'changes' | 'history'
+export type WorkspaceViewId = 'changes' | 'history' | 'worktrees'
 
 export interface SidebarProps {
   repos: readonly RepoRecord[]
   activeRepoId: string | null
   activeView: WorkspaceViewId
+  worktreeCount?: number
   onSelectRepo: (id: string) => void
   onAddRepo: () => void
   onRemoveRepo: (repo: RepoRecord) => void
@@ -37,6 +39,7 @@ function SidebarContent({
   repos,
   activeRepoId,
   activeView,
+  worktreeCount = 0,
   onSelectRepo,
   onAddRepo,
   onRemoveRepo,
@@ -63,6 +66,7 @@ function SidebarContent({
     label: string
     shortcut: number
     icon: typeof GitPullRequestDraft
+    count?: number
   }[] = [
     {
       id: 'changes',
@@ -75,6 +79,13 @@ function SidebarContent({
       label: t('shell.nav.history'),
       shortcut: 2,
       icon: GitCommitHorizontal,
+    },
+    {
+      id: 'worktrees',
+      label: t('shell.nav.worktrees'),
+      shortcut: 3,
+      icon: FolderTree,
+      count: worktreeCount > 1 ? worktreeCount : undefined,
     },
   ]
 
@@ -253,9 +264,16 @@ function SidebarContent({
                         <span className="truncate">{item.label}</span>
                       </span>
 
-                      <Kbd className="opacity-0 transition-[opacity] duration-150 group-hover:opacity-100 group-focus-visible:opacity-100">
-                        ⌘{item.shortcut}
-                      </Kbd>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        {item.count !== undefined && (
+                          <span className="type-meta-mono text-[var(--text-tertiary)]">
+                            {item.count}
+                          </span>
+                        )}
+                        <Kbd className="opacity-0 transition-[opacity] duration-150 group-hover:opacity-100 group-focus-visible:opacity-100">
+                          ⌘{item.shortcut}
+                        </Kbd>
+                      </span>
                     </button>
                   </li>
                 )
@@ -356,6 +374,7 @@ export function Sidebar({
   repos,
   activeRepoId,
   activeView,
+  worktreeCount,
   onSelectRepo,
   onAddRepo,
   onRemoveRepo,
@@ -373,6 +392,7 @@ export function Sidebar({
           repos={repos}
           activeRepoId={activeRepoId}
           activeView={activeView}
+          worktreeCount={worktreeCount}
           onSelectRepo={onSelectRepo}
           onAddRepo={onAddRepo}
           onRemoveRepo={onRemoveRepo}
@@ -395,6 +415,7 @@ export function Sidebar({
               repos={repos}
               activeRepoId={activeRepoId}
               activeView={activeView}
+              worktreeCount={worktreeCount}
               onSelectRepo={onSelectRepo}
               onAddRepo={onAddRepo}
               onRemoveRepo={onRemoveRepo}

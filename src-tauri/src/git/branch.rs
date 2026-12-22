@@ -11,6 +11,8 @@ pub struct BranchInfo {
     pub behind: u32,
     pub commit_hash: String,
     pub commit_subject: String,
+    pub worktree_path: Option<String>,
+    pub worktree_agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -112,6 +114,8 @@ pub fn parse_branches_output(raw: &str) -> Vec<BranchInfo> {
             behind,
             commit_hash,
             commit_subject,
+            worktree_path: None,
+            worktree_agent: None,
         });
     }
 
