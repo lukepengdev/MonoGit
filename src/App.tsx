@@ -4,6 +4,7 @@ import { ArrowDown, ArrowUp, Download, FolderPlus } from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
 import { Button, ToastProvider, Tooltip, hasOpenDialog, useToast } from '@/components/ui'
+import { installNativeContextMenuGuard } from '@/lib/desktop-behavior'
 import { I18nProvider, useI18n } from '@/lib/i18n'
 import {
   copyText,
@@ -1656,6 +1657,8 @@ function MonoGitWorkspace() {
 }
 
 export default function App() {
+  useEffect(() => installNativeContextMenuGuard(), [])
+
   return (
     <MotionConfig reducedMotion="user">
       <I18nProvider>
