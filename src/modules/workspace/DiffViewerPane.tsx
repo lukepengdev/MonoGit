@@ -10,7 +10,7 @@ import {
   buildSplitRows,
   buildUnifiedRows,
 } from './diff-helpers'
-import { SplitLineRow, UnifiedLineRow } from './diff-rows'
+import { SplitLineRow, UnifiedLineRow, useSyncedCodeScroll } from './diff-rows'
 import { detectLanguage } from './syntax'
 import { isVectorImage, type ImageSourcePair } from './image-helpers'
 import { ImageCompareCanvas, useImageCompareMode, type ImageNav } from './ImageCompareCanvas'
@@ -105,6 +105,11 @@ export function DiffViewerPane({
   const { codeFontSize } = useTheme()
   const lineHeight = codeRowHeight(codeFontSize)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const splitScrollResetKey = `${contextKey ?? ''}:${diff?.path ?? ''}:${diff?.staged ? 1 : 0}:${diffMode}`
+  const { getInitialScrollLeft, handleCodeScroll, handleCodeWheel } = useSyncedCodeScroll(
+    scrollRef,
+    splitScrollResetKey,
+  )
   const [compareMode, setCompareMode] = useImageCompareMode()
   const [svgShowSource, setSvgShowSource] = useState(false)
   const isSvg = selectedFile ? isVectorImage(selectedFile.path) : false
@@ -270,7 +275,7 @@ export function DiffViewerPane({
       {/* 文件头工具栏 */}
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1">
         {selectedFile ? (
-          <div className="flex min-w-0 flex-1 items-center gap-2">
+          <div className="flex min-w-[140px] flex-1 items-center gap-2">
             {onBackToGallery && (
               <>
                 <Tooltip content={t('workspace.gallery.backTooltip')} side="bottom">
@@ -310,7 +315,7 @@ export function DiffViewerPane({
           </span>
         )}
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex max-w-full flex-wrap items-center gap-2">
           {!readOnly && selectedFile && (
             <div className="flex items-center gap-1.5">
               {selectedFile.staged ? (
@@ -524,7 +529,10 @@ export function DiffViewerPane({
         ) : (
           <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto overscroll-contain">
             <div
-              className="relative min-w-full w-max"
+              className={cn(
+                'relative',
+                diffMode === 'split' ? 'w-full min-w-[640px]' : 'min-w-full w-max',
+              )}
               style={{ height: `${virtualizer.getTotalSize()}px` }}
             >
               {virtualizer.getVirtualItems().map((vItem) => {
@@ -578,7 +586,7 @@ export function DiffViewerPane({
                         position: 'absolute',
                         top: 0,
                         left: 0,
-                        minWidth: '100%',
+                        width: '100%',
                         height: `${vItem.size}px`,
                         transform: `translateY(${vItem.start}px)`,
                       }}
@@ -591,16 +599,25 @@ export function DiffViewerPane({
                 return (
                   <div
                     key={row.key}
+                    onWheel={(event) => handleCodeWheel('diff-split', true, event)}
                     style={{
                       position: 'absolute',
                       top: 0,
                       left: 0,
-                      minWidth: '100%',
+                      width: '100%',
                       height: `${vItem.size}px`,
                       transform: `translateY(${vItem.start}px)`,
                     }}
                   >
-                    <SplitLineRow row={row} language={language} />
+                    <SplitLineRow
+                      row={row}
+                      language={language}
+                      scrollInsideCell
+                      codeScrollKey="diff-split"
+                      initialScrollLeft={getInitialScrollLeft('diff-split:L')}
+                      initialScrollLeftRight={getInitialScrollLeft('diff-split:R')}
+                      onCodeScroll={handleCodeScroll}
+                    />
                   </div>
                 )
               })}

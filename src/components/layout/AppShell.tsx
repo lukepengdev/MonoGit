@@ -91,15 +91,27 @@ export function AppShell({
 
   useEffect(() => {
     if (!mobileOpen) return
+    const media = window.matchMedia('(min-width: 768px)')
+    if (media.matches) {
+      setMobileOpen(false)
+      return
+    }
+    const handleMediaChange = (event: MediaQueryListEvent) => {
+      if (event.matches) setMobileOpen(false)
+    }
     const handleKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') setMobileOpen(false)
     }
+    media.addEventListener('change', handleMediaChange)
     window.addEventListener('keydown', handleKey)
-    return () => window.removeEventListener('keydown', handleKey)
+    return () => {
+      media.removeEventListener('change', handleMediaChange)
+      window.removeEventListener('keydown', handleKey)
+    }
   }, [mobileOpen])
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg)] text-[var(--text-primary)]">
+    <div className="flex h-dvh w-full overflow-hidden bg-[var(--bg)] text-[var(--text-primary)]">
       <Sidebar
         groups={groups}
         repos={repos}

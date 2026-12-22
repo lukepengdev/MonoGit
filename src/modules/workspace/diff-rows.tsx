@@ -1,4 +1,11 @@
-import { useLayoutEffect, useRef } from 'react'
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  type ReactNode,
+  type RefObject,
+  type WheelEvent,
+} from 'react'
 import type { DiffLineKind } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import type { SplitCell, SplitRow, UnifiedRow, WordSegment } from './diff-helpers'
@@ -71,7 +78,7 @@ function SyncedCodeBox({
   children,
 }: CodeScrollSyncProps & {
   className: string
-  children: React.ReactNode
+  children: ReactNode
 }) {
   const ref = useRef<HTMLDivElement>(null)
 
@@ -102,6 +109,102 @@ function SyncedCodeBox({
       <span className="inline-block pr-4">{children}</span>
     </div>
   )
+}
+
+/**
+ * 同容器内多行独立代码列的横向滚动同步 Hook：
+ * 保持同文件（或分栏同侧）各虚拟行的 scrollLeft 一致，并支持在短行或行号区横向滚轮转发。
+ */
+export function useSyncedCodeScroll(
+  containerRef: RefObject<HTMLDivElement | null>,
+  resetKey: string,
+) {
+  const fileScrollLeftRef = useRef<Map<string, number>>(new Map())
+  const expectedScrollLeftRef = useRef<WeakMap<HTMLElement, number>>(new WeakMap())
+
+  useLayoutEffect(() => {
+    fileScrollLeftRef.current.clear()
+  }, [resetKey])
+
+  const getInitialScrollLeft = useCallback(
+    (key: string) => fileScrollLeftRef.current.get(key) ?? 0,
+    [],
+  )
+
+  const handleCodeScroll = useCallback(
+    (key: string, sourceEl: HTMLDivElement) => {
+      const expected = expectedScrollLeftRef.current.get(sourceEl)
+      if (expected !== undefined) {
+        expectedScrollLeftRef.current.delete(sourceEl)
+        if (Math.abs(sourceEl.scrollLeft - expected) <= 1) return
+      }
+      const nextLeft = sourceEl.scrollLeft
+      fileScrollLeftRef.current.set(key, nextLeft)
+      const container = containerRef.current
+      if (!container) return
+      const peers = container.querySelectorAll<HTMLDivElement>('[data-review-code-scroll]')
+      for (const peer of peers) {
+        if (peer === sourceEl || peer.dataset.reviewCodeScroll !== key) continue
+        const clamped = Math.min(nextLeft, Math.max(0, peer.scrollWidth - peer.clientWidth))
+        if (Math.abs(peer.scrollLeft - clamped) >= 1) {
+          expectedScrollLeftRef.current.set(peer, clamped)
+          peer.scrollLeft = clamped
+        }
+      }
+    },
+    [containerRef],
+  )
+
+  const handleCodeWheel = useCallback(
+    (baseScrollKey: string, isSplit: boolean, event: WheelEvent<HTMLDivElement>) => {
+      if (Math.abs(event.deltaX) <= Math.abs(event.deltaY) || event.deltaX === 0) return
+      const target = event.target instanceof HTMLElement ? event.target : null
+      const codeBox = target?.closest<HTMLDivElement>('[data-review-code-scroll]') ?? null
+      if (codeBox && codeBox.scrollWidth > codeBox.clientWidth + 1) return
+
+      let targetKey = codeBox?.dataset.reviewCodeScroll
+      if (!targetKey) {
+        if (isSplit) {
+          const rect = event.currentTarget.getBoundingClientRect()
+          const side = event.clientX < rect.left + rect.width / 2 ? 'L' : 'R'
+          targetKey = `${baseScrollKey}:${side}`
+        } else {
+          targetKey = baseScrollKey
+        }
+      }
+
+      const container = containerRef.current
+      if (!container) return
+      const peers = container.querySelectorAll<HTMLDivElement>('[data-review-code-scroll]')
+      let maxScroll = 0
+      for (const peer of peers) {
+        if (peer.dataset.reviewCodeScroll !== targetKey) continue
+        maxScroll = Math.max(maxScroll, peer.scrollWidth - peer.clientWidth)
+      }
+      if (maxScroll <= 1) return
+
+      const currentLeft = fileScrollLeftRef.current.get(targetKey) ?? 0
+      const nextLeft = Math.max(0, Math.min(maxScroll, currentLeft + event.deltaX))
+      if (Math.abs(nextLeft - currentLeft) < 0.5) return
+
+      fileScrollLeftRef.current.set(targetKey, nextLeft)
+      for (const peer of peers) {
+        if (peer.dataset.reviewCodeScroll !== targetKey) continue
+        const clamped = Math.min(nextLeft, Math.max(0, peer.scrollWidth - peer.clientWidth))
+        if (Math.abs(peer.scrollLeft - clamped) >= 1) {
+          expectedScrollLeftRef.current.set(peer, clamped)
+          peer.scrollLeft = clamped
+        }
+      }
+    },
+    [containerRef],
+  )
+
+  return {
+    getInitialScrollLeft,
+    handleCodeScroll,
+    handleCodeWheel,
+  }
 }
 
 function lineVisuals(kind: DiffLineKind): {
@@ -185,7 +288,7 @@ export function SplitCellView({
 }) {
   if (!cell) {
     return (
-      <div className="flex h-full min-w-0 flex-1 items-stretch bg-[var(--surface-raised)] text-[var(--text-quaternary)]">
+      <div className="flex h-full min-w-0 flex-1 items-stretch overflow-hidden bg-[var(--surface-raised)] text-[var(--text-quaternary)]">
         <span className="type-meta-mono flex w-11 shrink-0 select-none items-center justify-end self-stretch border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2" />
         <span
           aria-hidden="true"
@@ -201,7 +304,7 @@ export function SplitCellView({
   const { rowBg, marker, markerColor } = lineVisuals(cell.kind)
 
   return (
-    <div className={cn('flex h-full min-w-0 flex-1 items-stretch', rowBg)}>
+    <div className={cn('flex h-full min-w-0 flex-1 items-stretch overflow-hidden', rowBg)}>
       <span className="type-meta-mono flex w-11 shrink-0 select-none items-center justify-end self-stretch border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
         {cell.lineNumber ?? ''}
       </span>
@@ -239,7 +342,7 @@ export function SplitLineRow({
   initialScrollLeftRight?: number
 }) {
   return (
-    <div className="flex h-full items-stretch divide-x divide-[var(--border)]">
+    <div className="grid h-full grid-cols-2 divide-x divide-[var(--border)]">
       <SplitCellView
         cell={row.left}
         language={language}

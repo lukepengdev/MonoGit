@@ -166,7 +166,7 @@ export function StashPopover({
                 className="type-compact h-8 w-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] px-2.5 text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] focus:border-[var(--border-hover)] disabled:opacity-50 outline-none"
               />
 
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Switch
                     checked={includeUntracked}

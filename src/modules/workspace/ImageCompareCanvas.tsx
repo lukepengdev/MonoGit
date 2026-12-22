@@ -137,12 +137,17 @@ export function ImageCompareCanvas({
   const beforeSize = readySize(before)
   const afterSize = readySize(after)
 
+  const stackSide = effectiveMode === 'side' && canvasSize.width > 0 && canvasSize.width < 440
+  const pad = canvasSize.width > 0 && canvasSize.width < 440 ? 12 : CANVAS_PADDING
+
   const scale = useMemo(() => {
     if (zoom === 'actual') return 1
-    const boxWidth = (effectiveMode === 'side' ? canvasSize.width / 2 : canvasSize.width) - CANVAS_PADDING * 2
-    const boxHeight = canvasSize.height - CANVAS_PADDING * 2
+    const boxWidth =
+      (effectiveMode === 'side' && !stackSide ? canvasSize.width / 2 : canvasSize.width) - pad * 2
+    const boxHeight =
+      (stackSide ? Math.max(0, canvasSize.height / 2 - 32) : canvasSize.height) - pad * 2
     return computeFitScale([beforeSize, afterSize], boxWidth, boxHeight)
-  }, [afterSize, beforeSize, canvasSize, effectiveMode, zoom])
+  }, [afterSize, beforeSize, canvasSize, effectiveMode, pad, stackSide, zoom])
 
   const imageStyle = (size: ImageSize | null): CSSProperties | undefined =>
     size
@@ -247,33 +252,57 @@ export function ImageCompareCanvas({
   let strip: ReactNode
   let canvas: ReactNode
   if (effectiveMode === 'side') {
-    strip = (
-      <div className="grid grid-cols-2 divide-x divide-[var(--border-subtle)]">
-        <div className="flex h-9 min-w-0 items-center px-3">
-          {renderLabel(sourceLabel('BEFORE', sources.before), before, beforeSize)}
-        </div>
-        <div className="flex h-9 min-w-0 items-center px-3">
-          {renderLabel(sourceLabel('AFTER', sources.after), after, afterSize)}
-        </div>
-      </div>
-    )
-    canvas = (
-      <div className="grid h-full min-h-0 grid-cols-2">
-        {[before, after].map((state, idx) => (
-          <div
-            key={idx === 0 ? 'before' : 'after'}
-            className={cn(
-              'flex min-h-0 min-w-0 overflow-auto p-6',
-              idx === 1 && 'border-l border-[var(--border-subtle)]',
-            )}
-          >
-            <div className="m-auto flex items-center justify-center">
-              {decodeFailed(state) ? renderStatus(state) : renderImage(state) ?? renderStatus(state)}
+    if (stackSide) {
+      strip = null
+      canvas = (
+        <div className="grid h-full min-h-0 grid-cols-1 grid-rows-2 divide-y divide-[var(--border-subtle)]">
+          {[before, after].map((state, idx) => (
+            <div key={idx === 0 ? 'before' : 'after'} className="flex min-h-0 min-w-0 flex-col">
+              <div className="flex h-8 shrink-0 items-center border-b border-[var(--border-subtle)] bg-[var(--surface)] px-3">
+                {renderLabel(
+                  idx === 0 ? sourceLabel('BEFORE', sources.before) : sourceLabel('AFTER', sources.after),
+                  state,
+                  idx === 0 ? beforeSize : afterSize,
+                )}
+              </div>
+              <div className="flex min-h-0 flex-1 overflow-auto p-3">
+                <div className="m-auto flex items-center justify-center">
+                  {decodeFailed(state) ? renderStatus(state) : renderImage(state) ?? renderStatus(state)}
+                </div>
+              </div>
             </div>
+          ))}
+        </div>
+      )
+    } else {
+      strip = (
+        <div className="grid grid-cols-2 divide-x divide-[var(--border-subtle)]">
+          <div className="flex h-9 min-w-0 items-center px-3">
+            {renderLabel(sourceLabel('BEFORE', sources.before), before, beforeSize)}
           </div>
-        ))}
-      </div>
-    )
+          <div className="flex h-9 min-w-0 items-center px-3">
+            {renderLabel(sourceLabel('AFTER', sources.after), after, afterSize)}
+          </div>
+        </div>
+      )
+      canvas = (
+        <div className="grid h-full min-h-0 grid-cols-2">
+          {[before, after].map((state, idx) => (
+            <div
+              key={idx === 0 ? 'before' : 'after'}
+              className={cn(
+                'flex min-h-0 min-w-0 overflow-auto p-6',
+                idx === 1 && 'border-l border-[var(--border-subtle)]',
+              )}
+            >
+              <div className="m-auto flex items-center justify-center">
+                {decodeFailed(state) ? renderStatus(state) : renderImage(state) ?? renderStatus(state)}
+              </div>
+            </div>
+          ))}
+        </div>
+      )
+    }
   } else if (effectiveMode === 'swipe' || effectiveMode === 'onion') {
     const bothReady = before.status === 'ready' && after.status === 'ready' && !decodeFailed(before) && !decodeFailed(after)
     const stageWidth =
@@ -383,14 +412,16 @@ export function ImageCompareCanvas({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--surface)]">{strip}</div>
+      {strip && (
+        <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--surface)]">{strip}</div>
+      )}
 
       <div ref={canvasRef} className={cn('relative min-h-0 flex-1 overflow-hidden', bgClass)}>
         {canvas}
       </div>
 
       <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-1">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <CanvasBackgroundSwitch value={background} onChange={setBackground} />
           <SegmentedControl
             ariaLabel={t('workspace.image.zoomAria')}

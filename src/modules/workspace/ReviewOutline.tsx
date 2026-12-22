@@ -245,7 +245,7 @@ export function ReviewOutline({
       <div
         aria-hidden={!open}
         className={cn(
-          'absolute right-5 top-4 z-30 flex max-h-[calc(100%-32px)] w-[260px] flex-col rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)] p-2 shadow-[var(--shadow-elevated)]',
+          'absolute right-5 top-4 z-30 flex max-h-[calc(100%-32px)] w-[260px] max-w-[calc(100vw-44px)] flex-col rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)] p-2 shadow-[var(--shadow-elevated)]',
           'transition-[opacity,transform] duration-150 motion-reduce:transition-none motion-reduce:translate-x-0',
           open
             ? 'pointer-events-auto translate-x-0 opacity-100'

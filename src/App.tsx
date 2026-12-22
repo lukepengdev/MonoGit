@@ -1978,7 +1978,7 @@ function MonoGitWorkspace() {
   )
 
   const branchSlot = activeRepo ? (
-    <div className="no-drag flex min-w-0 items-center gap-1.5">
+    <div className="no-drag flex min-w-0 shrink items-center gap-1.5">
       {showWorktreePopover && effectiveRepoPath && (
         <WorktreePopover
           worktrees={worktrees}
@@ -2025,7 +2025,7 @@ function MonoGitWorkspace() {
         <button
           type="button"
           onClick={() => setActiveView('changes')}
-          className="focus-ring cursor-pointer rounded-[var(--radius-pill)]"
+          className="focus-ring shrink-0 cursor-pointer rounded-[var(--radius-pill)]"
         >
           <CapsuleBadge variant="warning" dot>
             {t('workspace.merge.mergingBadge')}
@@ -2043,12 +2043,14 @@ function MonoGitWorkspace() {
             <Button
               variant="secondary"
               size="sm"
+              aria-label={t('topbar.fetch')}
               isLoading={syncingAction === 'fetch'}
               disabled={syncingAction !== null}
               leftIcon={<Download className="h-3.5 w-3.5" strokeWidth={1.65} />}
               onClick={() => setPendingSyncAction('fetch')}
+              className="w-8 gap-0 px-0 lg:w-auto lg:gap-1.5 lg:px-3"
             >
-              {t('topbar.fetch')}
+              <span className="hidden lg:inline">{t('topbar.fetch')}</span>
             </Button>
           </Tooltip>
 
@@ -2056,12 +2058,14 @@ function MonoGitWorkspace() {
             <Button
               variant="secondary"
               size="sm"
+              aria-label={t('topbar.pull')}
               isLoading={syncingAction === 'pull'}
               disabled={syncingAction !== null}
               leftIcon={<ArrowDown className="h-3.5 w-3.5" strokeWidth={1.65} />}
               onClick={() => setPendingSyncAction('pull')}
+              className="w-8 gap-0 px-0 lg:w-auto lg:gap-1.5 lg:px-3"
             >
-              {t('topbar.pull')}
+              <span className="hidden lg:inline">{t('topbar.pull')}</span>
             </Button>
           </Tooltip>
 
@@ -2069,12 +2073,14 @@ function MonoGitWorkspace() {
             <Button
               variant="secondary"
               size="sm"
+              aria-label={t('topbar.push')}
               isLoading={syncingAction === 'push'}
               disabled={syncingAction !== null}
               leftIcon={<ArrowUp className="h-3.5 w-3.5" strokeWidth={1.65} />}
               onClick={() => setPendingSyncAction('push')}
+              className="w-8 gap-0 px-0 lg:w-auto lg:gap-1.5 lg:px-3"
             >
-              {t('topbar.push')}
+              <span className="hidden lg:inline">{t('topbar.push')}</span>
             </Button>
           </Tooltip>
         </div>

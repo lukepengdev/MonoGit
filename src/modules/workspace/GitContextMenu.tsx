@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
@@ -13,6 +13,7 @@ import {
   Plus,
   Trash2,
 } from 'lucide-react'
+import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import type { BranchInfo, CommitSummary } from '@/lib/tauri'
@@ -92,6 +93,36 @@ export function GitContextMenu({
   const menuRef = useRef<HTMLDivElement>(null)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
+  const [adjustedPos, setAdjustedPos] = useState<{
+    menu: GitContextMenuState
+    left: number
+    top: number
+  } | null>(null)
+
+  useLayoutEffect(() => {
+    if (!menu) {
+      setAdjustedPos(null)
+      return
+    }
+    const el = menuRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const menuWidth = el.offsetWidth || rect.width
+    const menuHeight = el.offsetHeight || rect.height
+    const clamped = clampContextMenuPosition(
+      menu.left,
+      menu.top,
+      menuWidth,
+      Math.min(menuHeight, window.innerHeight - 16),
+      window.innerWidth,
+      window.innerHeight,
+    )
+    setAdjustedPos((prev) =>
+      prev?.menu === menu && prev.left === clamped.left && prev.top === clamped.top
+        ? prev
+        : { menu, left: clamped.left, top: clamped.top },
+    )
+  }, [menu])
 
   useEffect(() => {
     if (!menu) return
@@ -205,8 +236,11 @@ export function GitContextMenu({
           transition={
             reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy
           }
-          style={{ top: `${menu.top}px`, left: `${menu.left}px` }}
-          className="fixed z-[75] min-w-[232px] max-w-[280px] rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
+          style={{
+            top: `${adjustedPos?.menu === menu ? adjustedPos.top : menu.top}px`,
+            left: `${adjustedPos?.menu === menu ? adjustedPos.left : menu.left}px`,
+          }}
+          className="fixed z-[75] max-h-[calc(100vh-16px)] min-w-[232px] max-w-[min(280px,calc(100vw-16px))] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
         >
           {menu.kind === 'branch' && liveBranch ? (
             liveBranch.isRemote ? (

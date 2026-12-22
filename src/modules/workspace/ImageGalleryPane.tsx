@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { ChevronDown, ChevronRight, ImageOff, Minus, Plus, RotateCcw } from 'lucide-react'
 import { CapsuleBadge, EmptyState, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type { StatusFile } from '@/lib/tauri'
+import { useTheme, type UiFontSize } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import { formatFileDir } from './diff-helpers'
 import {
@@ -34,9 +35,9 @@ type GalleryRow =
 
 const MIN_CARD_WIDTH = 176
 const GRID_GAP = 12
-const CARD_CHROME_HEIGHT = 64
 const HEADER_ROW_HEIGHT = 36
 const MAX_THUMB_UPSCALE = 4
+const UI_FONT_SCALE: Record<UiFontSize, number> = { small: 0.93, default: 1, large: 1.07 }
 
 const STATUS_BADGE_CLASSES: Record<string, string> = {
   M: 'text-[var(--warning)]',
@@ -75,6 +76,7 @@ export function ImageGalleryPane({
   onRequestDiscardFile,
 }: ImageGalleryPaneProps) {
   const { t } = useI18n()
+  const { uiFontSize } = useTheme()
   const [filter, setFilter] = useState<GalleryFilter>('all')
   const [collapsed, setCollapsed] = useState<Record<GalleryGroup, boolean>>({
     staged: false,
@@ -100,7 +102,10 @@ export function ImageGalleryPane({
 
   const columns = Math.max(1, Math.floor((width + GRID_GAP) / (MIN_CARD_WIDTH + GRID_GAP)))
   const cardWidth = width > 0 ? (width - GRID_GAP * (columns - 1)) / columns : MIN_CARD_WIDTH
-  const cardRowHeight = Math.round((cardWidth - 12) * 0.75 + CARD_CHROME_HEIGHT + GRID_GAP)
+  const uiScale = UI_FONT_SCALE[uiFontSize]
+  const thumbHeight = Math.max(80, Math.round((cardWidth - 14) * 0.75))
+  const chromeHeight = 26 + Math.ceil(38 * uiScale)
+  const cardRowHeight = Math.round(thumbHeight + chromeHeight + GRID_GAP)
 
   const rows = useMemo<GalleryRow[]>(() => {
     const visible = files.filter((file) => filter === 'all' || imageChangeBucket(file.status) === filter)
@@ -124,9 +129,9 @@ export function ImageGalleryPane({
     overscan: 3,
   })
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     virtualizer.measure()
-  }, [cardRowHeight, virtualizer])
+  }, [cardRowHeight, columns, virtualizer])
 
   const activeKey = activeFile ? fileKey(activeFile) : null
 
@@ -141,18 +146,20 @@ export function ImageGalleryPane({
             {files.length}
           </CapsuleBadge>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <SegmentedControl
-            ariaLabel={t('workspace.gallery.filterAria')}
-            value={filter}
-            onChange={setFilter}
-            options={[
-              { value: 'all', label: t('workspace.gallery.filterAll'), count: counts.all },
-              { value: 'added', label: t('workspace.gallery.filterAdded'), count: counts.added },
-              { value: 'modified', label: t('workspace.gallery.filterModified'), count: counts.modified },
-              { value: 'deleted', label: t('workspace.gallery.filterDeleted'), count: counts.deleted },
-            ]}
-          />
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+          <div className="max-w-full overflow-x-auto scrollbar-hidden">
+            <SegmentedControl
+              ariaLabel={t('workspace.gallery.filterAria')}
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: 'all', label: t('workspace.gallery.filterAll'), count: counts.all },
+                { value: 'added', label: t('workspace.gallery.filterAdded'), count: counts.added },
+                { value: 'modified', label: t('workspace.gallery.filterModified'), count: counts.modified },
+                { value: 'deleted', label: t('workspace.gallery.filterDeleted'), count: counts.deleted },
+              ]}
+            />
+          </div>
           <CanvasBackgroundSwitch value={background} onChange={setBackground} />
         </div>
       </div>
@@ -176,10 +183,11 @@ export function ImageGalleryPane({
                 return (
                   <div
                     key={row.key}
-                    data-index={vItem.index}
-                    ref={virtualizer.measureElement}
                     className="absolute left-0 top-0 w-full"
-                    style={{ transform: `translateY(${vItem.start}px)` }}
+                    style={{
+                      height: `${vItem.size}px`,
+                      transform: `translateY(${vItem.start}px)`,
+                    }}
                   >
                     {row.type === 'header' ? (
                       <div className="flex h-9 items-center justify-between gap-1">

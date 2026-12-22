@@ -120,6 +120,7 @@ export function SettingsDialog({
   const headingId = `${dialogId}-heading`
   const panelRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
+  const mobileSearchInputRef = useRef<HTMLInputElement>(null)
   const previousFocusRef = useRef<HTMLElement | null>(null)
 
   const [searchQuery, setSearchQuery] = useState('')
@@ -211,8 +212,12 @@ export function SettingsDialog({
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
         event.preventDefault()
-        searchInputRef.current?.focus()
-        searchInputRef.current?.select()
+        const targetInput =
+          searchInputRef.current && searchInputRef.current.offsetParent !== null
+            ? searchInputRef.current
+            : mobileSearchInputRef.current
+        targetInput?.focus()
+        targetInput?.select()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -385,7 +390,7 @@ export function SettingsDialog({
   const renderRightContent = () => {
     if (isSearching) {
       return (
-        <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+        <div className="flex-1 space-y-4 overflow-y-auto px-4 py-5 sm:px-6">
           {searchResults.length === 0 ? (
             <EmptyState
               eyebrow="NO MATCHES"
@@ -434,7 +439,7 @@ export function SettingsDialog({
 
     if (activeSection === 'general') {
       return (
-        <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+        <div className="flex-1 space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
           <div>
             <SectionHeader eyebrow="APPEARANCE" title={t('settings.appearance.sectionTitle')} />
             <SettingCard className="rounded-[var(--radius-subpanel)]">
@@ -451,7 +456,7 @@ export function SettingsDialog({
                       setMode(next as ThemeMode)
                     }
                   }}
-                  className="w-44"
+                  className="w-full sm:w-44"
                 />
               </SettingRow>
               <CardDivider inset />
@@ -465,7 +470,7 @@ export function SettingsDialog({
                       setUiFontSize(next)
                     }
                   }}
-                  className="w-44"
+                  className="w-full sm:w-44"
                 />
               </SettingRow>
               <CardDivider inset />
@@ -475,7 +480,7 @@ export function SettingsDialog({
                   options={codeFontSizeOptions}
                   ariaLabel={t('settings.font.code.label')}
                   onChange={(next) => setCodeFontSize(Number(next))}
-                  className="w-44"
+                  className="w-full sm:w-44"
                 />
               </SettingRow>
             </SettingCard>
@@ -505,7 +510,7 @@ export function SettingsDialog({
                       setPreference(next as LocalePreference)
                     }
                   }}
-                  className="w-44"
+                  className="w-full sm:w-44"
                 />
               </SettingRow>
             </SettingCard>
@@ -552,7 +557,7 @@ export function SettingsDialog({
     }
 
     return (
-      <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+      <div className="flex-1 space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
         <div>
           <SectionHeader
             eyebrow="GIT CLI"
@@ -598,7 +603,10 @@ export function SettingsDialog({
             <CardDivider inset />
 
             <SettingRow label={t('settings.env.gitPathLabel')}>
-              <span className="type-meta-mono max-w-[300px] truncate text-[var(--text-secondary)]">
+              <span
+                title={localGitEnv?.executablePath ?? undefined}
+                className="type-meta-mono min-w-0 max-w-full truncate text-[var(--text-secondary)] sm:max-w-[300px]"
+              >
                 {localGitEnv?.executablePath ?? t('settings.env.unknown')}
               </span>
             </SettingRow>
@@ -625,8 +633,11 @@ export function SettingsDialog({
             <CardDivider inset />
 
             <SettingRow label={t('settings.env.dbPathLabel')}>
-              <div className="flex items-center gap-2">
-                <span className="type-meta-mono max-w-[240px] truncate text-[var(--text-secondary)]">
+              <div className="flex min-w-0 max-w-full items-center gap-2">
+                <span
+                  title={envInfo?.dbPath ?? undefined}
+                  className="type-meta-mono min-w-0 flex-1 truncate text-[var(--text-secondary)] sm:flex-initial sm:max-w-[240px]"
+                >
                   {envInfo?.dbPath ?? 'monogit.sqlite'}
                 </span>
                 {envInfo?.dbPath && (
@@ -788,8 +799,8 @@ export function SettingsDialog({
               </div>
             </aside>
 
-            {/* 窄屏顶部切换条（<768px，MW-L1） */}
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg)] px-4 py-2.5 md:hidden">
+            {/* 窄屏顶部切换条与搜索框（<768px，MW-L1） */}
+            <div className="flex shrink-0 flex-col gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg)] px-4 py-2.5 md:hidden">
               <div
                 role="tablist"
                 aria-label={t('settings.nav.ariaLabel')}
@@ -819,11 +830,45 @@ export function SettingsDialog({
                   )
                 })}
               </div>
+
+              <div className="relative flex items-center">
+                <Search
+                  aria-hidden="true"
+                  className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[var(--text-tertiary)]"
+                  strokeWidth={1.75}
+                />
+                <input
+                  ref={mobileSearchInputRef}
+                  type="text"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  placeholder={t('settings.search.placeholder')}
+                  aria-label={t('settings.search.ariaLabel')}
+                  className="type-compact focus-ring h-8 w-full rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface)] pl-8 pr-8 text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] transition-[border-color] duration-150 hover:border-[var(--border-hover)]"
+                />
+                {isSearching && (
+                  <div className="absolute right-1.5">
+                    <Tooltip content={t('settings.search.clear')} side="bottom">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('')
+                          mobileSearchInputRef.current?.focus()
+                        }}
+                        aria-label={t('settings.search.clear')}
+                        className="focus-ring inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[var(--radius-pill)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-3 w-3" strokeWidth={1.85} />
+                      </button>
+                    </Tooltip>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* 右栏内容视图 */}
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--surface)]">
-              <div className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] px-6 py-4">
+              <div className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] px-4 py-4 sm:px-6">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 id={headingId} className="type-dialog-title truncate text-[var(--text-primary)]">

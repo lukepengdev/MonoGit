@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -39,7 +40,7 @@ import { Kbd, OverlayScrollArea, Tooltip } from '@/components/ui'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
-import type { BranchInfo, RepoGroupRecord, RepoOrderItem, RepoRecord } from '@/lib/tauri'
+import { isTauriRuntime, type BranchInfo, type RepoGroupRecord, type RepoOrderItem, type RepoRecord } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { partitionBranches } from '@/modules/workspace/branch-helpers'
 import { BrandMark } from './BrandMark'
@@ -166,8 +167,14 @@ function SidebarContent({
 }) {
   const { t } = useI18n()
   const reducedMotion = useReducedMotion()
+  const desktopRuntime = isTauriRuntime()
 
   const [contextMenu, setContextMenu] = useState<SidebarContextMenuState | null>(null)
+  const [adjustedMenuPos, setAdjustedMenuPos] = useState<{
+    menu: SidebarContextMenuState
+    left: number
+    top: number
+  } | null>(null)
   const [creatingGroup, setCreatingGroup] = useState(false)
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null)
   const [branchesCollapsed, setBranchesCollapsed] = useState(false)
@@ -230,6 +237,31 @@ function SidebarContent({
     }, 0)
     return () => window.clearTimeout(timer)
   }, [editingGroupId])
+
+  useLayoutEffect(() => {
+    if (!contextMenu) {
+      setAdjustedMenuPos(null)
+      return
+    }
+    const el = menuRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const menuWidth = el.offsetWidth || rect.width
+    const menuHeight = el.offsetHeight || rect.height
+    const clamped = clampContextMenuPosition(
+      contextMenu.left,
+      contextMenu.top,
+      menuWidth,
+      Math.min(menuHeight, window.innerHeight - 16),
+      window.innerWidth,
+      window.innerHeight,
+    )
+    setAdjustedMenuPos((prev) =>
+      prev?.menu === contextMenu && prev.left === clamped.left && prev.top === clamped.top
+        ? prev
+        : { menu: contextMenu, left: clamped.left, top: clamped.top },
+    )
+  }, [contextMenu])
 
   useEffect(() => {
     if (!contextMenu) return
@@ -667,16 +699,21 @@ function SidebarContent({
 
   return (
     <div className="flex h-full w-[var(--sidebar-width)] flex-col bg-[var(--bg)] select-none">
-      {/* macOS 交通灯顶部拖拽安全区（tokens.css 例外 #1） */}
-      <div
-        data-tauri-drag-region
-        className="h-[var(--traffic-light-safe-height)] shrink-0"
-      />
+      {/* macOS 交通灯顶部拖拽安全区（tokens.css 例外 #1，浏览器窄屏抽屉不占位） */}
+      {(desktopRuntime || !showCloseButton) && (
+        <div
+          data-tauri-drag-region
+          className="h-[var(--traffic-light-safe-height)] shrink-0"
+        />
+      )}
 
       {/* 品牌头：几何 SVG Logo + MonoGit */}
       <div
         data-tauri-drag-region
-        className="flex items-center justify-between gap-2 px-4 pb-3 pt-1"
+        className={cn(
+          'flex items-center justify-between gap-2 px-4 pb-3',
+          desktopRuntime || !showCloseButton ? 'pt-1' : 'pt-3',
+        )}
       >
         <div data-tauri-drag-region className="flex min-w-0 items-center gap-2.5">
           <BrandMark />
@@ -1512,8 +1549,11 @@ function SidebarContent({
                 transition={
                   reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy
                 }
-                style={{ top: `${contextMenu.top}px`, left: `${contextMenu.left}px` }}
-                className="fixed z-[70] min-w-[208px] max-w-[244px] rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
+                style={{
+                  top: `${adjustedMenuPos?.menu === contextMenu ? adjustedMenuPos.top : contextMenu.top}px`,
+                  left: `${adjustedMenuPos?.menu === contextMenu ? adjustedMenuPos.left : contextMenu.left}px`,
+                }}
+                className="fixed z-[70] max-h-[calc(100vh-16px)] min-w-[208px] max-w-[min(244px,calc(100vw-16px))] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
               >
                 {contextMenu.kind === 'repo' ? (
                   (() => {

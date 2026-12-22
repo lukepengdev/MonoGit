@@ -73,7 +73,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       <div
         aria-live="polite"
         aria-atomic="false"
-        className="pointer-events-none fixed bottom-5 right-5 z-[70] flex flex-col items-end gap-2"
+        className="pointer-events-none fixed bottom-4 left-4 right-4 z-[70] flex flex-col items-end gap-2 sm:bottom-5 sm:left-auto sm:right-5"
       >
         <AnimatePresence>
           {toasts.map((item) => (
@@ -116,8 +116,8 @@ function ToastCard({
       className={cn(
         'pointer-events-auto border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-elevated)]',
         isCompact
-          ? 'inline-flex h-9 max-w-[380px] items-center gap-2 rounded-[var(--radius-pill)] px-3.5'
-          : 'flex w-full min-w-[240px] max-w-[360px] items-start gap-2.5 rounded-[var(--radius-subpanel)] px-3.5 py-2.5',
+          ? 'inline-flex h-9 max-w-full items-center gap-2 rounded-[var(--radius-pill)] px-3.5 sm:max-w-[380px]'
+          : 'flex w-full max-w-full items-start gap-2.5 rounded-[var(--radius-subpanel)] px-3.5 py-2.5 sm:min-w-[240px] sm:max-w-[360px]',
       )}
     >
       <span

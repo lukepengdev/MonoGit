@@ -198,7 +198,7 @@ export function ChangesListPane({
   }
 
   return (
-    <section className="flex w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
+    <section className="flex h-[280px] max-h-[48%] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:h-auto md:max-h-none md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
       {/* 头部 */}
       <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-4">
         <div className="flex min-w-0 items-center gap-2">

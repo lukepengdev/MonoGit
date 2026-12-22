@@ -31,9 +31,9 @@ export function TopBar({
   return (
     <header
       data-tauri-drag-region
-      className="flex h-[var(--topbar-height)] shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg)] px-4 sm:px-6"
+      className="flex h-[var(--topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg)] px-4 sm:gap-4 sm:px-6"
     >
-      <div data-tauri-drag-region className="flex min-w-0 items-center gap-2.5">
+      <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
         {onOpenMobileSidebar && (
           <Tooltip content={t('shell.sidebar.open')} side="bottom" className="no-drag md:hidden">
             <button
@@ -68,7 +68,7 @@ export function TopBar({
         )}
 
         {ahead > 0 && (
-          <CapsuleBadge variant="info" mono className="no-drag shrink-0">
+          <CapsuleBadge variant="info" mono className="no-drag hidden shrink-0 sm:inline-flex">
             <span className="inline-flex items-center gap-0.5">
               <ArrowUp aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
               <span>{ahead}</span>
@@ -77,7 +77,7 @@ export function TopBar({
         )}
 
         {behind > 0 && (
-          <CapsuleBadge variant="warning" mono className="no-drag shrink-0">
+          <CapsuleBadge variant="warning" mono className="no-drag hidden shrink-0 sm:inline-flex">
             <span className="inline-flex items-center gap-0.5">
               <ArrowDown aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
               <span>{behind}</span>

@@ -325,7 +325,7 @@ export function WorktreesView({
   return (
     <section className="flex min-h-0 flex-1 flex-col bg-[var(--bg)]">
       {/* 顶部工具条 */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5">
+      <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-[var(--border-subtle)] px-4 py-1.5 sm:px-5">
         <div className="flex min-w-0 items-center gap-2">
           <span className="type-compact-medium truncate text-[var(--text-primary)]">
             {t('worktree.title')}
@@ -335,7 +335,7 @@ export function WorktreesView({
           </CapsuleBadge>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {hasPrunable && (
             <Button
               variant="secondary"
@@ -379,7 +379,7 @@ export function WorktreesView({
             </span>
           </div>
         ) : (
-          <div className="flex w-full flex-1 flex-col gap-4 p-5">
+          <div className="flex w-full flex-1 flex-col gap-4 p-4 sm:p-5">
             {worktrees.map((wt) => {
               const isActive = wt.path === activeWorktreePath
               const canSwitch = wt.exists && !wt.isBare && !isActive
@@ -389,7 +389,7 @@ export function WorktreesView({
                 <article
                   key={wt.path}
                   className={cn(
-                    'shrink-0 rounded-[var(--radius-card)] border bg-[var(--surface)] p-5 transition-[border-color] duration-150',
+                    'shrink-0 rounded-[var(--radius-card)] border bg-[var(--surface)] p-4 transition-[border-color] duration-150 sm:p-5',
                     isActive
                       ? 'border-[var(--border-hover)]'
                       : 'border-[var(--border)] hover:border-[var(--border-hover)]',
@@ -403,7 +403,7 @@ export function WorktreesView({
                           className="h-4 w-4 shrink-0 text-[var(--text-tertiary)]"
                           strokeWidth={1.65}
                         />
-                        <span className="type-body-medium font-mono text-[var(--text-primary)]">
+                        <span className="type-body-medium min-w-0 break-all font-mono text-[var(--text-primary)]">
                           {wt.name}
                         </span>
 
@@ -459,7 +459,7 @@ export function WorktreesView({
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex max-w-full flex-wrap items-center gap-1.5">
                       {canSwitch && (
                         <Button
                           variant="secondary"

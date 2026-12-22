@@ -423,7 +423,7 @@ export function BranchPopover({
   )
 
   return (
-    <div className="no-drag relative shrink-0">
+    <div className="no-drag relative min-w-0 shrink">
       <button
         ref={triggerRef}
         type="button"
@@ -434,7 +434,7 @@ export function BranchPopover({
         aria-label={t('branch.switcherAria')}
         aria-busy={mutating || undefined}
         className={cn(
-          'focus-ring type-badge inline-flex h-7 max-w-[220px] items-center gap-1.5 rounded-[var(--radius-pill)] border px-2.5 font-mono',
+          'focus-ring type-badge inline-flex h-7 max-w-[132px] items-center gap-1.5 rounded-[var(--radius-pill)] border px-2.5 font-mono sm:max-w-[180px] xl:max-w-[220px]',
           'transition-[color,background-color,border-color] duration-150 cursor-pointer',
           open
             ? 'border-[var(--border-hover)] bg-[var(--surface)] text-[var(--text-primary)]'
