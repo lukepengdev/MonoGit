@@ -110,6 +110,7 @@ export interface SidebarProps {
   onSelectView: (view: WorkspaceViewId) => void
   onSwitchBranch?: (branchName: string) => void
   onSwitchWorktree?: (worktreePath: string) => void
+  onFocusBranch?: (branch: BranchInfo) => void
   onRequestCreateBranch?: () => void
   onRequestCheckoutRemote?: (branch: BranchInfo) => void
   onOpenBranchMenu?: (
@@ -152,6 +153,7 @@ function SidebarContent({
   onSelectView,
   onSwitchBranch,
   onSwitchWorktree,
+  onFocusBranch,
   onRequestCreateBranch,
   onRequestCheckoutRemote,
   onOpenBranchMenu,
@@ -1223,6 +1225,7 @@ function SidebarContent({
                                   onClick={() => {
                                     setContextMenu(null)
                                     if (isCur) {
+                                      onFocusBranch?.(branch)
                                       onClose?.()
                                       return
                                     }
@@ -1970,6 +1973,7 @@ export function Sidebar({
   onSelectView,
   onSwitchBranch,
   onSwitchWorktree,
+  onFocusBranch,
   onRequestCreateBranch,
   onRequestCheckoutRemote,
   onOpenBranchMenu,
@@ -2006,6 +2010,7 @@ export function Sidebar({
           onSelectView={onSelectView}
           onSwitchBranch={onSwitchBranch}
           onSwitchWorktree={onSwitchWorktree}
+          onFocusBranch={onFocusBranch}
           onRequestCreateBranch={onRequestCreateBranch}
           onRequestCheckoutRemote={onRequestCheckoutRemote}
           onOpenBranchMenu={onOpenBranchMenu}
@@ -2047,6 +2052,7 @@ export function Sidebar({
               onSelectView={onSelectView}
               onSwitchBranch={onSwitchBranch}
               onSwitchWorktree={onSwitchWorktree}
+              onFocusBranch={onFocusBranch}
               onRequestCreateBranch={onRequestCreateBranch}
               onRequestCheckoutRemote={onRequestCheckoutRemote}
               onOpenBranchMenu={onOpenBranchMenu}

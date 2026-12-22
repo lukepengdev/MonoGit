@@ -30,6 +30,11 @@ import { CommitReviewPane } from './CommitReviewPane'
 import type { DiffViewMode } from './DiffViewerPane'
 import { SegmentedControl } from './ImagePreviewParts'
 
+export interface HistoryScrollRequest {
+  commitHash: string
+  seq: number
+}
+
 export interface HistoryViewProps {
   repoPath: string
   branches: readonly BranchInfo[]
@@ -42,6 +47,8 @@ export interface HistoryViewProps {
   mutating: boolean
   historyCurrentOnly: boolean
   selectedCommit: CommitSummary | null
+  scrollRequest?: HistoryScrollRequest | null
+  onScrollRequestHandled?: (seq: number) => void
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
   diffMode: DiffViewMode
@@ -215,6 +222,8 @@ export function HistoryView({
   mutating,
   historyCurrentOnly,
   selectedCommit,
+  scrollRequest,
+  onScrollRequestHandled,
   commitFiles,
   loadingCommitFiles,
   diffMode,
@@ -234,6 +243,9 @@ export function HistoryView({
   const { locale, t } = useI18n()
   const scrollRef = useRef<HTMLDivElement>(null)
   const [searchQuery, setSearchQuery] = useState('')
+  const handledScrollSeqRef = useRef<number>(0)
+  const pendingScrollRafRef = useRef<number | null>(null)
+  const didInitialScrollRef = useRef(false)
 
   const trimmedQuery = searchQuery.trim().toLowerCase()
   const isFiltered = trimmedQuery.length > 0
@@ -317,6 +329,71 @@ export function HistoryView({
     lastVirtualIndex,
     visibleCommits.length,
     onLoadMore,
+  ])
+
+  useEffect(() => {
+    didInitialScrollRef.current = false
+    return () => {
+      if (pendingScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(pendingScrollRafRef.current)
+        pendingScrollRafRef.current = null
+      }
+    }
+  }, [repoPath])
+
+  useEffect(() => {
+    if (didInitialScrollRef.current || visibleCommits.length === 0) return
+    didInitialScrollRef.current = true
+    if (!scrollRequest && selectedCommit) {
+      const idx = visibleCommits.findIndex((c) => c.hash === selectedCommit.hash)
+      if (idx > 0) {
+        virtualizer.scrollToIndex(idx, { align: 'center' })
+      }
+    }
+  }, [repoPath, scrollRequest, selectedCommit, virtualizer, visibleCommits])
+
+  useEffect(() => {
+    if (!scrollRequest || handledScrollSeqRef.current === scrollRequest.seq) {
+      return
+    }
+
+    if (!commits.some((c) => c.hash === scrollRequest.commitHash)) {
+      if (loading || loadingMore) {
+        return
+      }
+      handledScrollSeqRef.current = scrollRequest.seq
+      onScrollRequestHandled?.(scrollRequest.seq)
+      return
+    }
+
+    const targetIdx = visibleCommits.findIndex((c) => c.hash === scrollRequest.commitHash)
+    if (targetIdx < 0) {
+      if (isFiltered) {
+        setSearchQuery('')
+      }
+      return
+    }
+
+    handledScrollSeqRef.current = scrollRequest.seq
+    virtualizer.scrollToIndex(targetIdx, { align: 'center' })
+    if (pendingScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(pendingScrollRafRef.current)
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      pendingScrollRafRef.current = null
+      virtualizer.scrollToIndex(targetIdx, { align: 'center' })
+    })
+    pendingScrollRafRef.current = rafId
+    onScrollRequestHandled?.(scrollRequest.seq)
+  }, [
+    commits,
+    isFiltered,
+    loading,
+    loadingMore,
+    onScrollRequestHandled,
+    scrollRequest,
+    virtualizer,
+    visibleCommits,
   ])
 
   // J / K 在提交列表内切换下一条 / 上一条提交

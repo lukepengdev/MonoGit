@@ -68,6 +68,7 @@ import {
   revealInFileManager,
   type BranchInfo,
   type CommitFileChange,
+  type CommitLogPage,
   type CommitSummary,
   type DiffHunk,
   type FileDiff,
@@ -94,10 +95,17 @@ import {
 import { BranchPopover } from '@/modules/workspace/BranchPopover'
 import type { DiffViewMode } from '@/modules/workspace/DiffViewerPane'
 import { GitContextMenu, type GitContextMenuState } from '@/modules/workspace/GitContextMenu'
+import type { HistoryScrollRequest } from '@/modules/workspace/HistoryView'
 import { SyncConfirmDialog } from '@/modules/workspace/SyncConfirmDialog'
 import { WorktreePopover } from '@/modules/workspace/WorktreePopover'
 import { WorkspaceView, type PendingDiscard } from '@/modules/workspace/WorkspaceView'
-import { computeCommitAncestors, resolveHeadCommitHash } from '@/modules/workspace/branch-helpers'
+import {
+  MAX_BRANCH_LOCATE_PAGES,
+  computeCommitAncestors,
+  resolveBranchTargetCommit,
+  resolveHeadCommitHash,
+  type BranchCommitTarget,
+} from '@/modules/workspace/branch-helpers'
 import {
   buildSyncTooltip,
   type SyncAction,
@@ -188,6 +196,8 @@ function MonoGitWorkspace() {
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false)
   const [selectedCommit, setSelectedCommit] = useState<CommitSummary | null>(null)
+  const [historyScrollRequest, setHistoryScrollRequest] =
+    useState<HistoryScrollRequest | null>(null)
   const [commitFiles, setCommitFiles] = useState<CommitFileChange[]>([])
   const [loadingCommitFiles, setLoadingCommitFiles] = useState(false)
 
@@ -197,6 +207,7 @@ function MonoGitWorkspace() {
   const stashesReqSeq = useRef(0)
   const worktreesReqSeq = useRef(0)
   const historyReqSeq = useRef(0)
+  const historyScrollSeqRef = useRef(0)
   const commitFilesReqSeq = useRef(0)
 
   const selectedFileRef = useRef<StatusFile | null>(null)
@@ -205,6 +216,8 @@ function MonoGitWorkspace() {
   activeViewRef.current = activeView
   const selectedCommitRef = useRef<CommitSummary | null>(null)
   selectedCommitRef.current = selectedCommit
+  const commitsCountRef = useRef(0)
+  commitsCountRef.current = commits.length
   const historyCurrentOnlyRef = useRef(historyCurrentOnly)
   historyCurrentOnlyRef.current = historyCurrentOnly
 
@@ -483,14 +496,31 @@ function MonoGitWorkspace() {
     [t, toast],
   )
 
+  const requestHistoryScroll = useCallback((commitHash: string) => {
+    const seq = ++historyScrollSeqRef.current
+    setHistoryScrollRequest({ commitHash, seq })
+  }, [])
+
+  const handleHistoryScrollRequestHandled = useCallback((seq: number) => {
+    setHistoryScrollRequest((prev) => (prev?.seq === seq ? null : prev))
+  }, [])
+
   const refreshHistory = useCallback(
-    async (repoPath: string | null, silent = false, currentOnlyOverride?: boolean) => {
+    async (
+      repoPath: string | null,
+      silent = false,
+      currentOnlyOverride?: boolean,
+      locateOpts?: { target?: BranchCommitTarget; scrollToTarget?: boolean },
+    ) => {
       const seq = ++historyReqSeq.current
       if (!repoPath) {
+        commitsCountRef.current = 0
         setCommits([])
         setHistoryHasMore(false)
         setHistoryNextSkip(0)
         setSelectedCommit(null)
+        selectedCommitRef.current = null
+        setHistoryScrollRequest(null)
         setCommitFiles([])
         setLoadingHistory(false)
         return
@@ -499,20 +529,91 @@ function MonoGitWorkspace() {
         setLoadingHistory(true)
       }
       const currentOnly = currentOnlyOverride ?? historyCurrentOnlyRef.current
+      const preservePages =
+        currentOnlyOverride !== undefined
+          ? 1
+          : Math.min(
+              MAX_BRANCH_LOCATE_PAGES,
+              Math.max(1, Math.ceil(commitsCountRef.current / HISTORY_PAGE_SIZE)),
+            )
       try {
-        const page = await repoLogPage(repoPath, 0, HISTORY_PAGE_SIZE, currentOnly)
+        const firstPage = await repoLogPage(repoPath, 0, HISTORY_PAGE_SIZE, currentOnly)
         if (historyReqSeq.current !== seq) return
-        setCommits(page.commits)
-        setHistoryHasMore(page.hasMore)
-        setHistoryNextSkip(page.nextSkip)
+
+        const accumulated: CommitSummary[] = [...firstPage.commits]
+        const seenHashes = new Set(accumulated.map((c) => c.hash))
+        let hasMore = firstPage.hasMore
+        let nextSkip = firstPage.nextSkip
+        let pagesLoaded = 1
+
+        const appendExtraPage = (extraPage: CommitLogPage) => {
+          pagesLoaded += 1
+          for (const commit of extraPage.commits) {
+            if (!seenHashes.has(commit.hash)) {
+              seenHashes.add(commit.hash)
+              accumulated.push(commit)
+            }
+          }
+          hasMore = extraPage.hasMore
+          nextSkip = extraPage.nextSkip
+        }
+
+        let located: CommitSummary | null = locateOpts?.target
+          ? resolveBranchTargetCommit(accumulated, locateOpts.target)
+          : null
+
+        if (locateOpts?.target) {
+          while (!located && hasMore && pagesLoaded < MAX_BRANCH_LOCATE_PAGES) {
+            const extraPage = await repoLogPage(
+              repoPath,
+              nextSkip,
+              HISTORY_PAGE_SIZE,
+              currentOnly,
+            )
+            if (historyReqSeq.current !== seq) return
+            appendExtraPage(extraPage)
+            located = resolveBranchTargetCommit(accumulated, locateOpts.target)
+            if (extraPage.commits.length === 0) break
+          }
+        } else {
+          while (hasMore && pagesLoaded < preservePages) {
+            const extraPage = await repoLogPage(
+              repoPath,
+              nextSkip,
+              HISTORY_PAGE_SIZE,
+              currentOnly,
+            )
+            if (historyReqSeq.current !== seq) return
+            appendExtraPage(extraPage)
+            if (extraPage.commits.length === 0) break
+          }
+        }
+
+        commitsCountRef.current = accumulated.length
+        setCommits(accumulated)
+        setHistoryHasMore(hasMore)
+        setHistoryNextSkip(nextSkip)
 
         const currentSelected = selectedCommitRef.current
-        const matching = currentSelected
-          ? page.commits.find((c) => c.hash === currentSelected.hash) ?? null
-          : null
-        const target = matching ?? page.commits[0] ?? null
-        if (!target || target.hash !== currentSelected?.hash) {
-          await selectCommitAndInspect(repoPath, target)
+        if (locateOpts?.target) {
+          const targetCommit =
+            located ?? resolveBranchTargetCommit(accumulated, {}) ?? accumulated[0] ?? null
+          if (targetCommit && locateOpts.scrollToTarget) {
+            requestHistoryScroll(targetCommit.hash)
+          }
+          if (!currentSelected || targetCommit?.hash !== currentSelected.hash) {
+            await selectCommitAndInspect(repoPath, targetCommit)
+            if (historyReqSeq.current !== seq) return
+          }
+        } else {
+          const matching = currentSelected
+            ? accumulated.find((c) => c.hash === currentSelected.hash) ?? null
+            : null
+          const targetCommit =
+            matching ?? resolveBranchTargetCommit(accumulated, {}) ?? accumulated[0] ?? null
+          if (!targetCommit || targetCommit.hash !== currentSelected?.hash) {
+            await selectCommitAndInspect(repoPath, targetCommit)
+          }
         }
       } catch (err) {
         if (historyReqSeq.current === seq) {
@@ -528,7 +629,7 @@ function MonoGitWorkspace() {
         }
       }
     },
-    [selectCommitAndInspect, t, toast],
+    [requestHistoryScroll, selectCommitAndInspect, t, toast],
   )
 
   const loadMoreHistory = useCallback(async () => {
@@ -546,7 +647,9 @@ function MonoGitWorkspace() {
       setCommits((prev) => {
         const seen = new Set(prev.map((c) => c.hash))
         const appended = page.commits.filter((c) => !seen.has(c.hash))
-        return [...prev, ...appended]
+        const next = [...prev, ...appended]
+        commitsCountRef.current = next.length
+        return next
       })
       setHistoryHasMore(page.hasMore)
       setHistoryNextSkip(page.nextSkip)
@@ -579,11 +682,13 @@ function MonoGitWorkspace() {
     setPendingDeleteBranch(null)
     setPendingMergeTarget(null)
     setPendingAbortMerge(false)
+    commitsCountRef.current = 0
     setCommits([])
     setHistoryHasMore(false)
     setHistoryNextSkip(0)
     setSelectedCommit(null)
     selectedCommitRef.current = null
+    setHistoryScrollRequest(null)
     setCommitFiles([])
 
     if (effectiveRepoPath) {
@@ -591,8 +696,15 @@ function MonoGitWorkspace() {
       void loadBranches(effectiveRepoPath)
       void loadStashes(effectiveRepoPath)
       void loadWorktrees(effectiveRepoPath)
-      void refreshHistory(effectiveRepoPath)
+      void refreshHistory(effectiveRepoPath, false, undefined, {
+        target: {},
+        scrollToTarget: true,
+      })
     } else {
+      historyReqSeq.current += 1
+      commitFilesReqSeq.current += 1
+      setLoadingHistory(false)
+      setLoadingCommitFiles(false)
       setWorktrees([])
     }
   }, [effectiveRepoPath, loadBranches, loadStashes, loadWorktrees, refreshHistory, refreshRepoStatus])
@@ -974,6 +1086,29 @@ function MonoGitWorkspace() {
     [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
   )
 
+  const handleFocusBranch = useCallback(
+    (branch: BranchInfo) => {
+      const target: BranchCommitTarget = {
+        branchName: branch.name,
+        isRemote: branch.isRemote,
+        commitHash: branch.commitHash,
+      }
+      const loaded = resolveBranchTargetCommit(commits, target)
+      if (loaded) {
+        if (effectiveRepoPath && selectedCommitRef.current?.hash !== loaded.hash) {
+          void selectCommitAndInspect(effectiveRepoPath, loaded)
+        }
+        requestHistoryScroll(loaded.hash)
+      } else if (effectiveRepoPath) {
+        void refreshHistory(effectiveRepoPath, false, undefined, {
+          target,
+          scrollToTarget: true,
+        })
+      }
+    },
+    [commits, effectiveRepoPath, refreshHistory, requestHistoryScroll, selectCommitAndInspect],
+  )
+
   const handleSwitchBranch = useCallback(
     async (branchName: string): Promise<boolean> => {
       if (!effectiveRepoPath) return false
@@ -989,7 +1124,10 @@ function MonoGitWorkspace() {
           refreshRepoStatus(effectiveRepoPath, null),
           loadBranches(effectiveRepoPath),
           loadWorktrees(effectiveRepoPath, true),
-          refreshHistory(effectiveRepoPath),
+          refreshHistory(effectiveRepoPath, false, undefined, {
+            target: { branchName },
+            scrollToTarget: true,
+          }),
         ])
         return true
       } catch (err) {
@@ -1016,12 +1154,14 @@ function MonoGitWorkspace() {
       if (!effectiveRepoPath) return false
       setMutating(true)
       try {
+        let checkedOutBranchName: string | null = null
         if (trackingRemoteBranch) {
           const checkedName = await repoCheckoutRemoteBranch(
             effectiveRepoPath,
             trackingRemoteBranch,
             name,
           )
+          checkedOutBranchName = checkedName
           toast({
             title: t('branch.checkedOutRemoteToast', { name: checkedName }),
             variant: 'success',
@@ -1029,6 +1169,9 @@ function MonoGitWorkspace() {
           })
         } else {
           await repoCreateBranch(effectiveRepoPath, name, startPoint, checkout)
+          if (checkout) {
+            checkedOutBranchName = name
+          }
           toast({
             title: t(checkout ? 'branch.createdToast' : 'branch.createdNoSwitchToast', {
               name,
@@ -1041,7 +1184,12 @@ function MonoGitWorkspace() {
           refreshRepoStatus(effectiveRepoPath, checkout ? null : undefined),
           loadBranches(effectiveRepoPath),
           loadWorktrees(effectiveRepoPath, true),
-          refreshHistory(effectiveRepoPath),
+          checkedOutBranchName
+            ? refreshHistory(effectiveRepoPath, false, undefined, {
+                target: { branchName: checkedOutBranchName },
+                scrollToTarget: true,
+              })
+            : refreshHistory(effectiveRepoPath),
         ])
         return true
       } catch (err) {
@@ -1175,7 +1323,10 @@ function MonoGitWorkspace() {
           refreshRepoStatus(effectiveRepoPath, null),
           loadBranches(effectiveRepoPath),
           loadWorktrees(effectiveRepoPath, true),
-          refreshHistory(effectiveRepoPath),
+          refreshHistory(effectiveRepoPath, false, undefined, {
+            target: { commitHash: commit.hash, isDetached: true },
+            scrollToTarget: true,
+          }),
         ])
       } catch (err) {
         toast({
@@ -2125,6 +2276,7 @@ function MonoGitWorkspace() {
         onSelectView={setActiveView}
         onSwitchBranch={(name) => void handleSwitchBranch(name)}
         onSwitchWorktree={(wtPath) => handleSwitchWorktree(wtPath)}
+        onFocusBranch={handleFocusBranch}
         onRequestCreateBranch={() => setCreateBranchRequest({})}
         onRequestCheckoutRemote={(branch) =>
           setCreateBranchRequest({ trackingRemoteBranch: branch.name })
@@ -2163,6 +2315,8 @@ function MonoGitWorkspace() {
           loadingMoreHistory={loadingMoreHistory}
           historyCurrentOnly={historyCurrentOnly}
           selectedCommit={selectedCommit}
+          historyScrollRequest={historyScrollRequest}
+          onHistoryScrollRequestHandled={handleHistoryScrollRequestHandled}
           commitFiles={commitFiles}
           loadingCommitFiles={loadingCommitFiles}
           onOpenRepo={() => void handleOpenRepo()}

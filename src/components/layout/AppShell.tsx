@@ -32,6 +32,7 @@ export interface AppShellProps {
   onSelectView: (view: WorkspaceViewId) => void
   onSwitchBranch?: (branchName: string) => void
   onSwitchWorktree?: (worktreePath: string) => void
+  onFocusBranch?: (branch: BranchInfo) => void
   onRequestCreateBranch?: () => void
   onRequestCheckoutRemote?: (branch: BranchInfo) => void
   onOpenBranchMenu?: (
@@ -79,6 +80,7 @@ export function AppShell({
   onSelectView,
   onSwitchBranch,
   onSwitchWorktree,
+  onFocusBranch,
   onRequestCreateBranch,
   onRequestCheckoutRemote,
   onOpenBranchMenu,
@@ -123,6 +125,7 @@ export function AppShell({
         onSelectView={onSelectView}
         onSwitchBranch={onSwitchBranch}
         onSwitchWorktree={onSwitchWorktree}
+        onFocusBranch={onFocusBranch}
         onRequestCreateBranch={onRequestCreateBranch}
         onRequestCheckoutRemote={onRequestCheckoutRemote}
         onOpenBranchMenu={onOpenBranchMenu}

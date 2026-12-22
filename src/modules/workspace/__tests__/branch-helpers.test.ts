@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { BranchInfo, CommitSummary, RepoStatus } from '@/lib/tauri'
 import {
+  MAX_BRANCH_LOCATE_PAGES,
   buildDefaultMergeCommitMessage,
   canDeleteLocalBranch,
   computeCommitAncestors,
   deriveLocalNameFromRemote,
   partitionBranches,
+  resolveBranchTargetCommit,
   resolveHeadCommitHash,
   validateBranchNameClient,
 } from '../branch-helpers'
@@ -137,5 +139,150 @@ describe('branch-helpers', () => {
         mergeMessage: null,
       }),
     ).toBe('Merge 1234567 into main')
+  })
+
+  describe('resolveBranchTargetCommit', () => {
+    const HASH_MAIN = '1111111111111111111111111111111111111111'
+    const HASH_FEAT = '2222222222222222222222222222222222222222'
+    const HASH_REMOTE = '3333333333333333333333333333333333333333'
+    const HASH_PLAIN = 'abcdef0123456789abcdef0123456789abcdef01'
+
+    it('exports MAX_BRANCH_LOCATE_PAGES capped at 10 pages', () => {
+      expect(MAX_BRANCH_LOCATE_PAGES).toBe(10)
+    })
+
+    it('matches local branches via head ref and local ref, including slashed names and multiple refs', () => {
+      const commits: CommitSummary[] = [
+        makeCommit(HASH_MAIN, [HASH_FEAT], [
+          { name: 'v0.1.0', kind: 'tag' },
+          { name: 'main', kind: 'head' },
+          { name: 'origin/main', kind: 'remote' },
+        ]),
+        makeCommit(HASH_FEAT, [HASH_PLAIN], [
+          { name: 'origin/feat/ui', kind: 'remote' },
+          { name: 'feat/ui', kind: 'local' },
+          { name: 'release/next', kind: 'local' },
+        ]),
+        makeCommit(HASH_PLAIN, []),
+      ]
+
+      expect(resolveBranchTargetCommit(commits, { branchName: 'main' })?.hash).toBe(HASH_MAIN)
+      expect(resolveBranchTargetCommit(commits, { branchName: '  feat/ui  ' })?.hash).toBe(
+        HASH_FEAT,
+      )
+
+      // Prefers `head` ref over `local` ref if both appear across commits
+      const commitsWithBoth: CommitSummary[] = [
+        makeCommit(HASH_FEAT, [], [{ name: 'feat/ui', kind: 'local' }]),
+        makeCommit(HASH_MAIN, [], [{ name: 'feat/ui', kind: 'head' }]),
+      ]
+      expect(resolveBranchTargetCommit(commitsWithBoth, { branchName: 'feat/ui' })?.hash).toBe(
+        HASH_MAIN,
+      )
+    })
+
+    it('matches remote branches strictly via remote ref when isRemote is true', () => {
+      const commits: CommitSummary[] = [
+        makeCommit(HASH_MAIN, [HASH_REMOTE], [{ name: 'origin/feat/ui', kind: 'local' }]),
+        makeCommit(HASH_REMOTE, [], [
+          { name: 'v1.0.0', kind: 'tag' },
+          { name: 'origin/feat/ui', kind: 'remote' },
+        ]),
+      ]
+
+      expect(
+        resolveBranchTargetCommit(commits, {
+          branchName: 'origin/feat/ui',
+          isRemote: true,
+        })?.hash,
+      ).toBe(HASH_REMOTE)
+
+      // Local lookup does not match a remote-only ref
+      const remoteOnlyCommits: CommitSummary[] = [
+        makeCommit(HASH_REMOTE, [], [{ name: 'origin/only', kind: 'remote' }]),
+      ]
+      expect(
+        resolveBranchTargetCommit(remoteOnlyCommits, {
+          branchName: 'origin/only',
+          isRemote: false,
+        }),
+      ).toBeNull()
+    })
+
+    it('matches by short commitHash (BranchInfo.commitHash), prefix, and full 40-char hash with ref priority first', () => {
+      const commits: CommitSummary[] = [
+        makeCommit(HASH_MAIN, [HASH_PLAIN], [{ name: 'main', kind: 'head' }]),
+        makeCommit(HASH_PLAIN, []),
+      ]
+
+      // Short hash from `git for-each-ref %(objectname:short)` (7 chars) & case-insensitive hex
+      expect(resolveBranchTargetCommit(commits, { commitHash: 'abcdef0' })?.hash).toBe(HASH_PLAIN)
+      expect(resolveBranchTargetCommit(commits, { commitHash: '  ABCDEF0123  ' })?.hash).toBe(
+        HASH_PLAIN,
+      )
+      // Full 40-char hash
+      expect(resolveBranchTargetCommit(commits, { commitHash: HASH_PLAIN })?.hash).toBe(HASH_PLAIN)
+
+      // Falls back from missing branch ref to commitHash when both are provided
+      expect(
+        resolveBranchTargetCommit(commits, {
+          branchName: 'feat/unlabeled',
+          commitHash: 'abcdef0',
+        })?.hash,
+      ).toBe(HASH_PLAIN)
+
+      // Fresh branch ref on commits takes priority over a stale commitHash
+      expect(
+        resolveBranchTargetCommit(commits, {
+          branchName: 'main',
+          commitHash: 'abcdef0',
+        })?.hash,
+      ).toBe(HASH_MAIN)
+    })
+
+    it('returns null when branchName or commitHash is specified and not yet loaded on current page', () => {
+      const pageOneCommits: CommitSummary[] = [
+        makeCommit(HASH_MAIN, [HASH_FEAT], [{ name: 'main', kind: 'head' }]),
+        makeCommit(HASH_FEAT, [], [{ name: 'feat/recent', kind: 'local' }]),
+      ]
+
+      expect(
+        resolveBranchTargetCommit(pageOneCommits, { branchName: 'feat/deep-branch' }),
+      ).toBeNull()
+      expect(
+        resolveBranchTargetCommit(pageOneCommits, {
+          branchName: 'origin/feat/deep-branch',
+          isRemote: true,
+        }),
+      ).toBeNull()
+      expect(
+        resolveBranchTargetCommit(pageOneCommits, {
+          branchName: 'feat/deep-branch',
+          commitHash: '9999999',
+        }),
+      ).toBeNull()
+      expect(resolveBranchTargetCommit(pageOneCommits, { commitHash: '9999999' })).toBeNull()
+    })
+
+    it('falls back to HEAD (attached and detached) only when neither branchName nor commitHash is specified', () => {
+      const attachedCommits: CommitSummary[] = [
+        makeCommit(HASH_FEAT, [HASH_MAIN], [{ name: 'feat/ahead', kind: 'local' }]),
+        makeCommit(HASH_MAIN, [], [{ name: 'main', kind: 'head' }]),
+      ]
+      expect(resolveBranchTargetCommit(attachedCommits, {})?.hash).toBe(HASH_MAIN)
+      expect(
+        resolveBranchTargetCommit(attachedCommits, { branchName: '   ', commitHash: null })?.hash,
+      ).toBe(HASH_MAIN)
+
+      const detachedCommits: CommitSummary[] = [
+        makeCommit(HASH_FEAT, [HASH_PLAIN], [{ name: 'main', kind: 'local' }]),
+        makeCommit(HASH_PLAIN, [], [{ name: 'HEAD', kind: 'head' }]),
+      ]
+      expect(resolveBranchTargetCommit(detachedCommits, { isDetached: true })?.hash).toBe(
+        HASH_PLAIN,
+      )
+
+      expect(resolveBranchTargetCommit([], {})).toBeNull()
+    })
   })
 })

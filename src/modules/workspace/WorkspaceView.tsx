@@ -20,7 +20,7 @@ import type {
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import { ChangesListPane } from './ChangesListPane'
 import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
-import { HistoryView } from './HistoryView'
+import { HistoryView, type HistoryScrollRequest } from './HistoryView'
 import { isImagePath, resolveWorkingImageSources, stepIndex } from './image-helpers'
 import type { ImageNav } from './ImageCompareCanvas'
 import { ImageGalleryPane } from './ImageGalleryPane'
@@ -60,6 +60,8 @@ export interface WorkspaceViewProps {
   loadingMoreHistory: boolean
   historyCurrentOnly: boolean
   selectedCommit: CommitSummary | null
+  historyScrollRequest?: HistoryScrollRequest | null
+  onHistoryScrollRequestHandled?: (seq: number) => void
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
   onOpenRepo: () => void
@@ -152,6 +154,8 @@ export function WorkspaceView({
   loadingMoreHistory,
   historyCurrentOnly,
   selectedCommit,
+  historyScrollRequest,
+  onHistoryScrollRequestHandled,
   commitFiles,
   loadingCommitFiles,
   onOpenRepo,
@@ -314,6 +318,8 @@ export function WorkspaceView({
           mutating={mutating}
           historyCurrentOnly={historyCurrentOnly}
           selectedCommit={selectedCommit}
+          scrollRequest={historyScrollRequest}
+          onScrollRequestHandled={onHistoryScrollRequestHandled}
           commitFiles={commitFiles}
           loadingCommitFiles={loadingCommitFiles}
           diffMode={diffMode}
