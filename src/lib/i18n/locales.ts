@@ -94,6 +94,7 @@ const zhCnMessages = {
   'topbar.pushTooltipDetached': '推送当前提交到远端',
   'topbar.syncDone': '{action}完成',
   'topbar.syncFailed': '{action}失败',
+  'topbar.pushPartialDone': '部分分支推送失败',
 
   // Sync Confirm Dialog
   'sync.confirm.repoLabel': '仓库',
@@ -118,6 +119,22 @@ const zhCnMessages = {
   'sync.confirm.pushCommitsUpToDate': '无待推送的提交',
   'sync.confirm.pushCommitsPublish': '首次推送并设置上游分支',
   'sync.confirm.pushBehindWarning': '当前分支落后上游 {count} 个提交，直接推送可能被远端拒绝，建议先拉取。',
+  'sync.confirm.pushBranchesTitle': '推送分支',
+  'sync.confirm.pushBranchBehindWarning': '分支「{branch}」落后上游 {count} 个提交，直接推送可能被远端拒绝，建议先拉取。',
+  'sync.confirm.pushMultiBehindWarning': '已选中有 {count} 个分支落后于上游（{branches}），直接推送可能被远端拒绝，建议先拉取。',
+  'sync.push.searchPlaceholder': '筛选本地分支…',
+  'sync.push.clearSearch': '清除筛选',
+  'sync.push.selectAll': '全选',
+  'sync.push.selectFiltered': '全选匹配项',
+  'sync.push.selectedCount': '已选 {selected} / {total}',
+  'sync.push.clearSelection': '清空',
+  'sync.push.unpublishedBadge': '未发布',
+  'sync.push.emptySelectionHint': '请至少选择一个要推送的本地分支',
+  'sync.push.multiSummary': '将推送 {count} 个分支',
+  'sync.push.multiAheadPart': '共领先 {count} 个提交',
+  'sync.push.multiPublishPart': '{count} 个首次发布',
+  'sync.push.confirmCount': '推送 ({count})',
+  'sync.push.andMoreBranches': '{names} 等',
 
   // Branch & Stash
   'branch.switcherAria': '切换或创建分支',
@@ -614,6 +631,7 @@ const enMessages: Record<MessageKey, string> = {
   'topbar.pushTooltipDetached': 'Push current HEAD to remote',
   'topbar.syncDone': '{action} completed',
   'topbar.syncFailed': '{action} failed',
+  'topbar.pushPartialDone': 'Push partially failed',
 
   // Sync Confirm Dialog
   'sync.confirm.repoLabel': 'Repository',
@@ -638,6 +656,22 @@ const enMessages: Record<MessageKey, string> = {
   'sync.confirm.pushCommitsUpToDate': 'No commits to push',
   'sync.confirm.pushCommitsPublish': 'Publish branch and set upstream',
   'sync.confirm.pushBehindWarning': 'Current branch is {count} behind upstream; push may be rejected unless you pull first.',
+  'sync.confirm.pushBranchesTitle': 'Push Branches',
+  'sync.confirm.pushBranchBehindWarning': 'Branch "{branch}" is {count} behind upstream; push may be rejected unless you pull first.',
+  'sync.confirm.pushMultiBehindWarning': '{count} selected branches are behind upstream ({branches}); push may be rejected unless you pull first.',
+  'sync.push.searchPlaceholder': 'Filter local branches…',
+  'sync.push.clearSearch': 'Clear filter',
+  'sync.push.selectAll': 'Select all',
+  'sync.push.selectFiltered': 'Select matching',
+  'sync.push.selectedCount': '{selected} / {total} selected',
+  'sync.push.clearSelection': 'Clear',
+  'sync.push.unpublishedBadge': 'New',
+  'sync.push.emptySelectionHint': 'Select at least one local branch to push',
+  'sync.push.multiSummary': 'Push {count} branches',
+  'sync.push.multiAheadPart': '{count} ahead',
+  'sync.push.multiPublishPart': '{count} to publish',
+  'sync.push.confirmCount': 'Push ({count})',
+  'sync.push.andMoreBranches': '{names}, etc.',
 
   // Branch & Stash
   'branch.switcherAria': 'Switch or create branch',

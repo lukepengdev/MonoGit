@@ -1,8 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import { tForLocale } from '@/lib/i18n'
+import type { BranchInfo } from '@/lib/tauri'
 import {
+  buildPushSelectionSummary,
   buildSyncConfirmContent,
   buildSyncTooltip,
+  computeSelectAllState,
+  detectMultipleRemotes,
+  filterPushableBranches,
+  getDefaultSelectedPushBranches,
+  hasNonDefaultUpstreamDisplay,
+  sortPushableBranches,
+  toggleRangeBranchSelection,
+  toggleSelectAllVisible,
   type SyncContext,
 } from '../sync-helpers'
 
@@ -147,5 +157,178 @@ describe('buildSyncConfirmContent', () => {
     )
     expect(detachedZh.title).toBe('确认推送当前提交？')
     expect(detachedZh.rows[2].value).toBe('无待推送的提交')
+  })
+})
+
+function makeBranch(overrides: Partial<BranchInfo> & { name: string }): BranchInfo {
+  return {
+    isCurrent: false,
+    isRemote: false,
+    remoteName: null,
+    isMerged: false,
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+    commitHash: 'abc1234',
+    commitSubject: 'commit',
+    worktreePath: null,
+    worktreeAgent: null,
+    ...overrides,
+  }
+}
+
+describe('multi-branch push selection helpers', () => {
+  it('sorts local branches as current -> needs push -> synced and filters out remote branches', () => {
+    const branches: BranchInfo[] = [
+      makeBranch({ name: 'origin/main', isRemote: true, remoteName: 'origin' }),
+      makeBranch({ name: 'feat/synced-a', upstream: 'origin/feat/synced-a', ahead: 0 }),
+      makeBranch({ name: 'feat/ahead', upstream: 'origin/feat/ahead', ahead: 2 }),
+      makeBranch({ name: 'feat/new', upstream: null, ahead: 0 }),
+      makeBranch({ name: 'main', isCurrent: true, upstream: 'origin/main', ahead: 0 }),
+      makeBranch({ name: 'feat/synced-b', upstream: 'origin/feat/synced-b', ahead: 0 }),
+    ]
+
+    const sortedNormal = sortPushableBranches(branches, false)
+    expect(sortedNormal.map((b) => b.name)).toEqual([
+      'main',
+      'feat/ahead',
+      'feat/new',
+      'feat/synced-a',
+      'feat/synced-b',
+    ])
+
+    const sortedDetached = sortPushableBranches(branches, true)
+    expect(sortedDetached.map((b) => b.name)).toEqual([
+      'feat/ahead',
+      'feat/new',
+      'feat/synced-a',
+      'main',
+      'feat/synced-b',
+    ])
+
+    expect(getDefaultSelectedPushBranches(sortedNormal, false)).toEqual(['main'])
+    expect(getDefaultSelectedPushBranches(sortedDetached, true)).toEqual([])
+  })
+
+  it('filters branches by name or upstream case-insensitively', () => {
+    const branches: BranchInfo[] = [
+      makeBranch({ name: 'main', upstream: 'origin/main' }),
+      makeBranch({ name: 'feat/Auth', upstream: 'upstream/auth-v2' }),
+      makeBranch({ name: 'fix/ui', upstream: null }),
+    ]
+
+    expect(filterPushableBranches(branches, '').map((b) => b.name)).toEqual([
+      'main',
+      'feat/Auth',
+      'fix/ui',
+    ])
+    expect(filterPushableBranches(branches, 'auth').map((b) => b.name)).toEqual(['feat/Auth'])
+    expect(filterPushableBranches(branches, 'UPSTREAM/').map((b) => b.name)).toEqual(['feat/Auth'])
+    expect(filterPushableBranches(branches, 'nonexistent')).toEqual([])
+  })
+
+  it('computes tri-state select-all and toggles visible selection without clobbering hidden items', () => {
+    const all: BranchInfo[] = [
+      makeBranch({ name: 'main' }),
+      makeBranch({ name: 'feat/a' }),
+      makeBranch({ name: 'feat/b' }),
+    ]
+    const visible = all.slice(1) // feat/a, feat/b
+
+    expect(computeSelectAllState([], new Set(['main']))).toBe('none')
+    expect(computeSelectAllState(visible, new Set(['main']))).toBe('none')
+    expect(computeSelectAllState(visible, new Set(['main', 'feat/a']))).toBe('partial')
+    expect(computeSelectAllState(visible, new Set(['main', 'feat/a', 'feat/b']))).toBe('all')
+
+    const afterSelectFiltered = toggleSelectAllVisible(visible, new Set(['main']))
+    expect(Array.from(afterSelectFiltered).sort()).toEqual(['feat/a', 'feat/b', 'main'])
+
+    const afterDeselectFiltered = toggleSelectAllVisible(visible, afterSelectFiltered)
+    expect(Array.from(afterDeselectFiltered)).toEqual(['main'])
+  })
+
+  it('supports single toggle and shift-click range selection', () => {
+    const visible: BranchInfo[] = [
+      makeBranch({ name: 'b0' }),
+      makeBranch({ name: 'b1' }),
+      makeBranch({ name: 'b2' }),
+      makeBranch({ name: 'b3' }),
+    ]
+
+    // Single toggle with null anchor
+    const s1 = toggleRangeBranchSelection(visible, new Set(['b0']), null, 2)
+    expect(Array.from(s1).sort()).toEqual(['b0', 'b2'])
+
+    // Shift-click forward range [1..3] when target (3) is unselected -> select all in range
+    const s2 = toggleRangeBranchSelection(visible, new Set(['b0']), 1, 3)
+    expect(Array.from(s2).sort()).toEqual(['b0', 'b1', 'b2', 'b3'])
+
+    // Shift-click backward range [3..1] when target (1) is already selected -> deselect all in range
+    const s3 = toggleRangeBranchSelection(visible, s2, 3, 1)
+    expect(Array.from(s3)).toEqual(['b0'])
+  })
+
+  it('detects multiple remotes and non-default upstream display conditions', () => {
+    const singleRemote = [
+      makeBranch({ name: 'main', upstream: 'origin/main' }),
+      makeBranch({ name: 'feat/local', upstream: 'origin/feat/remote-name' }),
+      makeBranch({ name: 'feat/new', upstream: null }),
+    ]
+    expect(detectMultipleRemotes(singleRemote)).toBe(false)
+    expect(hasNonDefaultUpstreamDisplay(singleRemote[0], false)).toBe(false)
+    expect(hasNonDefaultUpstreamDisplay(singleRemote[1], false)).toBe(true)
+    expect(hasNonDefaultUpstreamDisplay(singleRemote[2], false)).toBe(false)
+
+    const multiRemote = [
+      makeBranch({ name: 'main', upstream: 'origin/main' }),
+      makeBranch({ name: 'mirror-main', upstream: 'mirror/mirror-main' }),
+    ]
+    expect(detectMultipleRemotes(multiRemote)).toBe(true)
+    expect(hasNonDefaultUpstreamDisplay(multiRemote[0], true)).toBe(true)
+  })
+
+  it('formats single, multi-branch, and behind-warning summaries in zh-CN and en', () => {
+    const empty = buildPushSelectionSummary([], zhT)
+    expect(empty.primaryText).toBe('请至少选择一个要推送的本地分支')
+    expect(empty.secondaryText).toBeNull()
+    expect(empty.warning).toBeNull()
+
+    const singleBehind = buildPushSelectionSummary(
+      [makeBranch({ name: 'main', upstream: 'origin/main', ahead: 2, behind: 1 })],
+      zhT,
+    )
+    expect(singleBehind.primaryText).toBe('main → origin/main')
+    expect(singleBehind.secondaryText).toBe('领先 2 个提交')
+    expect(singleBehind.warning).toBe(
+      '分支「main」落后上游 1 个提交，直接推送可能被远端拒绝，建议先拉取。',
+    )
+
+    const multiMixed = buildPushSelectionSummary(
+      [
+        makeBranch({ name: 'main', upstream: 'origin/main', ahead: 3, behind: 2 }),
+        makeBranch({ name: 'feat/a', upstream: 'origin/feat/a', ahead: 1, behind: 0 }),
+        makeBranch({ name: 'feat/b', upstream: null }),
+        makeBranch({ name: 'feat/c', upstream: 'origin/feat/c', ahead: 0, behind: 1 }),
+        makeBranch({ name: 'feat/d', upstream: 'origin/feat/d', ahead: 1, behind: 4 }),
+        makeBranch({ name: 'feat/e', upstream: 'origin/feat/e', ahead: 0, behind: 2 }),
+      ],
+      enT,
+    )
+    expect(multiMixed.primaryText).toBe('Push 6 branches')
+    expect(multiMixed.secondaryText).toBe('5 ahead · 1 to publish')
+    expect(multiMixed.warning).toBe(
+      '4 selected branches are behind upstream (main, feat/c, feat/d, etc.); push may be rejected unless you pull first.',
+    )
+
+    const multiAllSyncedZh = buildPushSelectionSummary(
+      [
+        makeBranch({ name: 'main', upstream: 'origin/main', ahead: 0 }),
+        makeBranch({ name: 'dev', upstream: 'origin/dev', ahead: 0 }),
+      ],
+      zhT,
+    )
+    expect(multiAllSyncedZh.primaryText).toBe('将推送 2 个分支')
+    expect(multiAllSyncedZh.secondaryText).toBe('无待推送的提交')
+    expect(multiAllSyncedZh.warning).toBeNull()
   })
 })

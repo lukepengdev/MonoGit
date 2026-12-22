@@ -55,6 +55,36 @@ pub struct SyncResult {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushBranchFailure {
+    pub branch: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushBranchesResult {
+    pub action: String,
+    pub pushed: Vec<String>,
+    pub up_to_date: Vec<String>,
+    pub failed: Vec<PushBranchFailure>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushRefOutcome {
+    Pushed,
+    UpToDate,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPushRefStatus {
+    pub local_branch: String,
+    pub outcome: PushRefOutcome,
+}
+
 /// 校验本地分支名是否符合 Git ref-format 安全规则，防止选项注入或非法引用。
 pub fn validate_branch_name(name: &str) -> bool {
     let trimmed = name.trim();
@@ -248,6 +278,66 @@ pub fn parse_remote_branches_output(raw: &str, remotes: &[String]) -> Vec<Branch
     branches
 }
 
+/// 解析 `git for-each-ref --format=%(refname:short)%1f%(upstream)%1e refs/heads` 输出，返回本地分支到完整上游引用的映射。
+pub fn parse_local_upstreams_output(raw: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+
+    for raw_record in raw.split('\x1e') {
+        let record = raw_record.trim_start_matches(['\r', '\n']);
+        if record.trim().is_empty() {
+            continue;
+        }
+        let mut fields = record.splitn(2, '\x1f');
+        let Some(name_raw) = fields.next() else {
+            continue;
+        };
+        let name = name_raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let upstream = fields.next().unwrap_or("").trim().to_string();
+        map.insert(name.to_string(), upstream);
+    }
+
+    map
+}
+
+/// 解析 `git push --porcelain` 标准输出中的单分支推送状态行（保留行首空格标记）。
+pub fn parse_push_porcelain_output(raw: &str) -> Vec<ParsedPushRefStatus> {
+    let mut statuses = Vec::new();
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 3 || parts[0].len() != 1 {
+            continue;
+        }
+
+        let outcome = match parts[0] {
+            " " | "+" | "*" | "-" => PushRefOutcome::Pushed,
+            "=" => PushRefOutcome::UpToDate,
+            "!" => PushRefOutcome::Failed(parts[2].trim().to_string()),
+            _ => continue,
+        };
+
+        let Some((from_raw, _to_raw)) = parts[1].split_once(':') else {
+            continue;
+        };
+        let from = from_raw.trim();
+        let local_branch = from.strip_prefix("refs/heads/").unwrap_or(from).trim();
+        if local_branch.is_empty() {
+            continue;
+        }
+
+        statuses.push(ParsedPushRefStatus {
+            local_branch: local_branch.to_string(),
+            outcome,
+        });
+    }
+
+    statuses
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,5 +420,70 @@ mod tests {
         assert!(validate_git_ref("origin/feat/m2"));
         assert!(!validate_git_ref("--exec=bad"));
         assert!(!validate_git_ref("bad..ref"));
+    }
+
+    #[test]
+    fn parses_local_upstreams_output() {
+        let raw = concat!(
+            "main\x1frefs/remotes/origin/main\x1e\n",
+            "feat/new\x1f\x1e\n",
+            "feat/local-track\x1frefs/heads/main\x1e\n",
+            "功能/中文分支\x1frefs/remotes/origin-mirror/功能/中文分支\x1e"
+        );
+        let parsed = parse_local_upstreams_output(raw);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(
+            parsed.get("main").map(String::as_str),
+            Some("refs/remotes/origin/main")
+        );
+        assert_eq!(parsed.get("feat/new").map(String::as_str), Some(""));
+        assert_eq!(
+            parsed.get("feat/local-track").map(String::as_str),
+            Some("refs/heads/main")
+        );
+        assert_eq!(
+            parsed.get("功能/中文分支").map(String::as_str),
+            Some("refs/remotes/origin-mirror/功能/中文分支")
+        );
+    }
+
+    #[test]
+    fn parses_push_porcelain_output_including_leading_space_fast_forward() {
+        let raw = concat!(
+            "To /tmp/remote.git\n",
+            " \trefs/heads/main:refs/heads/main\tcd2b3a0..224816e\n",
+            "*\trefs/heads/feat/new:refs/heads/feat/new\t[new branch]\n",
+            "=\trefs/heads/feat/synced:refs/heads/feat/synced\t[up to date]\n",
+            "+\trefs/heads/feat/force:refs/heads/feat/force\t1112223...4445556 (forced update)\n",
+            "!\trefs/heads/feat/behind:refs/heads/feat/behind\t[rejected] (non-fast-forward)\n",
+            "branch 'feat/new' set up to track 'origin/feat/new'.\n",
+            "Done\n"
+        );
+        let parsed = parse_push_porcelain_output(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                ParsedPushRefStatus {
+                    local_branch: "main".to_string(),
+                    outcome: PushRefOutcome::Pushed,
+                },
+                ParsedPushRefStatus {
+                    local_branch: "feat/new".to_string(),
+                    outcome: PushRefOutcome::Pushed,
+                },
+                ParsedPushRefStatus {
+                    local_branch: "feat/synced".to_string(),
+                    outcome: PushRefOutcome::UpToDate,
+                },
+                ParsedPushRefStatus {
+                    local_branch: "feat/force".to_string(),
+                    outcome: PushRefOutcome::Pushed,
+                },
+                ParsedPushRefStatus {
+                    local_branch: "feat/behind".to_string(),
+                    outcome: PushRefOutcome::Failed("[rejected] (non-fast-forward)".to_string()),
+                },
+            ]
+        );
     }
 }
