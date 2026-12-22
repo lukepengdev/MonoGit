@@ -1,4 +1,12 @@
 import {
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from 'react'
+import { createPortal } from 'react-dom'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
+import {
   FolderGit2,
   FolderPlus,
   FolderTree,
@@ -12,11 +20,23 @@ import {
   X,
 } from 'lucide-react'
 import { Kbd, OverlayScrollArea, Tooltip } from '@/components/ui'
+import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
+import { motionTransitions } from '@/lib/motion'
 import type { RepoRecord } from '@/lib/tauri'
 import { useTheme, type ThemeMode } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import { BrandMark } from './BrandMark'
+
+const REPO_MENU_ESTIMATED_WIDTH = 188
+const REPO_MENU_ESTIMATED_HEIGHT = 44
+
+interface RepoContextMenuState {
+  repo: RepoRecord
+  left: number
+  top: number
+  triggerEl: HTMLButtonElement | null
+}
 
 export type WorkspaceViewId = 'changes' | 'history' | 'worktrees'
 
@@ -54,6 +74,66 @@ function SidebarContent({
 }) {
   const { mode, setMode } = useTheme()
   const { locale, setPreference, t } = useI18n()
+  const reducedMotion = useReducedMotion()
+  const [contextMenu, setContextMenu] = useState<RepoContextMenuState | null>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const menuItemRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    if (!contextMenu) return
+    if (!repos.some((item) => item.id === contextMenu.repo.id)) {
+      setContextMenu(null)
+    }
+  }, [repos, contextMenu])
+
+  useEffect(() => {
+    if (!contextMenu) return
+
+    const focusTimer = window.setTimeout(() => {
+      menuItemRef.current?.focus()
+    }, 0)
+
+    const closeMenu = (restoreFocus: boolean) => {
+      const trigger = contextMenu.triggerEl
+      setContextMenu(null)
+      if (restoreFocus) {
+        trigger?.focus()
+      }
+    }
+
+    const handlePointerDown = (event: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        closeMenu(false)
+      }
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeMenu(true)
+      }
+    }
+
+    const handleViewportDismiss = () => {
+      closeMenu(false)
+    }
+
+    document.addEventListener('pointerdown', handlePointerDown, true)
+    window.addEventListener('keydown', handleKeyDown, true)
+    window.addEventListener('scroll', handleViewportDismiss, { capture: true, passive: true })
+    window.addEventListener('resize', handleViewportDismiss, { passive: true })
+    window.addEventListener('blur', handleViewportDismiss)
+
+    return () => {
+      window.clearTimeout(focusTimer)
+      document.removeEventListener('pointerdown', handlePointerDown, true)
+      window.removeEventListener('keydown', handleKeyDown, true)
+      window.removeEventListener('scroll', handleViewportDismiss, true)
+      window.removeEventListener('resize', handleViewportDismiss)
+      window.removeEventListener('blur', handleViewportDismiss)
+    }
+  }, [contextMenu])
 
   const themeOptions: readonly { mode: ThemeMode; label: string; icon: typeof Sun }[] = [
     { mode: 'system', label: t('shell.theme.system'), icon: Monitor },
@@ -165,17 +245,39 @@ function SidebarContent({
               <ul className="space-y-0.5" role="list">
                 {repos.map((repo) => {
                   const active = repo.id === activeRepoId
+                  const menuOpenForRepo = contextMenu?.repo.id === repo.id
                   return (
-                    <li key={repo.id} className="group relative flex items-center">
+                    <li key={repo.id}>
                       <button
                         type="button"
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpenForRepo || undefined}
                         onClick={() => {
+                          setContextMenu(null)
                           onSelectRepo(repo.id)
                           onClose?.()
                         }}
+                        onContextMenu={(event: ReactMouseEvent<HTMLButtonElement>) => {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          const pos = clampContextMenuPosition(
+                            event.clientX,
+                            event.clientY,
+                            REPO_MENU_ESTIMATED_WIDTH,
+                            REPO_MENU_ESTIMATED_HEIGHT,
+                            window.innerWidth,
+                            window.innerHeight,
+                          )
+                          setContextMenu({
+                            repo,
+                            left: pos.left,
+                            top: pos.top,
+                            triggerEl: event.currentTarget,
+                          })
+                        }}
                         aria-current={active ? 'true' : undefined}
                         className={cn(
-                          'focus-ring flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border px-2.5 pr-7 text-left cursor-pointer',
+                          'focus-ring flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border px-2.5 text-left cursor-pointer',
                           'transition-[color,background-color,border-color] duration-150',
                           active
                             ? 'type-compact-medium border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
@@ -194,28 +296,11 @@ function SidebarContent({
                           <span className="truncate">{repo.name}</span>
                         </span>
                         {repo.headLabel && (
-                          <span className="type-meta-mono max-w-[60px] shrink-0 truncate text-[var(--text-tertiary)]">
+                          <span className="type-meta-mono max-w-[76px] shrink-0 truncate text-[var(--text-tertiary)]">
                             {repo.headLabel}
                           </span>
                         )}
                       </button>
-
-                      <Tooltip
-                        content={t('shell.sidebar.removeRepo', { name: repo.name })}
-                        side="right"
-                      >
-                        <button
-                          type="button"
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            onRemoveRepo(repo)
-                          }}
-                          aria-label={t('shell.sidebar.removeRepo', { name: repo.name })}
-                          className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--danger)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
-                        >
-                          <Trash2 className="h-3 w-3" strokeWidth={1.65} />
-                        </button>
-                      </Tooltip>
                     </li>
                   )
                 })}
@@ -366,6 +451,46 @@ function SidebarContent({
           </div>
         </div>
       </div>
+
+      {(() => {
+        const menuTree = (
+          <AnimatePresence>
+            {contextMenu && (
+              <motion.div
+                ref={menuRef}
+                role="menu"
+                aria-label={t('shell.sidebar.repoMenuAria', { name: contextMenu.repo.name })}
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+                animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+                transition={
+                  reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy
+                }
+                style={{ top: `${contextMenu.top}px`, left: `${contextMenu.left}px` }}
+                className="fixed z-[70] min-w-[172px] rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
+              >
+                <button
+                  ref={menuItemRef}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const targetRepo = contextMenu.repo
+                    setContextMenu(null)
+                    onRemoveRepo(targetRepo)
+                    onClose?.()
+                  }}
+                  className="type-compact focus-ring flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--danger)] transition-[background-color,color] duration-150 hover:bg-[var(--danger-soft)]"
+                >
+                  <Trash2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                  <span className="truncate">{t('shell.sidebar.removeRepo')}</span>
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        )
+
+        return typeof document !== 'undefined' ? createPortal(menuTree, document.body) : menuTree
+      })()}
     </div>
   )
 }

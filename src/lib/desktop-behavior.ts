@@ -193,3 +193,21 @@ export function installNativeContextMenuGuard(isDev = readIsDevRuntime()): () =>
     window.removeEventListener('contextmenu', handleContextMenu)
   }
 }
+
+/** 将右键菜单坐标钳制在视口安全边距内，避免边缘溢出或裁切。 */
+export function clampContextMenuPosition(
+  x: number,
+  y: number,
+  menuWidth: number,
+  menuHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = 8,
+): { left: number; top: number } {
+  const maxLeft = Math.max(margin, viewportWidth - menuWidth - margin)
+  const maxTop = Math.max(margin, viewportHeight - menuHeight - margin)
+  return {
+    left: Math.min(Math.max(margin, x), maxLeft),
+    top: Math.min(Math.max(margin, y), maxTop),
+  }
+}

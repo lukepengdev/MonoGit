@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { shouldAllowNativeContextMenu } from '../desktop-behavior'
+import {
+  clampContextMenuPosition,
+  shouldAllowNativeContextMenu,
+} from '../desktop-behavior'
 
 describe('shouldAllowNativeContextMenu', () => {
   it('blocks default WebView context menu on non-editable UI elements', () => {
@@ -120,5 +123,26 @@ describe('shouldAllowNativeContextMenu', () => {
         isDev: false,
       }),
     ).toBe(false)
+  })
+})
+
+describe('clampContextMenuPosition', () => {
+  it('preserves coordinates when menu fits inside viewport margins', () => {
+    expect(clampContextMenuPosition(120, 200, 188, 44, 1280, 800)).toEqual({
+      left: 120,
+      top: 200,
+    })
+  })
+
+  it('clamps coordinates near right/bottom edges and tiny viewports', () => {
+    expect(clampContextMenuPosition(1240, 780, 188, 44, 1280, 800)).toEqual({
+      left: 1084,
+      top: 748,
+    })
+
+    expect(clampContextMenuPosition(2, 3, 188, 44, 160, 120)).toEqual({
+      left: 8,
+      top: 8,
+    })
   })
 })

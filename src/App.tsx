@@ -3,7 +3,7 @@ import { MotionConfig } from 'framer-motion'
 import { ArrowDown, ArrowUp, Download, FolderPlus } from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
-import { Button, ToastProvider, Tooltip, hasOpenDialog, useToast } from '@/components/ui'
+import { Button, ConfirmDialog, ToastProvider, Tooltip, hasOpenDialog, useToast } from '@/components/ui'
 import { installNativeContextMenuGuard } from '@/lib/desktop-behavior'
 import { I18nProvider, useI18n } from '@/lib/i18n'
 import {
@@ -106,6 +106,8 @@ function MonoGitWorkspace() {
 
   const [repos, setRepos] = useState<RepoRecord[]>([])
   const [activeRepoId, setActiveRepoId] = useState<string | null>(null)
+  const [pendingRemoveRepo, setPendingRemoveRepo] = useState<RepoRecord | null>(null)
+  const [removingRepo, setRemovingRepo] = useState(false)
   const [activeWorktreePath, setActiveWorktreePath] = useState<string | null>(null)
   const [activeView, setActiveView] = useState<WorkspaceViewId>('changes')
   const [gitEnv, setGitEnv] = useState<GitEnvironment | null>(null)
@@ -1278,32 +1280,35 @@ function MonoGitWorkspace() {
     }
   }, [t, toast])
 
-  const handleRemoveRepo = useCallback(
-    async (repo: RepoRecord) => {
-      try {
-        await repoRemove(repo.id)
-        setRepos((prev) => {
-          const next = prev.filter((item) => item.id !== repo.id)
-          if (activeRepoId === repo.id) {
-            setActiveRepoId(next[0]?.id ?? null)
-          }
-          return next
-        })
-        toast({
-          title: t('workspace.toast.repoRemoved', { name: repo.name }),
-          variant: 'neutral',
-          duration: 2200,
-        })
-      } catch (err) {
-        toast({
-          title: t('error.actionFailed'),
-          description: formatInvokeError(err),
-          variant: 'danger',
-        })
-      }
-    },
-    [activeRepoId, t, toast],
-  )
+  const handleConfirmRemoveRepo = useCallback(async () => {
+    const target = pendingRemoveRepo
+    if (!target || removingRepo) return
+    setRemovingRepo(true)
+    try {
+      await repoRemove(target.id)
+      setPendingRemoveRepo(null)
+      setRepos((prev) => {
+        const next = prev.filter((item) => item.id !== target.id)
+        if (activeRepoId === target.id) {
+          setActiveRepoId(next[0]?.id ?? null)
+        }
+        return next
+      })
+      toast({
+        title: t('workspace.toast.repoRemoved', { name: target.name }),
+        variant: 'neutral',
+        duration: 2200,
+      })
+    } catch (err) {
+      toast({
+        title: t('error.actionFailed'),
+        description: formatInvokeError(err),
+        variant: 'danger',
+      })
+    } finally {
+      setRemovingRepo(false)
+    }
+  }, [activeRepoId, pendingRemoveRepo, removingRepo, t, toast])
 
   const handleCopyPath = useCallback(
     async (path: string) => {
@@ -1412,6 +1417,12 @@ function MonoGitWorkspace() {
     refreshHistory,
     refreshRepoStatus,
   ])
+
+  const lastPendingRemoveRepoRef = useRef<RepoRecord | null>(null)
+  if (pendingRemoveRepo) {
+    lastPendingRemoveRepoRef.current = pendingRemoveRepo
+  }
+  const displayRemoveRepo = pendingRemoveRepo ?? lastPendingRemoveRepoRef.current
 
   const pageTitle = activeRepo
     ? activeRepo.name
@@ -1559,7 +1570,7 @@ function MonoGitWorkspace() {
         headerActions={headerActions}
         onSelectRepo={setActiveRepoId}
         onAddRepo={() => void handleOpenRepo()}
-        onRemoveRepo={(repo) => void handleRemoveRepo(repo)}
+        onRemoveRepo={setPendingRemoveRepo}
         onSelectView={setActiveView}
         settingsOpen={settingsOpen}
         onOpenSettings={() => setSettingsOpen(true)}
@@ -1651,6 +1662,26 @@ function MonoGitWorkspace() {
         context={syncContext}
         onCancel={() => setPendingSyncAction(null)}
         onConfirm={handleConfirmSync}
+      />
+
+      <ConfirmDialog
+        open={pendingRemoveRepo !== null}
+        onOpenChange={(open) => {
+          if (!open && !removingRepo) setPendingRemoveRepo(null)
+        }}
+        title={t('shell.sidebar.removeRepoConfirmTitle')}
+        description={
+          displayRemoveRepo
+            ? t('shell.sidebar.removeRepoConfirmDesc', {
+                name: displayRemoveRepo.name,
+                path: displayRemoveRepo.path,
+              })
+            : ''
+        }
+        confirmText={t('shell.sidebar.removeRepoConfirmAction')}
+        destructive
+        isLoading={removingRepo}
+        onConfirm={handleConfirmRemoveRepo}
       />
     </>
   )
