@@ -35,6 +35,8 @@ import {
   type DiffFileDescriptor,
   type DiffViewMode,
 } from './DiffViewerPane'
+import { isImagePath, resolveCommitImageSources, stepIndex } from './image-helpers'
+import type { ImageNav } from './ImageCompareCanvas'
 
 export interface HistoryViewProps {
   repoPath: string
@@ -326,6 +328,32 @@ export function HistoryView({
       staged: false,
     }
   }, [selectedFile])
+
+  const imageFiles = useMemo(
+    () => commitFiles.filter((file) => isImagePath(file.path)),
+    [commitFiles],
+  )
+  const imageSources = useMemo(
+    () =>
+      selectedFile && selectedCommit
+        ? resolveCommitImageSources(selectedFile, selectedCommit.hash)
+        : null,
+    [selectedCommit, selectedFile],
+  )
+  const imageIndex = selectedFile
+    ? imageFiles.findIndex((file) => file.path === selectedFile.path)
+    : -1
+  const imageNav: ImageNav | null =
+    imageSources && imageIndex >= 0
+      ? {
+          index: imageIndex,
+          total: imageFiles.length,
+          onStep: (delta) => {
+            const next = imageFiles[stepIndex(imageIndex, delta, imageFiles.length)]
+            if (next) onSelectFile(next)
+          },
+        }
+      : null
 
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
@@ -853,6 +881,8 @@ export function HistoryView({
             onDiffModeChange={onDiffModeChange}
             onCopyPath={onCopyPath}
             onRevealPath={onRevealPath}
+            imageSources={imageSources}
+            imageNav={imageNav}
           />
         </div>
       )}

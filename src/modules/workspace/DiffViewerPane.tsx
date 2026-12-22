@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Archive, Copy, FolderOpen, GitCommitHorizontal } from 'lucide-react'
+import { Archive, ChevronLeft, Copy, FolderOpen, GitCommitHorizontal } from 'lucide-react'
 import { Button, CapsuleBadge, EmptyState, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type { DiffHunk, FileDiff, StatusFile } from '@/lib/tauri'
@@ -13,6 +13,9 @@ import {
   type WordSegment,
 } from './diff-helpers'
 import { detectLanguage, highlightCodeLine } from './syntax'
+import { isVectorImage, type ImageSourcePair } from './image-helpers'
+import { ImageCompareCanvas, useImageCompareMode, type ImageNav } from './ImageCompareCanvas'
+import { SegmentedControl } from './ImagePreviewParts'
 
 export type DiffViewMode = 'unified' | 'split'
 
@@ -42,6 +45,10 @@ export interface DiffViewerPaneProps {
   onRequestDiscardHunk?: (diff: FileDiff, hunk: DiffHunk) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
+  /** 选中文件为图片时的前后版本来源，存在时以图片画布替代文本 Diff */
+  imageSources?: ImageSourcePair | null
+  imageNav?: ImageNav | null
+  onBackToGallery?: () => void
 }
 
 function formatByteSize(bytes: number): string {
@@ -179,11 +186,19 @@ export function DiffViewerPane({
   onRequestDiscardHunk,
   onCopyPath,
   onRevealPath,
+  imageSources = null,
+  imageNav = null,
+  onBackToGallery,
 }: DiffViewerPaneProps) {
   const { t } = useI18n()
   const { codeFontSize } = useTheme()
   const lineHeight = codeRowHeight(codeFontSize)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const [compareMode, setCompareMode] = useImageCompareMode()
+  const [svgShowSource, setSvgShowSource] = useState(false)
+  const isSvg = selectedFile ? isVectorImage(selectedFile.path) : false
+  const showImage = Boolean(selectedFile && imageSources && !(isSvg && svgShowSource))
+  const canCompareImages = Boolean(imageSources?.before && imageSources?.after)
 
   const language = useMemo(
     () => (diff ? detectLanguage(diff.path) : selectedFile ? detectLanguage(selectedFile.path) : null),
@@ -345,6 +360,21 @@ export function DiffViewerPane({
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1">
         {selectedFile ? (
           <div className="flex min-w-0 flex-1 items-center gap-2">
+            {onBackToGallery && (
+              <>
+                <Tooltip content={t('workspace.gallery.backTooltip')} side="bottom">
+                  <button
+                    type="button"
+                    onClick={onBackToGallery}
+                    className="type-meta focus-ring inline-flex h-7 shrink-0 items-center gap-0.5 rounded-[var(--radius-sm)] pl-1 pr-2 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" strokeWidth={1.65} />
+                    {t('workspace.gallery.back')}
+                  </button>
+                </Tooltip>
+                <span aria-hidden="true" className="h-4 w-px shrink-0 bg-[var(--border)]" />
+              </>
+            )}
             <span className="type-code min-w-0 truncate text-[var(--text-primary)]">
               {displayPath}
             </span>
@@ -356,7 +386,7 @@ export function DiffViewerPane({
               <CapsuleBadge variant="subtle">{t('workspace.diff.untrackedBadge')}</CapsuleBadge>
             )}
 
-            {diff && !diff.isBinary && !diff.tooLarge && (
+            {diff && !diff.isBinary && !diff.tooLarge && !showImage && (
               <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
                 <span className="text-[var(--success)]">+{diff.additions}</span>
                 <span className="text-[var(--danger)]">-{diff.deletions}</span>
@@ -405,8 +435,33 @@ export function DiffViewerPane({
             </div>
           )}
 
-          {/* Unified / Split 胶囊分段开关（仅选中文件时展示） */}
-          {selectedFile && (
+          {/* 图片：SVG 预览 / 源码切换与并排 / 滑动 / 叠加对比模式 */}
+          {selectedFile && imageSources && isSvg && (
+            <SegmentedControl
+              ariaLabel={t('workspace.image.svgAria')}
+              value={svgShowSource ? 'source' : 'preview'}
+              onChange={(next) => setSvgShowSource(next === 'source')}
+              options={[
+                { value: 'preview', label: t('workspace.image.preview') },
+                { value: 'source', label: t('workspace.image.source') },
+              ]}
+            />
+          )}
+          {showImage && canCompareImages && (
+            <SegmentedControl
+              ariaLabel={t('workspace.image.compareAria')}
+              value={compareMode}
+              onChange={setCompareMode}
+              options={[
+                { value: 'side', label: t('workspace.image.modeSide') },
+                { value: 'swipe', label: t('workspace.image.modeSwipe') },
+                { value: 'onion', label: t('workspace.image.modeOnion') },
+              ]}
+            />
+          )}
+
+          {/* Unified / Split 胶囊分段开关（仅选中文本文件时展示） */}
+          {selectedFile && !showImage && (
             <div
               role="group"
               aria-label={t('workspace.diff.viewModeAria')}
@@ -510,6 +565,15 @@ export function DiffViewerPane({
               />
             )}
           </div>
+        ) : showImage && imageSources ? (
+          <ImageCompareCanvas
+            repoPath={repoPath}
+            filePath={selectedFile.path}
+            sources={imageSources}
+            mode={compareMode}
+            nav={imageNav}
+            onExit={onBackToGallery}
+          />
         ) : loading && (!diff || diff.path !== selectedFile.path || diff.staged !== selectedFile.staged) ? (
           <div className="flex flex-1 items-center justify-center p-6">
             <span className="type-compact text-[var(--text-tertiary)]">

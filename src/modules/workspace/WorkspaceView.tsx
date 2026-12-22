@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { FolderPlus } from 'lucide-react'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
 import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd } from '@/components/ui'
@@ -21,6 +21,9 @@ import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDial
 import { ChangesListPane } from './ChangesListPane'
 import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
 import { HistoryView } from './HistoryView'
+import { isImagePath, resolveWorkingImageSources, stepIndex } from './image-helpers'
+import type { ImageNav } from './ImageCompareCanvas'
+import { ImageGalleryPane } from './ImageGalleryPane'
 import { StashPopover } from './StashPopover'
 import { WorktreesView } from './WorktreesView'
 
@@ -202,10 +205,50 @@ export function WorkspaceView({
 }: WorkspaceViewProps) {
   const { t } = useI18n()
   const [stashOpen, setStashOpen] = useState(false)
+  const [galleryOpen, setGalleryOpen] = useState(false)
+  const [returnToGallery, setReturnToGallery] = useState(false)
 
   useEffect(() => {
     setStashOpen(false)
+    setGalleryOpen(false)
+    setReturnToGallery(false)
   }, [effectiveRepoPath, activeView])
+
+  const imageFiles = useMemo(
+    () =>
+      [...(status?.staged ?? []), ...(status?.unstaged ?? [])].filter(
+        (file) => isImagePath(file.path) && file.status !== 'U',
+      ),
+    [status],
+  )
+
+  useEffect(() => {
+    if (imageFiles.length === 0) {
+      setGalleryOpen(false)
+      setReturnToGallery(false)
+    }
+  }, [imageFiles.length])
+
+  const selectedImageSources = useMemo(
+    () => (selectedFile ? resolveWorkingImageSources(selectedFile) : null),
+    [selectedFile],
+  )
+  const selectedImageIndex = selectedFile
+    ? imageFiles.findIndex(
+        (file) => file.path === selectedFile.path && file.staged === selectedFile.staged,
+      )
+    : -1
+  const imageNav: ImageNav | null =
+    selectedImageSources && selectedImageIndex >= 0
+      ? {
+          index: selectedImageIndex,
+          total: imageFiles.length,
+          onStep: (delta) => {
+            const next = imageFiles[stepIndex(selectedImageIndex, delta, imageFiles.length)]
+            if (next) onSelectFile(next)
+          },
+        }
+      : null
 
   const gitStatusBadge = (() => {
     if (checkingGit && !gitEnv) {
@@ -318,11 +361,18 @@ export function WorkspaceView({
       ) : (
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           <ChangesListPane
+            repoPath={effectiveRepoPath}
             status={status}
             loading={loadingStatus}
             mutating={mutating}
             committing={committing}
-            selectedFile={selectedFile}
+            selectedFile={galleryOpen ? null : selectedFile}
+            imageCount={imageFiles.length}
+            galleryOpen={galleryOpen}
+            onToggleGallery={() => {
+              setGalleryOpen((prev) => !prev)
+              setReturnToGallery(false)
+            }}
             headerSlot={
               <StashPopover
                 stashes={stashes}
@@ -338,7 +388,11 @@ export function WorkspaceView({
                 onRequestDropStash={onRequestDropStash}
               />
             }
-            onSelectFile={onSelectFile}
+            onSelectFile={(file) => {
+              setGalleryOpen(false)
+              setReturnToGallery(false)
+              onSelectFile(file)
+            }}
             onRefresh={onRefreshStatus}
             onStagePaths={onStagePaths}
             onUnstagePaths={onUnstagePaths}
@@ -347,32 +401,52 @@ export function WorkspaceView({
             onCommit={onCommit}
           />
 
-          <DiffViewerPane
-            repoPath={effectiveRepoPath}
-            selectedFile={selectedFile}
-            diff={activeDiff}
-            loading={loadingDiff}
-            mutating={mutating}
-            diffMode={diffMode}
-            isCleanWorkspace={isCleanWorkspace}
-            cleanBranchLabel={currentBranchLabel}
-            cleanHeadShortHash={commits[0]?.shortHash ?? null}
-            cleanStashCount={stashes.length}
-            onDiffModeChange={onDiffModeChange}
-            onOpenHistory={onOpenHistory}
-            onOpenStashes={() => {
-              setStashOpen(true)
-              onOpenStashPopover()
-            }}
-            onStageFile={(path) => onStagePaths([path])}
-            onUnstageFile={(path) => onUnstagePaths([path])}
-            onRequestDiscardFile={onRequestDiscardFile}
-            onStageHunk={onStageHunk}
-            onUnstageHunk={onUnstageHunk}
-            onRequestDiscardHunk={onRequestDiscardHunk}
-            onCopyPath={onCopyPath}
-            onRevealPath={onRevealPath}
-          />
+          {galleryOpen ? (
+            <ImageGalleryPane
+              repoPath={effectiveRepoPath}
+              files={imageFiles}
+              activeFile={selectedFile}
+              mutating={mutating}
+              onOpenFile={(file) => {
+                setGalleryOpen(false)
+                setReturnToGallery(true)
+                onSelectFile(file)
+              }}
+              onStagePaths={onStagePaths}
+              onUnstagePaths={onUnstagePaths}
+              onRequestDiscardFile={onRequestDiscardFile}
+            />
+          ) : (
+            <DiffViewerPane
+              repoPath={effectiveRepoPath}
+              selectedFile={selectedFile}
+              diff={activeDiff}
+              loading={loadingDiff}
+              mutating={mutating}
+              diffMode={diffMode}
+              isCleanWorkspace={isCleanWorkspace}
+              cleanBranchLabel={currentBranchLabel}
+              cleanHeadShortHash={commits[0]?.shortHash ?? null}
+              cleanStashCount={stashes.length}
+              onDiffModeChange={onDiffModeChange}
+              onOpenHistory={onOpenHistory}
+              onOpenStashes={() => {
+                setStashOpen(true)
+                onOpenStashPopover()
+              }}
+              onStageFile={(path) => onStagePaths([path])}
+              onUnstageFile={(path) => onUnstagePaths([path])}
+              onRequestDiscardFile={onRequestDiscardFile}
+              onStageHunk={onStageHunk}
+              onUnstageHunk={onUnstageHunk}
+              onRequestDiscardHunk={onRequestDiscardHunk}
+              onCopyPath={onCopyPath}
+              onRevealPath={onRevealPath}
+              imageSources={selectedImageSources}
+              imageNav={imageNav}
+              onBackToGallery={returnToGallery ? () => setGalleryOpen(true) : undefined}
+            />
+          )}
         </div>
       )}
 

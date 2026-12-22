@@ -97,6 +97,7 @@ flowchart LR
 | `repo_remove` | `id: String` | `()` | 移除本地仓库书签（不删除磁盘文件） |
 | `repo_status` | `path: String` | `RepoStatus` | 解析 `git status --porcelain=v2 --branch -z -uall` 并同步 HEAD |
 | `repo_diff_file` | `path, filePath, staged, isUntracked` | `FileDiff` | 结构化解析文件 Hunk 与行号，支持未跟踪文本文件预览及二进制/大文件保护 |
+| `repo_file_blob` | `path, filePath, source, hash?` | 原始字节（`ArrayBuffer`） | 读取工作区 / 暂存区 / HEAD / 指定提交及其第一父提交中的文件原始内容供图片预览，单文件上限 32 MB |
 | `repo_stage` | `path, paths` | `()` | 暂存指定路径或全部变更 |
 | `repo_unstage` | `path, paths` | `()` | 取消暂存（兼容无初始提交的 unborn HEAD 仓库） |
 | `repo_discard` | `path, trackedPaths, untrackedPaths` | `()` | 还原工作区已跟踪文件或删除经安全校验的未跟踪路径 |

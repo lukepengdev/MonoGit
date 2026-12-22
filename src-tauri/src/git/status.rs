@@ -1,3 +1,6 @@
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -7,6 +10,40 @@ pub struct StatusFile {
     pub orig_path: Option<String>,
     pub status: String,
     pub staged: bool,
+    /// HEAD / 暂存区对象哈希与工作区文件戳：供前端图片预览按内容缓存，避免无关刷新重复读取
+    pub head_oid: Option<String>,
+    pub index_oid: Option<String>,
+    pub worktree_stamp: Option<String>,
+}
+
+impl StatusFile {
+    fn new(path: String, orig_path: Option<String>, status: String, staged: bool) -> Self {
+        Self {
+            path,
+            orig_path,
+            status,
+            staged,
+            head_oid: None,
+            index_oid: None,
+            worktree_stamp: None,
+        }
+    }
+
+    fn with_oids(mut self, head_oid: &str, index_oid: &str) -> Self {
+        self.head_oid = Some(head_oid.to_string());
+        self.index_oid = Some(index_oid.to_string());
+        self
+    }
+}
+
+/// 工作区文件戳（修改时间纳秒 + 字节数），文件不存在或非普通文件时返回 None。
+pub fn worktree_stamp(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("{modified}-{}", meta.len()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -95,22 +132,19 @@ pub fn parse_porcelain_v2_z(bytes: &[u8]) -> RepoStatus {
                 let x = xy.next().unwrap_or('.');
                 let y = xy.next().unwrap_or('.');
                 let path = fields[8].to_string();
+                let (head_oid, index_oid) = (fields[6], fields[7]);
 
                 if x != '.' {
-                    staged.push(StatusFile {
-                        path: path.clone(),
-                        orig_path: None,
-                        status: normalize_status_char(x),
-                        staged: true,
-                    });
+                    staged.push(
+                        StatusFile::new(path.clone(), None, normalize_status_char(x), true)
+                            .with_oids(head_oid, index_oid),
+                    );
                 }
                 if y != '.' {
-                    unstaged.push(StatusFile {
-                        path,
-                        orig_path: None,
-                        status: normalize_status_char(y),
-                        staged: false,
-                    });
+                    unstaged.push(
+                        StatusFile::new(path, None, normalize_status_char(y), false)
+                            .with_oids(head_oid, index_oid),
+                    );
                 }
             }
             continue;
@@ -132,22 +166,19 @@ pub fn parse_porcelain_v2_z(bytes: &[u8]) -> RepoStatus {
                 let x = xy.next().unwrap_or('.');
                 let y = xy.next().unwrap_or('.');
                 let path = fields[9].to_string();
+                let (head_oid, index_oid) = (fields[6], fields[7]);
 
                 if x != '.' {
-                    staged.push(StatusFile {
-                        path: path.clone(),
-                        orig_path,
-                        status: normalize_status_char(x),
-                        staged: true,
-                    });
+                    staged.push(
+                        StatusFile::new(path.clone(), orig_path, normalize_status_char(x), true)
+                            .with_oids(head_oid, index_oid),
+                    );
                 }
                 if y != '.' {
-                    unstaged.push(StatusFile {
-                        path,
-                        orig_path: None,
-                        status: normalize_status_char(y),
-                        staged: false,
-                    });
+                    unstaged.push(
+                        StatusFile::new(path, None, normalize_status_char(y), false)
+                            .with_oids(head_oid, index_oid),
+                    );
                 }
             }
             continue;
@@ -157,23 +188,23 @@ pub fn parse_porcelain_v2_z(bytes: &[u8]) -> RepoStatus {
             // u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
             let fields: Vec<&str> = entry.splitn(11, ' ').collect();
             if fields.len() == 11 {
-                unstaged.push(StatusFile {
-                    path: fields[10].to_string(),
-                    orig_path: None,
-                    status: "U".to_string(),
-                    staged: false,
-                });
+                unstaged.push(StatusFile::new(
+                    fields[10].to_string(),
+                    None,
+                    "U".to_string(),
+                    false,
+                ));
             }
             continue;
         }
 
         if let Some(path) = entry.strip_prefix("? ") {
-            unstaged.push(StatusFile {
-                path: path.to_string(),
-                orig_path: None,
-                status: "?".to_string(),
-                staged: false,
-            });
+            unstaged.push(StatusFile::new(
+                path.to_string(),
+                None,
+                "?".to_string(),
+                false,
+            ));
         }
     }
 
@@ -233,6 +264,9 @@ mod tests {
         assert_eq!(status.staged[1].path, "src/新名字.ts");
         assert_eq!(status.staged[1].orig_path.as_deref(), Some("src/旧名字.ts"));
         assert_eq!(status.staged[1].status, "R");
+        assert_eq!(status.staged[0].head_oid.as_deref(), Some("abcdef0"));
+        assert_eq!(status.staged[0].index_oid.as_deref(), Some("1234567"));
+        assert_eq!(status.staged[1].index_oid.as_deref(), Some("1234567"));
 
         assert_eq!(status.unstaged.len(), 3);
         assert_eq!(status.unstaged[0].path, "notes/草稿.txt");
@@ -242,6 +276,24 @@ mod tests {
         assert_eq!(status.unstaged[2].path, "src/文档 说明.md");
         assert_eq!(status.unstaged[2].status, "M");
         assert!(!status.unstaged[2].staged);
+        assert_eq!(status.unstaged[2].index_oid.as_deref(), Some("1234567"));
+        assert_eq!(status.unstaged[0].index_oid, None);
+        assert_eq!(status.unstaged[1].head_oid, None);
+        assert!(status.unstaged.iter().all(|f| f.worktree_stamp.is_none()));
+    }
+
+    #[test]
+    fn worktree_stamp_tracks_file_content_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("icon.png");
+        assert_eq!(worktree_stamp(&file), None);
+        std::fs::write(&file, b"one").unwrap();
+        let first = worktree_stamp(&file).unwrap();
+        std::fs::write(&file, b"three").unwrap();
+        let second = worktree_stamp(&file).unwrap();
+        assert_ne!(first, second);
+        assert!(second.ends_with("-5"));
+        assert_eq!(worktree_stamp(dir.path()), None);
     }
 
     #[test]

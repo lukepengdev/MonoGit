@@ -5,6 +5,7 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
+use crate::git::blob::BlobSource;
 use crate::git::branch::{BranchInfo, MergeResult, MergeStrategy, SyncResult};
 use crate::git::diff::FileDiff;
 use crate::git::log::{CommitFileChange, CommitLogPage};
@@ -244,6 +245,30 @@ pub async fn repo_diff_file(
         .git
         .diff_file(Path::new(path.trim()), &file_path, staged, is_untracked)
         .await
+}
+
+/// 以原始字节返回指定来源的文件内容（前端接收为 ArrayBuffer，用于图片预览）。
+#[tauri::command]
+pub async fn repo_file_blob(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+    source: String,
+    hash: Option<String>,
+) -> Result<tauri::ipc::Response, String> {
+    let parsed = BlobSource::parse(&source, hash.as_deref()).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的文件来源",
+            "Unsupported file source",
+        )
+        .to_string()
+    })?;
+    let bytes = state
+        .git
+        .read_blob(Path::new(path.trim()), &file_path, &parsed)
+        .await?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]

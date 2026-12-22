@@ -3,6 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   ChevronDown,
   ChevronRight,
+  Images,
   Minus,
   Plus,
   RefreshCw,
@@ -15,14 +16,21 @@ import type { RepoStatus, StatusFile } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { buildDefaultMergeCommitMessage } from './branch-helpers'
 import { formatFileDir } from './diff-helpers'
+import { resolveWorkingImageSources } from './image-helpers'
+import { useCanvasBackground } from './image-preview'
+import { ImageMicroThumbnail } from './ImagePreviewParts'
 
 export interface ChangesListPaneProps {
+  repoPath: string
   status: RepoStatus | null
   loading: boolean
   mutating: boolean
   committing: boolean
   selectedFile: StatusFile | null
   headerSlot?: ReactNode
+  imageCount: number
+  galleryOpen: boolean
+  onToggleGallery: () => void
   onSelectFile: (file: StatusFile) => void
   onRefresh: () => void
   onStagePaths: (paths: string[]) => void
@@ -61,12 +69,16 @@ const STATUS_BADGE_CLASSES: Record<string, string> = {
  * 采用 @tanstack/react-virtual 虚拟滚动，严格收敛列表行高至 32px（tokens.css 例外 #4）。
  */
 export function ChangesListPane({
+  repoPath,
   status,
   loading,
   mutating,
   committing,
   selectedFile,
   headerSlot,
+  imageCount,
+  galleryOpen,
+  onToggleGallery,
   onSelectFile,
   onRefresh,
   onStagePaths,
@@ -76,6 +88,7 @@ export function ChangesListPane({
   onCommit,
 }: ChangesListPaneProps) {
   const { t } = useI18n()
+  const [thumbBackground] = useCanvasBackground()
   const scrollRef = useRef<HTMLDivElement>(null)
   const [stagedCollapsed, setStagedCollapsed] = useState(false)
   const [unstagedCollapsed, setUnstagedCollapsed] = useState(false)
@@ -198,6 +211,26 @@ export function ChangesListPane({
         </div>
 
         <div className="flex items-center gap-1">
+          {imageCount > 0 && (
+            <Tooltip content={t('workspace.gallery.toggle')} side="bottom">
+              <button
+                type="button"
+                onClick={onToggleGallery}
+                aria-pressed={galleryOpen}
+                aria-label={t('workspace.gallery.toggle')}
+                className={cn(
+                  'focus-ring inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-sm)] px-2 cursor-pointer',
+                  'transition-[color,background-color] duration-150',
+                  galleryOpen
+                    ? 'bg-[var(--selected-strong)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                <Images className="h-3.5 w-3.5" strokeWidth={1.65} />
+                <span className="type-meta-mono tabular-nums">{imageCount}</span>
+              </button>
+            </Tooltip>
+          )}
           {headerSlot}
           <Tooltip content={t('workspace.changes.refreshTooltip')} side="bottom">
             <Button
@@ -336,6 +369,7 @@ export function ChangesListPane({
               const { fileName, dirPath } = formatFileDir(file.path)
               const statusColor =
                 STATUS_BADGE_CLASSES[file.status] ?? 'text-[var(--text-tertiary)]'
+              const imageSources = resolveWorkingImageSources(file)
 
               return (
                 <div
@@ -371,6 +405,15 @@ export function ChangesListPane({
                     >
                       {file.status}
                     </span>
+
+                    {imageSources && (
+                      <ImageMicroThumbnail
+                        repoPath={repoPath}
+                        source={imageSources.after ?? imageSources.before}
+                        background={thumbBackground}
+                        dimmed={!imageSources.after}
+                      />
+                    )}
 
                     <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
                       <span

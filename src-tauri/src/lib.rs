@@ -98,6 +98,7 @@ pub fn run() {
             commands::repo_reorder,
             commands::repo_status,
             commands::repo_diff_file,
+            commands::repo_file_blob,
             commands::repo_stage,
             commands::repo_unstage,
             commands::repo_discard,

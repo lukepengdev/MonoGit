@@ -58,6 +58,10 @@ export interface StatusFile {
   origPath: string | null
   status: string
   staged: boolean
+  /** 内容标识（图片预览缓存使用）：HEAD / 暂存区对象哈希与工作区文件戳 */
+  headOid?: string | null
+  indexOid?: string | null
+  worktreeStamp?: string | null
 }
 
 export interface RepoStatus {
@@ -625,6 +629,26 @@ export async function repoDiffFile(
 export async function repoStage(path: string, paths: string[]): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_stage', { path, paths })
+}
+
+export type FileBlobSource = 'worktree' | 'index' | 'head' | 'commit' | 'parent'
+
+/** 读取指定来源的文件原始字节（图片预览）；commit / parent 来源需携带提交哈希 */
+export async function repoFileBlob(
+  path: string,
+  filePath: string,
+  source: FileBlobSource,
+  hash?: string,
+): Promise<ArrayBuffer> {
+  if (!isTauriRuntime()) {
+    return new ArrayBuffer(0)
+  }
+  return invoke<ArrayBuffer>('repo_file_blob', {
+    path,
+    filePath,
+    source,
+    hash: hash ?? null,
+  })
 }
 
 export async function repoUnstage(path: string, paths: string[]): Promise<void> {

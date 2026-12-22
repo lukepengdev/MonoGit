@@ -37,7 +37,7 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
 - **Rust / Tauri 后端（38 个 Commands）**：
   - 应用与键值配置：`app_info`、`set_app_locale`、`kv_get`、`kv_set`、`kv_get_all`、`kv_delete`。
   - Git 环境与仓库书签：`git_environment`、`repo_list`、`repo_add`、`repo_remove`。
-  - 工作区变更与提交（M1）：`repo_status`、`repo_diff_file`、`repo_stage`、`repo_unstage`、`repo_discard`、`repo_apply_hunk`、`repo_commit`。
+  - 工作区变更与提交（M1）：`repo_status`、`repo_diff_file`、`repo_file_blob`、`repo_stage`、`repo_unstage`、`repo_discard`、`repo_apply_hunk`、`repo_commit`。
   - 历史图谱、分支与远端同步、储藏与文件监听（M2）：`repo_log_page`、`repo_commit_files`、`repo_commit_diff_file`、`repo_branches`、`repo_checkout`、`repo_create_branch`、`repo_merge_branch`、`repo_fetch`、`repo_pull`、`repo_push`、`repo_stash_list`、`repo_stash_push`、`repo_stash_apply`、`repo_stash_pop`、`repo_stash_drop`、`repo_watch_start`、`repo_watch_stop`。
   - 多 Agent Worktree 管理（M3.1）：`repo_worktrees`、`repo_worktree_add`、`repo_worktree_remove`、`repo_worktree_prune`。
 - **无外网 CDN 与无 Node 桥接**：字体（`src/assets/fonts/JetBrainsMono-*.woff2`）与前端库均通过本地依赖打包，禁止在 `index.html` 或源码中引入外网 CDN；Vite 开发服务器固定端口 **`1421`**。
@@ -52,9 +52,9 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
 | `src/styles/tokens.css`、`src/index.css` | Mono 2.0 桌面端设计令牌（含 Git 例外登记表）与 14 档桌面字阶样式 |
 | `src/components/layout/`、`src/components/ui/` | 三栏壳层（`AppShell`/`Sidebar`/`TopBar`/`BrandMark`）与精简 Mono 2.0 共享组件库 |
 | `src/lib/`、`src/lib/i18n/` | Tauri IPC 封装、主题、动效曲线与前后端同步双语 i18n |
-| `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台（`WorkspaceView`/`ChangesListPane`/`DiffViewerPane`/`HistoryView`/`WorktreesView`/`BranchPopover`/`StashPopover`/`WorktreePopover`/`commit-graph`/`diff-helpers`/`worktree-helpers`/`syntax`）与居中双栏设置弹窗 |
+| `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台（`WorkspaceView`/`ChangesListPane`/`DiffViewerPane`/`HistoryView`/`WorktreesView`/`ImageCompareCanvas`/`ImageGalleryPane`/`BranchPopover`/`StashPopover`/`WorktreePopover`/`commit-graph`/`diff-helpers`/`image-helpers`/`image-preview`/`worktree-helpers`/`syntax`）与居中双栏设置弹窗 |
 | `src-tauri/src/lib.rs`、`commands/mod.rs`、`tray.rs` | Tauri 2 应用启动、原生插件注册、38 个 IPC Commands 与状态栏/窗口驻留生命周期 |
-| `src-tauri/src/db/mod.rs`、`git/{mod,status,diff,log,branch,stash,watcher,worktree}.rs`、`i18n.rs` | SQLite WAL 持久化与迁移、异步 Git CLI（状态/Diff/历史/分支/同步/储藏/多 Agent Worktree）、防抖文件监听与 Rust 双语本地化 |
+| `src-tauri/src/db/mod.rs`、`git/{mod,blob,status,diff,log,branch,stash,watcher,worktree}.rs`、`i18n.rs` | SQLite WAL 持久化与迁移、异步 Git CLI（状态/Diff/历史/分支/同步/储藏/多 Agent Worktree）、防抖文件监听与 Rust 双语本地化 |
 | `src-tauri/tauri.conf.json`、`capabilities/default.json` | 窗口元数据（`Overlay` 标题栏）、本地 CSP 与最小权限集 |
 
 `node_modules/`、`dist/`、`src-tauri/target/` 属于生成产物，已被 Git 忽略，禁止直接修改构建产物。

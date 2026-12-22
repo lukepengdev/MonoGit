@@ -1,3 +1,4 @@
+pub mod blob;
 pub mod branch;
 pub mod diff;
 pub mod log;
@@ -18,6 +19,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::i18n::{pick, AppLocale, LocaleState};
+use blob::{BlobSource, MAX_BLOB_BYTES};
 use branch::{
     parse_branches_output, parse_remote_branches_output, split_remote_branch_name,
     validate_branch_name, validate_git_ref, BranchInfo, MergeResult, MergeStrategy, SyncResult,
@@ -208,6 +210,9 @@ impl GitService {
         }
         if status.branch.is_empty() {
             status.branch = "HEAD".to_string();
+        }
+        for file in status.unstaged.iter_mut().filter(|f| f.status != "D") {
+            file.worktree_stamp = status::worktree_stamp(&repo_path.join(&file.path));
         }
         if let Some((merge_head, merge_message)) = self.read_merge_state(repo_path).await {
             status.is_merging = true;
@@ -579,6 +584,54 @@ impl GitService {
             .await?;
         let raw_text = String::from_utf8_lossy(&raw_bytes);
         Ok(parse_unified_diff(&raw_text, file_path, false))
+    }
+
+    /// 读取指定来源的文件原始字节（供图片预览），超过 32 MB 时拒绝读取。
+    pub async fn read_blob(
+        &self,
+        repo_path: &Path,
+        file_path: &str,
+        source: &BlobSource,
+    ) -> Result<Vec<u8>, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let target = self.resolve_safe_repo_subpath(repo_path, file_path)?;
+        let too_large = || {
+            pick(
+                locale,
+                "文件超过 32 MB，已跳过预览",
+                "File exceeds 32 MB; preview skipped",
+            )
+            .to_string()
+        };
+
+        let Some(spec) = source.object_spec(file_path) else {
+            let meta = std::fs::metadata(&target).map_err(|err| match locale {
+                AppLocale::ZhCn => format!("读取文件信息失败: {err}"),
+                AppLocale::En => format!("Failed to inspect file: {err}"),
+            })?;
+            if meta.len() > MAX_BLOB_BYTES {
+                return Err(too_large());
+            }
+            return std::fs::read(&target).map_err(|err| match locale {
+                AppLocale::ZhCn => format!("读取文件内容失败: {err}"),
+                AppLocale::En => format!("Failed to read file contents: {err}"),
+            });
+        };
+
+        let size = self
+            .run_git(Some(repo_path), &["cat-file", "-s", &spec], GIT_IO_TIMEOUT)
+            .await?;
+        if size.trim().parse::<u64>().unwrap_or(u64::MAX) > MAX_BLOB_BYTES {
+            return Err(too_large());
+        }
+        self.run_git_raw(
+            Some(repo_path),
+            &["cat-file", "blob", &spec],
+            None,
+            GIT_IO_TIMEOUT,
+        )
+        .await
     }
 
     pub async fn list_branches(&self, repo_path: &Path) -> Result<Vec<BranchInfo>, String> {
@@ -2158,6 +2211,50 @@ mod tests {
             .unwrap();
         assert_eq!(root_diff.additions, 1);
         assert_eq!(root_diff.hunks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_blob_covers_every_source_and_status_exposes_content_keys() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+        let rel = "assets/图标.png";
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+
+        let v1: &[u8] = b"\x89PNG\r\n\x1a\nv1\x00\xff";
+        std::fs::write(dir.path().join(rel), v1).unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let c1 = git.commit(dir.path(), "feat: add icon").await.unwrap();
+
+        let v2: &[u8] = b"\x89PNG\r\n\x1a\nv2-staged\x00";
+        std::fs::write(dir.path().join(rel), v2).unwrap();
+        git.stage_paths(dir.path(), &[rel.to_string()]).await.unwrap();
+        let v3: &[u8] = b"\x89PNG\r\n\x1a\nv3-worktree";
+        std::fs::write(dir.path().join(rel), v3).unwrap();
+
+        let read = |source: BlobSource| {
+            let git = &git;
+            let path = dir.path().to_path_buf();
+            async move { git.read_blob(&path, rel, &source).await }
+        };
+        assert_eq!(read(BlobSource::Head).await.unwrap(), v1);
+        assert_eq!(read(BlobSource::Index).await.unwrap(), v2);
+        assert_eq!(read(BlobSource::Worktree).await.unwrap(), v3);
+        assert_eq!(read(BlobSource::Commit(c1.hash.clone())).await.unwrap(), v1);
+        assert!(read(BlobSource::Parent(c1.hash.clone())).await.is_err());
+        assert!(git
+            .read_blob(dir.path(), "../outside.png", &BlobSource::Worktree)
+            .await
+            .is_err());
+
+        let status = git.status(dir.path()).await.unwrap();
+        let staged = status.staged.iter().find(|f| f.path == rel).unwrap();
+        let unstaged = status.unstaged.iter().find(|f| f.path == rel).unwrap();
+        assert!(staged.head_oid.is_some());
+        assert_eq!(staged.index_oid, unstaged.index_oid);
+        assert_ne!(staged.head_oid, staged.index_oid);
+        assert!(staged.worktree_stamp.is_none());
+        assert!(unstaged.worktree_stamp.as_deref().unwrap().ends_with(&format!("-{}", v3.len())));
     }
 
     #[tokio::test]

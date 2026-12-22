@@ -26,6 +26,12 @@
               语法色避开红/绿以免与增删语义混淆，函数与属性回归中性文字色；行号栏不随增删行染色
       理由：代码差异对比与多分支拓扑必须依赖克制的语义染色以保证可读性
       底线：外层审阅容器仍严格使用 var(--surface-raised) + 1px var(--border) + 16px 圆角
+   6. 场景：图片审阅画布与图片画廊
+      偏离项：画布开放透明棋盘（.mono-checker，仅用 --surface / --border-subtle）与不随主题变化的
+              固定浅/深底色 --canvas-light / --canvas-dark；画廊卡片「最近查看」态使用 1px var(--text-tertiary) 描边；
+              滑动对比分割线使用 1.5px var(--accent)
+      理由：图标素材常为纯黑/纯白透明图，必须允许切换底色才能看清；卡片内容为图片，填充型选中态会覆盖画面
+      底线：外层容器仍为 var(--surface-raised) + 1px var(--border) + 16px 圆角，卡片 12px 圆角且不引入其他色值
    ============================================================================= */
 
 @font-face {
@@ -116,6 +122,10 @@
   --syn-type: #1D4ED8;
   --syn-function: #18181B;
   --syn-attr: #3F3F46;
+
+  /* 图片画布固定底色（登记于例外 #6，不随主题变化） */
+  --canvas-light: #FFFFFF;
+  --canvas-dark: #0A0A0A;
 
   /* 桌面焦点环、遮罩与浮层阴影（4） */
   --focus-ring: rgba(59, 130, 246, 0.45);
@@ -265,6 +275,22 @@
   display: none;
   width: 0;
   height: 0;
+}
+
+/* 图片画布透明棋盘（登记于例外 #6，仅引用中性令牌） */
+.mono-checker {
+  background-color: var(--surface);
+  background-image: conic-gradient(
+    var(--border-subtle) 25%,
+    transparent 0 50%,
+    var(--border-subtle) 0 75%,
+    transparent 0
+  );
+  background-size: 16px 16px;
+}
+
+.mono-checker-sm {
+  background-size: 8px 8px;
 }
 
 /* Diff 代码画布内部语法着色（仅引用 --syn-* 令牌） */
