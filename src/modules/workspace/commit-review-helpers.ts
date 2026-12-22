@@ -22,7 +22,6 @@ export type FileDiffState =
 export type ReviewNoticeKind = 'loading' | 'binary' | 'too-large' | 'empty' | 'error'
 
 export type ReviewRow =
-  | { type: 'commit-header'; key: string }
   | {
       type: 'file-header'
       key: string
@@ -147,7 +146,62 @@ export function formatCommitFileDisplay(file: Pick<CommitFileChange, 'path' | 'o
   return { fileName, dirPath, fullPath }
 }
 
-/** 将提交头部与全部变更文件扁平化为单一虚拟滚动行描述 */
+export type CommitBodyBlock =
+  | { type: 'paragraph'; text: string }
+  | { type: 'list'; items: string[] }
+
+const BULLET_LINE_RE = /^\s*[-*•]\s+(.*)$/
+
+/** 将提交正文拆分为段落与无序列表块，保留段落内部换行 */
+export function parseCommitBodyBlocks(body: string): CommitBodyBlock[] {
+  const normalized = body.replace(/\r\n?/g, '\n')
+  if (normalized.trim().length === 0) return []
+
+  const blocks: CommitBodyBlock[] = []
+  let paragraphLines: string[] = []
+  let listItems: string[] = []
+
+  const flushParagraph = () => {
+    if (paragraphLines.length > 0) {
+      blocks.push({ type: 'paragraph', text: paragraphLines.join('\n') })
+      paragraphLines = []
+    }
+  }
+
+  const flushList = () => {
+    if (listItems.length > 0) {
+      blocks.push({ type: 'list', items: listItems })
+      listItems = []
+    }
+  }
+
+  for (const rawLine of normalized.split('\n')) {
+    if (rawLine.trim().length === 0) {
+      flushParagraph()
+      flushList()
+      continue
+    }
+
+    const bulletMatch = BULLET_LINE_RE.exec(rawLine)
+    if (bulletMatch) {
+      flushParagraph()
+      const itemText = bulletMatch[1].trim()
+      if (itemText.length > 0) {
+        listItems.push(itemText)
+      }
+      continue
+    }
+
+    flushList()
+    paragraphLines.push(rawLine)
+  }
+
+  flushParagraph()
+  flushList()
+  return blocks
+}
+
+/** 将全部变更文件扁平化为单一虚拟滚动行描述 */
 export function buildReviewRows(input: {
   commitHash: string
   files: readonly CommitFileChange[]
@@ -161,7 +215,7 @@ export function buildReviewRows(input: {
   fileEndIndexes: number[]
 } {
   const { commitHash, files, expanded, svgSourcePaths, diffs, mode } = input
-  const rows: ReviewRow[] = [{ type: 'commit-header', key: `commit-header:${commitHash}` }]
+  const rows: ReviewRow[] = []
   const fileHeaderIndexes: number[] = []
   const fileEndIndexes: number[] = []
 

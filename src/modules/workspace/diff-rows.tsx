@@ -97,9 +97,7 @@ function SyncedCodeBox({
           ? (event) => onCodeScroll(codeScrollKey, event.currentTarget)
           : undefined
       }
-      className={cn(
-        'type-code my-auto min-w-0 flex-1 overflow-x-auto whitespace-pre text-[var(--text-primary)] scrollbar-hidden',
-      )}
+      className="type-code flex h-full min-w-0 flex-1 items-center overflow-x-auto overflow-y-hidden whitespace-pre text-[var(--text-primary)] scrollbar-hidden"
     >
       <span className="inline-block pr-4">{children}</span>
     </div>
@@ -148,10 +146,10 @@ export function UnifiedLineRow({
 
   return (
     <div className={cn('flex h-full items-stretch', rowBg)}>
-      <span className="type-meta-mono flex w-12 shrink-0 select-none items-center justify-end bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
+      <span className="type-meta-mono flex w-[46px] shrink-0 select-none items-center justify-end bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
         {row.oldLine ?? ''}
       </span>
-      <span className="type-meta-mono flex w-12 shrink-0 select-none items-center justify-end border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
+      <span className="type-meta-mono flex w-[46px] shrink-0 select-none items-center justify-end border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
         {row.newLine ?? ''}
       </span>
       <span
@@ -187,9 +185,15 @@ export function SplitCellView({
 }) {
   if (!cell) {
     return (
-      <div className="flex min-w-0 flex-1 items-center bg-[var(--surface-raised)] px-2 text-[var(--text-quaternary)]">
-        <span className="type-meta-mono w-10 shrink-0 select-none pr-2 text-right" />
-        <span className="type-code select-none"> </span>
+      <div className="flex h-full min-w-0 flex-1 items-stretch bg-[var(--surface-raised)] text-[var(--text-quaternary)]">
+        <span className="type-meta-mono flex w-11 shrink-0 select-none items-center justify-end self-stretch border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2" />
+        <span
+          aria-hidden="true"
+          className="type-code flex w-5 shrink-0 select-none items-center justify-center"
+        >
+          {' '}
+        </span>
+        <div className="min-w-0 flex-1" />
       </div>
     )
   }
@@ -226,19 +230,21 @@ export function SplitLineRow({
   language,
   scrollInsideCell = false,
   codeScrollKey,
-  initialScrollLeft,
+  initialScrollLeft = 0,
+  initialScrollLeftRight = initialScrollLeft,
   onCodeScroll,
 }: CodeScrollSyncProps & {
   row: Extract<SplitRow, { type: 'split-line' }>
   language: string | null
+  initialScrollLeftRight?: number
 }) {
   return (
-    <div className="flex h-full items-stretch divide-x divide-[var(--border-subtle)]">
+    <div className="flex h-full items-stretch divide-x divide-[var(--border)]">
       <SplitCellView
         cell={row.left}
         language={language}
         scrollInsideCell={scrollInsideCell}
-        codeScrollKey={codeScrollKey}
+        codeScrollKey={codeScrollKey ? `${codeScrollKey}:L` : undefined}
         initialScrollLeft={initialScrollLeft}
         onCodeScroll={onCodeScroll}
       />
@@ -246,8 +252,8 @@ export function SplitLineRow({
         cell={row.right}
         language={language}
         scrollInsideCell={scrollInsideCell}
-        codeScrollKey={codeScrollKey}
-        initialScrollLeft={initialScrollLeft}
+        codeScrollKey={codeScrollKey ? `${codeScrollKey}:R` : undefined}
+        initialScrollLeft={initialScrollLeftRight}
         onCodeScroll={onCodeScroll}
       />
     </div>

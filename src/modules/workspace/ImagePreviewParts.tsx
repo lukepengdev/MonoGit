@@ -24,18 +24,24 @@ export function SegmentedControl<T extends string>({
   onChange,
   ariaLabel,
   iconOnly = false,
+  size = 'md',
 }: {
   options: readonly SegmentedOption<T>[]
   value: T
   onChange: (next: T) => void
   ariaLabel: string
   iconOnly?: boolean
+  size?: 'sm' | 'md'
 }) {
+  const isSm = size === 'sm'
   return (
     <div
       role="group"
       aria-label={ariaLabel}
-      className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
+      className={cn(
+        'inline-flex shrink-0 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5',
+        isSm ? 'h-7' : 'h-8',
+      )}
     >
       {options.map((option) => {
         const active = option.value === value
@@ -47,9 +53,10 @@ export function SegmentedControl<T extends string>({
             aria-label={option.tooltip}
             onClick={() => onChange(option.value)}
             className={cn(
-              'type-meta focus-ring inline-flex h-6 items-center justify-center gap-1 rounded-[var(--radius-pill)] cursor-pointer',
+              'type-meta focus-ring inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-[var(--radius-pill)] cursor-pointer',
               'transition-[color,background-color,border-color] duration-150',
-              iconOnly ? 'w-7' : 'px-2.5',
+              isSm ? 'h-5' : 'h-6',
+              iconOnly ? (isSm ? 'w-6' : 'w-7') : isSm ? 'px-2' : 'px-2.5',
               active
                 ? 'border border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
                 : 'border border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',

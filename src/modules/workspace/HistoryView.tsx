@@ -28,6 +28,7 @@ import {
 } from './commit-graph'
 import { CommitReviewPane } from './CommitReviewPane'
 import type { DiffViewMode } from './DiffViewerPane'
+import { SegmentedControl } from './ImagePreviewParts'
 
 export interface HistoryViewProps {
   repoPath: string
@@ -71,7 +72,26 @@ export interface HistoryViewProps {
 const COMMIT_ROW_HEIGHT = 54
 const LANE_SPACING = 14
 const LANE_PADDING_X = 11
+const SINGLE_LANE_PADDING_X = 14
 const MAX_VISIBLE_LANES = 8
+
+const REF_PRIORITY: Record<CommitRef['kind'], number> = {
+  head: 0,
+  local: 1,
+  tag: 2,
+  remote: 3,
+}
+
+function pickPrimaryRef(refs: readonly CommitRef[]): CommitRef | null {
+  if (refs.length === 0) return null
+  let best = refs[0]
+  for (let i = 1; i < refs.length; i += 1) {
+    if ((REF_PRIORITY[refs[i].kind] ?? 9) < (REF_PRIORITY[best.kind] ?? 9)) {
+      best = refs[i]
+    }
+  }
+  return best
+}
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
@@ -82,14 +102,14 @@ function isEditableTarget(target: EventTarget | null): boolean {
   )
 }
 
-function laneCenterX(col: number): number {
-  return LANE_PADDING_X + col * LANE_SPACING
+function laneCenterX(col: number, paddingX: number): number {
+  return paddingX + col * LANE_SPACING
 }
 
-function buildEdgePath(edge: GraphEdge, rowHeight: number): string {
+function buildEdgePath(edge: GraphEdge, rowHeight: number, paddingX: number): string {
   const midY = rowHeight / 2
-  const x1 = laneCenterX(edge.fromCol)
-  const x2 = laneCenterX(edge.toCol)
+  const x1 = laneCenterX(edge.fromCol, paddingX)
+  const x2 = laneCenterX(edge.toCol, paddingX)
 
   if (edge.kind === 'pass') {
     return `M ${x1} 0 L ${x1} ${rowHeight}`
@@ -113,13 +133,17 @@ function buildEdgePath(edge: GraphEdge, rowHeight: number): string {
 function CommitGraphCell({
   row,
   svgWidth,
+  paddingX,
+  selected,
 }: {
   row: GraphRow
   svgWidth: number
+  paddingX: number
+  selected: boolean
 }) {
   const midY = COMMIT_ROW_HEIGHT / 2
   const nodeColor = laneColorVar(row.colorIndex)
-  const nodeX = laneCenterX(row.lane)
+  const nodeX = laneCenterX(row.lane, paddingX)
 
   return (
     <svg
@@ -132,7 +156,7 @@ function CommitGraphCell({
       {row.edges.map((edge, idx) => (
         <path
           key={`${edge.kind}-${edge.fromCol}-${edge.toCol}-${idx}`}
-          d={buildEdgePath(edge, COMMIT_ROW_HEIGHT)}
+          d={buildEdgePath(edge, COMMIT_ROW_HEIGHT, paddingX)}
           stroke={laneColorVar(edge.colorIndex)}
           strokeWidth={1.5}
           strokeLinecap="round"
@@ -140,21 +164,33 @@ function CommitGraphCell({
         />
       ))}
       {row.isMerge ? (
+        <>
+          <circle
+            cx={nodeX}
+            cy={midY}
+            r={4.5}
+            fill="var(--bg)"
+            stroke={nodeColor}
+            strokeWidth={1.75}
+          />
+          <circle cx={nodeX} cy={midY} r={1.6} fill={nodeColor} />
+        </>
+      ) : selected ? (
         <circle
           cx={nodeX}
           cy={midY}
-          r={4}
-          fill="var(--bg)"
+          r={4.5}
+          fill={nodeColor}
           stroke={nodeColor}
-          strokeWidth={1.75}
+          strokeWidth={1.5}
         />
       ) : (
         <circle
           cx={nodeX}
           cy={midY}
           r={3.5}
-          fill={nodeColor}
-          stroke="var(--bg)"
+          fill="var(--bg)"
+          stroke={nodeColor}
           strokeWidth={1.5}
         />
       )}
@@ -239,9 +275,15 @@ export function HistoryView({
     [commits, isFiltered],
   )
 
-  const graphWidth = useMemo(() => {
+  const { graphWidth, graphPaddingX } = useMemo(() => {
     const lanes = Math.min(Math.max(graphLayout?.maxLanes ?? 1, 1), MAX_VISIBLE_LANES)
-    return LANE_PADDING_X * 2 + (lanes - 1) * LANE_SPACING
+    if (lanes === 1) {
+      return { graphWidth: SINGLE_LANE_PADDING_X * 2, graphPaddingX: SINGLE_LANE_PADDING_X }
+    }
+    return {
+      graphWidth: LANE_PADDING_X * 2 + (lanes - 1) * LANE_SPACING,
+      graphPaddingX: LANE_PADDING_X,
+    }
   }, [graphLayout])
 
   const showLoadMoreRow = hasMore && !isFiltered
@@ -313,50 +355,35 @@ export function HistoryView({
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       {/* 中栏：提交历史 + 1.5px 泳道分支图 */}
-      <section className="flex w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
-        <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="type-compact-medium truncate text-[var(--text-primary)]">
+      <section className="flex h-[240px] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:h-auto md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
+        <div className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 px-3.5 xl:px-4">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="type-body-medium truncate text-[var(--text-primary)]">
               {t('workspace.history.title')}
             </span>
-            <CapsuleBadge variant="subtle" mono>
+            <CapsuleBadge variant="subtle" mono className="px-1.5">
               {commits.length}
               {hasMore ? '+' : ''}
             </CapsuleBadge>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] p-0.5">
-              <button
-                type="button"
-                onClick={() => onHistoryScopeChange(false)}
-                className={cn(
-                  'type-meta focus-ring rounded-[var(--radius-xs)] px-2 py-0.5 font-medium transition-[background-color,color] duration-150 cursor-pointer',
-                  !historyCurrentOnly
-                    ? 'bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                    : 'text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
-                )}
-              >
-                {t('workspace.history.scopeAll')}
-              </button>
-              <button
-                type="button"
-                onClick={() => onHistoryScopeChange(true)}
-                className={cn(
-                  'type-meta focus-ring rounded-[var(--radius-xs)] px-2 py-0.5 font-medium transition-[background-color,color] duration-150 cursor-pointer',
-                  historyCurrentOnly
-                    ? 'bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                    : 'text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
-                )}
-              >
-                {t('workspace.history.scopeCurrent')}
-              </button>
-            </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <SegmentedControl
+              size="sm"
+              ariaLabel={t('workspace.history.scopeAria')}
+              value={historyCurrentOnly ? 'current' : 'all'}
+              onChange={(next) => onHistoryScopeChange(next === 'current')}
+              options={[
+                { value: 'all', label: t('workspace.history.scopeAll') },
+                { value: 'current', label: t('workspace.history.scopeCurrent') },
+              ]}
+            />
 
             <Tooltip content={t('workspace.history.refreshTooltip')} side="bottom">
               <Button
                 variant="ghost"
                 size="icon-sm"
+                className="h-7 w-7"
                 isLoading={loading}
                 aria-label={t('workspace.history.refreshTooltip')}
                 onClick={onRefresh}
@@ -368,8 +395,8 @@ export function HistoryView({
         </div>
 
         {/* 过滤栏 */}
-        <div className="shrink-0 border-b border-[var(--border-subtle)] px-3 py-2">
-          <div className="flex h-8 items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] px-2.5 focus-within:border-[var(--border-hover)]">
+        <div className="shrink-0 px-3.5 pb-3 xl:px-4">
+          <div className="flex h-9 items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] px-3 focus-within:border-[var(--border-hover)]">
             <Search
               aria-hidden="true"
               className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
@@ -399,7 +426,7 @@ export function HistoryView({
         {/* 虚拟滚动列表 */}
         <div
           ref={scrollRef}
-          className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 py-1.5"
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2"
         >
           {loading && commits.length === 0 ? (
             <div className="flex h-full items-center justify-center p-4">
@@ -454,7 +481,8 @@ export function HistoryView({
                 const commit = visibleCommits[vItem.index]
                 const isSelected = selectedCommit?.hash === commit.hash
                 const graphRow = graphLayout?.rows[vItem.index] ?? null
-                const visibleRefs = commit.refs.slice(0, 2)
+                const primaryRef = pickPrimaryRef(commit.refs)
+                const matchedBranch = primaryRef ? findBranchForRef(primaryRef) : null
 
                 return (
                   <div
@@ -494,16 +522,21 @@ export function HistoryView({
                       aria-haspopup="menu"
                       aria-current={isSelected ? 'true' : undefined}
                       className={cn(
-                        'focus-ring flex h-full w-full items-center gap-1.5 rounded-[var(--radius-sm)] border pr-8 text-left cursor-pointer',
-                        'transition-[color,background-color,border-color] duration-150',
+                        'focus-ring flex h-full w-full items-center gap-1.5 rounded-[var(--radius-sm)] pr-3 text-left cursor-pointer',
+                        'transition-[color,background-color] duration-150',
                         graphRow ? 'pl-1' : 'pl-2.5',
                         isSelected
-                          ? 'border-transparent bg-[var(--selected-strong)] text-[var(--text-primary)]'
-                          : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                          ? 'bg-[var(--selected-strong)] text-[var(--text-primary)]'
+                          : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                       )}
                     >
                       {graphRow ? (
-                        <CommitGraphCell row={graphRow} svgWidth={graphWidth} />
+                        <CommitGraphCell
+                          row={graphRow}
+                          svgWidth={graphWidth}
+                          paddingX={graphPaddingX}
+                          selected={isSelected}
+                        />
                       ) : (
                         <GitCommitHorizontal
                           aria-hidden="true"
@@ -514,38 +547,49 @@ export function HistoryView({
 
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex items-center gap-1.5">
-                          <span className="type-compact-medium min-w-0 flex-1 truncate text-[var(--text-primary)]">
+                          <span
+                            className={cn(
+                              'min-w-0 flex-1 truncate',
+                              isSelected
+                                ? 'type-compact-medium text-[var(--text-primary)]'
+                                : 'type-compact text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]',
+                            )}
+                          >
                             {commit.subject}
                           </span>
-                          {visibleRefs.map((refItem) => {
-                            const matchedBranch = findBranchForRef(refItem)
-                            return (
-                              <span
-                                key={`${refItem.kind}:${refItem.name}`}
-                                onContextMenu={
-                                  matchedBranch
-                                    ? (event) => {
-                                        event.preventDefault()
-                                        event.stopPropagation()
-                                        onOpenBranchMenu(
-                                          matchedBranch,
-                                          event.clientX,
-                                          event.clientY,
-                                          event.currentTarget,
-                                        )
-                                      }
-                                    : undefined
-                                }
-                                className={cn(
-                                  'type-badge shrink-0 max-w-[92px] truncate rounded-[var(--radius-xs)] border px-1.5 py-0 font-mono',
-                                  matchedBranch && 'cursor-context-menu hover:border-[var(--border-hover)]',
-                                  refPillClasses(refItem.kind),
-                                )}
-                              >
-                                {refItem.name}
-                              </span>
-                            )
-                          })}
+                          {primaryRef && (
+                            <span
+                              onContextMenu={
+                                matchedBranch
+                                  ? (event) => {
+                                      event.preventDefault()
+                                      event.stopPropagation()
+                                      onOpenBranchMenu(
+                                        matchedBranch,
+                                        event.clientX,
+                                        event.clientY,
+                                        event.currentTarget,
+                                      )
+                                    }
+                                  : undefined
+                              }
+                              className={cn(
+                                'type-badge shrink-0 max-w-[84px] truncate rounded-[var(--radius-xs)] border px-1.5 py-0 font-mono',
+                                matchedBranch && 'cursor-context-menu hover:border-[var(--border-hover)]',
+                                refPillClasses(primaryRef.kind),
+                              )}
+                            >
+                              {primaryRef.name}
+                            </span>
+                          )}
+                          {commit.refs.length > 1 && (
+                            <span
+                              title={commit.refs.map((r) => r.name).join(', ')}
+                              className="type-badge shrink-0 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--surface-raised)] px-1 py-0 font-mono text-[var(--text-tertiary)]"
+                            >
+                              +{commit.refs.length - 1}
+                            </span>
+                          )}
                         </div>
 
                         <div className="flex items-center justify-between gap-2">
@@ -580,7 +624,7 @@ export function HistoryView({
                             event.currentTarget,
                           )
                         }}
-                        className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface-raised)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                        className="focus-ring pointer-events-none absolute right-1.5 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--surface)] text-[var(--text-tertiary)] opacity-0 shadow-[var(--shadow-subtle)] transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 cursor-pointer"
                       >
                         <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
                       </button>
@@ -635,6 +679,7 @@ export function HistoryView({
           onDiffModeChange={onDiffModeChange}
           onRequestMergeCommit={onRequestMergeCommit}
           onRequestCreateBranchFromCommit={onRequestCreateBranchFromCommit}
+          onOpenCommitMenu={onOpenCommitMenu}
           onOpenBranchMenu={onOpenBranchMenu}
           onCopyHash={onCopyHash}
           onCopyPath={onCopyPath}

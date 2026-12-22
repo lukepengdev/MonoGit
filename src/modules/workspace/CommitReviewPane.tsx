@@ -1,10 +1,12 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type WheelEvent,
 } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
@@ -15,6 +17,7 @@ import {
   FolderOpen,
   GitBranch,
   GitMerge,
+  MoreHorizontal,
 } from 'lucide-react'
 import { Button, CapsuleBadge, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
@@ -30,6 +33,7 @@ import {
   computeDefaultExpandedPaths,
   formatCommitFileDisplay,
   isBinaryCommitFile,
+  parseCommitBodyBlocks,
   sumCommitStats,
   type CollapseReason,
 } from './commit-review-helpers'
@@ -40,7 +44,12 @@ import {
   UnifiedLineRow,
 } from './diff-rows'
 import type { DiffViewMode } from './DiffViewerPane'
-import { isImagePath, isVectorImage, resolveCommitImageSources } from './image-helpers'
+import {
+  imageFormatLabel,
+  isImagePath,
+  isVectorImage,
+  resolveCommitImageSources,
+} from './image-helpers'
 import { ImageCompareCanvas, useImageCompareMode } from './ImageCompareCanvas'
 import { SegmentedControl } from './ImagePreviewParts'
 import { ReviewOutline } from './ReviewOutline'
@@ -53,7 +62,7 @@ const HUNK_HEADER_HEIGHT = 32
 const NOTICE_HEIGHT = 44
 const IMAGE_PREVIEW_HEIGHT = 360
 const FILE_GAP_HEIGHT = 20
-const END_ROW_HEIGHT = 56
+const END_ROW_HEIGHT = 64
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set()
 
 export interface CommitReviewPaneProps {
@@ -70,6 +79,12 @@ export interface CommitReviewPaneProps {
   onDiffModeChange: (mode: DiffViewMode) => void
   onRequestMergeCommit: (target: MergeRequestTarget) => void
   onRequestCreateBranchFromCommit: (req: CreateBranchDialogRequest) => void
+  onOpenCommitMenu: (
+    commit: CommitSummary,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
   onOpenBranchMenu: (
     branch: BranchInfo,
     clientX: number,
@@ -130,10 +145,10 @@ function ChangeRatioBar({
 
 /**
  * 历史视图右栏「文档流审阅」画布：
- * - 单一虚拟滚动容器展示提交大标题、完整说明与全部文件连续 Diff
- * - 滚过头部后渐显迷你提交条，当前文件头吸顶并在接近文件末尾时平滑顶推
- * - 右侧 28px 迷你大纲细条随滚动高亮当前文件，悬停展开跳转浮层
- * - 按视口内可见且已展开文件懒加载 Diff，大文件/生成文件/多文件提交默认折叠守住内存
+ * - 普通文档流提交头部 + `scrollMargin` 虚拟滚动文件 Diff 卡片，全宽自适应且无头部重叠
+ * - 滚过头部后淡入迷你提交条，当前文件头吸顶对齐卡片边框并在文件末尾平滑顶推
+ * - 右侧 28px 迷你大纲细条随滚动高亮当前文件，悬停或聚焦展开跳转浮层
+ * - 按视口内可见且已展开文件懒加载 Diff，保持锚点稳定不跳动
  */
 export function CommitReviewPane({
   repoPath,
@@ -149,6 +164,7 @@ export function CommitReviewPane({
   onDiffModeChange,
   onRequestMergeCommit,
   onRequestCreateBranchFromCommit,
+  onOpenCommitMenu,
   onOpenBranchMenu,
   onCopyHash,
   onCopyPath,
@@ -159,10 +175,22 @@ export function CommitReviewPane({
   const lineHeight = codeRowHeight(codeFontSize)
 
   const scrollRef = useRef<HTMLDivElement>(null)
+  const headerRef = useRef<HTMLDivElement>(null)
   const pinnedHeaderRef = useRef<HTMLDivElement>(null)
   const fileScrollLeftRef = useRef<Map<string, number>>(new Map())
   const expectedScrollLeftRef = useRef<WeakMap<HTMLElement, number>>(new WeakMap())
+  const pendingJumpFileIndexRef = useRef<number | null>(null)
+  const suppressAnchorRef = useRef(false)
+  const anchorRef = useRef<{
+    commitHash: string
+    diffMode: DiffViewMode
+    fileIndex: number
+    fileStart: number
+  } | null>(null)
   const syncOverlayRef = useRef<() => void>(() => {})
+
+  const [headerHeight, setHeaderHeight] = useState(0)
+  const [scrollbarWidth, setScrollbarWidth] = useState(0)
 
   const { diffs, ensureLoaded, retryFile } = useCommitFileDiffs(repoPath, commit.hash)
   const [compareMode, setCompareMode] = useImageCompareMode()
@@ -201,6 +229,8 @@ export function CommitReviewPane({
   const svgSourcePaths =
     svgSourceState.hash === commit.hash ? svgSourceState.paths : EMPTY_STRING_SET
 
+  const bodyBlocks = useMemo(() => parseCommitBodyBlocks(commit.body), [commit.body])
+
   const { rows, fileHeaderIndexes, fileEndIndexes } = useMemo(
     () =>
       buildReviewRows({
@@ -226,14 +256,13 @@ export function CommitReviewPane({
 
   const virtualizer = useVirtualizer({
     count: rows.length,
+    scrollMargin: headerHeight,
     getScrollElement: () => scrollRef.current,
     getItemKey: (index) => rows[index]?.key ?? index,
     estimateSize: (index) => {
       const row = rows[index]
       if (!row) return lineHeight
       switch (row.type) {
-        case 'commit-header':
-          return commit.body ? 240 : 148
         case 'file-header':
           return FILE_HEADER_HEIGHT
         case 'hunk-header':
@@ -255,18 +284,56 @@ export function CommitReviewPane({
   })
 
   const virtualItems = virtualizer.getVirtualItems()
+  const totalListSize = virtualizer.getTotalSize()
 
+  // 仅当行高或分栏模式变更时重算虚拟行缓存，容器缩放不触发 measure()
   useLayoutEffect(() => {
     virtualizer.measure()
-  }, [virtualizer, commit.hash, uiFontSize, codeFontSize, diffMode])
+    virtualizer.getTotalSize()
+  }, [virtualizer, codeFontSize, diffMode])
 
-  useEffect(() => {
+  // 切换提交时在首帧前清空横向滚动记忆与位置状态
+  useLayoutEffect(() => {
     fileScrollLeftRef.current.clear()
+    pendingJumpFileIndexRef.current = null
+    suppressAnchorRef.current = false
+    anchorRef.current = null
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0
     }
     setOverlay({ showMiniBar: false, activeFileIndex: -1, pinnedFileIndex: null })
   }, [commit.hash])
+
+  const measureHeaderAndScrollbar = useCallback(() => {
+    const headerEl = headerRef.current
+    const scroller = scrollRef.current
+    if (headerEl) {
+      const nextHeight = headerEl.offsetHeight
+      setHeaderHeight((prev) => (prev === nextHeight ? prev : nextHeight))
+    }
+    if (scroller) {
+      const nextScrollbar = Math.max(0, scroller.offsetWidth - scroller.clientWidth)
+      setScrollbarWidth((prev) => (prev === nextScrollbar ? prev : nextScrollbar))
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    measureHeaderAndScrollbar()
+  }, [measureHeaderAndScrollbar, commit, commitFiles.length, uiFontSize, diffMode, rows.length])
+
+  useEffect(() => {
+    const headerEl = headerRef.current
+    const scroller = scrollRef.current
+    if (!headerEl && !scroller) return
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      measureHeaderAndScrollbar()
+      syncOverlayRef.current()
+    })
+    if (headerEl) observer.observe(headerEl)
+    if (scroller) observer.observe(scroller)
+    return () => observer.disconnect()
+  }, [measureHeaderAndScrollbar])
 
   // 视口内可见且已展开的文本文件按需懒加载
   useEffect(() => {
@@ -275,7 +342,7 @@ export function CommitReviewPane({
     const seen = new Set<string>()
     for (const vItem of virtualItems) {
       const row = rows[vItem.index]
-      if (!row || row.type === 'commit-header' || row.type === 'file-gap' || row.type === 'end') {
+      if (!row || row.type === 'file-gap' || row.type === 'end') {
         continue
       }
       const file = commitFiles[row.fileIndex]
@@ -303,31 +370,68 @@ export function CommitReviewPane({
     virtualItems,
   ])
 
+  const recordAnchor = useCallback(() => {
+    const scroller = scrollRef.current
+    if (!scroller || scroller.scrollTop <= 0 || fileHeaderIndexes.length === 0) {
+      anchorRef.current = null
+      return
+    }
+    virtualizer.getTotalSize()
+    const cache = virtualizer.measurementsCache
+    const stickyTop = scroller.scrollTop + MINI_BAR_HEIGHT
+    let anchorFile = 0
+    for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
+      const start = cache[fileHeaderIndexes[i]]?.start ?? 0
+      if (start <= stickyTop) {
+        anchorFile = i
+      } else {
+        break
+      }
+    }
+    const rowIndex = fileHeaderIndexes[anchorFile]
+    const fileStart = rowIndex !== undefined ? (cache[rowIndex]?.start ?? 0) : 0
+    anchorRef.current = {
+      commitHash: commit.hash,
+      diffMode,
+      fileIndex: anchorFile,
+      fileStart,
+    }
+  }, [commit.hash, diffMode, fileHeaderIndexes, virtualizer])
+
   const syncOverlayFromScroll = useCallback(() => {
     const scroller = scrollRef.current
     if (!scroller) return
-    const scrollTop = scroller.scrollTop
+    virtualizer.getTotalSize()
     const cache = virtualizer.measurementsCache
-    const commitHeaderEnd = cache[0]?.end ?? 160
-    const nextShowMiniBar =
-      rows.length > 1 && scrollTop >= Math.max(48, commitHeaderEnd - MINI_BAR_HEIGHT - 12)
+    const scrollTop = scroller.scrollTop
+    const commitHeaderEnd = headerHeight || (cache[0]?.start ?? 160)
+    const miniBarThreshold = Math.min(
+      Math.max(0, commitHeaderEnd - MINI_BAR_HEIGHT),
+      Math.max(48, commitHeaderEnd - MINI_BAR_HEIGHT - 12),
+    )
 
     const stickyTop = scrollTop + MINI_BAR_HEIGHT
     let nextActiveFileIndex = -1
     if (fileHeaderIndexes.length > 0) {
-      const firstFileStart = cache[fileHeaderIndexes[0]]?.start ?? commitHeaderEnd
-      if (stickyTop + 48 >= firstFileStart) {
-        let candidateRowIdx = fileHeaderIndexes[0]
-        for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
-          const rowIdx = fileHeaderIndexes[i]
-          const start = cache[rowIdx]?.start ?? 0
-          if (start <= stickyTop + 64) {
-            candidateRowIdx = rowIdx
-          } else {
-            break
+      const atBottom =
+        scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8
+      if (atBottom) {
+        nextActiveFileIndex = fileHeaderIndexes.length - 1
+      } else {
+        const firstFileStart = cache[fileHeaderIndexes[0]]?.start ?? commitHeaderEnd
+        if (stickyTop + 48 >= firstFileStart) {
+          let candidateRowIdx = fileHeaderIndexes[0]
+          for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
+            const rowIdx = fileHeaderIndexes[i]
+            const start = cache[rowIdx]?.start ?? 0
+            if (start <= stickyTop + 64) {
+              candidateRowIdx = rowIdx
+            } else {
+              break
+            }
           }
+          nextActiveFileIndex = activeFileIndexAt(fileHeaderIndexes, candidateRowIdx)
         }
-        nextActiveFileIndex = activeFileIndexAt(fileHeaderIndexes, candidateRowIdx)
       }
     }
 
@@ -356,6 +460,11 @@ export function CommitReviewPane({
       }
     }
 
+    const nextShowMiniBar =
+      commitFiles.length > 0 &&
+      scrollTop > 0 &&
+      (scrollTop >= miniBarThreshold || nextPinnedFileIndex !== null)
+
     if (pinnedHeaderRef.current) {
       pinnedHeaderRef.current.style.transform = `translateY(${pinnedTransformY}px)`
     }
@@ -371,31 +480,67 @@ export function CommitReviewPane({
             pinnedFileIndex: nextPinnedFileIndex,
           },
     )
-  }, [commitFiles, expanded, fileEndIndexes, fileHeaderIndexes, rows.length, virtualizer])
+  }, [commitFiles, expanded, fileEndIndexes, fileHeaderIndexes, headerHeight, virtualizer])
 
   syncOverlayRef.current = syncOverlayFromScroll
 
+  // 处理大纲跳转待定目标、懒加载完成后的滚动锚点补偿，以及覆盖层状态同步
   useLayoutEffect(() => {
-    syncOverlayFromScroll()
-  }, [syncOverlayFromScroll, rows, lineHeight, overlay.pinnedFileIndex])
+    const scroller = scrollRef.current
+    virtualizer.getTotalSize()
+    const cache = virtualizer.measurementsCache
 
-  useEffect(() => {
-    const el = scrollRef.current
-    if (!el || typeof ResizeObserver === 'undefined') return
-    let rafId = 0
-    const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(rafId)
-      rafId = requestAnimationFrame(() => {
-        virtualizer.measure()
-        syncOverlayRef.current()
-      })
-    })
-    observer.observe(el)
-    return () => {
-      cancelAnimationFrame(rafId)
-      observer.disconnect()
+    const pendingIdx = pendingJumpFileIndexRef.current
+    if (pendingIdx !== null) {
+      const rowIndex = fileHeaderIndexes[pendingIdx]
+      const start = rowIndex !== undefined ? cache[rowIndex]?.start : undefined
+      if (start !== undefined) {
+        pendingJumpFileIndexRef.current = null
+        suppressAnchorRef.current = false
+        virtualizer.scrollToOffset(Math.max(0, start - MINI_BAR_HEIGHT))
+        syncOverlayFromScroll()
+        recordAnchor()
+        return
+      }
     }
-  }, [virtualizer])
+
+    const anchor = anchorRef.current
+    if (
+      !suppressAnchorRef.current &&
+      scroller &&
+      scroller.scrollTop > 0 &&
+      anchor &&
+      anchor.commitHash === commit.hash &&
+      anchor.diffMode === diffMode
+    ) {
+      const rowIndex = fileHeaderIndexes[anchor.fileIndex]
+      const nextStart = rowIndex !== undefined ? cache[rowIndex]?.start : undefined
+      if (nextStart !== undefined && Math.abs(nextStart - anchor.fileStart) >= 1) {
+        const delta = nextStart - anchor.fileStart
+        virtualizer.scrollToOffset(Math.max(0, scroller.scrollTop + delta))
+      }
+    }
+
+    suppressAnchorRef.current = false
+    syncOverlayFromScroll()
+    recordAnchor()
+  }, [
+    commit.hash,
+    diffMode,
+    fileHeaderIndexes,
+    headerHeight,
+    lineHeight,
+    overlay.pinnedFileIndex,
+    recordAnchor,
+    rows,
+    syncOverlayFromScroll,
+    virtualizer,
+  ])
+
+  const handleScroll = useCallback(() => {
+    syncOverlayFromScroll()
+    recordAnchor()
+  }, [recordAnchor, syncOverlayFromScroll])
 
   const handleCodeScroll = useCallback((key: string, sourceEl: HTMLDivElement) => {
     const expected = expectedScrollLeftRef.current.get(sourceEl)
@@ -418,18 +563,70 @@ export function CommitReviewPane({
     }
   }, [])
 
+  // 在短行或行号栏上横向触控板滑动时，同步驱动同文件（或同侧）的超长代码列
+  const handleCodeWheel = useCallback(
+    (baseScrollKey: string, isSplit: boolean, event: WheelEvent<HTMLDivElement>) => {
+      if (Math.abs(event.deltaX) <= Math.abs(event.deltaY) || event.deltaX === 0) return
+      const target = event.target instanceof HTMLElement ? event.target : null
+      const codeBox = target?.closest<HTMLDivElement>('[data-review-code-scroll]') ?? null
+      if (codeBox && codeBox.scrollWidth > codeBox.clientWidth + 1) return
+
+      let targetKey = codeBox?.dataset.reviewCodeScroll
+      if (!targetKey) {
+        if (isSplit) {
+          const rect = event.currentTarget.getBoundingClientRect()
+          const side = event.clientX < rect.left + rect.width / 2 ? 'L' : 'R'
+          targetKey = `${baseScrollKey}:${side}`
+        } else {
+          targetKey = baseScrollKey
+        }
+      }
+
+      const container = scrollRef.current
+      if (!container) return
+      const peers = container.querySelectorAll<HTMLDivElement>('[data-review-code-scroll]')
+      let maxScroll = 0
+      for (const peer of peers) {
+        if (peer.dataset.reviewCodeScroll !== targetKey) continue
+        maxScroll = Math.max(maxScroll, peer.scrollWidth - peer.clientWidth)
+      }
+      if (maxScroll <= 1) return
+
+      const currentLeft = fileScrollLeftRef.current.get(targetKey) ?? 0
+      const nextLeft = Math.max(0, Math.min(maxScroll, currentLeft + event.deltaX))
+      if (Math.abs(nextLeft - currentLeft) < 0.5) return
+
+      fileScrollLeftRef.current.set(targetKey, nextLeft)
+      for (const peer of peers) {
+        if (peer.dataset.reviewCodeScroll !== targetKey) continue
+        const clamped = Math.min(nextLeft, Math.max(0, peer.scrollWidth - peer.clientWidth))
+        if (Math.abs(peer.scrollLeft - clamped) >= 1) {
+          expectedScrollLeftRef.current.set(peer, clamped)
+          peer.scrollLeft = clamped
+        }
+      }
+    },
+    [],
+  )
+
   const scrollToFileStart = useCallback(
     (fileIndex: number) => {
       const rowIndex = fileHeaderIndexes[fileIndex]
       if (rowIndex === undefined) return
-      const info = virtualizer.getOffsetForIndex(rowIndex, 'start')
-      const offset = info ? info[0] : (virtualizer.measurementsCache[rowIndex]?.start ?? 0)
-      virtualizer.scrollToOffset(Math.max(0, offset - MINI_BAR_HEIGHT))
+      virtualizer.getTotalSize()
+      const start = virtualizer.measurementsCache[rowIndex]?.start
+      if (start !== undefined) {
+        virtualizer.scrollToOffset(Math.max(0, start - MINI_BAR_HEIGHT))
+      } else {
+        virtualizer.scrollToIndex(rowIndex, { align: 'start' })
+      }
     },
     [fileHeaderIndexes, virtualizer],
   )
 
   const handleJumpToTop = useCallback(() => {
+    pendingJumpFileIndexRef.current = null
+    suppressAnchorRef.current = true
     virtualizer.scrollToOffset(0)
   }, [virtualizer])
 
@@ -437,11 +634,15 @@ export function CommitReviewPane({
     (fileIndex: number) => {
       const file = commitFiles[fileIndex]
       if (!file) return
+      suppressAnchorRef.current = true
       if (!expanded.has(file.path)) {
+        pendingJumpFileIndexRef.current = fileIndex
         const next = new Set(expanded)
         next.add(file.path)
         setExpandedOverride({ hash: commit.hash, files: commitFiles, paths: next })
+        return
       }
+      pendingJumpFileIndexRef.current = null
       scrollToFileStart(fileIndex)
     },
     [commit.hash, commitFiles, expanded, scrollToFileStart],
@@ -451,6 +652,7 @@ export function CommitReviewPane({
     (fileIndex: number) => {
       const file = commitFiles[fileIndex]
       if (!file) return
+      suppressAnchorRef.current = true
       const isExpanded = expanded.has(file.path)
       const next = new Set(expanded)
       if (isExpanded) {
@@ -460,8 +662,9 @@ export function CommitReviewPane({
       }
       setExpandedOverride({ hash: commit.hash, files: commitFiles, paths: next })
 
-      // 若用户是在吸顶状态折叠已滚过头部的文件，把滚动位置拉回该文件头，避免直接跳进下一文件
+      // 若在吸顶状态折叠已滚过头部的文件，将滚动位置拉回该文件头，避免直接跳入下一文件
       if (isExpanded && scrollRef.current) {
+        virtualizer.getTotalSize()
         const rowIndex = fileHeaderIndexes[fileIndex]
         const start =
           rowIndex !== undefined ? (virtualizer.measurementsCache[rowIndex]?.start ?? 0) : 0
@@ -474,6 +677,7 @@ export function CommitReviewPane({
   )
 
   const toggleExpandAll = useCallback(() => {
+    suppressAnchorRef.current = true
     const next = allExpanded
       ? new Set<string>()
       : new Set(commitFiles.map((file) => file.path))
@@ -507,6 +711,7 @@ export function CommitReviewPane({
 
       const scroller = scrollRef.current
       if (!scroller) return
+      virtualizer.getTotalSize()
       const stickyTop = scroller.scrollTop + MINI_BAR_HEIGHT
       const cache = virtualizer.measurementsCache
 
@@ -581,17 +786,20 @@ export function CommitReviewPane({
     const isSvg = isVectorImage(file.path)
     const svgShowSource = isSvg && svgSourcePaths.has(file.path)
     const showImageControls = isExpanded && isImage
-    const canCompareImages = showImageControls && !svgShowSource && file.status === 'M'
+    const canCompareImages =
+      showImageControls && !svgShowSource && file.status !== 'A' && file.status !== 'D'
     const hasStats = file.additions !== null || file.deletions !== null
     const collapseLabel = !isExpanded ? formatCollapseLabel(file, collapseReason) : null
 
     return (
       <div
         className={cn(
-          'flex h-full items-center justify-between gap-2 border-x border-t border-[var(--border)] bg-[var(--surface)] px-3',
-          !pinned && isLastInFile
-            ? 'rounded-[var(--radius-subpanel)] border-b'
-            : 'rounded-t-[var(--radius-subpanel)] border-b border-b-[var(--border-subtle)]',
+          'flex h-full items-center justify-between gap-2 border-x border-[var(--border)] bg-[var(--surface)] px-3',
+          pinned
+            ? 'rounded-none border-t-0 border-b border-b-[var(--border-subtle)]'
+            : isLastInFile
+              ? 'rounded-[var(--radius-subpanel)] border-t border-b'
+              : 'rounded-t-[var(--radius-subpanel)] border-t border-b border-b-[var(--border-subtle)]',
         )}
       >
         <button
@@ -619,26 +827,34 @@ export function CommitReviewPane({
             {file.status}
           </span>
 
-          <span className="type-meta-mono flex min-w-0 items-baseline truncate">
+          <span className="type-compact flex min-w-0 items-baseline overflow-hidden font-mono">
             {file.origPath && file.origPath !== file.path ? (
               <span className="truncate text-[var(--text-primary)]">{fullPath}</span>
             ) : (
               <>
                 {dirPath && (
-                  <span className="truncate text-[var(--text-tertiary)]">{dirPath}/</span>
+                  <span className="min-w-0 shrink truncate text-[var(--text-tertiary)]">
+                    {dirPath}/
+                  </span>
                 )}
-                <span className="shrink-0 font-semibold text-[var(--text-primary)]">
+                <span className="min-w-0 shrink-[0.15] truncate font-semibold text-[var(--text-primary)]">
                   {fileName}
                 </span>
               </>
             )}
           </span>
 
-          {hasStats && (
+          {hasStats ? (
             <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
               <span className="text-[var(--success)]">+{file.additions ?? 0}</span>
               <span className="text-[var(--danger)]">-{file.deletions ?? 0}</span>
             </span>
+          ) : (
+            isImage && (
+              <span className="type-badge shrink-0 font-mono text-[var(--text-tertiary)]">
+                {imageFormatLabel(file.path)}
+              </span>
+            )
           )}
 
           {hasStats && (
@@ -659,6 +875,7 @@ export function CommitReviewPane({
         <div className="flex shrink-0 items-center gap-1.5">
           {showImageControls && isSvg && (
             <SegmentedControl
+              size="sm"
               ariaLabel={t('workspace.image.svgAria')}
               value={svgShowSource ? 'source' : 'preview'}
               onChange={(next) => toggleSvgSource(file.path, next === 'source')}
@@ -668,8 +885,9 @@ export function CommitReviewPane({
               ]}
             />
           )}
-          {canCompareImages && !svgShowSource && (
+          {canCompareImages && (
             <SegmentedControl
+              size="sm"
               ariaLabel={t('workspace.image.compareAria')}
               value={compareMode}
               onChange={setCompareMode}
@@ -711,37 +929,46 @@ export function CommitReviewPane({
   const renderCommitHeader = () => {
     const authorInitial = (commit.authorName.trim()[0] || '?').toUpperCase()
     const hasStats = totalStats.additions > 0 || totalStats.deletions > 0
+    const hasLiteralHeadRef = commit.refs.some((r) => r.name === 'HEAD')
 
     return (
-      <article className="w-full px-4 pb-5 pt-5 sm:px-5">
-        <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
+      <article className="w-full px-6 pb-6 pt-7 lg:px-8">
+        <div className="mb-3 flex flex-wrap items-center gap-2">
           {commit.refs.map((refItem) => {
             const matchedBranch = findBranchForRef(refItem)
+            const showHeadCompanion =
+              refItem.kind === 'head' && refItem.name !== 'HEAD' && !hasLiteralHeadRef
             return (
-              <span
-                key={`header-${refItem.kind}:${refItem.name}`}
-                onContextMenu={
-                  matchedBranch
-                    ? (event) => {
-                        event.preventDefault()
-                        event.stopPropagation()
-                        onOpenBranchMenu(
-                          matchedBranch,
-                          event.clientX,
-                          event.clientY,
-                          event.currentTarget,
-                        )
-                      }
-                    : undefined
-                }
-                className={cn(
-                  'type-badge rounded-[var(--radius-xs)] border px-1.5 py-0 font-mono',
-                  matchedBranch && 'cursor-context-menu hover:border-[var(--border-hover)]',
-                  refPillClasses(refItem.kind),
+              <Fragment key={`header-${refItem.kind}:${refItem.name}`}>
+                <span
+                  onContextMenu={
+                    matchedBranch
+                      ? (event) => {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          onOpenBranchMenu(
+                            matchedBranch,
+                            event.clientX,
+                            event.clientY,
+                            event.currentTarget,
+                          )
+                        }
+                      : undefined
+                  }
+                  className={cn(
+                    'type-badge rounded-[var(--radius-xs)] border px-1.5 py-0 font-mono',
+                    matchedBranch && 'cursor-context-menu hover:border-[var(--border-hover)]',
+                    refPillClasses(refItem.kind),
+                  )}
+                >
+                  {refItem.name}
+                </span>
+                {showHeadCompanion && (
+                  <span className="type-badge rounded-[var(--radius-xs)] border border-[var(--border-hover)] bg-[var(--surface)] px-1.5 py-0 font-mono text-[var(--text-primary)]">
+                    HEAD
+                  </span>
                 )}
-              >
-                {refItem.name}
-              </span>
+              </Fragment>
             )
           })}
 
@@ -754,7 +981,7 @@ export function CommitReviewPane({
               type="button"
               onClick={() => onCopyHash(commit.hash)}
               aria-label={t('workspace.history.copyHash')}
-              className="focus-ring type-meta-mono inline-flex h-5 items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--surface-raised)] px-2 text-[var(--text-tertiary)] transition-[color,background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              className="focus-ring type-meta-mono inline-flex h-6 items-center gap-1 rounded-[var(--radius-xs)] px-1.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               <span>{commit.shortHash}</span>
               <Copy className="h-3 w-3" strokeWidth={1.65} />
@@ -762,12 +989,12 @@ export function CommitReviewPane({
           </Tooltip>
         </div>
 
-        <h2 className="type-dialog-title text-[var(--text-primary)]">{commit.subject}</h2>
+        <h1 className="type-page-title break-words text-[var(--text-primary)]">{commit.subject}</h1>
 
-        <div className="type-meta mt-2.5 flex flex-wrap items-center gap-2 text-[var(--text-tertiary)]">
+        <div className="type-meta mt-3 flex flex-wrap items-center gap-2 text-[var(--text-tertiary)]">
           <span
             aria-hidden="true"
-            className="type-badge inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
+            className="type-badge inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
           >
             {authorInitial}
           </span>
@@ -785,13 +1012,31 @@ export function CommitReviewPane({
           </span>
         </div>
 
-        {commit.body && (
-          <p className="type-body mt-4 max-w-[96ch] whitespace-pre-wrap text-[var(--text-secondary)]">
-            {commit.body}
-          </p>
+        {bodyBlocks.length > 0 && (
+          <div className="mt-4 max-w-[90ch] space-y-2.5">
+            {bodyBlocks.map((block, index) =>
+              block.type === 'list' ? (
+                <ul
+                  key={index}
+                  className="type-body list-disc space-y-1 pl-5 text-[var(--text-secondary)]"
+                >
+                  {block.items.map((item, itemIdx) => (
+                    <li key={itemIdx}>{item}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p
+                  key={index}
+                  className="type-body whitespace-pre-wrap text-[var(--text-secondary)]"
+                >
+                  {block.text}
+                </p>
+              ),
+            )}
+          </div>
         )}
 
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <Button
               variant="secondary"
@@ -836,6 +1081,24 @@ export function CommitReviewPane({
                 {t('workspace.history.mergeAction', { target: targetBranchLabel })}
               </Button>
             </Tooltip>
+
+            <Tooltip
+              content={t('history.menu.ariaLabel', { hash: commit.shortHash })}
+              side="bottom"
+            >
+              <Button
+                variant="secondary"
+                size="icon-sm"
+                aria-haspopup="menu"
+                aria-label={t('history.menu.ariaLabel', { hash: commit.shortHash })}
+                onClick={(event) => {
+                  const rect = event.currentTarget.getBoundingClientRect()
+                  onOpenCommitMenu(commit, rect.left, rect.bottom + 4, event.currentTarget)
+                }}
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </Button>
+            </Tooltip>
           </div>
 
           {commitFiles.length > 0 && (
@@ -854,20 +1117,21 @@ export function CommitReviewPane({
                 <ChangeRatioBar
                   additions={totalStats.additions}
                   deletions={totalStats.deletions}
-                  widthClass="w-16 hidden sm:flex"
+                  widthClass="w-20 sm:w-24 hidden sm:flex"
                 />
               )}
 
               <Button
                 variant="ghost"
                 size="sm"
-                className="type-meta h-7 px-2"
+                className="type-meta px-2.5"
                 onClick={toggleExpandAll}
               >
                 {allExpanded ? t('review.collapseAll') : t('review.expandAll')}
               </Button>
 
               <SegmentedControl
+                size="md"
                 ariaLabel={t('workspace.diff.viewModeAria')}
                 value={diffMode}
                 onChange={onDiffModeChange}
@@ -899,7 +1163,7 @@ export function CommitReviewPane({
           <Button
             variant="ghost"
             size="sm"
-            className="h-7 px-2.5 type-meta"
+            className="type-meta h-7 px-2.5"
             onClick={() => retryFile(file.path)}
           >
             {t('review.retry')}
@@ -934,12 +1198,15 @@ export function CommitReviewPane({
     <div className="flex min-h-0 min-w-0 flex-1 bg-[var(--bg)]">
       {/* 主审阅滚动区 + 顶部迷你条与吸顶文件头覆盖层 */}
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-20">
+        <div
+          style={{ right: `${scrollbarWidth}px` }}
+          className="pointer-events-none absolute left-0 top-0 z-20"
+        >
           {/* 迷你提交条 */}
           <div
             aria-hidden={!overlay.showMiniBar}
             className={cn(
-              'flex h-11 items-center gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg)]/90 px-4 backdrop-blur-md transition-opacity duration-150 sm:px-5',
+              'flex h-11 items-center gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg)]/90 px-6 backdrop-blur-md transition-opacity duration-150 lg:px-8',
               overlay.showMiniBar ? 'pointer-events-auto opacity-100' : 'opacity-0',
             )}
           >
@@ -958,7 +1225,7 @@ export function CommitReviewPane({
               )}
               <Tooltip content={t('review.backToTop')} side="bottom">
                 <Button
-                  variant="ghost"
+                  variant="secondary"
                   size="icon-sm"
                   className="h-7 w-7 shrink-0"
                   aria-label={t('review.backToTop')}
@@ -971,12 +1238,12 @@ export function CommitReviewPane({
             </div>
           </div>
 
-          {/* 吸顶文件头（随滚动位置无缝顶推） */}
+          {/* 吸顶文件头（对齐卡片宽度，随滚动位置无缝顶推） */}
           {overlay.pinnedFileIndex !== null && pinnedFile && (
             <div className="h-11 overflow-hidden">
               <div
                 ref={pinnedHeaderRef}
-                className="pointer-events-auto h-11 w-full bg-[var(--bg)] px-4 sm:px-5"
+                className="pointer-events-auto h-11 w-full px-6 lg:px-8"
               >
                 {renderFileHeader(
                   overlay.pinnedFileIndex,
@@ -990,164 +1257,199 @@ export function CommitReviewPane({
           )}
         </div>
 
-        {/* 单一虚拟滚动容器 */}
+        {/* 单一滚动容器：普通流提交头 + scrollMargin 虚拟文件流 */}
         <div
           ref={scrollRef}
-          onScroll={syncOverlayFromScroll}
+          onScroll={handleScroll}
           className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain"
         >
-          <div className="relative w-full" style={{ height: `${virtualizer.getTotalSize()}px` }}>
-            {virtualItems.map((vItem) => {
-              const row = rows[vItem.index]
-              if (!row) return null
+          <div ref={headerRef} className="w-full">
+            {renderCommitHeader()}
+          </div>
 
-              if (row.type === 'commit-header') {
-                return (
-                  <div
-                    key={row.key}
-                    ref={virtualizer.measureElement}
-                    data-index={vItem.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${vItem.start}px)`,
-                    }}
-                  >
-                    {renderCommitHeader()}
-                  </div>
-                )
-              }
+          {commitFiles.length > 0 ? (
+            <div className="relative w-full" style={{ height: `${totalListSize}px` }}>
+              {virtualItems.map((vItem) => {
+                const row = rows[vItem.index]
+                if (!row) return null
+                const translateY = vItem.start - headerHeight
 
-              if (row.type === 'file-gap') {
-                return (
-                  <div
-                    key={row.key}
-                    aria-hidden="true"
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
-                    }}
-                  />
-                )
-              }
+                if (row.type === 'file-gap') {
+                  return (
+                    <div
+                      key={row.key}
+                      aria-hidden="true"
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vItem.size}px`,
+                        transform: `translateY(${translateY}px)`,
+                      }}
+                    />
+                  )
+                }
 
-              if (row.type === 'end') {
-                return (
-                  <div
-                    key={row.key}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
-                    }}
-                    className="flex items-center justify-center px-5 text-center sm:px-7"
-                  >
-                    <span className="type-meta text-[var(--text-quaternary)]">
-                      — {t('review.end')} —
-                    </span>
-                  </div>
-                )
-              }
-
-              const file = commitFiles[row.fileIndex]
-              if (!file) return null
-              const cardWrapClass = 'h-full w-full px-4 sm:px-5'
-
-              if (row.type === 'file-header') {
-                return (
-                  <div
-                    key={row.key}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
-                    }}
-                  >
-                    <div className={cardWrapClass}>
-                      {renderFileHeader(
-                        row.fileIndex,
-                        row.expanded,
-                        row.collapseReason,
-                        row.isLastInFile,
-                      )}
+                if (row.type === 'end') {
+                  return (
+                    <div
+                      key={row.key}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vItem.size}px`,
+                        transform: `translateY(${translateY}px)`,
+                      }}
+                      className="flex items-center justify-center px-6 text-center lg:px-8"
+                    >
+                      <span className="type-meta text-[var(--text-quaternary)]">
+                        — {t('review.end')} —
+                      </span>
                     </div>
-                  </div>
-                )
-              }
+                  )
+                }
 
-              const bodyCardClass = cn(
-                'h-full overflow-hidden border-x border-[var(--border)] bg-[var(--surface-raised)]',
-                row.isLastInFile && 'rounded-b-[var(--radius-subpanel)] border-b',
-              )
+                const file = commitFiles[row.fileIndex]
+                if (!file) return null
+                const cardWrapClass = 'h-full w-full px-6 lg:px-8'
 
-              if (row.type === 'image-preview') {
-                const sources = resolveCommitImageSources(file, commit.hash)
-                return (
-                  <div
-                    key={row.key}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
-                    }}
-                  >
-                    <div className={cardWrapClass}>
-                      <div className={cn(bodyCardClass, 'flex flex-col')}>
-                        {sources ? (
-                          <ImageCompareCanvas
-                            repoPath={repoPath}
-                            filePath={file.path}
-                            sources={sources}
-                            mode={compareMode}
+                if (row.type === 'file-header') {
+                  const isPinnedRow = overlay.pinnedFileIndex === row.fileIndex
+                  return (
+                    <div
+                      key={row.key}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vItem.size}px`,
+                        transform: `translateY(${translateY}px)`,
+                      }}
+                    >
+                      <div className={cardWrapClass}>
+                        {isPinnedRow ? (
+                          <div
+                            aria-hidden="true"
+                            className="h-full rounded-t-[var(--radius-subpanel)] border-x border-t border-[var(--border)] bg-[var(--surface)]"
                           />
                         ) : (
-                          renderNotice('binary', file)
+                          renderFileHeader(
+                            row.fileIndex,
+                            row.expanded,
+                            row.collapseReason,
+                            row.isLastInFile,
+                          )
                         )}
                       </div>
                     </div>
-                  </div>
-                )
-              }
+                  )
+                }
 
-              if (row.type === 'notice') {
-                return (
-                  <div
-                    key={row.key}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
-                    }}
-                  >
-                    <div className={cardWrapClass}>
-                      <div className={bodyCardClass}>
-                        {renderNotice(row.notice, file, row.byteSize, row.errorMessage)}
+                const bodyCardClass = cn(
+                  'h-full overflow-hidden border-x border-[var(--border)] bg-[var(--surface-raised)]',
+                  row.isLastInFile && 'rounded-b-[var(--radius-subpanel)] border-b',
+                )
+
+                if (row.type === 'image-preview') {
+                  const sources = resolveCommitImageSources(file, commit.hash)
+                  return (
+                    <div
+                      key={row.key}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vItem.size}px`,
+                        transform: `translateY(${translateY}px)`,
+                      }}
+                    >
+                      <div className={cardWrapClass}>
+                        <div className={cn(bodyCardClass, 'flex flex-col')}>
+                          {sources ? (
+                            <ImageCompareCanvas
+                              repoPath={repoPath}
+                              filePath={file.path}
+                              sources={sources}
+                              mode={compareMode}
+                            />
+                          ) : (
+                            renderNotice('binary', file)
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                )
-              }
+                  )
+                }
 
-              if (row.type === 'hunk-header') {
-                const isFirstContentRow = rows[vItem.index - 1]?.type === 'file-header'
+                if (row.type === 'notice') {
+                  return (
+                    <div
+                      key={row.key}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vItem.size}px`,
+                        transform: `translateY(${translateY}px)`,
+                      }}
+                    >
+                      <div className={cardWrapClass}>
+                        <div className={bodyCardClass}>
+                          {renderNotice(row.notice, file, row.byteSize, row.errorMessage)}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                }
+
+                if (row.type === 'hunk-header') {
+                  const isFirstContentRow = rows[vItem.index - 1]?.type === 'file-header'
+                  return (
+                    <div
+                      key={row.key}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vItem.size}px`,
+                        transform: `translateY(${translateY}px)`,
+                      }}
+                    >
+                      <div className={cardWrapClass}>
+                        <div
+                          className={cn(
+                            'h-full overflow-hidden border-x border-[var(--border)] bg-[var(--surface)]',
+                            row.isLastInFile && 'rounded-b-[var(--radius-subpanel)] border-b',
+                          )}
+                        >
+                          <HunkHeaderText
+                            header={row.header}
+                            borderTop={!isFirstContentRow}
+                            borderBottom={!row.isLastInFile}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )
+                }
+
+                const language = fileLanguages[row.fileIndex] ?? null
+                const scrollKey = `${commit.hash}:${file.path}:${row.type}`
+                const isSplit = row.type === 'split-line'
+                const initialScrollLeft = isSplit
+                  ? (fileScrollLeftRef.current.get(`${scrollKey}:L`) ?? 0)
+                  : (fileScrollLeftRef.current.get(scrollKey) ?? 0)
+                const initialScrollLeftRight = isSplit
+                  ? (fileScrollLeftRef.current.get(`${scrollKey}:R`) ?? 0)
+                  : 0
+
                 return (
                   <div
                     key={row.key}
@@ -1157,73 +1459,42 @@ export function CommitReviewPane({
                       left: 0,
                       width: '100%',
                       height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
+                      transform: `translateY(${translateY}px)`,
                     }}
                   >
                     <div className={cardWrapClass}>
                       <div
-                        className={cn(
-                          'h-full overflow-hidden border-x border-[var(--border)] bg-[var(--surface)]',
-                          row.isLastInFile && 'rounded-b-[var(--radius-subpanel)] border-b',
-                        )}
+                        className={bodyCardClass}
+                        onWheel={(event) => handleCodeWheel(scrollKey, isSplit, event)}
                       >
-                        <HunkHeaderText
-                          header={row.header}
-                          borderTop={!isFirstContentRow}
-                          borderBottom={!row.isLastInFile}
-                        />
+                        {row.type === 'line' ? (
+                          <UnifiedLineRow
+                            row={row.row}
+                            language={language}
+                            scrollInsideCell
+                            codeScrollKey={scrollKey}
+                            initialScrollLeft={initialScrollLeft}
+                            onCodeScroll={handleCodeScroll}
+                          />
+                        ) : (
+                          <SplitLineRow
+                            row={row.row}
+                            language={language}
+                            scrollInsideCell
+                            codeScrollKey={scrollKey}
+                            initialScrollLeft={initialScrollLeft}
+                            initialScrollLeftRight={initialScrollLeftRight}
+                            onCodeScroll={handleCodeScroll}
+                          />
+                        )}
                       </div>
                     </div>
                   </div>
                 )
-              }
-
-              const language = fileLanguages[row.fileIndex] ?? null
-              const scrollKey = `${commit.hash}:${file.path}:${row.type}`
-              const initialScrollLeft = fileScrollLeftRef.current.get(scrollKey) ?? 0
-
-              return (
-                <div
-                  key={row.key}
-                  style={{
-                    position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    width: '100%',
-                    height: `${vItem.size}px`,
-                    transform: `translateY(${vItem.start}px)`,
-                  }}
-                >
-                  <div className={cardWrapClass}>
-                    <div className={bodyCardClass}>
-                      {row.type === 'line' ? (
-                        <UnifiedLineRow
-                          row={row.row}
-                          language={language}
-                          scrollInsideCell
-                          codeScrollKey={scrollKey}
-                          initialScrollLeft={initialScrollLeft}
-                          onCodeScroll={handleCodeScroll}
-                        />
-                      ) : (
-                        <SplitLineRow
-                          row={row.row}
-                          language={language}
-                          scrollInsideCell
-                          codeScrollKey={scrollKey}
-                          initialScrollLeft={initialScrollLeft}
-                          onCodeScroll={handleCodeScroll}
-                        />
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-
-          {commitFiles.length === 0 && (
-            <div className="w-full px-4 py-8 text-center sm:px-5">
+              })}
+            </div>
+          ) : (
+            <div className="w-full px-6 py-8 text-center lg:px-8">
               <span className="type-compact text-[var(--text-tertiary)]">
                 {loadingCommitFiles
                   ? t('workspace.changes.loading')

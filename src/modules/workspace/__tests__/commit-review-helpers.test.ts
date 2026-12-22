@@ -6,6 +6,7 @@ import {
   buildReviewRows,
   computeDefaultExpandedPaths,
   isGeneratedPath,
+  parseCommitBodyBlocks,
   type FileDiffState,
 } from '../commit-review-helpers'
 
@@ -128,22 +129,34 @@ describe('buildReviewRows', () => {
       mode: 'unified',
     })
 
-    expect(fileHeaderIndexes).toEqual([1, 3])
-    expect(rows[0].type).toBe('commit-header')
-    expect(rows[1]).toMatchObject({
+    expect(fileHeaderIndexes).toEqual([0, 2])
+    expect(rows[0]).toMatchObject({
       type: 'file-header',
       fileIndex: 0,
       expanded: false,
       collapseReason: 'generated',
       isLastInFile: true,
     })
-    expect(rows[2]).toEqual({ type: 'file-gap', key: 'gap:abc1234:0:M:package-lock.json' })
-    expect(rows[3]).toMatchObject({
+    expect(rows[1]).toEqual({ type: 'file-gap', key: 'gap:abc1234:0:M:package-lock.json' })
+    expect(rows[2]).toMatchObject({
       type: 'file-header',
       fileIndex: 1,
       expanded: true,
       isLastInFile: false,
     })
+  })
+
+  it('returns empty rows and indexes when there are no files', () => {
+    const emptyRes = buildReviewRows({
+      commitHash: 'empty1',
+      files: [],
+      expanded: new Set(),
+      diffs: new Map(),
+      mode: 'unified',
+    })
+    expect(emptyRes.rows).toEqual([])
+    expect(emptyRes.fileHeaderIndexes).toEqual([])
+    expect(emptyRes.fileEndIndexes).toEqual([])
   })
 
   it('handles loading, error, binary, tooLarge, empty, unified, and split states', () => {
@@ -240,13 +253,37 @@ describe('buildReviewRows', () => {
 describe('activeFileIndexAt', () => {
   it('returns -1 when empty or above the first file header, and resolves active index inside files', () => {
     expect(activeFileIndexAt([], 0)).toBe(-1)
-    const headers = [1, 10, 25]
-    expect(activeFileIndexAt(headers, 0)).toBe(-1)
-    expect(activeFileIndexAt(headers, 1)).toBe(0)
-    expect(activeFileIndexAt(headers, 9)).toBe(0)
-    expect(activeFileIndexAt(headers, 10)).toBe(1)
-    expect(activeFileIndexAt(headers, 24)).toBe(1)
-    expect(activeFileIndexAt(headers, 25)).toBe(2)
+    const headers = [0, 9, 24]
+    expect(activeFileIndexAt(headers, -1)).toBe(-1)
+    expect(activeFileIndexAt(headers, 0)).toBe(0)
+    expect(activeFileIndexAt(headers, 8)).toBe(0)
+    expect(activeFileIndexAt(headers, 9)).toBe(1)
+    expect(activeFileIndexAt(headers, 23)).toBe(1)
+    expect(activeFileIndexAt(headers, 24)).toBe(2)
     expect(activeFileIndexAt(headers, 100)).toBe(2)
+  })
+})
+
+describe('parseCommitBodyBlocks', () => {
+  it('returns empty list for blank bodies and splits paragraphs and bullet lists', () => {
+    expect(parseCommitBodyBlocks('')).toEqual([])
+    expect(parseCommitBodyBlocks('  \n\r\n  ')).toEqual([])
+
+    const mixed = [
+      'First paragraph line 1',
+      'First paragraph line 2',
+      '',
+      '- item one',
+      '* item two',
+      '• item three',
+      '',
+      'Closing note',
+    ].join('\r\n')
+
+    expect(parseCommitBodyBlocks(mixed)).toEqual([
+      { type: 'paragraph', text: 'First paragraph line 1\nFirst paragraph line 2' },
+      { type: 'list', items: ['item one', 'item two', 'item three'] },
+      { type: 'paragraph', text: 'Closing note' },
+    ])
   })
 })

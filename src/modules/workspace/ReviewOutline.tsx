@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { FileText } from 'lucide-react'
 import { Kbd } from '@/components/ui'
@@ -11,6 +11,7 @@ import { imageFormatLabel, isImagePath } from './image-helpers'
 
 const COMPACT_BAR_THRESHOLD = 40
 const VIRTUAL_ROW_HEIGHT = 30
+const LEAVE_CLOSE_DELAY_MS = 120
 
 export interface ReviewOutlineProps {
   files: readonly CommitFileChange[]
@@ -43,10 +44,12 @@ function OutlineFileStat({ file }: { file: CommitFileChange }) {
 function OutlineFileRow({
   file,
   active,
+  tabIndex,
   onClick,
 }: {
   file: CommitFileChange
   active: boolean
+  tabIndex?: number
   onClick: () => void
 }) {
   const { fileName, fullPath } = formatCommitFileDisplay(file)
@@ -56,6 +59,7 @@ function OutlineFileRow({
     <button
       type="button"
       title={fullPath}
+      tabIndex={tabIndex}
       onClick={onClick}
       aria-current={active ? 'true' : undefined}
       className={cn(
@@ -90,36 +94,40 @@ function VirtualOutlineFileList({
     estimateSize: () => VIRTUAL_ROW_HEIGHT,
     overscan: 8,
   })
+  const listHeight = Math.min(360, files.length * VIRTUAL_ROW_HEIGHT)
 
   return (
-    <div
-      ref={scrollRef}
-      className="h-[360px] overflow-y-auto overscroll-contain pr-0.5"
-    >
-      <div className="relative w-full" style={{ height: `${virtualizer.getTotalSize()}px` }}>
-        {virtualizer.getVirtualItems().map((vItem) => {
-          const file = files[vItem.index]
-          if (!file) return null
-          return (
-            <div
-              key={`${file.status}:${file.path}`}
-              style={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                width: '100%',
-                height: `${vItem.size}px`,
-                transform: `translateY(${vItem.start}px)`,
-              }}
-            >
-              <OutlineFileRow
-                file={file}
-                active={activeFileIndex === vItem.index}
-                onClick={() => onJumpToFile(vItem.index)}
-              />
-            </div>
-          )
-        })}
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div
+        ref={scrollRef}
+        style={{ height: `${listHeight}px` }}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-0.5"
+      >
+        <div className="relative w-full" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+          {virtualizer.getVirtualItems().map((vItem) => {
+            const file = files[vItem.index]
+            if (!file) return null
+            return (
+              <div
+                key={`${file.status}:${file.path}`}
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  width: '100%',
+                  height: `${vItem.size}px`,
+                  transform: `translateY(${vItem.start}px)`,
+                }}
+              >
+                <OutlineFileRow
+                  file={file}
+                  active={activeFileIndex === vItem.index}
+                  onClick={() => onJumpToFile(vItem.index)}
+                />
+              </div>
+            )
+          })}
+        </div>
       </div>
     </div>
   )
@@ -128,7 +136,7 @@ function VirtualOutlineFileList({
 /**
  * 历史审阅右侧 28px 迷你大纲细条：
  * - 顶部短横线对应提交说明，下方竖条长度按文件改动量缩放并随滚动高亮当前文件
- * - 悬停或键盘聚焦时展开 260px 文件跳转浮层
+ * - 悬停或键盘聚焦时平滑展开 260px 文件跳转浮层，支持 Esc 关闭与视口高度自适应
  */
 export function ReviewOutline({
   files,
@@ -138,16 +146,56 @@ export function ReviewOutline({
 }: ReviewOutlineProps) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
+  const closeTimerRef = useRef<number | null>(null)
   const useCompactBars = files.length > COMPACT_BAR_THRESHOLD
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => () => clearCloseTimer(), [clearCloseTimer])
+
+  const handleMouseEnter = () => {
+    clearCloseTimer()
+    setOpen(true)
+  }
+
+  const handleMouseLeave = () => {
+    clearCloseTimer()
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null
+      setOpen(false)
+    }, LEAVE_CLOSE_DELAY_MS)
+  }
 
   return (
     <aside
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-      onFocus={() => setOpen(true)}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
+      onFocus={() => {
+        clearCloseTimer()
+        setOpen(true)
+      }}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          clearCloseTimer()
           setOpen(false)
+        }
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && open) {
+          event.stopPropagation()
+          clearCloseTimer()
+          setOpen(false)
+          if (
+            document.activeElement instanceof HTMLElement &&
+            event.currentTarget.contains(document.activeElement)
+          ) {
+            document.activeElement.blur()
+          }
         }
       }}
       className="relative flex w-7 shrink-0 flex-col items-center border-l border-[var(--border-subtle)] bg-[var(--bg)] py-6"
@@ -194,72 +242,80 @@ export function ReviewOutline({
         })}
       </div>
 
-      {open && (
-        <div className="absolute right-5 top-4 z-30 w-[260px] rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)] p-2 shadow-[var(--shadow-elevated)]">
-          <div className="type-meta mb-1 px-2 text-[var(--text-quaternary)]">
-            {t('review.outline.commit')}
-          </div>
-          <button
-            type="button"
-            onClick={() => onJumpToTop()}
-            className={cn(
-              'focus-ring relative flex h-[30px] w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 text-left cursor-pointer transition-[color,background-color] duration-150',
-              activeFileIndex === -1
-                ? 'bg-[var(--selected-strong)] font-medium text-[var(--text-primary)] before:absolute before:left-0.5 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
-                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
-            )}
-          >
-            <FileText
-              aria-hidden="true"
-              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-              strokeWidth={1.65}
-            />
-            <span className="type-compact truncate">{t('review.outline.message')}</span>
-          </button>
+      <div
+        aria-hidden={!open}
+        className={cn(
+          'absolute right-5 top-4 z-30 flex max-h-[calc(100%-32px)] w-[260px] flex-col rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)] p-2 shadow-[var(--shadow-elevated)]',
+          'transition-[opacity,transform] duration-150 motion-reduce:transition-none motion-reduce:translate-x-0',
+          open
+            ? 'pointer-events-auto translate-x-0 opacity-100'
+            : 'pointer-events-none translate-x-1.5 opacity-0',
+        )}
+      >
+        <button
+          type="button"
+          tabIndex={open ? undefined : -1}
+          onClick={() => onJumpToTop()}
+          className={cn(
+            'focus-ring relative flex h-[30px] w-full shrink-0 items-center gap-2 rounded-[var(--radius-sm)] px-2 text-left cursor-pointer transition-[color,background-color] duration-150',
+            activeFileIndex === -1
+              ? 'bg-[var(--selected-strong)] font-medium text-[var(--text-primary)] before:absolute before:left-0.5 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+          )}
+        >
+          <FileText
+            aria-hidden="true"
+            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+            strokeWidth={1.65}
+          />
+          <span className="type-compact truncate">{t('review.outline.message')}</span>
+        </button>
 
-          {files.length > 0 && (
-            <>
-              <div className="type-meta mb-1 mt-2.5 flex items-center justify-between px-2 text-[var(--text-quaternary)]">
-                <span>{t('review.outline.files')}</span>
-                <span className="font-mono tabular-nums">{files.length}</span>
-              </div>
+        {files.length > 0 && (
+          <>
+            <div className="type-meta mb-1 mt-2 flex shrink-0 items-center justify-between px-2 text-[var(--text-quaternary)]">
+              <span>{t('review.outline.files')}</span>
+              <span className="font-mono tabular-nums">{files.length}</span>
+            </div>
 
-              {files.length > COMPACT_BAR_THRESHOLD ? (
+            {files.length > COMPACT_BAR_THRESHOLD ? (
+              open && (
                 <VirtualOutlineFileList
                   files={files}
                   activeFileIndex={activeFileIndex}
                   onJumpToFile={onJumpToFile}
                 />
-              ) : (
-                <div className="max-h-[420px] space-y-0.5 overflow-y-auto overscroll-contain">
-                  {files.map((file, idx) => (
-                    <OutlineFileRow
-                      key={`${file.status}:${file.path}`}
-                      file={file}
-                      active={activeFileIndex === idx}
-                      onClick={() => onJumpToFile(idx)}
-                    />
-                  ))}
-                </div>
-              )}
-            </>
-          )}
+              )
+            ) : (
+              <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain">
+                {files.map((file, idx) => (
+                  <OutlineFileRow
+                    key={`${file.status}:${file.path}`}
+                    file={file}
+                    active={activeFileIndex === idx}
+                    tabIndex={open ? undefined : -1}
+                    onClick={() => onJumpToFile(idx)}
+                  />
+                ))}
+              </div>
+            )}
+          </>
+        )}
 
-          <div className="mt-1.5 space-y-1.5 border-t border-[var(--border-subtle)] px-2 pt-2">
-            <div className="type-meta flex items-center gap-1.5 whitespace-nowrap text-[var(--text-quaternary)]">
-              <Kbd>⌥</Kbd>
-              <Kbd>↑</Kbd>
-              <Kbd>↓</Kbd>
-              <span>{t('review.shortcut.files')}</span>
-            </div>
-            <div className="type-meta flex items-center gap-1.5 whitespace-nowrap text-[var(--text-quaternary)]">
-              <Kbd>J</Kbd>
-              <Kbd>K</Kbd>
-              <span>{t('review.shortcut.commits')}</span>
-            </div>
+        <div className="mt-1.5 shrink-0 space-y-1.5 border-t border-[var(--border-subtle)] px-2 pt-2">
+          <div className="type-meta flex items-center gap-1.5 whitespace-nowrap text-[var(--text-quaternary)]">
+            <Kbd>⌥</Kbd>
+            <Kbd>↑</Kbd>
+            <Kbd>↓</Kbd>
+            <span>{t('review.shortcut.files')}</span>
+          </div>
+          <div className="type-meta flex items-center gap-1.5 whitespace-nowrap text-[var(--text-quaternary)]">
+            <Kbd>J</Kbd>
+            <Kbd>K</Kbd>
+            <span>{t('review.shortcut.commits')}</span>
           </div>
         </div>
-      )}
+      </div>
     </aside>
   )
 }
