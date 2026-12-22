@@ -22,6 +22,8 @@ export interface AppShellProps {
   onAddRepo: (groupId?: string | null) => void
   onRemoveRepo: (repo: RepoRecord) => void
   onTogglePinRepo: (repo: RepoRecord) => void
+  onCopyRepoPath: (path: string) => void
+  onRevealRepoPath: (path: string) => void
   onCreateGroup: (name: string) => Promise<RepoGroupRecord | null>
   onRenameGroup: (id: string, name: string) => Promise<boolean>
   onToggleGroupCollapse: (id: string, collapsed: boolean) => void
@@ -67,6 +69,8 @@ export function AppShell({
   onAddRepo,
   onRemoveRepo,
   onTogglePinRepo,
+  onCopyRepoPath,
+  onRevealRepoPath,
   onCreateGroup,
   onRenameGroup,
   onToggleGroupCollapse,
@@ -109,6 +113,8 @@ export function AppShell({
         onAddRepo={onAddRepo}
         onRemoveRepo={onRemoveRepo}
         onTogglePinRepo={onTogglePinRepo}
+        onCopyRepoPath={onCopyRepoPath}
+        onRevealRepoPath={onRevealRepoPath}
         onCreateGroup={onCreateGroup}
         onRenameGroup={onRenameGroup}
         onToggleGroupCollapse={onToggleGroupCollapse}

@@ -16,7 +16,9 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  Copy,
   FolderGit2,
+  FolderOpen,
   FolderPlus,
   Folders,
   FolderTree,
@@ -56,7 +58,7 @@ import {
 import { useSidebarRepoDnd } from './useSidebarRepoDnd'
 
 const MENU_ESTIMATED_WIDTH = 224
-const REPO_MENU_BASE_HEIGHT = 220
+const REPO_MENU_BASE_HEIGHT = 292
 const GROUP_MENU_ESTIMATED_HEIGHT = 216
 
 type SidebarContextMenuState =
@@ -98,6 +100,8 @@ export interface SidebarProps {
   onAddRepo: (groupId?: string | null) => void
   onRemoveRepo: (repo: RepoRecord) => void
   onTogglePinRepo: (repo: RepoRecord) => void
+  onCopyRepoPath: (path: string) => void
+  onRevealRepoPath: (path: string) => void
   onCreateGroup: (name: string) => Promise<RepoGroupRecord | null>
   onRenameGroup: (id: string, name: string) => Promise<boolean>
   onToggleGroupCollapse: (id: string, collapsed: boolean) => void
@@ -138,6 +142,8 @@ function SidebarContent({
   onAddRepo,
   onRemoveRepo,
   onTogglePinRepo,
+  onCopyRepoPath,
+  onRevealRepoPath,
   onCreateGroup,
   onRenameGroup,
   onToggleGroupCollapse,
@@ -1526,6 +1532,44 @@ function SidebarContent({
                           role="menuitem"
                           onClick={() => {
                             setContextMenu(null)
+                            onRevealRepoPath(targetRepo.path)
+                            onClose?.()
+                          }}
+                          className="type-compact focus-ring flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)]"
+                        >
+                          <FolderOpen
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">{t('topbar.revealInFinder')}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setContextMenu(null)
+                            onCopyRepoPath(targetRepo.path)
+                            onClose?.()
+                          }}
+                          className="type-compact focus-ring flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)]"
+                        >
+                          <Copy
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">{t('topbar.copyPath')}</span>
+                        </button>
+
+                        <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setContextMenu(null)
                             onTogglePinRepo(targetRepo)
                           }}
                           className="type-compact focus-ring flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)]"
@@ -1916,6 +1960,8 @@ export function Sidebar({
   onAddRepo,
   onRemoveRepo,
   onTogglePinRepo,
+  onCopyRepoPath,
+  onRevealRepoPath,
   onCreateGroup,
   onRenameGroup,
   onToggleGroupCollapse,
@@ -1950,6 +1996,8 @@ export function Sidebar({
           onAddRepo={onAddRepo}
           onRemoveRepo={onRemoveRepo}
           onTogglePinRepo={onTogglePinRepo}
+          onCopyRepoPath={onCopyRepoPath}
+          onRevealRepoPath={onRevealRepoPath}
           onCreateGroup={onCreateGroup}
           onRenameGroup={onRenameGroup}
           onToggleGroupCollapse={onToggleGroupCollapse}
@@ -1989,6 +2037,8 @@ export function Sidebar({
               onAddRepo={onAddRepo}
               onRemoveRepo={onRemoveRepo}
               onTogglePinRepo={onTogglePinRepo}
+              onCopyRepoPath={onCopyRepoPath}
+              onRevealRepoPath={onRevealRepoPath}
               onCreateGroup={onCreateGroup}
               onRenameGroup={onRenameGroup}
               onToggleGroupCollapse={onToggleGroupCollapse}

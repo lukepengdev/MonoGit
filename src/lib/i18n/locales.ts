@@ -20,8 +20,8 @@ const zhCnMessages = {
   'shell.sidebar.open': '展开侧边栏',
   'shell.sidebar.close': '收起侧边栏',
   'shell.sidebar.reposTitle': '仓库',
-  'shell.sidebar.openRepo': '打开仓库',
-  'shell.sidebar.openRepoTooltip': '打开本地 Git 仓库（⌘O）',
+  'shell.sidebar.openRepo': '添加仓库',
+  'shell.sidebar.openRepoTooltip': '添加本地 Git 仓库（⌘O）',
   'shell.sidebar.emptyRepos': '暂未添加本地仓库',
   'shell.sidebar.removeRepo': '从列表移除…',
   'shell.sidebar.repoMenuAria': '{name} 仓库操作菜单',
@@ -76,7 +76,6 @@ const zhCnMessages = {
   'shell.settings.ariaLabel': '打开设置（⌘,）',
 
   // TopBar
-  'topbar.openRepo': '打开仓库',
   'topbar.revealInFinder': '在访达中显示',
   'topbar.copyPath': '复制路径',
   'topbar.refresh': '刷新变更（⌘R）',
@@ -291,9 +290,9 @@ const zhCnMessages = {
   'stash.droppedToast': '已删除储藏 {reference}',
 
   // Workspace
-  'workspace.empty.title': '打开一个本地 Git 仓库',
+  'workspace.empty.title': '添加一个本地 Git 仓库',
   'workspace.empty.description': '选择包含 .git 的项目文件夹，MonoGit 会记录仓库列表与当前分支并为你保留三栏审阅空间。',
-  'workspace.empty.openAction': '打开本地仓库',
+  'workspace.empty.openAction': '添加本地仓库',
   'workspace.empty.gitReady': 'Git {version} 已就绪',
   'workspace.empty.gitUnavailable': '未检测到可用 Git',
   'workspace.empty.gitChecking': '正在检测本机 Git',
@@ -484,8 +483,8 @@ const enMessages: Record<MessageKey, string> = {
   'shell.sidebar.open': 'Open sidebar',
   'shell.sidebar.close': 'Close sidebar',
   'shell.sidebar.reposTitle': 'Repositories',
-  'shell.sidebar.openRepo': 'Open Repo',
-  'shell.sidebar.openRepoTooltip': 'Open a local Git repository (⌘O)',
+  'shell.sidebar.openRepo': 'Add Repo',
+  'shell.sidebar.openRepoTooltip': 'Add a local Git repository (⌘O)',
   'shell.sidebar.emptyRepos': 'No repositories added yet',
   'shell.sidebar.removeRepo': 'Remove from list…',
   'shell.sidebar.repoMenuAria': 'Actions for {name}',
@@ -540,7 +539,6 @@ const enMessages: Record<MessageKey, string> = {
   'shell.settings.ariaLabel': 'Open Settings (⌘,)',
 
   // TopBar
-  'topbar.openRepo': 'Open Repo',
   'topbar.revealInFinder': 'Reveal in Finder',
   'topbar.copyPath': 'Copy path',
   'topbar.refresh': 'Refresh changes (⌘R)',
@@ -755,9 +753,9 @@ const enMessages: Record<MessageKey, string> = {
   'stash.droppedToast': 'Dropped {reference}',
 
   // Workspace
-  'workspace.empty.title': 'Open a local Git repository',
+  'workspace.empty.title': 'Add a local Git repository',
   'workspace.empty.description': 'Choose a project folder containing .git. MonoGit persists your repository list, detects HEAD, and keeps a clean three-pane review layout.',
-  'workspace.empty.openAction': 'Open Local Repository',
+  'workspace.empty.openAction': 'Add Local Repository',
   'workspace.empty.gitReady': 'Git {version} ready',
   'workspace.empty.gitUnavailable': 'Git not detected',
   'workspace.empty.gitChecking': 'Detecting local Git',

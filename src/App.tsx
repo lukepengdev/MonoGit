@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MotionConfig } from 'framer-motion'
-import { ArrowDown, ArrowUp, Download, FolderPlus } from 'lucide-react'
+import { ArrowDown, ArrowUp, Download, FolderOpen } from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
 import type { SidebarReorderCommit, WorkspaceViewId } from '@/components/layout/Sidebar'
 import {
@@ -2088,9 +2088,9 @@ function MonoGitWorkspace() {
     </div>
   ) : undefined
 
-  const headerActions = (
-    <>
-      {activeRepo && syncContext && (
+  const headerActions =
+    activeRepo && syncContext ? (
+      <>
         <div className="flex items-center gap-1.5">
           <Tooltip content={buildSyncTooltip('fetch', syncContext, t)} side="bottom">
             <Button
@@ -2131,18 +2131,21 @@ function MonoGitWorkspace() {
             </Button>
           </Tooltip>
         </div>
-      )}
 
-      <Button
-        variant="secondary"
-        size="sm"
-        leftIcon={<FolderPlus className="h-3.5 w-3.5" strokeWidth={1.65} />}
-        onClick={() => void handleOpenRepo()}
-      >
-        {t('topbar.openRepo')}
-      </Button>
-    </>
-  )
+        {effectiveRepoPath && (
+          <Tooltip content={t('topbar.revealInFinder')} side="bottom">
+            <Button
+              variant="secondary"
+              size="icon-sm"
+              aria-label={t('topbar.revealInFinder')}
+              onClick={() => void handleRevealPath(effectiveRepoPath)}
+            >
+              <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
+            </Button>
+          </Tooltip>
+        )}
+      </>
+    ) : undefined
 
   return (
     <>
@@ -2165,6 +2168,8 @@ function MonoGitWorkspace() {
         onAddRepo={(groupId) => void handleOpenRepo(groupId)}
         onRemoveRepo={setPendingRemoveRepo}
         onTogglePinRepo={(repo) => void handleTogglePinRepo(repo)}
+        onCopyRepoPath={(path) => void handleCopyPath(path)}
+        onRevealRepoPath={(path) => void handleRevealPath(path)}
         onCreateGroup={handleCreateGroup}
         onRenameGroup={handleRenameGroup}
         onToggleGroupCollapse={(id, collapsed) => void handleToggleGroupCollapse(id, collapsed)}
