@@ -371,15 +371,15 @@ export function WorktreesView({
       </div>
 
       {/* 列表画布 */}
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-5">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
         {loading && worktrees.length === 0 ? (
-          <div className="flex h-full items-center justify-center">
+          <div className="flex flex-1 items-center justify-center p-5">
             <span className="type-compact text-[var(--text-tertiary)]">
               {t('worktree.loading')}
             </span>
           </div>
         ) : (
-          <div className="mx-auto w-full max-w-[920px] space-y-3">
+          <div className="flex w-full flex-1 flex-col gap-4 p-5">
             {worktrees.map((wt) => {
               const isActive = wt.path === activeWorktreePath
               const canSwitch = wt.exists && !wt.isBare && !isActive
@@ -389,7 +389,7 @@ export function WorktreesView({
                 <article
                   key={wt.path}
                   className={cn(
-                    'rounded-[var(--radius-subpanel)] border bg-[var(--surface)] p-4 transition-[border-color] duration-150',
+                    'shrink-0 rounded-[var(--radius-card)] border bg-[var(--surface)] p-5 transition-[border-color] duration-150',
                     isActive
                       ? 'border-[var(--border-hover)]'
                       : 'border-[var(--border)] hover:border-[var(--border-hover)]',
@@ -517,6 +517,7 @@ export function WorktreesView({
 
             {worktrees.length <= 1 && (
               <EmptyState
+                className="min-h-[240px] flex-1"
                 eyebrow="MULTI-AGENT WORKTREES"
                 title={t('worktree.emptyTitle')}
                 description={t('worktree.emptyDesc')}
