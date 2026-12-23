@@ -182,7 +182,23 @@ export interface MergeResult {
   summary: string
   hasConflicts: boolean
   conflictedFiles: string[]
+  pendingCommit: boolean
 }
+
+export interface MergePreview {
+  targetRef: string
+  targetHash: string
+  targetShortHash: string
+  targetSubject: string
+  currentHeadHash: string | null
+  alreadyMerged: boolean
+  canFastForward: boolean
+  incomingCount: number
+  headAheadCount: number
+  mergeBaseShortHash: string | null
+}
+
+export type ConflictResolution = 'ours' | 'theirs' | 'mark-resolved'
 
 export type WorktreeAgent = 'main' | 'codex' | 'antigravity' | 'claude' | 'cursor' | 'linked'
 export type WorktreeAddMode = 'new-branch' | 'existing-branch' | 'detach'
@@ -912,11 +928,62 @@ export async function repoMerge(
   path: string,
   target: string,
   strategy: MergeStrategy = 'default',
+  noCommit = false,
 ): Promise<MergeResult> {
   if (!isTauriRuntime()) {
-    return { action: 'merge', summary: '', hasConflicts: false, conflictedFiles: [] }
+    return {
+      action: 'merge',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: false,
+    }
   }
-  return invoke<MergeResult>('repo_merge', { path, target, strategy })
+  return invoke<MergeResult>('repo_merge', { path, target, strategy, noCommit })
+}
+
+export async function repoMergePreview(path: string, target: string): Promise<MergePreview> {
+  if (!isTauriRuntime()) {
+    return {
+      targetRef: target,
+      targetHash: '',
+      targetShortHash: target.slice(0, 7),
+      targetSubject: '',
+      currentHeadHash: null,
+      alreadyMerged: false,
+      canFastForward: true,
+      incomingCount: 0,
+      headAheadCount: 0,
+      mergeBaseShortHash: null,
+    }
+  }
+  return invoke<MergePreview>('repo_merge_preview', { path, target })
+}
+
+export async function repoMergeCandidates(
+  path: string,
+  sourceRef: string | null,
+  skip: number,
+  limit: number,
+): Promise<CommitLogPage> {
+  if (!isTauriRuntime()) {
+    return { commits: [], hasMore: false, nextSkip: skip }
+  }
+  return invoke<CommitLogPage>('repo_merge_candidates', {
+    path,
+    sourceRef: sourceRef ?? null,
+    skip,
+    limit,
+  })
+}
+
+export async function repoResolveConflict(
+  path: string,
+  filePath: string,
+  resolution: ConflictResolution,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_resolve_conflict', { path, filePath, resolution })
 }
 
 export async function repoMergeAbort(path: string): Promise<void> {

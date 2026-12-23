@@ -77,17 +77,37 @@ fn parse_range_token(token: &str) -> Option<(u32, u32)> {
     }
 }
 
-fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
-    let trimmed = line.strip_suffix('\n').unwrap_or(line).strip_suffix('\r').unwrap_or(line);
-    let after_prefix = trimmed.strip_prefix("@@ ")?;
-    let end_marker = after_prefix.find(" @@")?;
+fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32, usize)> {
+    let no_lf = line.strip_suffix('\n').unwrap_or(line);
+    let trimmed = no_lf.strip_suffix('\r').unwrap_or(no_lf);
+    let at_count = trimmed.bytes().take_while(|&b| b == b'@').count();
+    if at_count < 2 {
+        return None;
+    }
+    let after_prefix = trimmed[at_count..].strip_prefix(' ')?;
+    let close_marker = format!(" {}", "@".repeat(at_count));
+    let end_marker = after_prefix.find(&close_marker)?;
     let range_part = &after_prefix[..end_marker];
-    let mut parts = range_part.split_whitespace();
-    let old_tok = parts.next()?.strip_prefix('-')?;
-    let new_tok = parts.next()?.strip_prefix('+')?;
-    let (old_start, old_lines) = parse_range_token(old_tok)?;
-    let (new_start, new_lines) = parse_range_token(new_tok)?;
-    Some((old_start, old_lines, new_start, new_lines))
+
+    let mut old_range: Option<(u32, u32)> = None;
+    let mut new_range: Option<(u32, u32)> = None;
+    for token in range_part.split_whitespace() {
+        if old_range.is_none() {
+            if let Some(old_tok) = token.strip_prefix('-') {
+                old_range = parse_range_token(old_tok);
+                continue;
+            }
+        }
+        if new_range.is_none() {
+            if let Some(new_tok) = token.strip_prefix('+') {
+                new_range = parse_range_token(new_tok);
+            }
+        }
+    }
+
+    let (old_start, old_lines) = old_range?;
+    let (new_start, new_lines) = new_range?;
+    Some((old_start, old_lines, new_start, new_lines, at_count - 1))
 }
 
 fn display_line_content(raw_line: &str) -> String {
@@ -111,13 +131,13 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
     let mut deletions: u32 = 0;
     let mut total_lines: usize = 0;
 
-    let mut current_hunk: Option<(DiffHunk, u32, u32)> = None;
+    let mut current_hunk: Option<(DiffHunk, u32, u32, usize)> = None;
 
     for raw_line in raw.split_inclusive('\n') {
         let clean_line = display_line_content(raw_line);
 
         if current_hunk.is_none()
-            && !clean_line.starts_with("@@ ")
+            && !clean_line.starts_with("@@")
             && (clean_line.starts_with("Binary files ") || clean_line == "GIT binary patch")
         {
             let mut out = empty_diff(path, staged, false, byte_size);
@@ -126,8 +146,10 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
             return out;
         }
 
-        if let Some((old_start, old_lines, new_start, new_lines)) = parse_hunk_header(&clean_line) {
-            if let Some((prev, _, _)) = current_hunk.take() {
+        if let Some((old_start, old_lines, new_start, new_lines, prefix_width)) =
+            parse_hunk_header(&clean_line)
+        {
+            if let Some((prev, _, _, _)) = current_hunk.take() {
                 hunks.push(prev);
             }
             let hunk_idx = hunks.len();
@@ -141,11 +163,12 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
                 raw_patch: raw_line.to_string(),
                 lines: Vec::new(),
             };
-            current_hunk = Some((hunk, old_start, new_start));
+            current_hunk = Some((hunk, old_start, new_start, prefix_width));
             continue;
         }
 
-        if let Some((ref mut hunk, ref mut old_cur, ref mut new_cur)) = current_hunk {
+        if let Some((ref mut hunk, ref mut old_cur, ref mut new_cur, prefix_width)) = current_hunk
+        {
             total_lines += 1;
             if total_lines > MAX_DIFF_LINES {
                 let mut out = empty_diff(path, staged, false, byte_size);
@@ -156,7 +179,54 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
 
             hunk.raw_patch.push_str(raw_line);
 
-            if let Some(rest) = clean_line.strip_prefix('+') {
+            if prefix_width >= 2 {
+                if clean_line.starts_with('\\') {
+                    hunk.lines.push(DiffLine {
+                        kind: DiffLineKind::NoNewline,
+                        old_line: None,
+                        new_line: None,
+                        content: clean_line,
+                    });
+                } else {
+                    let (markers, rest) = if clean_line.is_char_boundary(prefix_width) {
+                        clean_line.split_at(prefix_width)
+                    } else {
+                        (clean_line.as_str(), "")
+                    };
+                    if markers.contains('+') {
+                        let line_num = *new_cur;
+                        *new_cur += 1;
+                        additions += 1;
+                        hunk.lines.push(DiffLine {
+                            kind: DiffLineKind::Add,
+                            old_line: None,
+                            new_line: Some(line_num),
+                            content: rest.to_string(),
+                        });
+                    } else if markers.contains('-') {
+                        let line_num = *old_cur;
+                        *old_cur += 1;
+                        deletions += 1;
+                        hunk.lines.push(DiffLine {
+                            kind: DiffLineKind::Delete,
+                            old_line: Some(line_num),
+                            new_line: None,
+                            content: rest.to_string(),
+                        });
+                    } else {
+                        let old_num = *old_cur;
+                        let new_num = *new_cur;
+                        *old_cur += 1;
+                        *new_cur += 1;
+                        hunk.lines.push(DiffLine {
+                            kind: DiffLineKind::Context,
+                            old_line: Some(old_num),
+                            new_line: Some(new_num),
+                            content: rest.to_string(),
+                        });
+                    }
+                }
+            } else if let Some(rest) = clean_line.strip_prefix('+') {
                 let line_num = *new_cur;
                 *new_cur += 1;
                 additions += 1;
@@ -204,7 +274,7 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
         }
     }
 
-    if let Some((last, _, _)) = current_hunk.take() {
+    if let Some((last, _, _, _)) = current_hunk.take() {
         hunks.push(last);
     }
 
@@ -373,5 +443,45 @@ index 1111111..2222222 100644
         let bin_diff = build_untracked_file_diff(&[0x89, 0x50, 0x4e, 0x47, 0x00, 0x01], "pic.png");
         assert!(bin_diff.is_binary);
         assert!(bin_diff.is_untracked);
+    }
+
+    #[test]
+    fn parses_combined_conflict_diff_headers_and_lines() {
+        let raw = "\
+diff --cc shared.txt
+index 1111111,2222222..0000000
+--- a/shared.txt
++++ b/shared.txt
+@@@ -1,3 -1,3 +1,7 @@@
+  header
+++<<<<<<< HEAD
+ +from-main
+++=======
++ from-feature
+++>>>>>>> feat/conflict
+- dropped-both
+  footer
+";
+        let diff = parse_unified_diff(raw, "shared.txt", false);
+        assert!(!diff.is_binary);
+        assert!(!diff.too_large);
+        assert_eq!(diff.hunks.len(), 1);
+        let h0 = &diff.hunks[0];
+        assert_eq!(h0.old_start, 1);
+        assert_eq!(h0.old_lines, 3);
+        assert_eq!(h0.new_start, 1);
+        assert_eq!(h0.new_lines, 7);
+        assert_eq!(h0.lines[0].kind, DiffLineKind::Context);
+        assert_eq!(h0.lines[0].content, "header");
+        assert_eq!(h0.lines[1].kind, DiffLineKind::Add);
+        assert_eq!(h0.lines[1].content, "<<<<<<< HEAD");
+        assert_eq!(h0.lines[2].kind, DiffLineKind::Add);
+        assert_eq!(h0.lines[2].content, "from-main");
+        assert_eq!(h0.lines[4].kind, DiffLineKind::Add);
+        assert_eq!(h0.lines[4].content, "from-feature");
+        assert_eq!(h0.lines[6].kind, DiffLineKind::Delete);
+        assert_eq!(h0.lines[6].content, "dropped-both");
+        assert_eq!(h0.lines[7].kind, DiffLineKind::Context);
+        assert_eq!(h0.lines[7].content, "footer");
     }
 }

@@ -832,6 +832,33 @@ export function GitContextMenu({
                   <button
                     type="button"
                     role="menuitem"
+                    disabled={mutating || isDetached}
+                    onClick={() => {
+                      onClose(false)
+                      onRequestMerge({
+                        kind: 'tag',
+                        ref: buildTagStartPointRef(liveTag.name),
+                        displayName: liveTag.name,
+                        shortHash: liveTag.shortHash || undefined,
+                      })
+                    }}
+                    className={itemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <GitMerge
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">
+                        {t('tag.menu.mergeInto', { target: targetBranchLabel })}
+                      </span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
                     disabled={mutating}
                     onClick={() => {
                       onClose(false)

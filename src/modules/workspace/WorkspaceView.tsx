@@ -8,6 +8,7 @@ import type {
   BranchInfo,
   CommitFileChange,
   CommitSummary,
+  ConflictResolution,
   DiffHunk,
   FileDiff,
   GitEnvironment,
@@ -83,6 +84,7 @@ export interface WorkspaceViewProps {
   onStageHunk: (diff: FileDiff, hunk: DiffHunk) => void
   onUnstageHunk: (diff: FileDiff, hunk: DiffHunk) => void
   onRequestDiscardHunk: (diff: FileDiff, hunk: DiffHunk) => void
+  onResolveConflict?: (path: string, resolution: ConflictResolution) => void
   onConfirmDiscard: () => Promise<void>
   onCancelDiscard: () => void
   onCommit: (message: string) => Promise<boolean>
@@ -189,6 +191,7 @@ export function WorkspaceView({
   onStageHunk,
   onUnstageHunk,
   onRequestDiscardHunk,
+  onResolveConflict,
   onConfirmDiscard,
   onCancelDiscard,
   onCommit,
@@ -464,6 +467,7 @@ export function WorkspaceView({
               onStageHunk={onStageHunk}
               onUnstageHunk={onUnstageHunk}
               onRequestDiscardHunk={onRequestDiscardHunk}
+              onResolveConflict={onResolveConflict}
               onCopyPath={onCopyPath}
               onRevealPath={onRevealPath}
               imageSources={selectedImageSources}

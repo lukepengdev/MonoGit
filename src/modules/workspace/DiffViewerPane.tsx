@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Archive, ChevronLeft, Copy, FolderOpen, GitCommitHorizontal } from 'lucide-react'
-import { Button, CapsuleBadge, EmptyState, Tooltip } from '@/components/ui'
+import { Archive, Check, ChevronLeft, Copy, FolderOpen, GitCommitHorizontal } from 'lucide-react'
+import { Button, CapsuleBadge, EmptyState, Eyebrow, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import type { DiffHunk, FileDiff, StatusFile } from '@/lib/tauri'
+import type { ConflictResolution, DiffHunk, FileDiff, StatusFile } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import {
@@ -42,6 +42,7 @@ export interface DiffViewerPaneProps {
   onStageHunk?: (diff: FileDiff, hunk: DiffHunk) => void
   onUnstageHunk?: (diff: FileDiff, hunk: DiffHunk) => void
   onRequestDiscardHunk?: (diff: FileDiff, hunk: DiffHunk) => void
+  onResolveConflict?: (path: string, resolution: ConflictResolution) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
   /** 选中文件为图片时的前后版本来源，存在时以图片画布替代文本 Diff */
@@ -95,6 +96,7 @@ export function DiffViewerPane({
   onStageHunk,
   onUnstageHunk,
   onRequestDiscardHunk,
+  onResolveConflict,
   onCopyPath,
   onRevealPath,
   imageSources = null,
@@ -113,6 +115,7 @@ export function DiffViewerPane({
   const [compareMode, setCompareMode] = useImageCompareMode()
   const [svgShowSource, setSvgShowSource] = useState(false)
   const isSvg = selectedFile ? isVectorImage(selectedFile.path) : false
+  const isConflicted = !readOnly && selectedFile?.status === 'U'
   const showImage = Boolean(selectedFile && imageSources && !(isSvg && svgShowSource))
   const canCompareImages = Boolean(imageSources?.before && imageSources?.after)
 
@@ -210,7 +213,7 @@ export function DiffViewerPane({
         {hunk.header}
       </span>
 
-      {!readOnly && diff && (
+      {!readOnly && !isConflicted && diff && (
         <div className="flex shrink-0 items-center gap-1.5">
           {diff.isUntracked ? (
             <>
@@ -301,6 +304,9 @@ export function DiffViewerPane({
             {!readOnly && selectedFile.status === '?' && (
               <CapsuleBadge variant="subtle">{t('workspace.diff.untrackedBadge')}</CapsuleBadge>
             )}
+            {isConflicted && (
+              <CapsuleBadge variant="danger">{t('workspace.diff.conflictBadge')}</CapsuleBadge>
+            )}
 
             {diff && !diff.isBinary && !diff.tooLarge && !showImage && (
               <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
@@ -316,7 +322,7 @@ export function DiffViewerPane({
         )}
 
         <div className="flex max-w-full flex-wrap items-center gap-2">
-          {!readOnly && selectedFile && (
+          {!readOnly && !isConflicted && selectedFile && (
             <div className="flex items-center gap-1.5">
               {selectedFile.staged ? (
                 <Button
@@ -433,6 +439,44 @@ export function DiffViewerPane({
 
       {/* Diff 审阅主容器（16px 圆角 + surface-raised + 1px border） */}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+        {isConflicted && selectedFile && onResolveConflict && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <Eyebrow className="text-[var(--warning)]">CONFLICT</Eyebrow>
+              <p className="type-compact text-[var(--text-primary)]">
+                {t('workspace.diff.conflictBanner')}
+              </p>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={mutating}
+                onClick={() => onResolveConflict(selectedFile.path, 'ours')}
+              >
+                {t('workspace.diff.resolveOurs')}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={mutating}
+                onClick={() => onResolveConflict(selectedFile.path, 'theirs')}
+              >
+                {t('workspace.diff.resolveTheirs')}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={mutating}
+                leftIcon={<Check className="h-3.5 w-3.5" strokeWidth={1.85} />}
+                onClick={() => onResolveConflict(selectedFile.path, 'mark-resolved')}
+              >
+                {t('workspace.diff.markResolved')}
+              </Button>
+            </div>
+          </div>
+        )}
+
         {!selectedFile ? (
           <div className="flex flex-1 items-center justify-center p-6">
             {!readOnly && isCleanWorkspace ? (
@@ -520,9 +564,17 @@ export function DiffViewerPane({
           <div className="flex flex-1 items-center justify-center p-6">
             <EmptyState
               variant="embedded"
-              eyebrow="NO DIFF"
-              title={t('workspace.diff.emptyTitle')}
-              description={t('workspace.diff.emptyDesc')}
+              eyebrow={isConflicted ? 'CONFLICT' : 'NO DIFF'}
+              title={
+                isConflicted
+                  ? t('workspace.diff.conflictEmptyTitle')
+                  : t('workspace.diff.emptyTitle')
+              }
+              description={
+                isConflicted
+                  ? t('workspace.diff.conflictEmptyDesc')
+                  : t('workspace.diff.emptyDesc')
+              }
               className="max-w-[440px]"
             />
           </div>

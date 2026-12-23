@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MotionConfig } from 'framer-motion'
-import { ArrowDown, ArrowUp, Download, FolderOpen } from 'lucide-react'
+import { ArrowDown, ArrowUp, Download, FolderOpen, GitMerge } from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
 import { RepoSwitcher } from '@/components/layout/RepoSwitcher'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
@@ -77,6 +77,7 @@ import {
   repoRemove,
   repoRenameBranch,
   repoReorder,
+  repoResolveConflict,
   repoSetPinned,
   repoStage,
   repoStashApply,
@@ -98,6 +99,7 @@ import {
   type CommitFileChange,
   type CommitLogPage,
   type CommitSummary,
+  type ConflictResolution,
   type DiffHunk,
   type FileDiff,
   type GitEnvironment,
@@ -178,11 +180,17 @@ function reconcileSelectedFile(
     const exact = exactPool.find((item) => item.path === prev.path)
     if (exact) return exact
 
+    if (!prev.staged && prev.status === 'U') {
+      const nextConflict = nextStatus.unstaged.find((item) => item.status === 'U')
+      if (nextConflict) return nextConflict
+    }
+
     if (exactPool.length > 0) {
       return exactPool[0]
     }
   }
-  return nextStatus.unstaged[0] ?? nextStatus.staged[0] ?? null
+  const firstConflict = nextStatus.unstaged.find((item) => item.status === 'U')
+  return firstConflict ?? nextStatus.unstaged[0] ?? nextStatus.staged[0] ?? null
 }
 
 function MonoGitWorkspace() {
@@ -233,7 +241,10 @@ function MonoGitWorkspace() {
   const [createBranchRequest, setCreateBranchRequest] = useState<CreateBranchDialogRequest | null>(null)
   const [pendingRenameBranch, setPendingRenameBranch] = useState<BranchInfo | null>(null)
   const [pendingDeleteBranch, setPendingDeleteBranch] = useState<BranchInfo | null>(null)
-  const [pendingMergeTarget, setPendingMergeTarget] = useState<MergeRequestTarget | null>(null)
+  const [mergeDialog, setMergeDialog] = useState<{
+    open: boolean
+    target: MergeRequestTarget | null
+  }>({ open: false, target: null })
   const [pendingSwitchBranch, setPendingSwitchBranch] = useState<SwitchBranchDialogRequest | null>(
     null,
   )
@@ -839,7 +850,7 @@ function MonoGitWorkspace() {
     setPendingDeleteTag(null)
     setPendingRenameBranch(null)
     setPendingDeleteBranch(null)
-    setPendingMergeTarget(null)
+    setMergeDialog({ open: false, target: null })
     setPendingSwitchBranch(null)
     setFocusedBranchKey(null)
     setPendingAbortMerge(false)
@@ -1171,6 +1182,44 @@ function MonoGitWorkspace() {
       setMutating(true)
       try {
         await repoApplyHunk(effectiveRepoPath, diff.fileHeader, hunk.rawPatch, 'unstage')
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath),
+          loadWorktrees(effectiveRepoPath, true),
+        ])
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
+  )
+
+  const openMergeDialog = useCallback((target: MergeRequestTarget | null = null) => {
+    setMergeDialog({ open: true, target })
+  }, [])
+
+  const handleResolveConflict = useCallback(
+    async (filePath: string, resolution: ConflictResolution) => {
+      if (!effectiveRepoPath) return
+      setMutating(true)
+      try {
+        await repoResolveConflict(effectiveRepoPath, filePath, resolution)
+        const toastKey =
+          resolution === 'ours'
+            ? 'workspace.toast.conflictResolvedOurs'
+            : resolution === 'theirs'
+              ? 'workspace.toast.conflictResolvedTheirs'
+              : 'workspace.toast.conflictMarkedResolved'
+        toast({
+          title: t(toastKey, { path: filePath }),
+          variant: 'success',
+          duration: 2400,
+        })
         await Promise.all([
           refreshRepoStatus(effectiveRepoPath),
           loadWorktrees(effectiveRepoPath, true),
@@ -1598,11 +1647,19 @@ function MonoGitWorkspace() {
   )
 
   const handleExecuteMerge = useCallback(
-    async (target: MergeRequestTarget, strategy: MergeStrategy): Promise<boolean> => {
+    async (
+      target: MergeRequestTarget,
+      strategy: MergeStrategy,
+      noCommit: boolean,
+    ): Promise<boolean> => {
       if (!effectiveRepoPath) return false
       setMutating(true)
       try {
-        const res = await repoMerge(effectiveRepoPath, target.ref, strategy)
+        const res = await repoMerge(effectiveRepoPath, target.ref, strategy, noCommit)
+        const currentBranch = status?.branch?.trim() || ''
+        const isDetachedNow = Boolean(status?.isDetached)
+        let preferredConflictFile: StatusFile | null | undefined
+
         if (res.hasConflicts) {
           toast({
             title: t('branch.mergeConflictToast', { name: target.displayName }),
@@ -1610,14 +1667,36 @@ function MonoGitWorkspace() {
             variant: 'warning',
             duration: 3600,
           })
+          setHistoryReview(null)
           setActiveView('changes')
-        } else if (strategy === 'squash') {
+          if (res.conflictedFiles.length > 0) {
+            preferredConflictFile = {
+              path: res.conflictedFiles[0],
+              origPath: null,
+              status: 'U',
+              staged: false,
+              headOid: null,
+              indexOid: null,
+              worktreeStamp: null,
+            }
+          }
+        } else if (strategy === 'squash' && res.pendingCommit) {
           toast({
             title: t('branch.mergeSquashedToast', { name: target.displayName }),
             description: res.summary || undefined,
             variant: 'success',
             duration: 2800,
           })
+          setHistoryReview(null)
+          setActiveView('changes')
+        } else if (noCommit && res.pendingCommit) {
+          toast({
+            title: t('branch.mergeStagedToast', { name: target.displayName }),
+            description: res.summary || undefined,
+            variant: 'success',
+            duration: 2800,
+          })
+          setHistoryReview(null)
           setActiveView('changes')
         } else {
           toast({
@@ -1626,12 +1705,28 @@ function MonoGitWorkspace() {
             variant: 'success',
             duration: 2600,
           })
+          setHistoryReview(null)
         }
+
         await Promise.all([
-          refreshRepoStatus(effectiveRepoPath, null),
+          refreshRepoStatus(effectiveRepoPath, preferredConflictFile ?? null),
           loadBranches(effectiveRepoPath),
+          loadTags(effectiveRepoPath, true),
           loadWorktrees(effectiveRepoPath, true),
-          refreshHistory(effectiveRepoPath),
+          refreshHistory(
+            effectiveRepoPath,
+            false,
+            undefined,
+            res.pendingCommit
+              ? undefined
+              : {
+                  target: {
+                    branchName: isDetachedNow ? null : currentBranch || null,
+                    isDetached: isDetachedNow,
+                  },
+                  scrollToTarget: true,
+                },
+          ),
         ])
         return true
       } catch (err) {
@@ -1645,7 +1740,18 @@ function MonoGitWorkspace() {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
+    [
+      effectiveRepoPath,
+      loadBranches,
+      loadTags,
+      loadWorktrees,
+      refreshHistory,
+      refreshRepoStatus,
+      status?.branch,
+      status?.isDetached,
+      t,
+      toast,
+    ],
   )
 
   const handleConfirmAbortMerge = useCallback(async () => {
@@ -3005,6 +3111,44 @@ function MonoGitWorkspace() {
               <span className="hidden lg:inline">{t('topbar.push')}</span>
             </Button>
           </Tooltip>
+
+          <Tooltip
+            content={
+              status?.isMerging
+                ? t('topbar.mergeTooltipMerging')
+                : status?.isDetached
+                  ? t('topbar.mergeTooltipDetached')
+                  : t('topbar.mergeTooltip', { branch: syncContext.branch || 'HEAD' })
+            }
+            side="bottom"
+          >
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label={t('topbar.merge')}
+              disabled={mutating || syncingAction !== null || (Boolean(status?.isDetached) && !status?.isMerging)}
+              leftIcon={<GitMerge className="h-3.5 w-3.5" strokeWidth={1.65} />}
+              onClick={() => {
+                if (status?.isMerging) {
+                  setHistoryReview(null)
+                  setActiveView('changes')
+                  return
+                }
+                if (effectiveRepoPath) {
+                  void loadBranches(effectiveRepoPath, true)
+                  void loadTags(effectiveRepoPath, true)
+                }
+                openMergeDialog(null)
+              }}
+              className={
+                status?.isMerging
+                  ? 'w-8 gap-0 border-[var(--warning-border)] bg-[var(--warning-soft)] px-0 text-[var(--warning)] hover:border-[var(--warning-border)] hover:bg-[var(--warning-soft)] lg:w-auto lg:gap-1.5 lg:px-3'
+                  : 'w-8 gap-0 px-0 lg:w-auto lg:gap-1.5 lg:px-3'
+              }
+            >
+              <span className="hidden lg:inline">{t('topbar.merge')}</span>
+            </Button>
+          </Tooltip>
         </div>
 
         {effectiveRepoPath && (
@@ -3120,6 +3264,11 @@ function MonoGitWorkspace() {
               onCopyPath={(path) => void handleCopyPath(path)}
               onRevealPath={(path) => void handleRevealPath(path)}
               onCopyEmail={(email) => void handleCopyEmail(email)}
+              currentBranchLabel={branchLabel ?? 'HEAD'}
+              isDetached={Boolean(status?.isDetached)}
+              isAlreadyAncestor={headAncestors.has(selectedCommit.hash)}
+              mutating={mutating}
+              onRequestMergeCommit={(target) => openMergeDialog(target)}
             />
           ) : undefined
         }
@@ -3176,6 +3325,7 @@ function MonoGitWorkspace() {
           onStageHunk={(diff, hunk) => void handleStageHunk(diff, hunk)}
           onUnstageHunk={(diff, hunk) => void handleUnstageHunk(diff, hunk)}
           onRequestDiscardHunk={(diff, hunk) => setPendingDiscard({ type: 'hunk', diff, hunk })}
+          onResolveConflict={(path, resolution) => void handleResolveConflict(path, resolution)}
           onConfirmDiscard={handleConfirmDiscard}
           onCancelDiscard={() => setPendingDiscard(null)}
           onCommit={handleCommit}
@@ -3202,7 +3352,7 @@ function MonoGitWorkspace() {
           }}
           onLoadMoreHistory={() => void loadMoreHistory()}
           onSelectCommit={handleSelectCommit}
-          onRequestMergeCommit={setPendingMergeTarget}
+          onRequestMergeCommit={(target) => openMergeDialog(target)}
           onRequestCreateBranchFromCommit={setCreateBranchRequest}
           onRequestCreateTagFromCommit={setCreateTagRequest}
           onOpenCommitMenu={openCommitContextMenu}
@@ -3232,7 +3382,7 @@ function MonoGitWorkspace() {
           }
         }}
         onRequestSwitchBranch={handleRequestSwitchBranch}
-        onRequestMerge={setPendingMergeTarget}
+        onRequestMerge={(target) => openMergeDialog(target)}
         onRequestCreateBranch={setCreateBranchRequest}
         onRequestRenameBranch={setPendingRenameBranch}
         onRequestDeleteBranch={setPendingDeleteBranch}
@@ -3296,12 +3446,17 @@ function MonoGitWorkspace() {
       />
 
       <MergeDialog
-        target={pendingMergeTarget}
+        open={mergeDialog.open}
+        repoPath={effectiveRepoPath}
+        initialTarget={mergeDialog.target}
+        branches={branches}
+        tags={tags}
         targetBranchLabel={branchLabel ?? 'HEAD'}
         isDetached={Boolean(status?.isDetached)}
+        isMerging={Boolean(status?.isMerging)}
         dirtyCount={(status?.staged.length ?? 0) + (status?.unstaged.length ?? 0)}
         mutating={mutating}
-        onClose={() => setPendingMergeTarget(null)}
+        onClose={() => setMergeDialog({ open: false, target: null })}
         onSubmit={handleExecuteMerge}
       />
 

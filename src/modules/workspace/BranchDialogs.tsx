@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Button, Dialog, Eyebrow, Select, type SelectOption } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import type { BranchInfo, MergeStrategy } from '@/lib/tauri'
+import type { BranchInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { deriveLocalNameFromRemote, validateBranchNameClient } from './branch-helpers'
+import { MergeDialog, type MergeRequestTarget } from './MergeDialog'
+
+export { MergeDialog, type MergeRequestTarget }
 
 const HEAD_OPTION_VALUE = '__HEAD__'
 
@@ -12,13 +15,6 @@ export interface CreateBranchDialogRequest {
   startPoint?: string
   startPointLabel?: string
   trackingRemoteBranch?: string | null
-}
-
-export interface MergeRequestTarget {
-  kind: 'branch' | 'commit'
-  ref: string
-  displayName: string
-  shortHash?: string
 }
 
 export interface CreateBranchDialogProps {
@@ -507,214 +503,6 @@ export function DeleteBranchDialog({
                 />
                 <span>{t('branch.delete.forceLabel')}</span>
               </label>
-            </div>
-          )}
-        </div>
-      )}
-    </Dialog>
-  )
-}
-
-export interface MergeDialogProps {
-  target: MergeRequestTarget | null
-  targetBranchLabel: string
-  isDetached: boolean
-  dirtyCount: number
-  mutating: boolean
-  onClose: () => void
-  onSubmit: (target: MergeRequestTarget, strategy: MergeStrategy) => Promise<boolean>
-}
-
-/**
- * 合并确认与策略选择弹窗（已确认决策 2）：
- * 复用 SyncConfirmDialog 的摘要表格 + 4 档合并策略单选 + 脏工作区/分离头预警。
- */
-export function MergeDialog({
-  target,
-  targetBranchLabel,
-  isDetached,
-  dirtyCount,
-  mutating,
-  onClose,
-  onSubmit,
-}: MergeDialogProps) {
-  const { t } = useI18n()
-  const cancelRef = useRef<HTMLButtonElement>(null)
-  const lastTargetRef = useRef<MergeRequestTarget | null>(null)
-  if (target) {
-    lastTargetRef.current = target
-  }
-  const displayTarget = target ?? lastTargetRef.current
-  const [strategy, setStrategy] = useState<MergeStrategy>('default')
-
-  useEffect(() => {
-    if (target) {
-      setStrategy('default')
-    }
-  }, [target])
-
-  const strategies: readonly {
-    id: MergeStrategy
-    title: string
-    description: string
-  }[] = [
-    {
-      id: 'default',
-      title: t('branch.merge.strategyDefault'),
-      description: t('branch.merge.strategyDefaultDesc'),
-    },
-    {
-      id: 'no-ff',
-      title: t('branch.merge.strategyNoFf'),
-      description: t('branch.merge.strategyNoFfDesc'),
-    },
-    {
-      id: 'ff-only',
-      title: t('branch.merge.strategyFfOnly'),
-      description: t('branch.merge.strategyFfOnlyDesc'),
-    },
-    {
-      id: 'squash',
-      title: t('branch.merge.strategySquash'),
-      description: t('branch.merge.strategySquashDesc'),
-    },
-  ]
-
-  const sourceValue = displayTarget
-    ? displayTarget.shortHash && displayTarget.kind === 'branch'
-      ? `${displayTarget.displayName} (${displayTarget.shortHash})`
-      : displayTarget.displayName
-    : ''
-
-  const warningText = isDetached
-    ? t('branch.merge.detachedWarning')
-    : dirtyCount > 0
-      ? t('branch.merge.dirtyWarning', { count: dirtyCount })
-      : null
-
-  return (
-    <Dialog
-      open={target !== null}
-      onOpenChange={(next) => {
-        if (!next && !mutating) onClose()
-      }}
-      title={
-        displayTarget
-          ? displayTarget.kind === 'commit'
-            ? t('branch.merge.commitTitle', { hash: displayTarget.displayName })
-            : t('branch.merge.branchTitle', { name: displayTarget.displayName })
-          : ''
-      }
-      size="md"
-      initialFocusRef={cancelRef}
-      footer={
-        <>
-          <Button
-            ref={cancelRef}
-            variant="secondary"
-            size="md"
-            disabled={mutating}
-            onClick={onClose}
-          >
-            {t('ui.cancel')}
-          </Button>
-          <Button
-            variant="primary"
-            size="md"
-            isLoading={mutating}
-            disabled={!target || isDetached}
-            onClick={() => {
-              if (!target) return
-              void onSubmit(target, strategy).then((ok) => {
-                if (ok) onClose()
-              })
-            }}
-          >
-            {t('branch.mergeConfirmAction')}
-          </Button>
-        </>
-      }
-    >
-      {displayTarget && (
-        <div className="space-y-4">
-          <dl className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
-            <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
-              <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
-                {t('branch.merge.sourceLabel')}
-              </dt>
-              <dd className="type-meta-mono min-w-0 break-words text-right text-[var(--text-primary)]">
-                {sourceValue}
-              </dd>
-            </div>
-            <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
-              <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
-                {t('branch.merge.targetLabel')}
-              </dt>
-              <dd className="type-meta-mono min-w-0 break-words text-right text-[var(--text-primary)]">
-                {targetBranchLabel}
-              </dd>
-            </div>
-            <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
-              <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
-                {t('branch.merge.workspaceLabel')}
-              </dt>
-              <dd
-                className={cn(
-                  'type-compact-medium min-w-0 text-right',
-                  dirtyCount > 0 ? 'text-[var(--warning)]' : 'text-[var(--success)]',
-                )}
-              >
-                {dirtyCount > 0
-                  ? t('branch.merge.workspaceDirty', { count: dirtyCount })
-                  : t('branch.merge.workspaceClean')}
-              </dd>
-            </div>
-          </dl>
-
-          <div className="space-y-2">
-            <span className="type-compact-medium block text-[var(--text-secondary)]">
-              {t('branch.merge.strategyLabel')}
-            </span>
-            <div role="radiogroup" aria-label={t('branch.merge.strategyLabel')} className="space-y-1.5">
-              {strategies.map((item) => {
-                const selected = strategy === item.id
-                return (
-                  <label
-                    key={item.id}
-                    className={cn(
-                      'flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-control)] border px-3 py-2.5 transition-[background-color,border-color] duration-150',
-                      selected
-                        ? 'border-[var(--border-hover)] bg-[var(--surface-hover)]'
-                        : 'border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-hover)]',
-                    )}
-                  >
-                    <input
-                      type="radio"
-                      name="merge-strategy"
-                      value={item.id}
-                      checked={selected}
-                      disabled={mutating}
-                      onChange={() => setStrategy(item.id)}
-                      className="focus-ring mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]"
-                    />
-                    <span className="min-w-0">
-                      <span className="type-compact-medium block text-[var(--text-primary)]">
-                        {item.title}
-                      </span>
-                      <span className="type-meta block text-[var(--text-tertiary)]">
-                        {item.description}
-                      </span>
-                    </span>
-                  </label>
-                )
-              })}
-            </div>
-          </div>
-
-          {warningText && (
-            <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
-              <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
-              <p className="type-compact text-[var(--text-primary)]">{warningText}</p>
             </div>
           )}
         </div>
