@@ -92,3 +92,24 @@ export function filterWorktrees(
   }
   return [...worktrees]
 }
+
+/** 判断工作树是否支持打开全幅未提交变更审阅。 */
+export function canReviewWorktreeChanges(
+  wt: Pick<WorktreeInfo, 'exists' | 'isBare' | 'isPrunable'>,
+): boolean {
+  return wt.exists && !wt.isPrunable && !wt.isBare
+}
+
+/**
+ * 解析工作树变更审阅顶栏展示的分支标签：
+ * Rust `repo_status` 在分离头指针时返回空串，需优先用 `status.branch` 非空值，否则回落到工作树标识。
+ */
+export function resolveWorktreeReviewBranchLabel(
+  statusBranch: string | null | undefined,
+  fallbackBranchLabel: string,
+): string {
+  const trimmedStatus = statusBranch?.trim()
+  if (trimmedStatus) return trimmedStatus
+  const trimmedFallback = fallbackBranchLabel.trim()
+  return trimmedFallback || 'HEAD'
+}

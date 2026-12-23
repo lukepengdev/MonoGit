@@ -277,7 +277,11 @@ import {
   type SyncConfirmOptions,
   type SyncContext,
 } from '@/modules/workspace/sync-helpers'
-import { formatWorktreeShortLabel } from '@/modules/workspace/worktree-helpers'
+import {
+  canReviewWorktreeChanges,
+  formatWorktreeShortLabel,
+  resolveWorktreeReviewBranchLabel,
+} from '@/modules/workspace/worktree-helpers'
 
 const DIFF_MODE_STORAGE_KEY = 'monogit.diffMode'
 const DIFF_IGNORE_WS_STORAGE_KEY = 'monogit.diffIgnoreWhitespace'
@@ -506,13 +510,22 @@ function MonoGitWorkspace() {
   const [compareSession, setCompareSession] = useState<CompareSessionState | null>(null)
   const [compareBaseCommit, setCompareBaseCommit] = useState<CommitSummary | null>(null)
   const [changesReview, setChangesReview] = useState<{
+    origin: 'changes' | 'worktree'
+    repoPath: string
+    worktreeLabel: string | null
+    fallbackBranchLabel: string
     mode: ChangesReviewDisplayMode
     scope: ChangesReviewScope
     fileKey: string | null
     seedDiff: WorkingTreeSeedDiff | null
   } | null>(null)
+  const changesReviewRef = useRef(changesReview)
+  changesReviewRef.current = changesReview
   const changesReviewOpenRef = useRef(false)
   changesReviewOpenRef.current = changesReview !== null
+  const [detachedReviewStatus, setDetachedReviewStatus] = useState<RepoStatus | null>(null)
+  const [loadingDetachedReviewStatus, setLoadingDetachedReviewStatus] = useState(false)
+  const detachedReviewStatusReqSeq = useRef(0)
 
   const statusReqSeq = useRef(0)
   const diffReqSeq = useRef(0)
@@ -863,6 +876,47 @@ function MonoGitWorkspace() {
       }
     },
     [loadDiffFor, t, toast],
+  )
+
+  const clearChangesReviewState = useCallback(() => {
+    changesReviewOpenRef.current = false
+    changesReviewRef.current = null
+    setChangesReview(null)
+    detachedReviewStatusReqSeq.current += 1
+    setDetachedReviewStatus(null)
+    setLoadingDetachedReviewStatus(false)
+  }, [])
+
+  const refreshDetachedReviewStatus = useCallback(
+    async (targetRepoPath: string, silent = false, resetBeforeLoad = false) => {
+      const seq = ++detachedReviewStatusReqSeq.current
+      if (resetBeforeLoad) {
+        setDetachedReviewStatus(null)
+      }
+      if (!silent) {
+        setLoadingDetachedReviewStatus(true)
+      }
+      try {
+        const nextStatus = await repoStatus(targetRepoPath)
+        if (detachedReviewStatusReqSeq.current !== seq) return null
+        setDetachedReviewStatus(nextStatus)
+        return nextStatus
+      } catch (err) {
+        if (detachedReviewStatusReqSeq.current === seq) {
+          toast({
+            title: t('workspace.toast.operationFailed'),
+            description: formatInvokeError(err),
+            variant: 'danger',
+          })
+        }
+        return null
+      } finally {
+        if (detachedReviewStatusReqSeq.current === seq && !silent) {
+          setLoadingDetachedReviewStatus(false)
+        }
+      }
+    },
+    [t, toast],
   )
 
   const loadBranches = useCallback(
@@ -1612,6 +1666,7 @@ function MonoGitWorkspace() {
 
   const handleOpenChangesReview = useCallback(
     (mode: ChangesReviewDisplayMode, file?: StatusFile | null) => {
+      if (!effectiveRepoPath) return
       const targetFile = file ?? selectedFileRef.current
       const currentDiff = activeDiffRef.current
       const seedDiff =
@@ -1625,24 +1680,71 @@ function MonoGitWorkspace() {
               ignoreWhitespace: diffIgnoreWhitespaceRef.current,
             }
           : null
+      setHistoryReview(null)
       setFileHistoryView(null)
       setCompareSession(null)
       setStashReview(null)
-      changesReviewOpenRef.current = true
-      setChangesReview({
+      detachedReviewStatusReqSeq.current += 1
+      setDetachedReviewStatus(null)
+      setLoadingDetachedReviewStatus(false)
+      const nextReview = {
+        origin: 'changes' as const,
+        repoPath: effectiveRepoPath,
+        worktreeLabel: null,
+        fallbackBranchLabel: status?.branch?.trim() || activeRepo?.headLabel?.trim() || 'HEAD',
         mode,
-        scope: 'all',
+        scope: 'all' as const,
         fileKey: targetFile ? changeFileKey(targetFile) : null,
         seedDiff,
-      })
+      }
+      changesReviewOpenRef.current = true
+      changesReviewRef.current = nextReview
+      setChangesReview(nextReview)
     },
-    [],
+    [activeRepo?.headLabel, effectiveRepoPath, status?.branch],
+  )
+
+  const handleReviewWorktreeChanges = useCallback(
+    (wt: WorktreeInfo) => {
+      if (!effectiveRepoPath || !canReviewWorktreeChanges(wt)) return
+      setHistoryReview(null)
+      setFileHistoryView(null)
+      setCompareSession(null)
+      setStashReview(null)
+      if (wt.path === effectiveRepoPath) {
+        detachedReviewStatusReqSeq.current += 1
+        setDetachedReviewStatus(null)
+        setLoadingDetachedReviewStatus(false)
+      }
+      const nextReview = {
+        origin: 'worktree' as const,
+        repoPath: wt.path,
+        worktreeLabel: formatWorktreeShortLabel(wt),
+        fallbackBranchLabel: wt.branch || wt.shortHead || 'HEAD',
+        mode: 'all' as const,
+        scope: 'all' as const,
+        fileKey: null,
+        seedDiff: null,
+      }
+      changesReviewOpenRef.current = true
+      changesReviewRef.current = nextReview
+      setChangesReview(nextReview)
+      if (wt.path === effectiveRepoPath) {
+        void refreshRepoStatus(effectiveRepoPath, undefined, true)
+      } else {
+        void refreshDetachedReviewStatus(wt.path, false, true)
+      }
+    },
+    [effectiveRepoPath, refreshDetachedReviewStatus, refreshRepoStatus],
   )
 
   const handleCloseChangesReview = useCallback(() => {
-    changesReviewOpenRef.current = false
-    setChangesReview(null)
-  }, [])
+    const prevOrigin = changesReviewRef.current?.origin
+    clearChangesReviewState()
+    if (prevOrigin === 'worktree' && effectiveRepoPathRef.current) {
+      void loadWorktrees(effectiveRepoPathRef.current, true)
+    }
+  }, [clearChangesReviewState, loadWorktrees])
 
   const handleSelectCommit = useCallback(
     (commit: CommitSummary) => {
@@ -1780,16 +1882,31 @@ function MonoGitWorkspace() {
     }
   }, [effectiveRepoPath, loadBranches, loadWorktrees, mainWorktreePath, t, toast])
 
+  const refreshAfterWorkingTreeMutation = useCallback(
+    async (targetRepoPath: string) => {
+      const tasks: Promise<unknown>[] = []
+      const activePath = effectiveRepoPathRef.current
+      if (targetRepoPath === activePath) {
+        tasks.push(refreshRepoStatus(targetRepoPath))
+      } else if (changesReviewRef.current?.repoPath === targetRepoPath) {
+        tasks.push(refreshDetachedReviewStatus(targetRepoPath))
+      }
+      if (activePath) {
+        tasks.push(loadWorktrees(activePath, true))
+      }
+      await Promise.all(tasks)
+    },
+    [loadWorktrees, refreshDetachedReviewStatus, refreshRepoStatus],
+  )
+
   const handleStagePaths = useCallback(
-    async (paths: string[]) => {
-      if (!effectiveRepoPath) return
+    async (paths: string[], targetRepoPath?: string) => {
+      const targetPath = targetRepoPath ?? effectiveRepoPath
+      if (!targetPath) return
       setMutating(true)
       try {
-        await repoStage(effectiveRepoPath, paths)
-        await Promise.all([
-          refreshRepoStatus(effectiveRepoPath),
-          loadWorktrees(effectiveRepoPath, true),
-        ])
+        await repoStage(targetPath, paths)
+        await refreshAfterWorkingTreeMutation(targetPath)
       } catch (err) {
         toast({
           title: t('workspace.toast.operationFailed'),
@@ -1800,19 +1917,17 @@ function MonoGitWorkspace() {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
+    [effectiveRepoPath, refreshAfterWorkingTreeMutation, t, toast],
   )
 
   const handleUnstagePaths = useCallback(
-    async (paths: string[]) => {
-      if (!effectiveRepoPath) return
+    async (paths: string[], targetRepoPath?: string) => {
+      const targetPath = targetRepoPath ?? effectiveRepoPath
+      if (!targetPath) return
       setMutating(true)
       try {
-        await repoUnstage(effectiveRepoPath, paths)
-        await Promise.all([
-          refreshRepoStatus(effectiveRepoPath),
-          loadWorktrees(effectiveRepoPath, true),
-        ])
+        await repoUnstage(targetPath, paths)
+        await refreshAfterWorkingTreeMutation(targetPath)
       } catch (err) {
         toast({
           title: t('workspace.toast.operationFailed'),
@@ -1823,19 +1938,17 @@ function MonoGitWorkspace() {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
+    [effectiveRepoPath, refreshAfterWorkingTreeMutation, t, toast],
   )
 
   const handleStageHunk = useCallback(
-    async (diff: FileDiff, hunk: DiffHunk) => {
-      if (!effectiveRepoPath) return
+    async (diff: FileDiff, hunk: DiffHunk, targetRepoPath?: string) => {
+      const targetPath = targetRepoPath ?? effectiveRepoPath
+      if (!targetPath) return
       setMutating(true)
       try {
-        await repoApplyHunk(effectiveRepoPath, diff.fileHeader, hunk.rawPatch, 'stage')
-        await Promise.all([
-          refreshRepoStatus(effectiveRepoPath),
-          loadWorktrees(effectiveRepoPath, true),
-        ])
+        await repoApplyHunk(targetPath, diff.fileHeader, hunk.rawPatch, 'stage')
+        await refreshAfterWorkingTreeMutation(targetPath)
       } catch (err) {
         toast({
           title: t('workspace.toast.operationFailed'),
@@ -1846,19 +1959,17 @@ function MonoGitWorkspace() {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
+    [effectiveRepoPath, refreshAfterWorkingTreeMutation, t, toast],
   )
 
   const handleUnstageHunk = useCallback(
-    async (diff: FileDiff, hunk: DiffHunk) => {
-      if (!effectiveRepoPath) return
+    async (diff: FileDiff, hunk: DiffHunk, targetRepoPath?: string) => {
+      const targetPath = targetRepoPath ?? effectiveRepoPath
+      if (!targetPath) return
       setMutating(true)
       try {
-        await repoApplyHunk(effectiveRepoPath, diff.fileHeader, hunk.rawPatch, 'unstage')
-        await Promise.all([
-          refreshRepoStatus(effectiveRepoPath),
-          loadWorktrees(effectiveRepoPath, true),
-        ])
+        await repoApplyHunk(targetPath, diff.fileHeader, hunk.rawPatch, 'unstage')
+        await refreshAfterWorkingTreeMutation(targetPath)
       } catch (err) {
         toast({
           title: t('workspace.toast.operationFailed'),
@@ -1869,24 +1980,22 @@ function MonoGitWorkspace() {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
+    [effectiveRepoPath, refreshAfterWorkingTreeMutation, t, toast],
   )
 
   const handleApplyLinePatch = useCallback(
-    async (patch: LinePatchPayload) => {
-      if (!effectiveRepoPath) return
+    async (patch: LinePatchPayload, targetRepoPath?: string) => {
+      const targetPath = targetRepoPath ?? effectiveRepoPath
+      if (!targetPath) return
       setMutating(true)
       try {
         await repoApplyHunk(
-          effectiveRepoPath,
+          targetPath,
           patch.fileHeader,
           patch.hunkRawPatch,
           patch.action,
         )
-        await Promise.all([
-          refreshRepoStatus(effectiveRepoPath),
-          loadWorktrees(effectiveRepoPath, true),
-        ])
+        await refreshAfterWorkingTreeMutation(targetPath)
       } catch (err) {
         toast({
           title: t('workspace.toast.operationFailed'),
@@ -1897,7 +2006,7 @@ function MonoGitWorkspace() {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
+    [effectiveRepoPath, refreshAfterWorkingTreeMutation, t, toast],
   )
 
   const openMergeDialog = useCallback((target: MergeRequestTarget | null = null) => {
@@ -1905,11 +2014,12 @@ function MonoGitWorkspace() {
   }, [])
 
   const handleResolveConflict = useCallback(
-    async (filePath: string, resolution: ConflictResolution) => {
-      if (!effectiveRepoPath) return
+    async (filePath: string, resolution: ConflictResolution, targetRepoPath?: string) => {
+      const targetPath = targetRepoPath ?? effectiveRepoPath
+      if (!targetPath) return
       setMutating(true)
       try {
-        await repoResolveConflict(effectiveRepoPath, filePath, resolution)
+        await repoResolveConflict(targetPath, filePath, resolution)
         const toastKey =
           resolution === 'ours'
             ? 'workspace.toast.conflictResolvedOurs'
@@ -1921,10 +2031,7 @@ function MonoGitWorkspace() {
           variant: 'success',
           duration: 2400,
         })
-        await Promise.all([
-          refreshRepoStatus(effectiveRepoPath),
-          loadWorktrees(effectiveRepoPath, true),
-        ])
+        await refreshAfterWorkingTreeMutation(targetPath)
       } catch (err) {
         toast({
           title: t('workspace.toast.operationFailed'),
@@ -1935,24 +2042,22 @@ function MonoGitWorkspace() {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
+    [effectiveRepoPath, refreshAfterWorkingTreeMutation, t, toast],
   )
 
   const handleSaveResolvedConflict = useCallback(
-    async (filePath: string, content: string) => {
-      if (!effectiveRepoPath) return
+    async (filePath: string, content: string, targetRepoPath?: string) => {
+      const targetPath = targetRepoPath ?? effectiveRepoPath
+      if (!targetPath) return
       setMutating(true)
       try {
-        await repoWriteResolvedFile(effectiveRepoPath, filePath, content, true)
+        await repoWriteResolvedFile(targetPath, filePath, content, true)
         toast({
           title: t('workspace.conflict.savedToast', { path: filePath }),
           variant: 'success',
           duration: 2400,
         })
-        await Promise.all([
-          refreshRepoStatus(effectiveRepoPath),
-          loadWorktrees(effectiveRepoPath, true),
-        ])
+        await refreshAfterWorkingTreeMutation(targetPath)
       } catch (err) {
         toast({
           title: t('workspace.toast.operationFailed'),
@@ -1963,7 +2068,7 @@ function MonoGitWorkspace() {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
+    [effectiveRepoPath, refreshAfterWorkingTreeMutation, t, toast],
   )
 
   const { detected: externalTools, terminalPref } = useExternalTools()
@@ -2003,31 +2108,33 @@ function MonoGitWorkspace() {
   )
 
   const handleConfirmDiscard = useCallback(async () => {
-    if (!effectiveRepoPath || !pendingDiscard) return
+    if (!pendingDiscard) return
+    const targetPath = pendingDiscard.repoPath ?? effectiveRepoPath
+    if (!targetPath) return
     setMutating(true)
     try {
       if (pendingDiscard.type === 'file') {
         const { file } = pendingDiscard
         if (file.status === '?') {
-          await repoDiscard(effectiveRepoPath, [], [file.path])
+          await repoDiscard(targetPath, [], [file.path])
         } else {
-          await repoDiscard(effectiveRepoPath, [file.path], [])
+          await repoDiscard(targetPath, [file.path], [])
         }
       } else if (pendingDiscard.type === 'files') {
         const { trackedPaths, untrackedPaths } = partitionDiscardFiles(pendingDiscard.files)
         if (trackedPaths.length > 0 || untrackedPaths.length > 0) {
-          await repoDiscard(effectiveRepoPath, trackedPaths, untrackedPaths)
+          await repoDiscard(targetPath, trackedPaths, untrackedPaths)
         }
       } else if (pendingDiscard.type === 'lines') {
         await repoApplyHunk(
-          effectiveRepoPath,
+          targetPath,
           pendingDiscard.patch.fileHeader,
           pendingDiscard.patch.hunkRawPatch,
           'discard',
         )
       } else {
         await repoApplyHunk(
-          effectiveRepoPath,
+          targetPath,
           pendingDiscard.diff.fileHeader,
           pendingDiscard.hunk.rawPatch,
           'discard',
@@ -2039,10 +2146,7 @@ function MonoGitWorkspace() {
         variant: 'neutral',
         duration: 2200,
       })
-      await Promise.all([
-        refreshRepoStatus(effectiveRepoPath),
-        loadWorktrees(effectiveRepoPath, true),
-      ])
+      await refreshAfterWorkingTreeMutation(targetPath)
     } catch (err) {
       toast({
         title: t('workspace.toast.operationFailed'),
@@ -2052,7 +2156,7 @@ function MonoGitWorkspace() {
     } finally {
       setMutating(false)
     }
-  }, [effectiveRepoPath, loadWorktrees, pendingDiscard, refreshRepoStatus, t, toast])
+  }, [effectiveRepoPath, pendingDiscard, refreshAfterWorkingTreeMutation, t, toast])
 
   const handleCommit = useCallback(
     async (message: string): Promise<boolean> => {
@@ -2316,18 +2420,20 @@ function MonoGitWorkspace() {
     [effectiveRepoPath, status?.isDetached],
   )
 
-  const handleInspectStash = useCallback((entry: StashEntry) => {
-    setHistoryReview(null)
-    setFileHistoryView(null)
-    setCompareSession(null)
-    changesReviewOpenRef.current = false
-    setChangesReview(null)
-    setStashReview({
-      hash: entry.hash,
-      reference: entry.reference,
-      fileIndex: 0,
-    })
-  }, [])
+  const handleInspectStash = useCallback(
+    (entry: StashEntry) => {
+      setHistoryReview(null)
+      setFileHistoryView(null)
+      setCompareSession(null)
+      clearChangesReviewState()
+      setStashReview({
+        hash: entry.hash,
+        reference: entry.reference,
+        fileIndex: 0,
+      })
+    },
+    [clearChangesReviewState],
+  )
 
   const handleInspectLatestStash = useCallback(() => {
     const latest = stashes[0]
@@ -4681,8 +4787,7 @@ function MonoGitWorkspace() {
       if (!effectiveRepoPath) return
       setCompareSession(null)
       setStashReview(null)
-      changesReviewOpenRef.current = false
-      setChangesReview(null)
+      clearChangesReviewState()
       setHistoryReview(null)
       setFileHistoryView({
         filePath,
@@ -4690,7 +4795,7 @@ function MonoGitWorkspace() {
         initialRev: rev ?? null,
       })
     },
-    [effectiveRepoPath],
+    [clearChangesReviewState, effectiveRepoPath],
   )
 
   const handleInspectCommitFromFileHistory = useCallback(
@@ -4719,8 +4824,7 @@ function MonoGitWorkspace() {
       if (!effectiveRepoPath) return
       setFileHistoryView(null)
       setStashReview(null)
-      changesReviewOpenRef.current = false
-      setChangesReview(null)
+      clearChangesReviewState()
       setHistoryReview(null)
       setCompareSession({
         baseRef,
@@ -4729,7 +4833,7 @@ function MonoGitWorkspace() {
         displayMode: 'single',
       })
     },
-    [effectiveRepoPath],
+    [clearChangesReviewState, effectiveRepoPath],
   )
 
   const handleCompareWorktree = useCallback(
@@ -5436,7 +5540,7 @@ function MonoGitWorkspace() {
       const selectView = (view: WorkspaceViewId) => {
         event.preventDefault()
         setHistoryReview(null)
-        setChangesReview(null)
+        clearChangesReviewState()
         setStashReview(null)
         setFileHistoryView(null)
         setCompareSession(null)
@@ -5498,7 +5602,13 @@ function MonoGitWorkspace() {
         void loadRemotes(effectiveRepoPath)
         void loadStashes(effectiveRepoPath)
         void loadWorktrees(effectiveRepoPath)
-        if (activeViewRef.current === 'history') {
+        if (changesReview) {
+          if (changesReview.repoPath === effectiveRepoPath) {
+            void refreshRepoStatus(effectiveRepoPath)
+          } else {
+            void refreshDetachedReviewStatus(changesReview.repoPath)
+          }
+        } else if (activeViewRef.current === 'history') {
           void refreshHistory(effectiveRepoPath)
         } else if (activeViewRef.current === 'changes') {
           void refreshRepoStatus(effectiveRepoPath)
@@ -5513,6 +5623,7 @@ function MonoGitWorkspace() {
     activeRepoId,
     allRepoPaths,
     changesReview,
+    clearChangesReviewState,
     compareSession,
     effectiveRepoPath,
     fileHistoryView,
@@ -5526,6 +5637,7 @@ function MonoGitWorkspace() {
     loadStashes,
     loadTags,
     loadWorktrees,
+    refreshDetachedReviewStatus,
     refreshHistory,
     refreshRepoStatus,
     refreshSummaries,
@@ -5643,18 +5755,51 @@ function MonoGitWorkspace() {
   }, [activeView, selectedCommit])
 
   useEffect(() => {
-    if (activeView !== 'changes') {
-      changesReviewOpenRef.current = false
-      setChangesReview(null)
+    const current = changesReviewRef.current
+    if (!current) return
+    const shouldKeep =
+      current.origin === 'worktree'
+        ? activeView === 'worktrees'
+        : activeView === 'changes'
+    if (!shouldKeep) {
+      clearChangesReviewState()
     }
-  }, [activeView])
+  }, [activeView, clearChangesReviewState])
 
   useEffect(() => {
     setHistoryReview(null)
-    changesReviewOpenRef.current = false
-    setChangesReview(null)
+    clearChangesReviewState()
     setStashReview(null)
-  }, [effectiveRepoPath])
+  }, [clearChangesReviewState, effectiveRepoPath])
+
+  const detachedReviewTargetPath =
+    changesReview &&
+    changesReview.repoPath !== effectiveRepoPath &&
+    !showOverview &&
+    !switcherOpen
+      ? changesReview.repoPath
+      : null
+
+  useEffect(() => {
+    if (!detachedReviewTargetPath) return
+    let timer: number | null = null
+    const handleFocus = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer)
+      }
+      timer = window.setTimeout(() => {
+        timer = null
+        void refreshDetachedReviewStatus(detachedReviewTargetPath, true)
+      }, 400)
+    }
+    window.addEventListener('focus', handleFocus)
+    return () => {
+      window.removeEventListener('focus', handleFocus)
+      if (timer !== null) {
+        window.clearTimeout(timer)
+      }
+    }
+  }, [detachedReviewTargetPath, refreshDetachedReviewStatus])
 
   const prevChangesReviewGuardRef = useRef<{ open: boolean; repoPath: string | null }>({
     open: false,
@@ -6077,74 +6222,106 @@ function MonoGitWorkspace() {
               onCopyPath={(path) => void handleCopyPath(path)}
               onRevealPath={(path) => void handleRevealPath(path)}
             />
-          ) : activeView === 'changes' && changesReview && effectiveRepoPath ? (
-            <ChangesDedicatedReviewView
-              repoPath={effectiveRepoPath}
-              branchLabel={branchLabel ?? 'HEAD'}
-              status={status}
-              loadingStatus={loadingStatus}
-              mutating={mutating}
-              diffMode={diffMode}
-              ignoreWhitespace={diffIgnoreWhitespace}
-              wordWrap={diffWordWrap}
-              mode={changesReview.mode}
-              scope={changesReview.scope}
-              activeFileKey={changesReview.fileKey}
-              seedDiff={changesReview.seedDiff}
-              viewMode={changesViewMode}
-              onViewModeChange={handleChangesViewModeChange}
-              onIgnoreWhitespaceChange={handleDiffIgnoreWhitespaceChange}
-              onWordWrapChange={handleDiffWordWrapChange}
-              isVisible={!showOverview && !switcherOpen}
-              onModeChange={(mode) =>
-                setChangesReview((prev) =>
-                  prev
-                    ? { ...prev, mode }
-                    : { mode, scope: 'all', fileKey: null, seedDiff: null },
-                )
-              }
-              onScopeChange={(scope) =>
-                setChangesReview((prev) =>
-                  prev
-                    ? { ...prev, scope }
-                    : { mode: 'all', scope, fileKey: null, seedDiff: null },
-                )
-              }
-              onActiveFileKeyChange={(fileKey, file) => {
-                setChangesReview((prev) =>
-                  prev && prev.fileKey !== fileKey ? { ...prev, fileKey } : prev,
-                )
-                if (file) {
-                  setSelectedFile(file)
-                }
-              }}
-              onDiffModeChange={setDiffMode}
-              onRefreshStatus={() =>
-                effectiveRepoPath && void refreshRepoStatus(effectiveRepoPath)
-              }
-              onClose={handleCloseChangesReview}
-              onStagePaths={(paths) => void handleStagePaths(paths)}
-              onUnstagePaths={(paths) => void handleUnstagePaths(paths)}
-              onRequestDiscardFile={(file) => setPendingDiscard({ type: 'file', file })}
-              onStageHunk={(diff, hunk) => void handleStageHunk(diff, hunk)}
-              onUnstageHunk={(diff, hunk) => void handleUnstageHunk(diff, hunk)}
-              onRequestDiscardHunk={(diff, hunk) =>
-                setPendingDiscard({ type: 'hunk', diff, hunk })
-              }
-              onStageLines={(patch) => void handleApplyLinePatch(patch)}
-              onUnstageLines={(patch) => void handleApplyLinePatch(patch)}
-              onRequestDiscardLines={(patch) => setPendingDiscard({ type: 'lines', patch })}
-              onResolveConflict={(path, resolution) =>
-                void handleResolveConflict(path, resolution)
-              }
-              onSaveResolvedConflict={handleSaveResolvedConflict}
-              onOpenInEditor={(targetPath, line, toolId) =>
-                void handleOpenInEditor(targetPath, line, toolId)
-              }
-              onOpenInTerminal={(dirPath) => void handleOpenInTerminal(dirPath)}
-              onCopyPath={(path) => void handleCopyPath(path)}
-              onRevealPath={(path) => void handleRevealPath(path)}
-            />
+          ) : changesReview &&
+            effectiveRepoPath &&
+            ((changesReview.origin === 'changes' && activeView === 'changes') ||
+              (changesReview.origin === 'worktree' && activeView === 'worktrees')) ? (
+            (() => {
+              const reviewRepoPath = changesReview.repoPath
+              const isReviewingActiveWorktree = reviewRepoPath === effectiveRepoPath
+              const reviewStatus = isReviewingActiveWorktree ? status : detachedReviewStatus
+              const reviewLoadingStatus = isReviewingActiveWorktree
+                ? loadingStatus
+                : loadingDetachedReviewStatus
+              const reviewBranchLabel = resolveWorktreeReviewBranchLabel(
+                reviewStatus?.branch,
+                changesReview.fallbackBranchLabel,
+              )
+
+              return (
+                <ChangesDedicatedReviewView
+                  repoPath={reviewRepoPath}
+                  branchLabel={reviewBranchLabel}
+                  worktreeLabel={changesReview.worktreeLabel}
+                  backLabel={
+                    changesReview.origin === 'worktree'
+                      ? t('changesReview.backToWorktrees')
+                      : undefined
+                  }
+                  status={reviewStatus}
+                  loadingStatus={reviewLoadingStatus}
+                  mutating={mutating}
+                  diffMode={diffMode}
+                  ignoreWhitespace={diffIgnoreWhitespace}
+                  wordWrap={diffWordWrap}
+                  mode={changesReview.mode}
+                  scope={changesReview.scope}
+                  activeFileKey={changesReview.fileKey}
+                  seedDiff={changesReview.seedDiff}
+                  viewMode={changesViewMode}
+                  onViewModeChange={handleChangesViewModeChange}
+                  onIgnoreWhitespaceChange={handleDiffIgnoreWhitespaceChange}
+                  onWordWrapChange={handleDiffWordWrapChange}
+                  isVisible={!showOverview && !switcherOpen}
+                  onModeChange={(mode) =>
+                    setChangesReview((prev) =>
+                      prev ? { ...prev, mode } : { ...changesReview, mode },
+                    )
+                  }
+                  onScopeChange={(scope) =>
+                    setChangesReview((prev) =>
+                      prev ? { ...prev, scope } : { ...changesReview, scope },
+                    )
+                  }
+                  onActiveFileKeyChange={(fileKey, file) => {
+                    setChangesReview((prev) =>
+                      prev && prev.fileKey !== fileKey ? { ...prev, fileKey } : prev,
+                    )
+                    if (isReviewingActiveWorktree && file) {
+                      setSelectedFile(file)
+                    }
+                  }}
+                  onDiffModeChange={setDiffMode}
+                  onRefreshStatus={() =>
+                    isReviewingActiveWorktree
+                      ? void refreshRepoStatus(reviewRepoPath)
+                      : void refreshDetachedReviewStatus(reviewRepoPath)
+                  }
+                  onClose={handleCloseChangesReview}
+                  onStagePaths={(paths) => void handleStagePaths(paths, reviewRepoPath)}
+                  onUnstagePaths={(paths) => void handleUnstagePaths(paths, reviewRepoPath)}
+                  onRequestDiscardFile={(file) =>
+                    setPendingDiscard({ type: 'file', file, repoPath: reviewRepoPath })
+                  }
+                  onStageHunk={(diff, hunk) =>
+                    void handleStageHunk(diff, hunk, reviewRepoPath)
+                  }
+                  onUnstageHunk={(diff, hunk) =>
+                    void handleUnstageHunk(diff, hunk, reviewRepoPath)
+                  }
+                  onRequestDiscardHunk={(diff, hunk) =>
+                    setPendingDiscard({ type: 'hunk', diff, hunk, repoPath: reviewRepoPath })
+                  }
+                  onStageLines={(patch) => void handleApplyLinePatch(patch, reviewRepoPath)}
+                  onUnstageLines={(patch) => void handleApplyLinePatch(patch, reviewRepoPath)}
+                  onRequestDiscardLines={(patch) =>
+                    setPendingDiscard({ type: 'lines', patch, repoPath: reviewRepoPath })
+                  }
+                  onResolveConflict={(path, resolution) =>
+                    void handleResolveConflict(path, resolution, reviewRepoPath)
+                  }
+                  onSaveResolvedConflict={(path, content) =>
+                    handleSaveResolvedConflict(path, content, reviewRepoPath)
+                  }
+                  onOpenInEditor={(targetPath, line, toolId) =>
+                    void handleOpenInEditor(targetPath, line, toolId)
+                  }
+                  onOpenInTerminal={(dirPath) => void handleOpenInTerminal(dirPath)}
+                  onCopyPath={(path) => void handleCopyPath(path)}
+                  onRevealPath={(path) => void handleRevealPath(path)}
+                />
+              )
+            })()
           ) : activeView === 'history' &&
             historyReview &&
             selectedCommit &&
@@ -6327,6 +6504,7 @@ function MonoGitWorkspace() {
           onOpenCommitFileMenu={openCommitFileContextMenu}
           onCompareCommits={handleCompareCommits}
           onCompareWorktree={handleCompareWorktree}
+          onReviewWorktreeChanges={handleReviewWorktreeChanges}
         />
       </AppShell>
 

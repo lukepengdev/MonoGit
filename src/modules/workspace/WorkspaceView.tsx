@@ -37,10 +37,10 @@ import { ImageGalleryPane } from './ImageGalleryPane'
 import { WorktreesView } from './WorktreesView'
 
 export type PendingDiscard =
-  | { type: 'file'; file: StatusFile }
-  | { type: 'files'; files: StatusFile[]; label?: string }
-  | { type: 'hunk'; diff: FileDiff; hunk: DiffHunk }
-  | { type: 'lines'; patch: LinePatchPayload }
+  | { type: 'file'; file: StatusFile; repoPath?: string }
+  | { type: 'files'; files: StatusFile[]; label?: string; repoPath?: string }
+  | { type: 'hunk'; diff: FileDiff; hunk: DiffHunk; repoPath?: string }
+  | { type: 'lines'; patch: LinePatchPayload; repoPath?: string }
 
 export interface WorkspaceViewProps {
   activeRepo: RepoRecord | null
@@ -193,6 +193,7 @@ export interface WorkspaceViewProps {
   ) => void
   onCompareCommits?: (baseCommit: CommitSummary, headCommit: CommitSummary) => void
   onCompareWorktree?: (wt: WorktreeInfo) => void
+  onReviewWorktreeChanges?: (wt: WorktreeInfo) => void
 }
 
 /**
@@ -310,6 +311,7 @@ export function WorkspaceView({
   onOpenCommitFileMenu,
   onCompareCommits,
   onCompareWorktree,
+  onReviewWorktreeChanges,
 }: WorkspaceViewProps) {
   const { locale, t } = useI18n()
   const shortcuts = useShortcuts()
@@ -498,6 +500,7 @@ export function WorkspaceView({
           onOpenInEditor={onOpenInEditor ? (path) => onOpenInEditor(path) : undefined}
           onOpenInTerminal={onOpenInTerminal}
           onCompareWorktree={onCompareWorktree}
+          onReviewWorktreeChanges={onReviewWorktreeChanges}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">

@@ -115,6 +115,8 @@ import {
 export interface ChangesDedicatedReviewViewProps {
   repoPath: string
   branchLabel: string
+  worktreeLabel?: string | null
+  backLabel?: string
   status: RepoStatus | null
   loadingStatus: boolean
   mutating: boolean
@@ -208,6 +210,8 @@ function formatByteSize(bytes: number): string {
 export function ChangesDedicatedReviewView({
   repoPath,
   branchLabel,
+  worktreeLabel = null,
+  backLabel,
   status,
   loadingStatus,
   mutating,
@@ -246,6 +250,7 @@ export function ChangesDedicatedReviewView({
   onRevealPath,
 }: ChangesDedicatedReviewViewProps) {
   const { locale, t } = useI18n()
+  const resolvedBackLabel = backLabel ?? t('changesReview.backToChanges')
   const shortcuts = useShortcuts()
   const { codeFontSize } = useTheme()
   const { detected, editorPref } = useExternalTools()
@@ -840,6 +845,16 @@ export function ChangesDedicatedReviewView({
   }
 
   const renderEmptyScopeState = () => {
+    if (loadingStatus && status === null) {
+      return (
+        <div className="flex flex-1 items-center justify-center p-6">
+          <span className="type-compact text-[var(--text-tertiary)]">
+            {t('workspace.changes.loading')}
+          </span>
+        </div>
+      )
+    }
+
     if (totalCount === 0) {
       return (
         <div className="flex flex-1 items-center justify-center p-6">
@@ -850,7 +865,7 @@ export function ChangesDedicatedReviewView({
             description={t('workspace.changes.cleanDesc')}
             action={
               <Button variant="secondary" size="sm" onClick={onClose}>
-                {t('changesReview.backToChanges')}
+                {resolvedBackLabel}
               </Button>
             }
             className="max-w-[460px]"
@@ -873,7 +888,7 @@ export function ChangesDedicatedReviewView({
                   {t('changesReview.switchToStaged')}
                 </Button>
                 <Button variant="secondary" size="sm" onClick={onClose}>
-                  {t('changesReview.backToChanges')}
+                  {resolvedBackLabel}
                 </Button>
               </>
             }
@@ -897,7 +912,7 @@ export function ChangesDedicatedReviewView({
                   {t('changesReview.switchToUnstaged')}
                 </Button>
                 <Button variant="secondary" size="sm" onClick={onClose}>
-                  {t('changesReview.backToChanges')}
+                  {resolvedBackLabel}
                 </Button>
               </>
             }
@@ -916,7 +931,7 @@ export function ChangesDedicatedReviewView({
           description={t('workspace.changes.cleanListHint')}
           action={
             <Button variant="secondary" size="sm" onClick={onClose}>
-              {t('changesReview.backToChanges')}
+              {resolvedBackLabel}
             </Button>
           }
           className="max-w-[440px]"
@@ -1668,11 +1683,25 @@ export function ChangesDedicatedReviewView({
             leftIcon={<ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.65} />}
             className="h-7 shrink-0 px-2.5 type-meta font-medium"
           >
-            <span>{t('changesReview.backToChanges')}</span>
+            <span>{resolvedBackLabel}</span>
             <Kbd className="h-[18px] min-w-[18px] px-1 py-0 leading-none">Esc</Kbd>
           </Button>
 
           <span aria-hidden="true" className="h-4 w-px shrink-0 bg-[var(--border)]" />
+
+          {worktreeLabel && (
+            <span
+              title={repoPath}
+              className="type-meta-mono inline-flex max-w-[200px] items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--surface-raised)] px-2 py-0.5 text-[var(--text-primary)]"
+            >
+              <FolderTree
+                aria-hidden="true"
+                className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]"
+                strokeWidth={1.65}
+              />
+              <span className="truncate">{worktreeLabel}</span>
+            </span>
+          )}
 
           <span className="type-meta-mono inline-flex max-w-[200px] items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-2 py-0.5 text-[var(--text-secondary)]">
             <GitBranch

@@ -988,4 +988,50 @@ describe('ChangesDedicatedReviewView', () => {
     )
     expect(getCheckboxes()).toHaveLength(0)
   })
+
+  it('renders custom worktree label and backLabel across header and empty states without flashing CLEAN while loading', () => {
+    // 1. While loadingStatus is true and status is null in mode='all', show loading indicator rather than CLEAN empty state
+    renderView(
+      buildProps({
+        repoPath: '/repos/.gemini/antigravity/worktrees/MonoGit/feat-agent',
+        branchLabel: 'feat/agent',
+        worktreeLabel: 'feat-agent',
+        backLabel: '返回工作树',
+        mode: 'all',
+        status: null,
+        loadingStatus: true,
+        activeFileKey: null,
+        seedDiff: null,
+      }),
+    )
+    expect(container.textContent).toContain('返回工作树')
+    expect(container.textContent).toContain('feat-agent')
+    expect(container.textContent).toContain('feat/agent')
+    expect(container.textContent).toContain('正在读取变更…')
+    expect(container.textContent).not.toContain('工作区干净')
+
+    // 2. Clean worktree after load uses custom backLabel in EmptyState action as well
+    const onClose = vi.fn()
+    renderView(
+      buildProps({
+        repoPath: '/repos/.gemini/antigravity/worktrees/MonoGit/feat-agent',
+        branchLabel: 'feat/agent',
+        worktreeLabel: 'feat-agent',
+        backLabel: '返回工作树',
+        mode: 'all',
+        status: makeStatus({ branch: 'feat/agent', staged: [], unstaged: [] }),
+        loadingStatus: false,
+        activeFileKey: null,
+        seedDiff: null,
+        onClose,
+      }),
+    )
+    expect(container.textContent).toContain('工作区干净')
+    const backButtons = (Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]).filter(
+      (btn) => (btn.textContent ?? '').includes('返回工作树'),
+    )
+    expect(backButtons.length).toBeGreaterThanOrEqual(2)
+    clickButton(backButtons[backButtons.length - 1])
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
 })
