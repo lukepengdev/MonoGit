@@ -27,6 +27,7 @@ import {
   formatCommitFileDisplay,
   isBinaryCommitFile,
   parseCommitBodyBlocks,
+  resolveReviewFileStep,
   type CollapseReason,
 } from './commit-review-helpers'
 import {
@@ -63,6 +64,7 @@ export interface CommitReviewPaneProps {
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
   diffMode: DiffViewMode
+  isVisible?: boolean
   hideOutline?: boolean
   jumpFileRequest?: { fileIndex: number; seq: number } | null
   onActiveFileChange?: (fileIndex: number) => void
@@ -131,6 +133,7 @@ export function CommitReviewPane({
   commitFiles,
   loadingCommitFiles,
   diffMode,
+  isVisible = true,
   hideOutline = false,
   jumpFileRequest = null,
   onActiveFileChange,
@@ -142,6 +145,7 @@ export function CommitReviewPane({
   const { uiFontSize, codeFontSize } = useTheme()
   const lineHeight = codeRowHeight(codeFontSize)
 
+  const paneRootRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const headerRef = useRef<HTMLDivElement>(null)
   const pinnedHeaderRef = useRef<HTMLDivElement>(null)
@@ -151,6 +155,8 @@ export function CommitReviewPane({
   )
   const pendingJumpFileIndexRef = useRef<number | null>(null)
   const handledJumpSeqRef = useRef<number>(0)
+  const lockedActiveRef = useRef<{ fileIndex: number; scrollTop: number } | null>(null)
+  const focusHeaderRafRef = useRef<number | null>(null)
   const suppressAnchorRef = useRef(false)
   const anchorRef = useRef<{
     commitHash: string
@@ -262,13 +268,28 @@ export function CommitReviewPane({
   // 切换提交时在首帧前清空位置状态
   useLayoutEffect(() => {
     pendingJumpFileIndexRef.current = null
+    lockedActiveRef.current = null
     suppressAnchorRef.current = false
     anchorRef.current = null
+    if (focusHeaderRafRef.current !== null) {
+      window.cancelAnimationFrame(focusHeaderRafRef.current)
+      focusHeaderRafRef.current = null
+    }
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0
     }
     setOverlay({ activeFileIndex: -1, pinnedFileIndex: null })
   }, [commit.hash])
+
+  useEffect(
+    () => () => {
+      if (focusHeaderRafRef.current !== null) {
+        window.cancelAnimationFrame(focusHeaderRafRef.current)
+        focusHeaderRafRef.current = null
+      }
+    },
+    [],
+  )
 
   const measureHeaderAndScrollbar = useCallback(() => {
     const headerEl = headerRef.current
@@ -374,19 +395,21 @@ export function CommitReviewPane({
 
     const stickyTop = scrollTop
     let nextActiveFileIndex = -1
-    if (fileHeaderIndexes.length > 0) {
+    if (lockedActiveRef.current !== null) {
+      nextActiveFileIndex = lockedActiveRef.current.fileIndex
+    } else if (fileHeaderIndexes.length > 0) {
       const atBottom =
         scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8
       if (atBottom) {
         nextActiveFileIndex = fileHeaderIndexes.length - 1
       } else {
         const firstFileStart = cache[fileHeaderIndexes[0]]?.start ?? commitHeaderEnd
-        if (stickyTop + 48 >= firstFileStart) {
+        if (stickyTop + 24 >= firstFileStart) {
           let candidateRowIdx = fileHeaderIndexes[0]
           for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
             const rowIdx = fileHeaderIndexes[i]
             const start = cache[rowIdx]?.start ?? 0
-            if (start <= stickyTop + 64) {
+            if (start <= stickyTop + 16) {
               candidateRowIdx = rowIdx
             } else {
               break
@@ -464,6 +487,10 @@ export function CommitReviewPane({
         pendingJumpFileIndexRef.current = null
         suppressAnchorRef.current = false
         virtualizer.scrollToOffset(Math.max(0, start))
+        lockedActiveRef.current = {
+          fileIndex: pendingIdx,
+          scrollTop: scroller?.scrollTop ?? Math.max(0, start),
+        }
         syncOverlayFromScroll()
         recordAnchor()
         return
@@ -484,6 +511,9 @@ export function CommitReviewPane({
       if (nextStart !== undefined && Math.abs(nextStart - anchor.fileStart) >= 1) {
         const delta = nextStart - anchor.fileStart
         virtualizer.scrollToOffset(Math.max(0, scroller.scrollTop + delta))
+        if (lockedActiveRef.current) {
+          lockedActiveRef.current.scrollTop = scroller.scrollTop
+        }
       }
     }
 
@@ -504,9 +534,41 @@ export function CommitReviewPane({
   ])
 
   const handleScroll = useCallback(() => {
+    const scroller = scrollRef.current
+    if (
+      lockedActiveRef.current &&
+      scroller &&
+      Math.abs(scroller.scrollTop - lockedActiveRef.current.scrollTop) > 2
+    ) {
+      lockedActiveRef.current = null
+    }
     syncOverlayFromScroll()
     recordAnchor()
   }, [recordAnchor, syncOverlayFromScroll])
+
+  const focusFileHeaderToggle = useCallback((fileIndex: number) => {
+    if (focusHeaderRafRef.current !== null) {
+      window.cancelAnimationFrame(focusHeaderRafRef.current)
+    }
+    focusHeaderRafRef.current = window.requestAnimationFrame(() => {
+      focusHeaderRafRef.current = null
+      const target = paneRootRef.current?.querySelector<HTMLElement>(
+        `[data-review-file-toggle="${fileIndex}"]`,
+      )
+      target?.focus({ preventScroll: true })
+    })
+  }, [])
+
+  const blurFileHeaderToggleIfFocused = useCallback(() => {
+    const active = document.activeElement
+    if (
+      active instanceof HTMLElement &&
+      paneRootRef.current?.contains(active) &&
+      active.matches('[data-review-file-toggle]')
+    ) {
+      active.blur()
+    }
+  }, [])
 
   const scrollToFileStart = useCallback(
     (fileIndex: number) => {
@@ -519,15 +581,23 @@ export function CommitReviewPane({
       } else {
         virtualizer.scrollToIndex(rowIndex, { align: 'start' })
       }
+      lockedActiveRef.current = {
+        fileIndex,
+        scrollTop: scrollRef.current?.scrollTop ?? Math.max(0, start ?? 0),
+      }
+      syncOverlayFromScroll()
+      recordAnchor()
     },
-    [fileHeaderIndexes, virtualizer],
+    [fileHeaderIndexes, recordAnchor, syncOverlayFromScroll, virtualizer],
   )
 
   const handleJumpToTop = useCallback(() => {
     pendingJumpFileIndexRef.current = null
+    lockedActiveRef.current = null
     suppressAnchorRef.current = true
     virtualizer.scrollToOffset(0)
-  }, [virtualizer])
+    syncOverlayFromScroll()
+  }, [syncOverlayFromScroll, virtualizer])
 
   const handleJumpToFile = useCallback(
     (fileIndex: number) => {
@@ -607,10 +677,12 @@ export function CommitReviewPane({
     [commit.hash],
   )
 
-  // ⌥↑ / ⌥↓ 跳转上/下一个文件
+  // ⌥↑ / ⌥↓ 跳转上/下一个文件（按索引步进、保留折叠状态并轻落焦点到目标文件头）
   useEffect(() => {
+    if (!isVisible) return
+
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return
+      if (event.defaultPrevented || event.isComposing) return
       if (!event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return
       if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
       if (hasOpenDialog() || isEditableTarget(event.target)) return
@@ -619,37 +691,37 @@ export function CommitReviewPane({
       const scroller = scrollRef.current
       if (!scroller) return
       virtualizer.getTotalSize()
-      const stickyTop = scroller.scrollTop
       const cache = virtualizer.measurementsCache
+      const fileStarts = fileHeaderIndexes.map((rowIdx) => cache[rowIdx]?.start ?? 0)
+      const target = resolveReviewFileStep({
+        fileStarts,
+        scrollTop: scroller.scrollTop,
+        lockedFileIndex: lockedActiveRef.current?.fileIndex ?? null,
+        delta: event.key === 'ArrowDown' ? 1 : -1,
+      })
 
-      if (event.key === 'ArrowDown') {
-        for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
-          const start = cache[fileHeaderIndexes[i]]?.start ?? 0
-          if (start > stickyTop + 4) {
-            event.preventDefault()
-            scrollToFileStart(i)
-            return
-          }
-        }
-      } else {
-        for (let i = fileHeaderIndexes.length - 1; i >= 0; i -= 1) {
-          const start = cache[fileHeaderIndexes[i]]?.start ?? 0
-          if (start < stickyTop - 4) {
-            event.preventDefault()
-            scrollToFileStart(i)
-            return
-          }
-        }
-        if (scroller.scrollTop > 0) {
-          event.preventDefault()
-          handleJumpToTop()
-        }
+      if (!target) return
+      event.preventDefault()
+      if (target.kind === 'top') {
+        handleJumpToTop()
+        blurFileHeaderToggleIfFocused()
+        return
       }
+      scrollToFileStart(target.fileIndex)
+      focusFileHeaderToggle(target.fileIndex)
     }
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [fileHeaderIndexes, handleJumpToTop, scrollToFileStart, virtualizer])
+  }, [
+    blurFileHeaderToggleIfFocused,
+    fileHeaderIndexes,
+    focusFileHeaderToggle,
+    handleJumpToTop,
+    isVisible,
+    scrollToFileStart,
+    virtualizer,
+  ])
 
   const formatCollapseLabel = (file: CommitFileChange, reason: CollapseReason): string | null => {
     switch (reason) {
@@ -700,6 +772,7 @@ export function CommitReviewPane({
       >
         <button
           type="button"
+          data-review-file-toggle={fileIndex}
           onClick={() => toggleFile(fileIndex)}
           aria-expanded={isExpanded}
           title={fullPath}
@@ -919,7 +992,7 @@ export function CommitReviewPane({
     : null
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 bg-[var(--bg)]">
+    <div ref={paneRootRef} className="flex min-h-0 min-w-0 flex-1 bg-[var(--bg)]">
       {/* 主审阅滚动区 + 吸顶文件头覆盖层 */}
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <div

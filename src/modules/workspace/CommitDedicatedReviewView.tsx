@@ -146,8 +146,10 @@ export function CommitDedicatedReviewView({
   const safeSingleIndex =
     commitFiles.length > 0 ? Math.max(0, Math.min(commitFiles.length - 1, fileIndex)) : 0
   const railActiveIndex =
-    mode === 'all' && allModeActiveFileIndex >= 0
-      ? Math.min(commitFiles.length - 1, allModeActiveFileIndex)
+    mode === 'all'
+      ? allModeActiveFileIndex >= 0
+        ? Math.min(commitFiles.length - 1, allModeActiveFileIndex)
+        : -1
       : safeSingleIndex
 
   const activeFile = commitFiles[safeSingleIndex] ?? null
@@ -946,6 +948,7 @@ export function CommitDedicatedReviewView({
             commitFiles={commitFiles}
             loadingCommitFiles={loadingCommitFiles}
             diffMode={diffMode}
+            isVisible={isVisible}
             onCopyPath={onCopyPath}
             onRevealPath={onRevealPath}
             hideOutline={drawerOpen}

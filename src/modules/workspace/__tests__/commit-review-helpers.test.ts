@@ -7,6 +7,7 @@ import {
   computeDefaultExpandedPaths,
   isGeneratedPath,
   parseCommitBodyBlocks,
+  resolveReviewFileStep,
   type FileDiffState,
 } from '../commit-review-helpers'
 
@@ -285,5 +286,91 @@ describe('parseCommitBodyBlocks', () => {
       { type: 'list', items: ['item one', 'item two', 'item three'] },
       { type: 'paragraph', text: 'Closing note' },
     ])
+  })
+})
+
+describe('resolveReviewFileStep', () => {
+  it('returns null when there are no files', () => {
+    expect(
+      resolveReviewFileStep({
+        fileStarts: [],
+        scrollTop: 0,
+        lockedFileIndex: null,
+        delta: 1,
+      }),
+    ).toBeNull()
+    expect(
+      resolveReviewFileStep({
+        fileStarts: [],
+        scrollTop: 120,
+        lockedFileIndex: null,
+        delta: -1,
+      }),
+    ).toBeNull()
+  })
+
+  it('steps down from commit header through all files and stops at the last file', () => {
+    const fileStarts = [160, 224, 288]
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 0, lockedFileIndex: null, delta: 1 }),
+    ).toEqual({ kind: 'file', fileIndex: 0 })
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 160, lockedFileIndex: 0, delta: 1 }),
+    ).toEqual({ kind: 'file', fileIndex: 1 })
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 224, lockedFileIndex: 1, delta: 1 }),
+    ).toEqual({ kind: 'file', fileIndex: 2 })
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 288, lockedFileIndex: 2, delta: 1 }),
+    ).toBeNull()
+  })
+
+  it('steps up back to top from the first file or midway inside commit header', () => {
+    const fileStarts = [160, 224, 288]
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 160, lockedFileIndex: 0, delta: -1 }),
+    ).toEqual({ kind: 'top' })
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 80, lockedFileIndex: null, delta: -1 }),
+    ).toEqual({ kind: 'top' })
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 0, lockedFileIndex: null, delta: -1 }),
+    ).toBeNull()
+  })
+
+  it('steps sequentially through bottom-clamped short or collapsed files using lockedFileIndex', () => {
+    // Viewport maxScrollTop clamped at 200 even though files 1 and 2 start at 224 and 288
+    const fileStarts = [160, 224, 288]
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 200, lockedFileIndex: 1, delta: 1 }),
+    ).toEqual({ kind: 'file', fileIndex: 2 })
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 200, lockedFileIndex: 2, delta: 1 }),
+    ).toBeNull()
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 200, lockedFileIndex: 2, delta: -1 }),
+    ).toEqual({ kind: 'file', fileIndex: 1 })
+  })
+
+  it('steps from scrollTop position when scrolled inside an expanded file without lockedFileIndex', () => {
+    const fileStarts = [160, 224, 800]
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 450, lockedFileIndex: null, delta: 1 }),
+    ).toEqual({ kind: 'file', fileIndex: 2 })
+
+    expect(
+      resolveReviewFileStep({ fileStarts, scrollTop: 450, lockedFileIndex: null, delta: -1 }),
+    ).toEqual({ kind: 'file', fileIndex: 0 })
   })
 })

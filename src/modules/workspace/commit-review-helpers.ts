@@ -412,3 +412,52 @@ export function activeFileIndexAt(
   }
   return result
 }
+
+export type ReviewFileStepTarget =
+  | { kind: 'file'; fileIndex: number }
+  | { kind: 'top' }
+  | null
+
+/** 计算「全部文件」审阅模式下 ⌥↑ / ⌥↓ 的下一跳转目标（按文件索引步进，解决页底触底与折叠间距定位问题）。 */
+export function resolveReviewFileStep(input: {
+  fileStarts: readonly number[]
+  scrollTop: number
+  lockedFileIndex: number | null
+  delta: -1 | 1
+}): ReviewFileStepTarget {
+  const { fileStarts, scrollTop, lockedFileIndex, delta } = input
+  const count = fileStarts.length
+  if (count === 0) return null
+
+  let baseline: number
+  if (
+    lockedFileIndex !== null &&
+    lockedFileIndex >= 0 &&
+    lockedFileIndex < count
+  ) {
+    baseline = lockedFileIndex
+  } else if (scrollTop < fileStarts[0] - 4) {
+    baseline = -1
+  } else {
+    baseline = 0
+    for (let i = 0; i < count; i += 1) {
+      if (fileStarts[i] <= scrollTop + 4) {
+        baseline = i
+      } else {
+        break
+      }
+    }
+  }
+
+  if (delta === 1) {
+    return baseline + 1 < count ? { kind: 'file', fileIndex: baseline + 1 } : null
+  }
+
+  if (baseline > 0) {
+    return { kind: 'file', fileIndex: baseline - 1 }
+  }
+  if (baseline === 0 || scrollTop > 0) {
+    return { kind: 'top' }
+  }
+  return null
+}
