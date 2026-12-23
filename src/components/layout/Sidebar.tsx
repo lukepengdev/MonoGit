@@ -31,6 +31,7 @@ export interface SidebarProps {
   onSelectView: (view: WorkspaceViewId) => void
   onSwitchBranch?: (branchName: string) => void
   onSwitchWorktree?: (worktreePath: string) => void
+  onFocusBranch?: (branch: BranchInfo) => void
   onRequestCreateBranch?: () => void
   onRequestCheckoutRemote?: (branch: BranchInfo) => void
   onOpenBranchMenu?: (
@@ -54,6 +55,7 @@ function SidebarContent({
   onSelectView,
   onSwitchBranch,
   onSwitchWorktree,
+  onFocusBranch,
   onRequestCreateBranch,
   onRequestCheckoutRemote,
   onOpenBranchMenu,
@@ -272,6 +274,7 @@ function SidebarContent({
                               aria-current={isCur ? 'true' : undefined}
                               onClick={() => {
                                 if (isCur) {
+                                  onFocusBranch?.(branch)
                                   onClose?.()
                                   return
                                 }

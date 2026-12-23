@@ -169,3 +169,65 @@ export function buildDefaultMergeCommitMessage(status: RepoStatus): string {
   const branch = status.branch?.trim() || 'HEAD'
   return `Merge ${shortHead} into ${branch}`
 }
+
+/** 切换或定位分支时自动向后分页检索目标提交的最大页数上限（10 页 / 1000 条提交，守住 < 200 MB 内存红线）。 */
+export const MAX_BRANCH_LOCATE_PAGES = 10
+
+export interface BranchCommitTarget {
+  branchName?: string | null
+  isRemote?: boolean
+  commitHash?: string | null
+  isDetached?: boolean
+}
+
+/** 按「分支引用 -> 提交哈希（含短哈希前缀）-> 默认 HEAD」优先级在已加载提交列表中定位目标提交。 */
+export function resolveBranchTargetCommit(
+  commits: readonly CommitSummary[],
+  target: BranchCommitTarget,
+): CommitSummary | null {
+  if (commits.length === 0) return null
+
+  const branchName = target.branchName?.trim() ?? ''
+  const rawCommitHash = target.commitHash?.trim() ?? ''
+
+  if (branchName) {
+    if (target.isRemote) {
+      const remoteMatch = commits.find((commit) =>
+        commit.refs.some((ref) => ref.kind === 'remote' && ref.name === branchName),
+      )
+      if (remoteMatch) return remoteMatch
+    } else {
+      const headMatch = commits.find((commit) =>
+        commit.refs.some((ref) => ref.kind === 'head' && ref.name === branchName),
+      )
+      if (headMatch) return headMatch
+
+      const localMatch = commits.find((commit) =>
+        commit.refs.some((ref) => ref.kind === 'local' && ref.name === branchName),
+      )
+      if (localMatch) return localMatch
+    }
+  }
+
+  if (rawCommitHash.length >= 4) {
+    const normalizedHash = rawCommitHash.toLowerCase()
+    const hashMatch = commits.find((commit) => {
+      const fullHash = commit.hash.toLowerCase()
+      const shortHash = commit.shortHash.toLowerCase()
+      return (
+        fullHash === normalizedHash ||
+        shortHash === normalizedHash ||
+        fullHash.startsWith(normalizedHash)
+      )
+    })
+    if (hashMatch) return hashMatch
+  }
+
+  if (branchName || rawCommitHash) {
+    return null
+  }
+
+  const headHash = resolveHeadCommitHash(commits, null, Boolean(target.isDetached))
+  if (!headHash) return null
+  return commits.find((commit) => commit.hash === headHash) ?? null
+}
