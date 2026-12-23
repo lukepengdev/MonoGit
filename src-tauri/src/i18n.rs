@@ -79,20 +79,77 @@ impl LocaleState {
     }
 
     pub fn detect_system_locale() -> AppLocale {
-        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(var) {
-                let norm = val.trim().to_ascii_lowercase();
-                if norm.is_empty() || norm == "c" || norm == "posix" {
-                    continue;
-                }
-                if norm == "zh" || norm.starts_with("zh_") || norm.starts_with("zh-") {
-                    return AppLocale::ZhCn;
-                }
-                return AppLocale::En;
-            }
+        #[cfg(target_os = "macos")]
+        if let Some(locale) = Self::detect_macos_system_locale() {
+            return locale;
+        }
+
+        let env_vals: Vec<String> = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .filter_map(|var| std::env::var(var).ok())
+            .collect();
+        if let Some(locale) = detect_locale_from_env_values(env_vals.iter().map(String::as_str)) {
+            return locale;
         }
         AppLocale::En
     }
+
+    #[cfg(target_os = "macos")]
+    fn detect_macos_system_locale() -> Option<AppLocale> {
+        let output = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "-g", "AppleLanguages"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        parse_apple_languages_output(&raw)
+    }
+}
+
+pub fn parse_apple_languages_output(raw: &str) -> Option<AppLocale> {
+    for line in raw.lines() {
+        let token = line
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim()
+            .trim_end_matches(',')
+            .trim()
+            .trim_matches('"')
+            .trim();
+        if token.is_empty() {
+            continue;
+        }
+        let norm = token.to_ascii_lowercase();
+        if norm == "zh" || norm.starts_with("zh-") || norm.starts_with("zh_") {
+            return Some(AppLocale::ZhCn);
+        }
+        return Some(AppLocale::En);
+    }
+    None
+}
+
+fn detect_locale_from_env_values<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+) -> Option<AppLocale> {
+    for val in values {
+        let norm = val.trim().to_ascii_lowercase();
+        if norm.is_empty()
+            || norm == "c"
+            || norm == "posix"
+            || norm.starts_with("c.")
+            || norm.starts_with("posix.")
+        {
+            continue;
+        }
+        if norm == "zh" || norm.starts_with("zh_") || norm.starts_with("zh-") {
+            return Some(AppLocale::ZhCn);
+        }
+        return Some(AppLocale::En);
+    }
+    None
 }
 
 pub fn pick<'a>(locale: AppLocale, zh: &'a str, en: &'a str) -> &'a str {
@@ -138,5 +195,37 @@ mod tests {
 
         state.sync_kv(KEY_LOCALE, Some("en"));
         assert_eq!(state.current(), AppLocale::En);
+    }
+
+    #[test]
+    fn parse_apple_languages_output_extracts_primary_language() {
+        let zh_sample = "(\n    \"zh-Hans-CN\",\n    \"en-US\"\n)\n";
+        assert_eq!(parse_apple_languages_output(zh_sample), Some(AppLocale::ZhCn));
+
+        let zh_tw = "(\n    \"zh-Hant-TW\"\n)\n";
+        assert_eq!(parse_apple_languages_output(zh_tw), Some(AppLocale::ZhCn));
+
+        let en_sample = "(\n    \"en-US\",\n    \"zh-Hans-CN\"\n)\n";
+        assert_eq!(parse_apple_languages_output(en_sample), Some(AppLocale::En));
+
+        let ja_sample = "(\n    \"ja-JP\"\n)\n";
+        assert_eq!(parse_apple_languages_output(ja_sample), Some(AppLocale::En));
+
+        assert_eq!(parse_apple_languages_output("(\n)\n"), None);
+        assert_eq!(parse_apple_languages_output("   "), None);
+    }
+
+    #[test]
+    fn detect_locale_from_env_values_skips_c_utf8_and_parses_real_locales() {
+        assert_eq!(detect_locale_from_env_values(["C.UTF-8"]), None);
+        assert_eq!(detect_locale_from_env_values(["POSIX.UTF-8", "c"]), None);
+        assert_eq!(
+            detect_locale_from_env_values(["C.UTF-8", "zh_CN.UTF-8"]),
+            Some(AppLocale::ZhCn)
+        );
+        assert_eq!(
+            detect_locale_from_env_values(["en_US.UTF-8"]),
+            Some(AppLocale::En)
+        );
     }
 }

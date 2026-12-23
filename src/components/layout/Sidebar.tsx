@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { Kbd, OverlayScrollArea, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import { useShortcuts, type ShortcutId } from '@/lib/shortcuts'
 import type { BranchInfo, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { partitionBranches } from '@/modules/workspace/branch-helpers'
@@ -82,6 +83,7 @@ function SidebarContent({
   onClose?: () => void
 }) {
   const { t } = useI18n()
+  const shortcuts = useShortcuts()
   const [branchesCollapsed, setBranchesCollapsed] = useState(false)
   const [localBranchesCollapsed, setLocalBranchesCollapsed] = useState(false)
   const [remoteBranchesCollapsed, setRemoteBranchesCollapsed] = useState(false)
@@ -109,27 +111,27 @@ function SidebarContent({
   const viewItems: readonly {
     id: WorkspaceViewId
     label: string
-    shortcut: number
+    shortcutId: ShortcutId
     icon: typeof GitPullRequestDraft
     count?: number
   }[] = [
     {
       id: 'changes',
       label: t('shell.nav.changes'),
-      shortcut: 1,
+      shortcutId: 'viewChanges',
       icon: GitPullRequestDraft,
       count: changeCount > 0 ? changeCount : undefined,
     },
     {
       id: 'history',
       label: t('shell.nav.history'),
-      shortcut: 2,
+      shortcutId: 'viewHistory',
       icon: GitCommitHorizontal,
     },
     {
       id: 'worktrees',
       label: t('shell.nav.worktrees'),
-      shortcut: 3,
+      shortcutId: 'viewWorktrees',
       icon: FolderTree,
       count: worktreeCount > 1 ? worktreeCount : undefined,
     },
@@ -167,6 +169,7 @@ function SidebarContent({
           {viewItems.map((item) => {
             const Icon = item.icon
             const active = activeView === item.id
+            const shortcutLabel = shortcuts.format(item.shortcutId)
             return (
               <li key={item.id}>
                 <button
@@ -176,10 +179,14 @@ function SidebarContent({
                     onClose?.()
                   }}
                   aria-current={active ? 'page' : undefined}
-                  aria-label={t('shell.nav.shortcutSuffix', {
-                    label: item.label,
-                    num: item.shortcut,
-                  })}
+                  aria-label={
+                    shortcutLabel
+                      ? t('shell.nav.shortcutSuffix', {
+                          label: item.label,
+                          shortcut: shortcutLabel,
+                        })
+                      : item.label
+                  }
                   className={cn(
                     'group focus-ring flex h-[34px] w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border px-2.5 text-left cursor-pointer',
                     'transition-[color,background-color,border-color] duration-150',
@@ -208,9 +215,11 @@ function SidebarContent({
                         {item.count}
                       </span>
                     )}
-                    <Kbd className="opacity-0 transition-[opacity] duration-150 group-hover:opacity-100 group-focus-visible:opacity-100">
-                      ⌘{item.shortcut}
-                    </Kbd>
+                    {shortcutLabel && (
+                      <Kbd className="opacity-0 transition-[opacity] duration-150 group-hover:opacity-100 group-focus-visible:opacity-100">
+                        {shortcutLabel}
+                      </Kbd>
+                    )}
                   </span>
                 </button>
               </li>

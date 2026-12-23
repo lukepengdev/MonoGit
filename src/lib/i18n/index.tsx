@@ -61,7 +61,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     void setAppLocale(locale).catch(() => {
       // Ignore sync failures in pure browser mode or early startup
     })
-  }, [locale])
+  }, [locale, preference])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -98,17 +98,27 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const setPreference = useCallback((next: LocalePreference) => {
-    setPreferenceState(next)
-    try {
-      localStorage.setItem(LOCALE_STORAGE_KEY, next)
-    } catch {
-      // ignore
-    }
-    void kvSet(LOCALE_STORAGE_KEY, next, true).catch(() => {
-      // SQLite write failure does not block live UI switching
-    })
-  }, [])
+  const setPreference = useCallback(
+    (next: LocalePreference) => {
+      setPreferenceState(next)
+      try {
+        localStorage.setItem(LOCALE_STORAGE_KEY, next)
+      } catch {
+        // ignore
+      }
+      const nextResolved = resolveLocale(next, systemLocale)
+      void kvSet(LOCALE_STORAGE_KEY, next, true)
+        .catch(() => {
+          // SQLite write failure does not block live UI switching
+        })
+        .finally(() => {
+          void setAppLocale(nextResolved).catch(() => {
+            // Ignore sync failures in pure browser mode
+          })
+        })
+    },
+    [systemLocale],
+  )
 
   const translate = useCallback(
     (key: MessageKey, params?: TranslationParams) => tForLocale(locale, key, params),

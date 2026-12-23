@@ -19,6 +19,7 @@ import {
   type SelectOption,
 } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import {
   isTauriRuntime,
   openDirectoryDialog,
@@ -326,7 +327,13 @@ export function WorktreesView({
   onCopyPath,
   onRevealPath,
 }: WorktreesViewProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const shortcuts = useShortcuts()
+  const refreshTooltip = appendShortcutHint(
+    t('worktree.refreshTooltip'),
+    shortcuts.format('refresh'),
+    locale,
+  )
   const [createOpen, setCreateOpen] = useState(false)
   const [filter, setFilter] = useState<WorktreeFilter>('all')
 
@@ -397,12 +404,12 @@ export function WorktreesView({
                   </Button>
                 )}
 
-                <Tooltip content={t('worktree.refreshTooltip')} side="bottom">
+                <Tooltip content={refreshTooltip} side="bottom">
                   <Button
                     variant="secondary"
                     size="icon-sm"
                     isLoading={loading}
-                    aria-label={t('worktree.refreshTooltip')}
+                    aria-label={refreshTooltip}
                     onClick={onRefresh}
                   >
                     <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />

@@ -12,6 +12,7 @@ import {
 import { Button, EmptyState, Kbd, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
+import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import type { CommitFileChange, CommitRef, CommitSummary } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
@@ -124,7 +125,8 @@ export function CommitDedicatedReviewView({
   onRevealPath,
   onCopyEmail,
 }: CommitDedicatedReviewViewProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const shortcuts = useShortcuts()
   const { codeFontSize } = useTheme()
   const reducedMotion = useReducedMotion()
   const lineHeight = codeRowHeight(codeFontSize)
@@ -271,45 +273,46 @@ export function CommitDedicatedReviewView({
         return
       }
 
-      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
-        if (event.code === 'KeyB') {
-          event.preventDefault()
-          setDrawerOpen((prev) => !prev)
-        }
+      if (shortcuts.matches('reviewToggleDrawer', event)) {
+        event.preventDefault()
+        setDrawerOpen((prev) => !prev)
         return
       }
 
       if (isEditableTarget(event.target)) return
 
-      if (
-        mode === 'single' &&
-        event.altKey &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.shiftKey &&
-        (event.key === 'ArrowUp' || event.key === 'ArrowDown')
-      ) {
-        if (commitFiles.length === 0) return
-        event.preventDefault()
-        const delta = event.key === 'ArrowDown' ? 1 : -1
-        const nextIdx = Math.max(0, Math.min(commitFiles.length - 1, safeSingleIndex + delta))
-        if (nextIdx !== safeSingleIndex) {
-          onFileIndexChange(nextIdx)
+      if (mode === 'single') {
+        const fileDelta = shortcuts.matches('reviewNextFile', event)
+          ? 1
+          : shortcuts.matches('reviewPrevFile', event)
+            ? -1
+            : 0
+        if (fileDelta !== 0) {
+          if (commitFiles.length === 0) return
+          event.preventDefault()
+          const nextIdx = Math.max(0, Math.min(commitFiles.length - 1, safeSingleIndex + fileDelta))
+          if (nextIdx !== safeSingleIndex) {
+            onFileIndexChange(nextIdx)
+          }
+          return
         }
-        return
       }
 
-      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
-      const key = event.key.toLowerCase()
-      if ((key === 'j' || key === 'k') && commits.length > 0) {
-        event.preventDefault()
-        const delta = key === 'j' ? 1 : -1
-        const currentPos = commitPos < 0 ? 0 : commitPos
-        const nextPos = Math.max(0, Math.min(commits.length - 1, currentPos + delta))
-        const nextCommit = commits[nextPos]
-        if (nextCommit && nextCommit.hash !== commit.hash) {
-          onFileIndexChange(0)
-          onSelectCommit(nextCommit)
+      if (commits.length > 0) {
+        const commitDelta = shortcuts.matches('historyNextCommit', event)
+          ? 1
+          : shortcuts.matches('historyPrevCommit', event)
+            ? -1
+            : 0
+        if (commitDelta !== 0) {
+          event.preventDefault()
+          const currentPos = commitPos < 0 ? 0 : commitPos
+          const nextPos = Math.max(0, Math.min(commits.length - 1, currentPos + commitDelta))
+          const nextCommit = commits[nextPos]
+          if (nextCommit && nextCommit.hash !== commit.hash) {
+            onFileIndexChange(0)
+            onSelectCommit(nextCommit)
+          }
         }
       }
     }
@@ -327,7 +330,49 @@ export function CommitDedicatedReviewView({
     onFileIndexChange,
     onSelectCommit,
     safeSingleIndex,
+    shortcuts,
   ])
+
+  const prevFileTooltip = appendShortcutHint(
+    t('review.prevFileTooltip'),
+    shortcuts.format('reviewPrevFile'),
+    locale,
+  )
+  const nextFileTooltip = appendShortcutHint(
+    t('review.nextFileTooltip'),
+    shortcuts.format('reviewNextFile'),
+    locale,
+  )
+  const prevCommitTooltip = appendShortcutHint(
+    t('review.prevCommitTooltip'),
+    shortcuts.format('historyPrevCommit'),
+    locale,
+  )
+  const nextCommitTooltip = appendShortcutHint(
+    t('review.nextCommitTooltip'),
+    shortcuts.format('historyNextCommit'),
+    locale,
+  )
+  const toggleDrawerTooltip = appendShortcutHint(
+    t('review.toggleDrawerTooltip'),
+    shortcuts.format('reviewToggleDrawer'),
+    locale,
+  )
+  const prevFileShortcut = shortcuts.format('reviewPrevFile')
+  const nextFileShortcut = shortcuts.format('reviewNextFile')
+  const jumpFileShortcut =
+    prevFileShortcut && nextFileShortcut
+      ? prevFileShortcut === '⌥↑' && nextFileShortcut === '⌥↓'
+        ? '⌥↑↓'
+        : `${prevFileShortcut}/${nextFileShortcut}`
+      : prevFileShortcut || nextFileShortcut
+  const drawerShortcut = shortcuts.format('reviewToggleDrawer')
+  const jumpFileHintLabel = jumpFileShortcut
+    ? t('review.shortcut.jumpFile', { shortcut: jumpFileShortcut })
+    : t('review.shortcut.jumpFilePlain')
+  const toggleDrawerHintLabel = drawerShortcut
+    ? t('review.shortcut.toggleDrawer', { shortcut: drawerShortcut })
+    : t('review.shortcut.toggleDrawerPlain')
 
   const toggleSvgSource = (filePath: string, showSource: boolean) => {
     setSvgSourceState((prev) => {
@@ -428,26 +473,26 @@ export function CommitDedicatedReviewView({
               {safeSingleIndex + 1} / {commitFiles.length}
             </span>
 
-            <Tooltip content={t('review.prevFileTooltip')} side="bottom">
+            <Tooltip content={prevFileTooltip} side="bottom">
               <Button
                 variant="secondary"
                 size="icon-sm"
                 className="h-7 w-7"
                 disabled={safeSingleIndex <= 0}
-                aria-label={t('review.prevFileTooltip')}
+                aria-label={prevFileTooltip}
                 onClick={() => onFileIndexChange(Math.max(0, safeSingleIndex - 1))}
               >
                 <ChevronLeft className="h-3.5 w-3.5" strokeWidth={1.65} />
               </Button>
             </Tooltip>
 
-            <Tooltip content={t('review.nextFileTooltip')} side="bottom">
+            <Tooltip content={nextFileTooltip} side="bottom">
               <Button
                 variant="secondary"
                 size="icon-sm"
                 className="h-7 w-7"
                 disabled={safeSingleIndex >= commitFiles.length - 1}
-                aria-label={t('review.nextFileTooltip')}
+                aria-label={nextFileTooltip}
                 onClick={() =>
                   onFileIndexChange(Math.min(commitFiles.length - 1, safeSingleIndex + 1))
                 }
@@ -709,26 +754,26 @@ export function CommitDedicatedReviewView({
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          <Tooltip content={t('review.prevCommitTooltip')} side="bottom">
+          <Tooltip content={prevCommitTooltip} side="bottom">
             <Button
               variant="secondary"
               size="icon-sm"
               className="h-7 w-7"
               disabled={commitPos <= 0}
-              aria-label={t('review.prevCommitTooltip')}
+              aria-label={prevCommitTooltip}
               onClick={() => stepCommit(-1)}
             >
               <ChevronLeft className="h-3.5 w-3.5" strokeWidth={1.65} />
             </Button>
           </Tooltip>
 
-          <Tooltip content={t('review.nextCommitTooltip')} side="bottom">
+          <Tooltip content={nextCommitTooltip} side="bottom">
             <Button
               variant="secondary"
               size="icon-sm"
               className="h-7 w-7"
               disabled={commitPos < 0 || commitPos >= commits.length - 1}
-              aria-label={t('review.nextCommitTooltip')}
+              aria-label={nextCommitTooltip}
               onClick={() => stepCommit(1)}
             >
               <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.65} />
@@ -791,7 +836,7 @@ export function CommitDedicatedReviewView({
             })}
           </div>
 
-          <Tooltip content={t('review.toggleDrawerTooltip')} side="bottom">
+          <Tooltip content={toggleDrawerTooltip} side="bottom">
             <Button
               variant="secondary"
               size="icon-sm"
@@ -800,7 +845,7 @@ export function CommitDedicatedReviewView({
                 !drawerOpen && 'border-[var(--border-hover)] bg-[var(--selected)]',
               )}
               aria-pressed={drawerOpen}
-              aria-label={t('review.toggleDrawerTooltip')}
+              aria-label={toggleDrawerTooltip}
               onClick={() => setDrawerOpen((prev) => !prev)}
             >
               <PanelLeft className="h-3.5 w-3.5" strokeWidth={1.65} />
@@ -945,8 +990,8 @@ export function CommitDedicatedReviewView({
             </div>
 
             <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] px-3 py-2 type-meta text-[var(--text-quaternary)]">
-              <span>{t('review.shortcut.jumpFile')}</span>
-              <span>{t('review.shortcut.toggleDrawer')}</span>
+              <span>{jumpFileHintLabel}</span>
+              <span>{toggleDrawerHintLabel}</span>
             </div>
           </aside>
         )}

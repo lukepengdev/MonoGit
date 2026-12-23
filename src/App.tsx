@@ -38,6 +38,7 @@ import {
   isTauriRuntime,
   kvGet,
   kvSet,
+  onOpenSettings,
   onRepoChanged,
   openDirectoryDialog,
   repoAdd,
@@ -111,6 +112,7 @@ import {
   type WorktreeInfo,
 } from '@/lib/tauri'
 import { ThemeProvider } from '@/lib/theme'
+import { ShortcutsProvider, isRecordingShortcut, useShortcuts } from '@/lib/shortcuts'
 import { OverviewView } from '@/modules/overview/OverviewView'
 import { countChangedPaths, mergeLiveStatus } from '@/modules/overview/overview-helpers'
 import { useRepoSummaries } from '@/modules/overview/useRepoSummaries'
@@ -186,6 +188,7 @@ function reconcileSelectedFile(
 function MonoGitWorkspace() {
   const { t } = useI18n()
   const { toast } = useToast()
+  const shortcuts = useShortcuts()
 
   const [groups, setGroups] = useState<RepoGroupRecord[]>([])
   const [repos, setRepos] = useState<RepoRecord[]>([])
@@ -2719,20 +2722,38 @@ function MonoGitWorkspace() {
     toast,
   ])
 
-  // 全局快捷键：⌘1/⌘2/⌘3 切换视图，⌘P / ⌘K 打开仓库快速切换器，⌘O 打开本地仓库，⌘R 刷新，
-  // ⌘, 开关设置弹窗，⌘T 打开总览并聚焦搜索，⌃Tab / ⌃⇧Tab 与 ⌘⇧] / ⌘⇧[ 循环切换标签
+  // 全局快捷键与托盘/菜单「设置」入口事件
+  useEffect(() => {
+    let active = true
+    let unlisten: (() => void) | null = null
+    void onOpenSettings(() => {
+      if (!active) return
+      setSwitcherOpen(false)
+      setSettingsOpen(true)
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn
+      } else {
+        fn()
+      }
+    })
+    return () => {
+      active = false
+      unlisten?.()
+    }
+  }, [])
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      const cycleDelta =
-        event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Tab'
-          ? event.shiftKey
-            ? -1
-            : 1
-          : event.metaKey && event.shiftKey && !event.altKey && event.code === 'BracketRight'
-            ? 1
-            : event.metaKey && event.shiftKey && !event.altKey && event.code === 'BracketLeft'
-              ? -1
-              : 0
+      if (event.defaultPrevented || event.isComposing || isRecordingShortcut()) {
+        return
+      }
+
+      const cycleDelta = shortcuts.matches('nextTab', event)
+        ? 1
+        : shortcuts.matches('prevTab', event)
+          ? -1
+          : 0
       if (cycleDelta !== 0) {
         if (hasOpenDialog()) return
         event.preventDefault()
@@ -2740,18 +2761,13 @@ function MonoGitWorkspace() {
         return
       }
 
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {
-        return
-      }
-      const key = event.key.toLowerCase()
-
-      if (key === ',') {
+      if (shortcuts.matches('openSettings', event)) {
         event.preventDefault()
         setSettingsOpen((prev) => !prev)
         return
       }
 
-      if (key === 'p' || key === 'k') {
+      if (shortcuts.matches('quickSwitchRepo', event)) {
         if (switcherOpen) {
           event.preventDefault()
           setSwitcherOpen(false)
@@ -2775,22 +2791,22 @@ function MonoGitWorkspace() {
         }
       }
 
-      if (key === '1') {
+      if (shortcuts.matches('viewChanges', event)) {
         selectView('changes')
-      } else if (key === '2') {
+      } else if (shortcuts.matches('viewHistory', event)) {
         selectView('history')
-      } else if (key === '3') {
+      } else if (shortcuts.matches('viewWorktrees', event)) {
         selectView('worktrees')
-      } else if (key === 't') {
+      } else if (shortcuts.matches('openOverview', event)) {
         event.preventDefault()
         handleNewTab()
-      } else if (key === 'o') {
+      } else if (shortcuts.matches('openRepo', event)) {
         event.preventDefault()
         void handleOpenRepo(undefined, { openTab: !showOverview })
-      } else if (key === 'r' && showOverview) {
+      } else if (shortcuts.matches('refresh', event) && showOverview) {
         event.preventDefault()
         void refreshSummaries(allRepoPaths)
-      } else if (key === 'r' && effectiveRepoPath) {
+      } else if (shortcuts.matches('refresh', event) && effectiveRepoPath) {
         event.preventDefault()
         void loadBranches(effectiveRepoPath)
         void loadTags(effectiveRepoPath)
@@ -2819,6 +2835,7 @@ function MonoGitWorkspace() {
     refreshHistory,
     refreshRepoStatus,
     refreshSummaries,
+    shortcuts,
     showOverview,
     switcherOpen,
   ])
@@ -3393,9 +3410,11 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <I18nProvider>
         <ThemeProvider>
-          <ToastProvider>
-            <MonoGitWorkspace />
-          </ToastProvider>
+          <ShortcutsProvider>
+            <ToastProvider>
+              <MonoGitWorkspace />
+            </ToastProvider>
+          </ShortcutsProvider>
         </ThemeProvider>
       </I18nProvider>
     </MotionConfig>

@@ -82,6 +82,8 @@ const tauriMocks = vi.hoisted(() => ({
   kvGet: vi.fn<() => Promise<{ value: string; isRaw: boolean } | null>>(async () => null),
   kvSet: vi.fn(async () => {}),
   setAppLocale: vi.fn(async () => {}),
+  setTraySettingsAccelerator: vi.fn(async () => {}),
+  onOpenSettings: vi.fn(async () => () => {}),
   formatInvokeError: (err: unknown) => String(err),
 }))
 

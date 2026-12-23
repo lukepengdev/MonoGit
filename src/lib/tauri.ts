@@ -384,6 +384,11 @@ export async function setAppLocale(locale: Locale): Promise<void> {
   await invoke<void>('set_app_locale', { locale })
 }
 
+export async function setTraySettingsAccelerator(accelerator: string | null): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('set_tray_settings_accelerator', { accelerator })
+}
+
 export async function kvGet(key: string): Promise<KvEntry | null> {
   if (!isTauriRuntime()) {
     return readBrowserKv(key)
@@ -1135,6 +1140,15 @@ export async function onRepoChanged(
   }
   return listen<RepoChangedEvent>('monogit://repo-changed', (event) => {
     handler(event.payload)
+  })
+}
+
+export async function onOpenSettings(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {}
+  }
+  return listen('monogit://open-settings', () => {
+    handler()
   })
 }
 

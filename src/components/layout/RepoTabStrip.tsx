@@ -15,6 +15,7 @@ import { Tooltip, useFloatingPopover } from '@/components/ui'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
+import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import { isTauriRuntime, type RepoRecord, type RepoStatusSummary } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { computeTabOverflow } from './repo-tabs-core'
@@ -79,7 +80,8 @@ export function RepoTabStrip({
   onRevealRepoPath,
   onCopyRepoPath,
 }: RepoTabStripProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const shortcuts = useShortcuts()
   const reducedMotion = useReducedMotion()
   const desktopRuntime = isTauriRuntime()
 
@@ -496,7 +498,11 @@ export function RepoTabStrip({
       className="relative flex h-[var(--tabbar-height)] shrink-0 items-center gap-0.5 border-b border-[var(--border)] bg-[var(--surface-raised)] pr-2.5"
       style={{ paddingLeft: desktopRuntime ? 'var(--traffic-light-safe-width)' : '12px' }}
     >
-      <Tooltip content={t('tabs.overviewTooltip')} side="bottom" className="no-drag shrink-0">
+      <Tooltip
+        content={appendShortcutHint(t('tabs.overviewTooltip'), shortcuts.format('openOverview'), locale)}
+        side="bottom"
+        className="no-drag shrink-0"
+      >
         <button
           type="button"
           role="tab"
@@ -616,11 +622,15 @@ export function RepoTabStrip({
           </Tooltip>
         )}
 
-        <Tooltip content={t('tabs.newTab')} side="bottom" className="no-drag shrink-0">
+        <Tooltip
+          content={appendShortcutHint(t('tabs.newTab'), shortcuts.format('openOverview'), locale)}
+          side="bottom"
+          className="no-drag shrink-0"
+        >
           <button
             type="button"
             onClick={onNewTab}
-            aria-label={t('tabs.newTab')}
+            aria-label={appendShortcutHint(t('tabs.newTab'), shortcuts.format('openOverview'), locale)}
             className={iconButtonClass}
           >
             <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -628,13 +638,17 @@ export function RepoTabStrip({
         </Tooltip>
       </div>
 
-      <Tooltip content={t('shell.settings.ariaLabel')} side="bottom" className="no-drag shrink-0">
+      <Tooltip
+        content={appendShortcutHint(t('shell.settings.ariaLabel'), shortcuts.format('openSettings'), locale)}
+        side="bottom"
+        className="no-drag shrink-0"
+      >
         <button
           type="button"
           onClick={onOpenSettings}
           aria-haspopup="dialog"
           aria-expanded={settingsOpen}
-          aria-label={t('shell.settings.ariaLabel')}
+          aria-label={appendShortcutHint(t('shell.settings.ariaLabel'), shortcuts.format('openSettings'), locale)}
           className={cn(
             iconButtonClass,
             settingsOpen && 'bg-[var(--surface-hover)] text-[var(--text-primary)]',

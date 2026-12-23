@@ -59,6 +59,15 @@ pub fn set_app_locale(
 }
 
 #[tauri::command]
+pub fn set_tray_settings_accelerator(
+    app: AppHandle,
+    accelerator: Option<String>,
+) -> Result<(), String> {
+    tray::update_tray_settings_accelerator(&app, accelerator.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
 pub fn kv_get(state: State<'_, AppState>, key: String) -> Result<Option<KvEntry>, String> {
     state
         .db

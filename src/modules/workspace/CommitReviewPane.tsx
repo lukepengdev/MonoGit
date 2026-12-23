@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { Button, CapsuleBadge, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import { useShortcuts } from '@/lib/shortcuts'
 import type { CommitFileChange, CommitSummary } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
@@ -145,6 +146,7 @@ export function CommitReviewPane({
   onCopyEmail,
 }: CommitReviewPaneProps) {
   const { locale, t } = useI18n()
+  const shortcuts = useShortcuts()
   const { uiFontSize, codeFontSize } = useTheme()
   const lineHeight = codeRowHeight(codeFontSize)
 
@@ -700,15 +702,19 @@ export function CommitReviewPane({
     [commit.hash],
   )
 
-  // ⌥↑ / ⌥↓ 跳转上/下一个文件（按索引步进、保留折叠状态并轻落焦点到目标文件头）
+  // ⌥↑ / ⌥↓（或自定义文件跳转快捷键）跳转上/下一个文件
   useEffect(() => {
     if (!isVisible) return
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return
-      if (!event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return
-      if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
       if (hasOpenDialog() || isEditableTarget(event.target)) return
+      const delta = shortcuts.matches('reviewNextFile', event)
+        ? 1
+        : shortcuts.matches('reviewPrevFile', event)
+          ? -1
+          : 0
+      if (delta === 0) return
       if (fileHeaderIndexes.length === 0) return
 
       const scroller = scrollRef.current
@@ -720,7 +726,7 @@ export function CommitReviewPane({
         fileStarts,
         scrollTop: scroller.scrollTop,
         lockedFileIndex: lockedActiveRef.current?.fileIndex ?? null,
-        delta: event.key === 'ArrowDown' ? 1 : -1,
+        delta,
       })
 
       if (!target) return
@@ -743,6 +749,7 @@ export function CommitReviewPane({
     handleJumpToTop,
     isVisible,
     scrollToFileStart,
+    shortcuts,
     virtualizer,
   ])
 

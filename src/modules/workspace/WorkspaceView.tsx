@@ -3,6 +3,7 @@ import { FolderPlus } from 'lucide-react'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
 import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import { useShortcuts } from '@/lib/shortcuts'
 import type {
   BranchInfo,
   CommitFileChange,
@@ -222,6 +223,8 @@ export function WorkspaceView({
   onRevealPath,
 }: WorkspaceViewProps) {
   const { t } = useI18n()
+  const shortcuts = useShortcuts()
+  const openRepoHint = shortcuts.format('openRepo')
   const [stashOpen, setStashOpen] = useState(false)
   const [galleryOpen, setGalleryOpen] = useState(false)
   const [returnToGallery, setReturnToGallery] = useState(false)
@@ -307,9 +310,11 @@ export function WorkspaceView({
               >
                 <span className="inline-flex items-center gap-2">
                   <span>{t('workspace.empty.openAction')}</span>
-                  <Kbd className="border-transparent bg-[var(--on-accent)]/15 text-[var(--on-accent)]">
-                    ⌘O
-                  </Kbd>
+                  {openRepoHint && (
+                    <Kbd className="border-transparent bg-[var(--on-accent)]/15 text-[var(--on-accent)]">
+                      {openRepoHint}
+                    </Kbd>
+                  )}
                 </span>
               </Button>
             }

@@ -3,6 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { FileText } from 'lucide-react'
 import { Kbd } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import { useShortcuts } from '@/lib/shortcuts'
 import type { CommitFileChange } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { formatCommitFileDisplay, isBinaryCommitFile } from './commit-review-helpers'
@@ -145,9 +146,27 @@ export function ReviewOutline({
   onJumpToFile,
 }: ReviewOutlineProps) {
   const { t } = useI18n()
+  const shortcuts = useShortcuts()
   const [open, setOpen] = useState(false)
   const closeTimerRef = useRef<number | null>(null)
   const useCompactBars = files.length > COMPACT_BAR_THRESHOLD
+
+  const prevFileTokens = shortcuts.formatTokens('reviewPrevFile')
+  const nextFileTokens = shortcuts.formatTokens('reviewNextFile')
+  const nextCommitTokens = shortcuts.formatTokens('historyNextCommit')
+  const prevCommitTokens = shortcuts.formatTokens('historyPrevCommit')
+
+  const mergedFileTokens = (() => {
+    if (prevFileTokens.length === 0 && nextFileTokens.length === 0) return null
+    if (
+      prevFileTokens.length > 1 &&
+      prevFileTokens.length === nextFileTokens.length &&
+      prevFileTokens.slice(0, -1).every((tok, idx) => tok === nextFileTokens[idx])
+    ) {
+      return [...prevFileTokens, nextFileTokens[nextFileTokens.length - 1]]
+    }
+    return null
+  })()
 
   const clearCloseTimer = useCallback(() => {
     if (closeTimerRef.current !== null) {
@@ -302,19 +321,49 @@ export function ReviewOutline({
           </>
         )}
 
-        <div className="mt-1.5 shrink-0 space-y-1.5 border-t border-[var(--border-subtle)] px-2 pt-2">
-          <div className="type-meta flex items-center gap-1.5 whitespace-nowrap text-[var(--text-quaternary)]">
-            <Kbd>⌥</Kbd>
-            <Kbd>↑</Kbd>
-            <Kbd>↓</Kbd>
-            <span>{t('review.shortcut.files')}</span>
+        {(prevFileTokens.length > 0 ||
+          nextFileTokens.length > 0 ||
+          nextCommitTokens.length > 0 ||
+          prevCommitTokens.length > 0) && (
+          <div className="mt-1.5 shrink-0 space-y-1.5 border-t border-[var(--border-subtle)] px-2 pt-2">
+            {(prevFileTokens.length > 0 || nextFileTokens.length > 0) && (
+              <div className="type-meta flex flex-wrap items-center gap-1 text-[var(--text-quaternary)]">
+                {mergedFileTokens ? (
+                  mergedFileTokens.map((tok, idx) => <Kbd key={idx}>{tok}</Kbd>)
+                ) : (
+                  <>
+                    {prevFileTokens.map((tok, idx) => (
+                      <Kbd key={`pf-${idx}`}>{tok}</Kbd>
+                    ))}
+                    {prevFileTokens.length > 0 && nextFileTokens.length > 0 && (
+                      <span aria-hidden="true">/</span>
+                    )}
+                    {nextFileTokens.map((tok, idx) => (
+                      <Kbd key={`nf-${idx}`}>{tok}</Kbd>
+                    ))}
+                  </>
+                )}
+                <span>{t('review.shortcut.files')}</span>
+              </div>
+            )}
+            {(nextCommitTokens.length > 0 || prevCommitTokens.length > 0) && (
+              <div className="type-meta flex flex-wrap items-center gap-1 text-[var(--text-quaternary)]">
+                {nextCommitTokens.map((tok, idx) => (
+                  <Kbd key={`nc-${idx}`}>{tok}</Kbd>
+                ))}
+                {nextCommitTokens.length > 0 &&
+                  prevCommitTokens.length > 0 &&
+                  (nextCommitTokens.length > 1 || prevCommitTokens.length > 1) && (
+                    <span aria-hidden="true">/</span>
+                  )}
+                {prevCommitTokens.map((tok, idx) => (
+                  <Kbd key={`pc-${idx}`}>{tok}</Kbd>
+                ))}
+                <span>{t('review.shortcut.commits')}</span>
+              </div>
+            )}
           </div>
-          <div className="type-meta flex items-center gap-1.5 whitespace-nowrap text-[var(--text-quaternary)]">
-            <Kbd>J</Kbd>
-            <Kbd>K</Kbd>
-            <span>{t('review.shortcut.commits')}</span>
-          </div>
-        </div>
+        )}
       </div>
     </aside>
   )

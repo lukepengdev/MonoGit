@@ -27,6 +27,8 @@ import {
   X,
 } from 'lucide-react'
 import { Button, EmptyState, Kbd, Tooltip } from '@/components/ui'
+import { useI18n } from '@/lib/i18n'
+import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import {
   applyGroupDrop,
   applyRepoDrop,
@@ -38,7 +40,6 @@ import {
 } from '@/components/layout/repo-sidebar-core'
 import { useSidebarRepoDnd } from '@/components/layout/useSidebarRepoDnd'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
-import { useI18n } from '@/lib/i18n'
 import type { RepoGroupRecord, RepoRecord, RepoStatusSummary } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { formatRelativeTime } from '@/modules/workspace/commit-graph'
@@ -146,6 +147,8 @@ export function OverviewView({
   onFetchAll,
 }: OverviewViewProps) {
   const { t, locale } = useI18n()
+  const shortcuts = useShortcuts()
+  const openRepoHint = shortcuts.format('openRepo')
   const reducedMotion = useReducedMotion()
 
   const [query, setQuery] = useState('')
@@ -664,7 +667,7 @@ export function OverviewView({
               <ListPlus className="h-3.5 w-3.5" strokeWidth={1.65} />
             </Button>
           </Tooltip>
-          <Tooltip content={t('shell.sidebar.openRepoTooltip')} side="bottom">
+          <Tooltip content={appendShortcutHint(t('shell.sidebar.openRepoTooltip'), openRepoHint, locale)} side="bottom">
             <Button
               variant="secondary"
               size="sm"
@@ -695,9 +698,11 @@ export function OverviewView({
                 >
                   <span className="inline-flex items-center gap-2">
                     <span>{t('workspace.empty.openAction')}</span>
-                    <Kbd className="border-transparent bg-[var(--on-accent)]/15 text-[var(--on-accent)]">
-                      ⌘O
-                    </Kbd>
+                    {openRepoHint && (
+                      <Kbd className="border-transparent bg-[var(--on-accent)]/15 text-[var(--on-accent)]">
+                        {openRepoHint}
+                      </Kbd>
+                    )}
                   </span>
                 </Button>
               }

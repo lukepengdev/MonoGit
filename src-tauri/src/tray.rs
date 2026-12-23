@@ -1,5 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_os = "macos")]
+use tauri::menu::AboutMetadata;
+#[cfg(target_os = "macos")]
+use tauri::menu::{Submenu, HELP_SUBMENU_ID, WINDOW_SUBMENU_ID};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, CloseRequestApi, Emitter, Manager};
@@ -12,8 +16,11 @@ pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const TRAY_ICON_ID: &str = "monogit-tray";
 pub const TRAY_SHOW_ID: &str = "tray_show_window";
 pub const TRAY_HIDE_ID: &str = "tray_hide_window";
+pub const TRAY_SETTINGS_ID: &str = "tray_open_settings";
+pub const APP_SETTINGS_ID: &str = "app_open_settings";
 pub const TRAY_QUIT_ID: &str = "tray_quit";
 pub const FLUSH_DRAFTS_EVENT: &str = "monogit://flush-drafts";
+pub const OPEN_SETTINGS_EVENT: &str = "monogit://open-settings";
 
 pub const KEY_CLOSE_TO_TRAY: &str = "monogit.desktop.closeToTray";
 pub const KEY_HIDE_DOCK_WHEN_CLOSED: &str = "monogit.desktop.hideDockWhenClosed";
@@ -103,24 +110,245 @@ pub fn decide_tray_left_click(
 }
 
 struct TrayMenuState<R: tauri::Runtime = tauri::Wry> {
+    _menu: Menu<R>,
     show_item: MenuItem<R>,
     hide_item: MenuItem<R>,
+    settings_item: MenuItem<R>,
     quit_item: MenuItem<R>,
 }
 
-pub fn tray_labels(locale: AppLocale) -> (&'static str, &'static str, &'static str) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayLabels {
+    pub show: &'static str,
+    pub hide: &'static str,
+    pub settings: &'static str,
+    pub quit: &'static str,
+}
+
+pub fn tray_labels(locale: AppLocale) -> TrayLabels {
     match locale {
-        AppLocale::ZhCn => ("显示主窗口", "隐藏主窗口", "退出 MonoGit"),
-        AppLocale::En => ("Show Main Window", "Hide Main Window", "Quit MonoGit"),
+        AppLocale::ZhCn => TrayLabels {
+            show: "显示主窗口",
+            hide: "隐藏主窗口",
+            settings: "设置…",
+            quit: "退出 MonoGit",
+        },
+        AppLocale::En => TrayLabels {
+            show: "Show Main Window",
+            hide: "Hide Main Window",
+            settings: "Settings…",
+            quit: "Quit MonoGit",
+        },
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppMenuLabels {
+    pub about: &'static str,
+    pub settings: &'static str,
+    pub services: &'static str,
+    pub hide: &'static str,
+    pub hide_others: &'static str,
+    pub show_all: &'static str,
+    pub quit: &'static str,
+    pub file: &'static str,
+    pub close_window: &'static str,
+    pub edit: &'static str,
+    pub undo: &'static str,
+    pub redo: &'static str,
+    pub cut: &'static str,
+    pub copy: &'static str,
+    pub paste: &'static str,
+    pub select_all: &'static str,
+    pub view: &'static str,
+    pub fullscreen: &'static str,
+    pub window: &'static str,
+    pub minimize: &'static str,
+    pub zoom: &'static str,
+    pub help: &'static str,
+}
+
+pub fn app_menu_labels(locale: AppLocale) -> AppMenuLabels {
+    match locale {
+        AppLocale::ZhCn => AppMenuLabels {
+            about: "关于 MonoGit",
+            settings: "设置…",
+            services: "服务",
+            hide: "隐藏 MonoGit",
+            hide_others: "隐藏其他",
+            show_all: "全部显示",
+            quit: "退出 MonoGit",
+            file: "文件",
+            close_window: "关闭窗口",
+            edit: "编辑",
+            undo: "撤销",
+            redo: "重做",
+            cut: "剪切",
+            copy: "复制",
+            paste: "粘贴",
+            select_all: "全选",
+            view: "视图",
+            fullscreen: "进入全屏",
+            window: "窗口",
+            minimize: "最小化",
+            zoom: "缩放",
+            help: "帮助",
+        },
+        AppLocale::En => AppMenuLabels {
+            about: "About MonoGit",
+            settings: "Settings…",
+            services: "Services",
+            hide: "Hide MonoGit",
+            hide_others: "Hide Others",
+            show_all: "Show All",
+            quit: "Quit MonoGit",
+            file: "File",
+            close_window: "Close Window",
+            edit: "Edit",
+            undo: "Undo",
+            redo: "Redo",
+            cut: "Cut",
+            copy: "Copy",
+            paste: "Paste",
+            select_all: "Select All",
+            view: "View",
+            fullscreen: "Enter Full Screen",
+            window: "Window",
+            minimize: "Minimize",
+            zoom: "Zoom",
+            help: "Help",
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn build_app_menu(app: &AppHandle, locale: AppLocale) -> tauri::Result<Menu<tauri::Wry>> {
+    let labels = app_menu_labels(locale);
+    let pkg_info = app.package_info();
+    let config = app.config();
+    let about_metadata = AboutMetadata {
+        name: Some(pkg_info.name.clone()),
+        version: Some(pkg_info.version.to_string()),
+        copyright: config.bundle.copyright.clone(),
+        authors: config.bundle.publisher.clone().map(|p| vec![p]),
+        ..Default::default()
+    };
+
+    let app_submenu = Submenu::with_items(
+        app,
+        pkg_info.name.clone(),
+        true,
+        &[
+            &PredefinedMenuItem::about(app, Some(labels.about), Some(about_metadata))?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, APP_SETTINGS_ID, labels.settings, true, None::<&str>)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, Some(labels.services))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, Some(labels.hide))?,
+            &PredefinedMenuItem::hide_others(app, Some(labels.hide_others))?,
+            &PredefinedMenuItem::show_all(app, Some(labels.show_all))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, Some(labels.quit))?,
+        ],
+    )?;
+
+    let file_submenu = Submenu::with_items(
+        app,
+        labels.file,
+        true,
+        &[&PredefinedMenuItem::close_window(
+            app,
+            Some(labels.close_window),
+        )?],
+    )?;
+
+    let edit_submenu = Submenu::with_items(
+        app,
+        labels.edit,
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, Some(labels.undo))?,
+            &PredefinedMenuItem::redo(app, Some(labels.redo))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, Some(labels.cut))?,
+            &PredefinedMenuItem::copy(app, Some(labels.copy))?,
+            &PredefinedMenuItem::paste(app, Some(labels.paste))?,
+            &PredefinedMenuItem::select_all(app, Some(labels.select_all))?,
+        ],
+    )?;
+
+    let view_submenu = Submenu::with_items(
+        app,
+        labels.view,
+        true,
+        &[&PredefinedMenuItem::fullscreen(
+            app,
+            Some(labels.fullscreen),
+        )?],
+    )?;
+
+    let window_submenu = Submenu::with_id_and_items(
+        app,
+        WINDOW_SUBMENU_ID,
+        labels.window,
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, Some(labels.minimize))?,
+            &PredefinedMenuItem::maximize(app, Some(labels.zoom))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, Some(labels.close_window))?,
+        ],
+    )?;
+
+    let help_submenu = Submenu::with_id_and_items(app, HELP_SUBMENU_ID, labels.help, true, &[])?;
+
+    Menu::with_items(
+        app,
+        &[
+            &app_submenu,
+            &file_submenu,
+            &edit_submenu,
+            &view_submenu,
+            &window_submenu,
+            &help_submenu,
+        ],
+    )
+}
+
+pub fn init_app_menu(app: &tauri::App) -> tauri::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let locale = app
+            .try_state::<AppState>()
+            .map(|s| s.locale.current())
+            .unwrap_or(AppLocale::ZhCn);
+        let menu = build_app_menu(app.handle(), locale)?;
+        app.set_menu(menu)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+    Ok(())
 }
 
 pub fn update_tray_locale(app: &AppHandle, locale: AppLocale) {
     if let Some(menu_state) = app.try_state::<TrayMenuState>() {
-        let (show_label, hide_label, quit_label) = tray_labels(locale);
-        let _ = menu_state.show_item.set_text(show_label);
-        let _ = menu_state.hide_item.set_text(hide_label);
-        let _ = menu_state.quit_item.set_text(quit_label);
+        let labels = tray_labels(locale);
+        let _ = menu_state.show_item.set_text(labels.show);
+        let _ = menu_state.hide_item.set_text(labels.hide);
+        let _ = menu_state.settings_item.set_text(labels.settings);
+        let _ = menu_state.quit_item.set_text(labels.quit);
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Ok(menu) = build_app_menu(app, locale) {
+        let _ = app.set_menu(menu);
+    }
+}
+
+pub fn update_tray_settings_accelerator(app: &AppHandle, accelerator: Option<&str>) {
+    if let Some(menu_state) = app.try_state::<TrayMenuState>() {
+        let _ = menu_state.settings_item.set_accelerator(accelerator);
     }
 }
 
@@ -129,20 +357,38 @@ pub fn init_tray(app: &tauri::App) -> tauri::Result<()> {
         .try_state::<AppState>()
         .map(|s| s.locale.current())
         .unwrap_or(AppLocale::ZhCn);
-    let (show_label, hide_label, quit_label) = tray_labels(locale);
+    let labels = tray_labels(locale);
 
-    let show_item = MenuItem::with_id(app, TRAY_SHOW_ID, show_label, true, None::<&str>)?;
-    let hide_item = MenuItem::with_id(app, TRAY_HIDE_ID, hide_label, true, None::<&str>)?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    let quit_item =
-        MenuItem::with_id(app, TRAY_QUIT_ID, quit_label, true, Some("CmdOrCtrl+Q"))?;
+    let show_item = MenuItem::with_id(app, TRAY_SHOW_ID, labels.show, true, None::<&str>)?;
+    let hide_item = MenuItem::with_id(app, TRAY_HIDE_ID, labels.hide, true, None::<&str>)?;
+    let sep_actions = PredefinedMenuItem::separator(app)?;
+    let settings_item = MenuItem::with_id(
+        app,
+        TRAY_SETTINGS_ID,
+        labels.settings,
+        true,
+        Some("CmdOrCtrl+,"),
+    )?;
+    let sep_quit = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(
+        app,
+        TRAY_QUIT_ID,
+        labels.quit,
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?;
 
-    let menu = Menu::with_items(app, &[&show_item, &hide_item, &separator, &quit_item])?;
-    app.manage(TrayMenuState {
-        show_item,
-        hide_item,
-        quit_item,
-    });
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &hide_item,
+            &sep_actions,
+            &settings_item,
+            &sep_quit,
+            &quit_item,
+        ],
+    )?;
 
     let builder = TrayIconBuilder::with_id(TRAY_ICON_ID);
 
@@ -163,6 +409,7 @@ pub fn init_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             TRAY_SHOW_ID => show_main_window(app),
             TRAY_HIDE_ID => hide_main_window(app),
+            TRAY_SETTINGS_ID | APP_SETTINGS_ID => open_settings(app),
             TRAY_QUIT_ID => quit_app(app),
             _ => {}
         })
@@ -177,6 +424,14 @@ pub fn init_tray(app: &tauri::App) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+
+    app.manage(TrayMenuState {
+        _menu: menu,
+        show_item,
+        hide_item,
+        settings_item,
+        quit_item,
+    });
 
     Ok(())
 }
@@ -202,6 +457,11 @@ pub fn show_main_window(app: &AppHandle) {
     }
 
     sync_hide_menu_enabled(app, true);
+}
+
+pub fn open_settings(app: &AppHandle) {
+    show_main_window(app);
+    let _ = app.emit_to(MAIN_WINDOW_LABEL, OPEN_SETTINGS_EVENT, ());
 }
 
 pub fn hide_main_window(app: &AppHandle) {
@@ -333,11 +593,36 @@ mod tests {
     fn tray_labels_returns_localized_menu_strings() {
         assert_eq!(
             tray_labels(AppLocale::ZhCn),
-            ("显示主窗口", "隐藏主窗口", "退出 MonoGit")
+            TrayLabels {
+                show: "显示主窗口",
+                hide: "隐藏主窗口",
+                settings: "设置…",
+                quit: "退出 MonoGit",
+            }
         );
         assert_eq!(
             tray_labels(AppLocale::En),
-            ("Show Main Window", "Hide Main Window", "Quit MonoGit")
+            TrayLabels {
+                show: "Show Main Window",
+                hide: "Hide Main Window",
+                settings: "Settings…",
+                quit: "Quit MonoGit",
+            }
         );
+    }
+
+    #[test]
+    fn app_menu_labels_returns_localized_menu_strings() {
+        let zh = app_menu_labels(AppLocale::ZhCn);
+        assert_eq!(zh.settings, "设置…");
+        assert_eq!(zh.file, "文件");
+        assert_eq!(zh.edit, "编辑");
+        assert_eq!(zh.window, "窗口");
+
+        let en = app_menu_labels(AppLocale::En);
+        assert_eq!(en.settings, "Settings…");
+        assert_eq!(en.file, "File");
+        assert_eq!(en.edit, "Edit");
+        assert_eq!(en.window, "Window");
     }
 }

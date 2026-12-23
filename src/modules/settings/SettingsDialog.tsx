@@ -14,6 +14,7 @@ import {
   Check,
   Copy,
   Cpu,
+  Keyboard,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -53,6 +54,11 @@ import {
 } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import {
+  SHORTCUT_DEFINITIONS,
+  isRecordingShortcut,
+  useShortcuts,
+} from '@/lib/shortcuts'
+import {
   appInfo,
   copyText,
   formatInvokeError,
@@ -65,8 +71,9 @@ import {
 } from '@/lib/tauri'
 import { CODE_FONT_SIZES, UI_FONT_SIZES, useTheme, type ThemeMode } from '@/lib/theme'
 import { cn } from '@/lib/utils'
+import { ShortcutsSection } from './ShortcutsSection'
 
-export type SettingsSectionId = 'general' | 'environment'
+export type SettingsSectionId = 'general' | 'shortcuts' | 'environment'
 
 export interface SettingsDialogProps {
   open: boolean
@@ -88,6 +95,7 @@ interface SettingsSearchItem {
 
 const SECTION_ICONS: Record<SettingsSectionId, LucideIcon> = {
   general: SlidersHorizontal,
+  shortcuts: Keyboard,
   environment: Cpu,
 }
 
@@ -111,6 +119,7 @@ export function SettingsDialog({
     t,
   } = useI18n()
   const { mode, setMode, uiFontSize, setUiFontSize, codeFontSize, setCodeFontSize } = useTheme()
+  const shortcuts = useShortcuts()
   const { toast } = useToast()
   const reducedMotion = useReducedMotion()
   const desktopRuntime = isTauriRuntime()
@@ -200,7 +209,15 @@ export function SettingsDialog({
   useEffect(() => {
     if (!open) return
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (!isTopMostDialog(dialogId) || event.defaultPrevented) return
+      if (
+        !isTopMostDialog(dialogId) ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        shortcuts.isRecording ||
+        isRecordingShortcut()
+      ) {
+        return
+      }
       if (event.key === 'Escape') {
         event.preventDefault()
         if (searchQuery.trim() !== '') {
@@ -210,7 +227,7 @@ export function SettingsDialog({
         }
         return
       }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
+      if (shortcuts.matches('settingsSearch', event)) {
         event.preventDefault()
         const targetInput =
           searchInputRef.current && searchInputRef.current.offsetParent !== null
@@ -222,7 +239,7 @@ export function SettingsDialog({
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [open, dialogId, searchQuery, onOpenChange])
+  }, [open, dialogId, searchQuery, onOpenChange, shortcuts])
 
   const handleCloseToTrayChange = useCallback((enabled: boolean) => {
     setCloseToTray(enabled)
@@ -276,6 +293,11 @@ export function SettingsDialog({
         description: t('settings.cat.general.desc'),
       },
       {
+        id: 'shortcuts',
+        label: t('settings.cat.shortcuts.label'),
+        description: t('settings.cat.shortcuts.desc'),
+      },
+      {
         id: 'environment',
         label: t('settings.cat.environment.label'),
         description: t('settings.cat.environment.desc'),
@@ -319,6 +341,31 @@ export function SettingsDialog({
         keywords: ['tray', 'close', 'background', '托盘', '后台', '关闭'],
       },
       {
+        id: 'shortcutsOverview',
+        section: 'shortcuts',
+        sectionLabel: t('settings.cat.shortcuts.label'),
+        title: t('settings.cat.shortcuts.label'),
+        description: t('settings.cat.shortcuts.desc'),
+        keywords: ['shortcut', 'hotkey', 'keybinding', 'keyboard', '快捷键', '按键', '热键'],
+      },
+      ...SHORTCUT_DEFINITIONS.map((def) => {
+        const formatted = shortcuts.format(def.id) || t('settings.shortcuts.unassigned')
+        return {
+          id: `shortcut-${def.id}`,
+          section: 'shortcuts' as const,
+          sectionLabel: t('settings.cat.shortcuts.label'),
+          title: t(def.labelKey),
+          description: formatted,
+          keywords: [
+            'shortcut',
+            'hotkey',
+            '快捷键',
+            formatted.toLowerCase(),
+            def.id.toLowerCase(),
+          ],
+        }
+      }),
+      {
         id: 'gitCli',
         section: 'environment',
         sectionLabel: t('settings.cat.environment.label'),
@@ -335,7 +382,7 @@ export function SettingsDialog({
         keywords: ['sqlite', 'db', 'database', '数据库', '版本'],
       },
     ],
-    [t],
+    [shortcuts, t],
   )
 
   const trimmedQuery = searchQuery.trim().toLowerCase()
@@ -554,6 +601,10 @@ export function SettingsDialog({
           </div>
         </div>
       )
+    }
+
+    if (activeSection === 'shortcuts') {
+      return <ShortcutsSection open={open} />
     }
 
     return (

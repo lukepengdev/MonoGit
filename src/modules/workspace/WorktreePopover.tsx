@@ -5,6 +5,7 @@ import { Check, ChevronDown, FolderTree, SlidersHorizontal } from 'lucide-react'
 import { useFloatingPopover } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
+import { useShortcuts } from '@/lib/shortcuts'
 import type { WorktreeAgent, WorktreeInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { formatWorktreeShortLabel } from './worktree-helpers'
@@ -35,6 +36,8 @@ export function WorktreePopover({
   onManageWorktrees,
 }: WorktreePopoverProps) {
   const { t } = useI18n()
+  const shortcuts = useShortcuts()
+  const worktreesShortcut = shortcuts.format('viewWorktrees')
   const reducedMotion = useReducedMotion()
   const [open, setOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement>(null)
@@ -200,7 +203,9 @@ export function WorktreePopover({
                 <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
                 <span>{t('worktree.manageAll')}</span>
               </span>
-              <span className="type-meta-mono text-[var(--text-quaternary)]">⌘3</span>
+              {worktreesShortcut && (
+                <span className="type-meta-mono text-[var(--text-quaternary)]">{worktreesShortcut}</span>
+              )}
             </button>
           </div>
         </motion.div>

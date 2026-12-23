@@ -57,6 +57,7 @@ pub fn run() {
                 app_version: pkg.version.to_string(),
             });
 
+            tray::init_app_menu(app)?;
             tray::init_tray(app)?;
 
             Ok(())
@@ -81,6 +82,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::set_app_locale,
+            commands::set_tray_settings_accelerator,
             commands::kv_get,
             commands::kv_set,
             commands::kv_get_all,

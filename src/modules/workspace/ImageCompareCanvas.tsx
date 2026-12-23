@@ -11,6 +11,7 @@ import {
 import { ChevronLeft, ChevronRight, ChevronsLeftRight } from 'lucide-react'
 import { EmptyState, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import { useShortcuts } from '@/lib/shortcuts'
 import type { FileBlobSource } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import {
@@ -86,6 +87,7 @@ export function ImageCompareCanvas({
   onExit,
 }: ImageCompareCanvasProps) {
   const { t } = useI18n()
+  const shortcuts = useShortcuts()
   const [background, setBackground] = useCanvasBackground()
   const [zoom, setZoom] = useState<ZoomMode>('fit')
   const [swipe, setSwipe] = useState(50)
@@ -118,19 +120,45 @@ export function ImageCompareCanvas({
   useEffect(() => {
     if (!nav && !onExit) return
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+      if (event.defaultPrevented || event.isComposing) return
       if (hasOpenDialog() || isEditableTarget(event.target)) return
-      if (nav && nav.total > 1 && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
-        event.preventDefault()
-        nav.onStep(event.key === 'ArrowLeft' ? -1 : 1)
-      } else if (onExit && event.key === 'Escape') {
+      if (nav && nav.total > 1) {
+        if (shortcuts.matches('imagePrev', event)) {
+          event.preventDefault()
+          nav.onStep(-1)
+          return
+        }
+        if (shortcuts.matches('imageNext', event)) {
+          event.preventDefault()
+          nav.onStep(1)
+          return
+        }
+      }
+      if (
+        onExit &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key === 'Escape'
+      ) {
         event.preventDefault()
         onExit()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [nav, onExit])
+  }, [nav, onExit, shortcuts])
+
+  const prevImageHint = shortcuts.format('imagePrev')
+  const nextImageHint = shortcuts.format('imageNext')
+  const navShortcutHint =
+    prevImageHint && nextImageHint
+      ? `${prevImageHint} ${nextImageHint}`
+      : prevImageHint || nextImageHint
+  const imageNavTooltip = navShortcutHint
+    ? t('workspace.image.navTooltip', { shortcut: navShortcutHint })
+    : t('workspace.image.navTooltipPlain')
 
   const readySize = (state: ImageLoadState<LoadedImage>): ImageSize | null =>
     state.status === 'ready' ? (natural[state.value.url] ?? null) : null
@@ -457,7 +485,7 @@ export function ImageCompareCanvas({
           {nav && nav.total > 1 && (
             <>
               <span aria-hidden="true" className="h-4 w-px shrink-0 bg-[var(--border)]" />
-              <Tooltip content={t('workspace.image.navTooltip')} side="top">
+              <Tooltip content={imageNavTooltip} side="top">
                 <div className="flex shrink-0 items-center gap-0.5">
                   <button
                     type="button"

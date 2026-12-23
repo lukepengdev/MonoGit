@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { Button, CapsuleBadge, Eyebrow, Textarea, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import type { RepoStatus, StatusFile } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { buildDefaultMergeCommitMessage } from './branch-helpers'
@@ -104,7 +105,8 @@ export function ChangesListPane({
   onRequestAbortMerge,
   onCommit,
 }: ChangesListPaneProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const shortcuts = useShortcuts()
   const [thumbBackground] = useCanvasBackground()
   const scrollRef = useRef<HTMLDivElement>(null)
   const [stagedCollapsed, setStagedCollapsed] = useState(false)
@@ -208,11 +210,21 @@ export function ChangesListPane({
   }
 
   const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+    if (shortcuts.matches('commitStaged', event)) {
       event.preventDefault()
       void handleCommitSubmit()
     }
   }
+
+  const commitShortcut = shortcuts.format('commitStaged')
+  const commitPlaceholder = commitShortcut
+    ? t('workspace.changes.commitPlaceholder', { shortcut: commitShortcut })
+    : t('workspace.changes.commitPlaceholderPlain')
+  const refreshTooltip = appendShortcutHint(
+    t('workspace.changes.refreshTooltip'),
+    shortcuts.format('refresh'),
+    locale,
+  )
 
   return (
     <section className="flex h-[280px] max-h-[48%] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:h-auto md:max-h-none md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
@@ -249,12 +261,12 @@ export function ChangesListPane({
             </Tooltip>
           )}
           {headerSlot}
-          <Tooltip content={t('workspace.changes.refreshTooltip')} side="bottom">
+          <Tooltip content={refreshTooltip} side="bottom">
             <Button
               variant="ghost"
               size="icon-sm"
               isLoading={loading}
-              aria-label={t('workspace.changes.refreshTooltip')}
+              aria-label={refreshTooltip}
               onClick={onRefresh}
             >
               <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
@@ -524,8 +536,8 @@ export function ChangesListPane({
             disabled={committing}
             onChange={(event) => setCommitMessage(event.target.value)}
             onKeyDown={handleTextareaKeyDown}
-            placeholder={t('workspace.changes.commitPlaceholder')}
-            aria-label={t('workspace.changes.commitPlaceholder')}
+            placeholder={commitPlaceholder}
+            aria-label={commitPlaceholder}
             className="type-compact min-h-[72px] resize-none"
           />
           <Button

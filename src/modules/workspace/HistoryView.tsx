@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import { Button, EmptyState, Kbd, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import type {
   BranchInfo,
   CommitFileChange,
@@ -270,6 +271,13 @@ export function HistoryView({
   onCopyEmail,
 }: HistoryViewProps) {
   const { locale, t } = useI18n()
+  const shortcuts = useShortcuts()
+  const openReviewHint = shortcuts.format('historyOpenReview')
+  const refreshTooltip = appendShortcutHint(
+    t('workspace.history.refreshTooltip'),
+    shortcuts.format('refresh'),
+    locale,
+  )
   const scrollRef = useRef<HTMLDivElement>(null)
   const filesScrollRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
@@ -566,10 +574,9 @@ export function HistoryView({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return
-      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
       if (hasOpenDialog() || isEditableTarget(event.target)) return
 
-      if (event.key === 'Enter') {
+      if (shortcuts.matches('historyOpenReview', event)) {
         const targetEl = event.target instanceof HTMLElement ? event.target : null
         const isNonTimelineInteractive =
           targetEl !== null &&
@@ -581,8 +588,20 @@ export function HistoryView({
         return
       }
 
-      const key = event.key.toLowerCase()
-      if (key !== 'j' && key !== 'k' && event.key !== 'ArrowDown' && event.key !== 'ArrowUp') {
+      const isPlainArrow =
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+      const isNext =
+        shortcuts.matches('historyNextCommit', event) ||
+        (isPlainArrow && event.key === 'ArrowDown')
+      const isPrev =
+        !isNext &&
+        (shortcuts.matches('historyPrevCommit', event) ||
+          (isPlainArrow && event.key === 'ArrowUp'))
+      if (!isNext && !isPrev) {
         return
       }
       if (visibleCommits.length === 0) return
@@ -591,7 +610,6 @@ export function HistoryView({
       const currentIdx = selectedCommit
         ? visibleCommits.findIndex((c) => c.hash === selectedCommit.hash)
         : -1
-      const isNext = key === 'j' || event.key === 'ArrowDown'
       const nextIdx = isNext
         ? currentIdx < 0
           ? 0
@@ -617,6 +635,7 @@ export function HistoryView({
     onOpenReview,
     onSelectCommit,
     selectedCommit,
+    shortcuts,
     shortcutsEnabled,
     virtualIndexByHash,
     virtualizer,
@@ -712,18 +731,22 @@ export function HistoryView({
 
           <span className="hidden shrink-0 items-center gap-1.5 type-meta text-[var(--text-quaternary)] xl:inline-flex">
             <span>{t('workspace.history.navHintSwitch')}</span>
-            <span aria-hidden="true">·</span>
-            <Kbd className="h-[18px] min-w-[18px] px-1 py-0 leading-none">↵</Kbd>
-            <span>{t('workspace.history.navHintReview')}</span>
+            {openReviewHint && (
+              <>
+                <span aria-hidden="true">·</span>
+                <Kbd className="h-[18px] min-w-[18px] px-1 py-0 leading-none">{openReviewHint}</Kbd>
+                <span>{t('workspace.history.navHintReview')}</span>
+              </>
+            )}
           </span>
 
-          <Tooltip content={t('workspace.history.refreshTooltip')} side="bottom">
+          <Tooltip content={refreshTooltip} side="bottom">
             <Button
               variant="secondary"
               size="icon-sm"
               className="h-7 w-7"
               isLoading={loading}
-              aria-label={t('workspace.history.refreshTooltip')}
+              aria-label={refreshTooltip}
               onClick={onRefresh}
             >
               <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
@@ -1403,7 +1426,9 @@ export function HistoryView({
 
               <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] px-3.5 py-2 type-meta text-[var(--text-quaternary)]">
                 <span>{t('workspace.history.clickToReviewHint')}</span>
-                <Kbd className="h-[18px] min-w-[18px] px-1 py-0 leading-none">↵</Kbd>
+                {openReviewHint && (
+                  <Kbd className="h-[18px] min-w-[18px] px-1 py-0 leading-none">{openReviewHint}</Kbd>
+                )}
               </div>
             </div>
           </>
