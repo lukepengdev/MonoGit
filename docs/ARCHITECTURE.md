@@ -17,8 +17,8 @@ flowchart LR
   end
 
   subgraph Backend["Backend (Tauri 2 + Rust)"]
-    Commands["commands/mod.rs\n109 个 IPC Commands"]
-    Git["git/{mod,status,diff,blob,log,blame,branch,commit_ops,rebase,conflict,init_ignore,remote,stash,tag,worktree}.rs\nGitService (tokio::process)"]
+    Commands["commands/mod.rs\n112 个 IPC Commands"]
+    Git["git/{mod,status,diff,blob,log,blame,branch,commit_ops,compare,rebase,conflict,init_ignore,remote,stash,tag,worktree}.rs\nGitService (tokio::process)"]
     ExtToolsBE["external_tools.rs\nIDE 与终端安全探测/参数数组拉起"]
     Watcher["git/watcher.rs\nnotify-debouncer-mini (400ms)"]
     DB["db/mod.rs\nSQLite WAL + schema_migrations"]
@@ -70,8 +70,8 @@ flowchart LR
 1. **DOM 虚拟化**：变更文件列表、提交历史时间轴、大文件 Diff、冲突块裁决画布与单文件历史/Blame 视图，一律通过 `@tanstack/react-virtual` 进行窗口化虚拟渲染，严禁全量挂载 DOM 节点。
 2. **后端分页、容量上限与懒加载**：
    - 提交历史与全仓检索按页拉取（默认每页 `100` 条；`repo_log_search` `all` 模式后端抓取上限 `5,000` 条）；
-   - 单文件读取与 Diff 严格执行内存与行数保护：`MAX_DIFF_BYTES = 1 MB` / `MAX_DIFF_LINES = 15,000`、`MAX_SNAPSHOT_BYTES = 1 MB`、`MAX_BLAME_BYTES = 1 MB` / `MAX_BLAME_LINES = 20,000`、`MAX_CONFLICT_FILE_BYTES = 2 MB`、`MAX_BLOB_BYTES = 32 MB`；工作区未跟踪文件行数统计上限 `256` 个文件或总计 `16 MB`；
-   - 工作区变更 / 历史提交 / 储藏三类全幅文档流审阅共享视口内按文件懒加载（并发上限 `3`），并对锁文件/生成产物、单文件超过 `300` 行及超过 `15` 个文件的提交自动折叠，仅在展开且进入视口时请求单文件 Diff。
+   - 单文件读取与 Diff 严格执行内存与行数保护：`MAX_DIFF_BYTES = 1 MB` / `MAX_DIFF_LINES = 15,000`、`MAX_CONTEXT_FILE_BYTES = 1 MB` / `MAX_CONTEXT_RANGE_LINES = 200`、`MAX_SNAPSHOT_BYTES = 1 MB`、`MAX_BLAME_BYTES = 1 MB` / `MAX_BLAME_LINES = 20,000`、`MAX_COMPARE_COMMITS = 200`、`MAX_CONFLICT_FILE_BYTES = 2 MB`、`MAX_BLOB_BYTES = 32 MB`；工作区未跟踪文件行数统计上限 `256` 个文件或总计 `16 MB`；
+   - 工作区变更 / 历史提交 / 储藏 / 区间对比四类全幅文档流审阅共享视口内按文件懒加载（并发上限 `3`），并对锁文件/生成产物、单文件超过 `300` 行及超过 `15` 个文件的提交自动折叠，仅在展开且进入视口时请求单文件 Diff。
 3. **非阻塞异步调度**：所有仓库探测与 Git 命令均在 `async` 命令中异步执行，避免卡死主线程或 WebView 渲染帧。
 4. **受控的文件监听（`src-tauri/src/git/watcher.rs`）**：
    - 使用 `notify` + `notify-debouncer-mini` 对当前激活仓库建立监听；
@@ -88,7 +88,7 @@ flowchart LR
 | 表名 | 用途 | 核心字段 |
 | :--- | :--- | :--- |
 | `schema_migrations` | 版本化迁移记录 | `version` (PK), `name`, `applied_at` |
-| `app_kv` | 应用与工作区键值配置（`monogit.theme`、`monogit.uiFontSize`、`monogit.codeFontSize`、`monogit.locale`、`monogit.shortcuts`、`monogit.externalEditor`、`monogit.externalTerminal`、`monogit.desktop.closeToTray`、`monogit.desktop.hideDockWhenClosed`、`workspace.openTabs`、`workspace.defaultCloneDir`、`workspace.pushRemotesByRepo`、`workspace.pullStrategyByRepo`） | `key` (PK), `value`, `is_raw`, `updated_at` |
+| `app_kv` | 应用与工作区键值配置（`monogit.theme`、`monogit.uiFontSize`、`monogit.codeFontSize`、`monogit.locale`、`monogit.shortcuts`、`monogit.externalEditor`、`monogit.externalTerminal`、`monogit.desktop.closeToTray`、`monogit.desktop.hideDockWhenClosed`、`workspace.openTabs`、`workspace.defaultCloneDir`、`workspace.pushRemotesByRepo`、`workspace.pullStrategyByRepo`、`workspace.commitDrafts`、`workspace.changesViewMode`、`workspace.diffIgnoreWhitespace`、`workspace.diffWordWrap`） | `key` (PK), `value`, `is_raw`, `updated_at` |
 | `repo_groups` | 总览台自定义仓库分组与折叠状态 | `id` (PK), `name`, `sort_order`, `collapsed`, `created_at`, `updated_at` |
 | `repositories` | 本地 Git 仓库书签、所属分组、手动排序、置顶与最近访问 | `id` (PK), `path` (UNIQUE), `name`, `head_label`, `group_id` (FK → `repo_groups.id ON DELETE SET NULL`), `sort_order`, `pinned_at`, `last_opened_at`, `created_at` |
 
@@ -96,7 +96,7 @@ flowchart LR
 
 ## 5. IPC 契约清单
 
-### 5.1 已注册 IPC Commands（共 109 个，参数为前端 invoke camelCase 键名）
+### 5.1 已注册 IPC Commands（共 112 个，参数为前端 invoke camelCase 键名）
 
 #### 应用、托盘与键值配置（7 个）
 
@@ -136,14 +136,15 @@ flowchart LR
 | `repo_gitignore_append` | `repoPath, pattern, target` | `GitignoreAppendResult` | 安全追加忽略规则至 `.gitignore`（`gitignore`）或 Worktree 兼容的 `info/exclude`（`exclude`），返回字节级撤销快照 |
 | `repo_gitignore_undo` | `repoPath, snapshot` | `()` | 按快照安全回滚刚写入的忽略规则 |
 
-#### 工作区变更、行/块级暂存与提交补救（17 个）
+#### 工作区变更、行/块级暂存与提交补救（18 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `repo_status` | `path` | `RepoStatus` | 解析 `git status --porcelain=v2 --branch -z -uall`、增删行数、进行中操作与 HEAD 提交信息 |
 | `repo_status_summary` | `paths` | `Vec<RepoStatusSummary>` | 总览台与仓库标签的批量轻量摘要（每批并发 4 个、单次上限 200 个，带 `--no-optional-locks`） |
-| `repo_diff_file` | `path, filePath, staged, isUntracked` | `FileDiff` | 结构化解析文件 Hunk 与行号，支持未跟踪文本预览及 1 MB / 15,000 行与二进制保护 |
-| `repo_file_blob` | `path, filePath, source, hash?` | 原始字节（`tauri::ipc::Response`） | 读取 `worktree`/`index`/`head`/`commit`/`parent`/`stash`/`stash-parent`/`stash-untracked` 原始内容供图片对比，上限 32 MB |
+| `repo_diff_file` | `path, filePath, staged, isUntracked, ignoreWhitespace?` | `FileDiff` | 结构化解析文件 Hunk、`oldMode/newMode` 与 `eolChange`，支持 `-w` 忽略空白、未跟踪文本预览及 1 MB / 15,000 行与二进制保护 |
+| `repo_file_blob` | `path, filePath, source, hash?` | 原始字节（`tauri::ipc::Response`） | 读取 `worktree`/`index`/`head`/`commit`/`parent`/`ref`/`stash`/`stash-parent`/`stash-untracked` 原始内容供图片对比，上限 32 MB |
+| `repo_file_lines_range` | `path, filePath, source, startLine, endLine, hash?` | `FileLinesRangeResult` | 按 1-indexed 闭区间读取只读上下文行（单文件 1 MB 与单次 200 行安全护栏）供 Diff 上下文按需展开 |
 | `repo_stage` | `path, paths` | `()` | 暂存指定路径或全部变更 |
 | `repo_unstage` | `path, paths` | `()` | 取消暂存（兼容无初始提交的 unborn HEAD 仓库） |
 | `repo_discard` | `path, trackedPaths, untrackedPaths` | `()` | 还原工作区已跟踪文件或删除经安全校验的未跟踪路径 |
@@ -186,7 +187,7 @@ flowchart LR
 | `repo_read_conflict_blocks` | `path, filePath` | `ConflictFileData` | 安全校验路径并结构化解析两路/diff3 冲突块（含 2 MB 与二进制保护） |
 | `repo_write_resolved_file` | `path, filePath, content, stageAfter` | `()` | 拦截路径穿越、悬空符号链接与残留冲突标记，写回净文本并按需暂存 |
 
-#### 历史图谱、全仓检索、单文件历史与 Blame（9 个）
+#### 历史图谱、区间对比、单文件历史与 Blame（11 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -197,8 +198,10 @@ flowchart LR
 | `repo_restore_file_from_commit` | `path, hash, filePath` | `()` | 将指定历史提交的单文件安全恢复至当前工作区 |
 | `repo_file_blame` | `path, filePath, rev?` | `FileBlameResult` | 解析 `git blame --porcelain`（支持 `rev` 穿透追溯与 1 MB / 20,000 行及二进制保护） |
 | `repo_commit_files` | `path, hash` | `Vec<CommitFileChange>` | 解析单条提交（含根提交与合并提交）的文件变更清单及 `--numstat` 增删行数 |
-| `repo_commit_diff_file` | `path, hash, filePath` | `FileDiff` | 读取单条提交中指定文件的只读 Diff |
+| `repo_commit_diff_file` | `path, hash, filePath, ignoreWhitespace?` | `FileDiff` | 读取单条提交中指定文件的只读 Diff（可选 `-w` 忽略空白） |
 | `repo_commit_detail` | `path, hash` | `Option<CommitSummary>` | 查询单条提交的完整元数据（作者、时间、父节点与引用） |
+| `repo_compare_summary` | `path, baseRef, headRef, mode?` | `CompareSummary` | 执行区间对比（默认 `base...head` 共同祖先语义，孤儿分支安全回退 `base..head`；最多返回 200 条提交与完整文件汇总） |
+| `repo_compare_diff_file` | `path, baseRef, headRef, filePath, mode?, origPath?, ignoreWhitespace?` | `FileDiff` | 按指定对比模式与 `-w` 选项加载区间单文件 Diff（支持重命名 `origPath` 与 1 MB / 15,000 行保护） |
 
 #### 远端同步、远端配置与可取消克隆（12 个）
 
@@ -235,7 +238,7 @@ flowchart LR
 | `repo_stash_clear` | `path` | `()` | 清空当前仓库全部储藏条目 |
 | `repo_stash_branch` | `path, reference, branchName` | `()` | 基于指定储藏节点创建并检出新分支 |
 | `repo_stash_files` | `path, reference` | `Vec<StashFileChange>` | 列出指定储藏条目包含的已跟踪与未跟踪变更文件及增删行数 |
-| `repo_stash_diff_file` | `path, reference, filePath, isUntracked, origPath?` | `FileDiff` | 读取储藏条目中指定文件的只读 Diff |
+| `repo_stash_diff_file` | `path, reference, filePath, isUntracked, origPath?, ignoreWhitespace?` | `FileDiff` | 读取储藏条目中指定文件的只读 Diff（可选 `-w` 忽略空白） |
 | `repo_stash_restore_file` | `path, reference, filePath, isUntracked` | `()` | 将储藏中的单个文件恢复到当前工作区 |
 | `repo_watch_start` | `path` | `()` | 启动 `notify-debouncer-mini`（400ms 防抖 + 失焦降频）监听 |
 | `repo_watch_stop` | 无 | `()` | 停止当前仓库文件监听 |
@@ -270,4 +273,4 @@ flowchart LR
 | **M0** | `tauri`、`tauri-plugin-{dialog,clipboard-manager,opener}`、`rusqlite`、`tokio`、`serde`、`serde_json`、`uuid` | `react`、`react-dom`、`framer-motion`、`lucide-react`、`clsx`、`tailwind-merge`、`tailwindcss` | 基础壳层、SQLite 持久化、托盘与仓库管理 |
 | **M1** | 启用 `tokio` `io-util`（标准输入管道，零新增 crate） | `@tanstack/react-virtual`、`highlight.js`（按需注册 18 种常用语言） | 变更文件列表、Unified/Split 虚拟化 Diff 与 Hunk 级操作 |
 | **M2** | `notify`、`notify-debouncer-mini`（`tokio` 启用 `sync` 特性支持克隆即时取消） | 复用 `@tanstack/react-virtual` | 工作区自动刷新（400ms 防抖 + 失焦降频）、提交历史图与远程仓库克隆/配置闭环 |
-| **M3（当前）** | 零新增第三方 crate（复用 `tokio::process` 与原生安全进程拉起） | 零新增第三方 npm 依赖（复用 `@tanstack/react-virtual` 与快捷键/主题基础设施） | 多 Agent Worktree 协同、冲突块裁决画布、行级暂存/取消/丢弃、全仓历史检索与单文件历史/Blame、提交补救与变基闭环、外部编辑器/终端联动及快捷键自定义 |
+| **M3（当前）** | 零新增第三方 crate（复用 `tokio::process` 与原生安全进程拉起） | 零新增第三方 npm 依赖（复用 `@tanstack/react-virtual` 与快捷键/主题基础设施） | 多 Agent Worktree 协同、冲突块裁决画布、行级暂存/取消/丢弃、全仓历史检索与单文件历史/Blame、变更目录树/多选/草稿持久化、Diff 查找/上下文展开/`-w`/软换行、区间对比审阅、提交补救与变基闭环、外部编辑器/终端联动及快捷键自定义 |

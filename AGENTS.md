@@ -32,7 +32,7 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
   - 统一经由 `src-tauri/src/git/mod.rs` 使用 `tokio::process::Command` 异步调用本机 `git`，强制附加 `-c core.quotepath=false`（保证中文路径不转义）与环境变量 `GIT_TERMINAL_PROMPT=0`（防止交互提示挂死子进程）。
   - 所有命令强制携带执行超时与双语错误映射，禁止在主线程或 UI 线程同步阻塞调用。
 - **低内存与低 CPU 红线（目标稳态 `< 200 MB`）**：
-  - 严禁将万级提交历史或大文件 Diff 全量渲染进 DOM；变更文件列表、提交历史时间轴、大文件 Diff、冲突块裁决画布与单文件历史/Blame 均使用 `@tanstack/react-virtual` 虚拟滚动配合后端分页；历史/工作区变更/储藏三类文档流审阅采用视口内按文件懒加载（并发上限 `3`）。
+  - 严禁将万级提交历史或大文件 Diff 全量渲染进 DOM；变更文件列表、提交历史时间轴、大文件 Diff、冲突块裁决画布与单文件历史/Blame 均使用 `@tanstack/react-virtual` 虚拟滚动配合后端分页；历史/工作区变更/储藏/区间对比四类文档流审阅采用视口内按文件懒加载（并发上限 `3`）。
   - 工作区文件监听（`notify` + `notify-debouncer-mini`）采用 `400ms` 防抖、高频元数据过滤与窗口失焦降频策略，避免 AI 高频修改工作区时后台空转飙升 CPU。
   - 多仓库标签只监听当前仓库；其余标签与总览台状态仅在总览可见、标签变化与窗口重新聚焦时经 `repo_status_summary` 批量刷新，禁止为后台仓库开启常驻监听或轮询。
 - **Rust / Tauri 后端（112 个 Commands）**：
@@ -58,9 +58,9 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
 | `src/components/layout/`、`src/components/ui/` | 标签式壳层（`AppShell`/`RepoTabStrip`/`RepoSwitcher`/`Sidebar`/`TopBar`/`repo-tabs-core`/`repo-switcher-core`/`repo-sidebar-core`/`useSidebarRepoDnd`）与精简 Mono 2.0 共享组件库 |
 | `src/lib/`、`src/lib/i18n/`、`src/lib/shortcuts/` | Tauri IPC 封装、主题三态与界面/代码字号缩放（`theme.tsx`）、桌面关闭驻留与菜单定位（`desktop-behavior.ts`）、外部编辑器/终端偏好（`external-tools.ts`）、动效曲线（`motion.ts`）、可自定义快捷键核心与 Provider（`lib/shortcuts/`）及前后端同步双语 i18n（`lib/i18n/`） |
 | `src/modules/overview/`、`src/modules/remote/` | 仓库总览台（`OverviewView`/`OverviewContextMenu`/`overview-helpers`/`useRepoSummaries`）与远端/克隆/初始化/凭据弹窗（`InitRepoDialog`/`CloneRepoDialog`/`RemoteConfigDialog`/`CredentialPromptDialog`/`remote-helpers`） |
-| `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台与 4 类全幅专职审阅模式（含工作区变更与行级暂存 `ChangesDedicatedReviewView`/`diff-line-patch`、提交审阅 `CommitDedicatedReviewView`、储藏审阅 `StashDedicatedReviewView`、单文件历史与 Blame `FileHistoryDedicatedView`、冲突块裁决 `ConflictResolverCanvas`/`conflict-parser`、提交补救与交互弹窗 `CommitActionDialogs`/`MergeDialog`/`RebaseDialog`/`GitignoreDialog`/`SyncConfirmDialog`/`GitContextMenu`、`WorktreesView`、`ImageCompareCanvas` 等）与居中双栏设置弹窗（`SettingsDialog`/`ShortcutsSection`） |
-| `src-tauri/src/lib.rs`、`commands/mod.rs`、`tray.rs`、`external_tools.rs` | Tauri 2 应用启动、原生插件注册、109 个 IPC Commands、macOS 原生菜单/状态栏与窗口驻留生命周期、外部编辑器与终端安全拉起 |
-| `src-tauri/src/db/mod.rs`、`git/{mod,blame,blob,branch,commit_ops,conflict,diff,init_ignore,log,rebase,remote,stash,status,tag,watcher,worktree}.rs`、`i18n.rs` | SQLite WAL 持久化与迁移、异步 Git CLI（状态/Diff/Blob/行与块补丁/提交补救/变基/冲突块解析/历史检索与 Blame/初始化与快捷忽略/远端与克隆/储藏/标签/多 Agent Worktree）、防抖文件监听与 Rust 双语本地化 |
+| `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台与 5 类全幅专职审阅模式（含变更搜索/筛选/压缩目录树/`⌘⇧`多选/草稿持久化 `changes-tree-helpers`/`commit-drafts`、Diff 查找/上下文展开/`-w`/软换行 `DiffFindBar`/`DiffDisplayOptions`、工作区变更与行级暂存 `ChangesDedicatedReviewView`/`diff-line-patch`、提交审阅 `CommitDedicatedReviewView`、储藏审阅 `StashDedicatedReviewView`、单文件历史与 Blame `FileHistoryDedicatedView`、分支/工作树/双提交区间对比 `CompareDedicatedReviewView`/`CompareReviewPane`、冲突块裁决 `ConflictResolverCanvas`/`conflict-parser`、提交补救与交互弹窗 `CommitActionDialogs`/`MergeDialog`/`RebaseDialog`/`GitignoreDialog`/`SyncConfirmDialog`/`GitContextMenu`、`WorktreesView`、`ImageCompareCanvas` 等）与居中双栏设置弹窗（`SettingsDialog`/`ShortcutsSection`） |
+| `src-tauri/src/lib.rs`、`commands/mod.rs`、`tray.rs`、`external_tools.rs` | Tauri 2 应用启动、原生插件注册、112 个 IPC Commands、macOS 原生菜单/状态栏与窗口驻留生命周期、外部编辑器与终端安全拉起 |
+| `src-tauri/src/db/mod.rs`、`git/{mod,blame,blob,branch,commit_ops,compare,conflict,diff,init_ignore,log,rebase,remote,stash,status,tag,watcher,worktree}.rs`、`i18n.rs` | SQLite WAL 持久化与迁移、异步 Git CLI（状态/Diff/Blob/上下文读取/区间对比/行与块补丁/提交补救/变基/冲突块解析/历史检索与 Blame/初始化与快捷忽略/远端与克隆/储藏/标签/多 Agent Worktree）、防抖文件监听与 Rust 双语本地化 |
 | `src-tauri/tauri.conf.json`、`capabilities/default.json`、`locales/` | 窗口元数据（`Overlay` 标题栏、`macOS.minimumSystemVersion: 14.0`）、本地 CSP、最小权限集与 macOS 原生中英本地化（`locales/{zh-Hans,en}.lproj/InfoPlist.strings`） |
 
 `node_modules/`、`dist/`、`src-tauri/target/` 属于生成产物，已被 Git 忽略，禁止直接修改构建产物。
