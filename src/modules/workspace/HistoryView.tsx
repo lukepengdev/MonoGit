@@ -66,6 +66,7 @@ export interface HistoryViewProps {
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
   shortcutsEnabled?: boolean
+  isVisible?: boolean
   onHistoryScopeChange: (currentOnly: boolean) => void
   onRefresh: () => void
   onLoadMore: () => void
@@ -138,13 +139,11 @@ function CommitGraphCell({
   svgWidth,
   paddingX,
   hasHeadRef,
-  selected,
 }: {
   row: GraphRow
   svgWidth: number
   paddingX: number
   hasHeadRef: boolean
-  selected: boolean
 }) {
   const midY = COMMIT_ROW_HEIGHT / 2
   const nodeColor = laneColorVar(row.colorIndex)
@@ -180,7 +179,7 @@ function CommitGraphCell({
           />
           <circle cx={nodeX} cy={midY} r={1.6} fill={nodeColor} />
         </>
-      ) : hasHeadRef || selected ? (
+      ) : hasHeadRef ? (
         <circle
           cx={nodeX}
           cy={midY}
@@ -240,6 +239,7 @@ export function HistoryView({
   commitFiles,
   loadingCommitFiles,
   shortcutsEnabled = true,
+  isVisible = true,
   onHistoryScopeChange,
   onRefresh,
   onLoadMore,
@@ -260,7 +260,13 @@ export function HistoryView({
   const copiedTimerRef = useRef<number | null>(null)
   const handledScrollSeqRef = useRef<number>(0)
   const pendingScrollRafRef = useRef<number | null>(null)
+  const visibilityRestoreRafRef = useRef<number | null>(null)
   const didInitialScrollRef = useRef(false)
+  const savedScrollTopRef = useRef(0)
+  const isVisibleRef = useRef(isVisible)
+  isVisibleRef.current = isVisible
+  const wasVisibleRef = useRef(isVisible)
+  const hiddenCommitHashRef = useRef<string | null>(null)
 
   const trimmedQuery = searchQuery.trim().toLowerCase()
   const isFiltered = trimmedQuery.length > 0
@@ -385,13 +391,66 @@ export function HistoryView({
 
   useEffect(() => {
     didInitialScrollRef.current = false
+    savedScrollTopRef.current = 0
     return () => {
       if (pendingScrollRafRef.current !== null) {
         window.cancelAnimationFrame(pendingScrollRafRef.current)
         pendingScrollRafRef.current = null
       }
+      if (visibilityRestoreRafRef.current !== null) {
+        window.cancelAnimationFrame(visibilityRestoreRafRef.current)
+        visibilityRestoreRafRef.current = null
+      }
     }
   }, [commits.length === 0])
+
+  useEffect(() => {
+    const prevVisible = wasVisibleRef.current
+    wasVisibleRef.current = isVisible
+
+    if (prevVisible && !isVisible) {
+      hiddenCommitHashRef.current = selectedCommit?.hash ?? null
+      if (scrollRef.current && scrollRef.current.scrollTop > 0) {
+        savedScrollTopRef.current = scrollRef.current.scrollTop
+      }
+      return
+    }
+
+    if (!prevVisible && isVisible) {
+      virtualizer.measure?.()
+      const commitChangedWhileHidden =
+        Boolean(selectedCommit?.hash) &&
+        selectedCommit?.hash !== hiddenCommitHashRef.current
+      if (commitChangedWhileHidden && selectedCommit && !scrollRequest) {
+        const vIdx = virtualIndexByHash.get(selectedCommit.hash)
+        if (vIdx !== undefined) {
+          virtualizer.scrollToIndex(vIdx, { align: 'center' })
+          if (visibilityRestoreRafRef.current !== null) {
+            window.cancelAnimationFrame(visibilityRestoreRafRef.current)
+          }
+          visibilityRestoreRafRef.current = window.requestAnimationFrame(() => {
+            visibilityRestoreRafRef.current = null
+            virtualizer.scrollToIndex(vIdx, { align: 'center' })
+          })
+          return
+        }
+      }
+
+      if (scrollRef.current) {
+        const targetTop = savedScrollTopRef.current
+        scrollRef.current.scrollTop = targetTop
+        if (visibilityRestoreRafRef.current !== null) {
+          window.cancelAnimationFrame(visibilityRestoreRafRef.current)
+        }
+        visibilityRestoreRafRef.current = window.requestAnimationFrame(() => {
+          visibilityRestoreRafRef.current = null
+          if (scrollRef.current) {
+            scrollRef.current.scrollTop = targetTop
+          }
+        })
+      }
+    }
+  }, [isVisible, scrollRequest, selectedCommit, virtualIndexByHash, virtualizer])
 
   useEffect(() => {
     if (didInitialScrollRef.current || visibleCommits.length === 0) return
@@ -601,7 +660,7 @@ export function HistoryView({
           <span className="hidden shrink-0 items-center gap-1.5 type-meta text-[var(--text-quaternary)] xl:inline-flex">
             <span>{t('workspace.history.navHintSwitch')}</span>
             <span aria-hidden="true">·</span>
-            <Kbd className="min-w-0 px-1 py-0 text-[10px] leading-none">↵</Kbd>
+            <Kbd className="h-[18px] min-w-[18px] px-1 py-0 leading-none">↵</Kbd>
             <span>{t('workspace.history.navHintReview')}</span>
           </span>
 
@@ -622,6 +681,11 @@ export function HistoryView({
         {/* 虚拟化提交时间轴 */}
         <div
           ref={scrollRef}
+          onScroll={(event) => {
+            if (isVisibleRef.current) {
+              savedScrollTopRef.current = event.currentTarget.scrollTop
+            }
+          }}
           className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-3"
         >
           {loading && commits.length === 0 ? (
@@ -751,7 +815,7 @@ export function HistoryView({
                         'focus-ring group relative flex h-full w-full items-center gap-2.5 rounded-[var(--radius-sm)] pr-3 text-left cursor-pointer transition-[color,background-color] duration-150',
                         graphRow ? 'pl-1' : 'pl-2.5',
                         isSelected
-                          ? 'bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0 before:top-[9px] before:bottom-[9px] before:w-0.5 before:rounded-[2px] before:bg-[var(--accent)]'
+                          ? 'bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0 before:top-[9px] before:bottom-[9px] before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
                           : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                       )}
                     >
@@ -761,7 +825,6 @@ export function HistoryView({
                           svgWidth={graphWidth}
                           paddingX={graphPaddingX}
                           hasHeadRef={hasHeadRef}
-                          selected={isSelected}
                         />
                       ) : (
                         <GitCommitHorizontal
@@ -834,7 +897,10 @@ export function HistoryView({
       </section>
 
       {/* 右窄栏（344px）：提交说明检查器 + 点击进入专职 Diff 审阅的文件清单 */}
-      <aside className="flex h-[320px] w-full shrink-0 flex-col gap-3 border-t border-[var(--border)] bg-[var(--bg)] p-3.5 md:h-auto md:w-[312px] md:border-l md:border-t-0 lg:w-[344px]">
+      <aside
+        data-selected-commit={selectedCommit?.hash}
+        className="flex h-[320px] w-full shrink-0 flex-col gap-3 border-t border-[var(--border)] bg-[var(--bg)] p-3.5 md:h-auto md:w-[312px] md:border-l md:border-t-0 lg:w-[344px]"
+      >
         {!selectedCommit ? (
           <div className="flex min-h-0 flex-1 items-center justify-center rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)] p-5">
             {loading && commits.length === 0 ? (
@@ -949,7 +1015,7 @@ export function HistoryView({
               <div className="type-meta mt-3 flex flex-wrap items-center gap-2 text-[var(--text-tertiary)]">
                 <span
                   aria-hidden="true"
-                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[11px] font-semibold text-[var(--on-accent)]"
+                  className="type-badge inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-pill)] bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
                 >
                   {(selectedCommit.authorName.trim()[0] || '?').toUpperCase()}
                 </span>
@@ -1146,7 +1212,7 @@ export function HistoryView({
                             </span>
 
                             <span className="min-w-0 flex-1">
-                              <span className="block truncate font-mono text-[12.5px] font-medium leading-[18px] text-[var(--text-primary)]">
+                              <span className="type-compact-medium block truncate font-mono text-[var(--text-primary)]">
                                 {fileName}
                               </span>
                               {dirPath && (
@@ -1156,7 +1222,7 @@ export function HistoryView({
                               )}
                             </span>
 
-                            <span className="shrink-0 text-[11px] text-[var(--text-tertiary)] opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                            <span className="type-meta shrink-0 text-[var(--text-tertiary)] opacity-0 transition-opacity duration-150 group-hover:opacity-100">
                               {t('review.openCue')}
                             </span>
 
@@ -1190,7 +1256,7 @@ export function HistoryView({
 
               <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] px-3.5 py-2 type-meta text-[var(--text-quaternary)]">
                 <span>{t('workspace.history.clickToReviewHint')}</span>
-                <Kbd className="min-w-0 px-1 py-0 text-[10px] leading-none">↵</Kbd>
+                <Kbd className="h-[18px] min-w-[18px] px-1 py-0 leading-none">↵</Kbd>
               </div>
             </div>
           </>

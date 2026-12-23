@@ -455,9 +455,9 @@ export function WorktreesView({
                     <div
                       key={wt.path}
                       className={cn(
-                        'group relative flex items-center gap-3.5 px-[18px] py-[13px] transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]',
+                        'group relative flex flex-wrap items-center gap-3.5 px-[18px] py-[13px] transition-[background-color] duration-150 hover:bg-[var(--surface-hover)] sm:flex-nowrap',
                         isActive &&
-                          'before:absolute before:left-0 before:top-3 before:bottom-3 before:w-0.5 before:rounded-[2px] before:bg-[var(--accent)]',
+                          'before:absolute before:left-0 before:top-3 before:bottom-3 before:w-0.5 before:rounded-full before:bg-[var(--accent)]',
                       )}
                     >
                       <FolderTree
@@ -514,7 +514,7 @@ export function WorktreesView({
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-3">
+                      <div className="ml-auto flex shrink-0 items-center gap-3">
                         {/* 左侧 3×28px 悬停图标槽（空槽占位以保证纵向对齐） */}
                         <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
                           <Tooltip content={t('topbar.copyPath')} side="top">

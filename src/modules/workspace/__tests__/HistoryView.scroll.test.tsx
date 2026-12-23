@@ -10,28 +10,40 @@ import {
 } from '../HistoryView'
 
 const scrollToIndexMock = vi.fn()
+const measureMock = vi.fn()
 
 vi.mock('@tanstack/react-virtual', () => ({
-  useVirtualizer: (opts: { count: number }) => ({
-    getVirtualItems: () => [],
-    getTotalSize: () => opts.count * 54,
-    scrollToIndex: scrollToIndexMock,
-  }),
-}))
-
-vi.mock('../CommitReviewPane', () => ({
-  CommitReviewPane: () => null,
+  useVirtualizer: (opts: {
+    count: number
+    getItemKey?: (index: number) => unknown
+  }) => {
+    if (opts.getItemKey) {
+      return {
+        getVirtualItems: () => [],
+        getTotalSize: () => opts.count * 40,
+        scrollToIndex: scrollToIndexMock,
+        measure: measureMock,
+      }
+    }
+    return {
+      getVirtualItems: () => [],
+      getTotalSize: () => opts.count * 34,
+      scrollToIndex: vi.fn(),
+    }
+  },
 }))
 
 interface MinimalDomHandle {
   rafQueue: Map<number, FrameRequestCallback>
   flushRaf: () => void
+  dispatchWindowKeyDown: (init: { key: string; metaKey?: boolean; ctrlKey?: boolean }) => void
   teardown: () => void
 }
 
 function installMinimalDom(): MinimalDomHandle {
   let nextRafId = 1
   const rafQueue = new Map<number, FrameRequestCallback>()
+  const windowListeners = new Map<string, Set<(event: unknown) => void>>()
   const prevGlobals = {
     window: Reflect.get(globalThis, 'window'),
     document: Reflect.get(globalThis, 'document'),
@@ -142,6 +154,7 @@ function installMinimalDom(): MinimalDomHandle {
     namespaceURI: string
     style: Record<string, string> = {}
     attributes = new Map<string, string>()
+    scrollTop = 0
     value = ''
     type = ''
     checked = false
@@ -258,8 +271,17 @@ function installMinimalDom(): MinimalDomHandle {
     Node: MockNode,
     innerWidth: 1280,
     innerHeight: 800,
-    addEventListener: () => {},
-    removeEventListener: () => {},
+    addEventListener: (type: string, cb: (event: unknown) => void) => {
+      let set = windowListeners.get(type)
+      if (!set) {
+        set = new Set()
+        windowListeners.set(type, set)
+      }
+      set.add(cb)
+    },
+    removeEventListener: (type: string, cb: (event: unknown) => void) => {
+      windowListeners.get(type)?.delete(cb)
+    },
     dispatchEvent: () => true,
     requestAnimationFrame: (cb: FrameRequestCallback): number => {
       const id = nextRafId++
@@ -317,6 +339,24 @@ function installMinimalDom(): MinimalDomHandle {
       rafQueue.clear()
       for (const [, cb] of entries) {
         cb(16)
+      }
+    },
+    dispatchWindowKeyDown: (init) => {
+      const event = {
+        key: init.key,
+        metaKey: Boolean(init.metaKey),
+        ctrlKey: Boolean(init.ctrlKey),
+        altKey: false,
+        shiftKey: false,
+        isComposing: false,
+        defaultPrevented: false,
+        target: doc.body,
+        preventDefault() {
+          this.defaultPrevented = true
+        },
+      }
+      for (const listener of windowListeners.get('keydown') ?? []) {
+        listener(event)
       }
     },
     teardown: () => {
@@ -397,7 +437,6 @@ const BRANCHES: BranchInfo[] = [
 
 function buildProps(overrides: Partial<HistoryViewProps> = {}): HistoryViewProps {
   return {
-    repoPath: '/repos/monogit',
     branches: BRANCHES,
     currentBranch: 'main',
     isDetached: false,
@@ -410,35 +449,33 @@ function buildProps(overrides: Partial<HistoryViewProps> = {}): HistoryViewProps
     selectedCommit: COMMITS[0],
     commitFiles: [],
     loadingCommitFiles: false,
-    diffMode: 'unified',
     onHistoryScopeChange: () => {},
     onRefresh: () => {},
     onLoadMore: () => {},
     onSelectCommit: () => {},
-    onDiffModeChange: () => {},
+    onOpenReview: () => {},
     onRequestMergeCommit: () => {},
     onRequestCreateBranchFromCommit: () => {},
     onOpenCommitMenu: () => {},
     onOpenBranchMenu: () => {},
     onCopyHash: () => {},
-    onCopyPath: () => {},
-    onRevealPath: () => {},
     ...overrides,
   }
+}
+
+function getReactElementProps<T = Record<string, unknown>>(el: HTMLElement): T {
+  const key = Object.keys(el).find((k) => k.startsWith('__reactProps$'))
+  if (!key) {
+    throw new Error('React internal props not found on element')
+  }
+  return Reflect.get(el, key) as T
 }
 
 function getReactInputProps(input: HTMLInputElement): {
   value?: string
   onChange?: (event: ChangeEvent<HTMLInputElement>) => void
 } {
-  const key = Object.keys(input).find((k) => k.startsWith('__reactProps$'))
-  if (!key) {
-    throw new Error('React internal props not found on input element')
-  }
-  return Reflect.get(input, key) as {
-    value?: string
-    onChange?: (event: ChangeEvent<HTMLInputElement>) => void
-  }
+  return getReactElementProps(input)
 }
 
 describe('HistoryView virtualizer scroll behavior', () => {
@@ -448,6 +485,7 @@ describe('HistoryView virtualizer scroll behavior', () => {
 
   beforeEach(() => {
     scrollToIndexMock.mockReset()
+    measureMock.mockReset()
     dom = installMinimalDom()
     container = document.createElement('div')
     document.body.appendChild(container)
@@ -490,8 +528,9 @@ describe('HistoryView virtualizer scroll behavior', () => {
       }),
     )
 
+    // COMMITS share the "earlier" bucket so index 0 is the day-header row -> COMMITS[2] sits at index 3
     expect(scrollToIndexMock).toHaveBeenCalledTimes(1)
-    expect(scrollToIndexMock).toHaveBeenLastCalledWith(2, { align: 'center' })
+    expect(scrollToIndexMock).toHaveBeenLastCalledWith(3, { align: 'center' })
     expect(onHandled).toHaveBeenCalledTimes(1)
     expect(onHandled).toHaveBeenCalledWith(1)
 
@@ -500,7 +539,7 @@ describe('HistoryView virtualizer scroll behavior', () => {
       dom.flushRaf()
     })
     expect(scrollToIndexMock).toHaveBeenCalledTimes(2)
-    expect(scrollToIndexMock).toHaveBeenNthCalledWith(2, 2, { align: 'center' })
+    expect(scrollToIndexMock).toHaveBeenNthCalledWith(2, 3, { align: 'center' })
 
     // Re-rendering with the same seq does not scroll or handle a second time
     renderView(
@@ -540,7 +579,7 @@ describe('HistoryView virtualizer scroll behavior', () => {
       }),
     )
 
-    expect(scrollToIndexMock).toHaveBeenCalledWith(2, { align: 'center' })
+    expect(scrollToIndexMock).toHaveBeenCalledWith(3, { align: 'center' })
     expect(onHandled).toHaveBeenCalledTimes(1)
     expect(onHandled).toHaveBeenCalledWith(2)
   })
@@ -579,7 +618,7 @@ describe('HistoryView virtualizer scroll behavior', () => {
     )
 
     expect(getReactInputProps(input!).value).toBe('')
-    expect(scrollToIndexMock).toHaveBeenCalledWith(2, { align: 'center' })
+    expect(scrollToIndexMock).toHaveBeenCalledWith(3, { align: 'center' })
     expect(onHandled).toHaveBeenCalledTimes(1)
     expect(onHandled).toHaveBeenCalledWith(5)
   })
@@ -592,8 +631,9 @@ describe('HistoryView virtualizer scroll behavior', () => {
       }),
     )
 
+    // Day-header at index 0 pushes COMMITS[3] to virtual index 4
     expect(scrollToIndexMock).toHaveBeenCalledTimes(1)
-    expect(scrollToIndexMock).toHaveBeenCalledWith(3, { align: 'center' })
+    expect(scrollToIndexMock).toHaveBeenCalledWith(4, { align: 'center' })
   })
 
   it('waits while loadingMore when target commit is not yet loaded, then scrolls once loaded', () => {
@@ -630,8 +670,124 @@ describe('HistoryView virtualizer scroll behavior', () => {
       }),
     )
 
-    expect(scrollToIndexMock).toHaveBeenCalledWith(4, { align: 'center' })
+    // Day-header at index 0 pushes commits[4] to virtual index 5
+    expect(scrollToIndexMock).toHaveBeenCalledWith(5, { align: 'center' })
     expect(onHandled).toHaveBeenCalledTimes(1)
     expect(onHandled).toHaveBeenCalledWith(8)
+  })
+
+  it('accounts for multiple day-header rows across today, yesterday, and earlier buckets', () => {
+    const now = new Date()
+    const todaySec = Math.floor(
+      new Date(now.getFullYear(), now.getMonth(), now.getDate(), 10, 0, 0).getTime() / 1000,
+    )
+    const yesterdaySec = Math.floor(
+      new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 15, 0, 0).getTime() / 1000,
+    )
+    const earlierSec = Math.floor(
+      new Date(now.getFullYear(), now.getMonth(), now.getDate() - 4, 12, 0, 0).getTime() / 1000,
+    )
+
+    const multiDayCommits: CommitSummary[] = [
+      { ...makeCommit('a'.repeat(40), 'feat: today commit'), authoredAt: todaySec },
+      { ...makeCommit('b'.repeat(40), 'fix: yesterday commit'), authoredAt: yesterdaySec },
+      { ...makeCommit('c'.repeat(40), 'chore: earlier commit'), authoredAt: earlierSec },
+    ]
+    const onHandled = vi.fn()
+
+    // Items: [0: today-header, 1: a, 2: yesterday-header, 3: b, 4: earlier-header, 5: c]
+    renderView(
+      buildProps({
+        commits: multiDayCommits,
+        selectedCommit: multiDayCommits[2],
+        scrollRequest: { commitHash: multiDayCommits[2].hash, seq: 11 },
+        onScrollRequestHandled: onHandled,
+      }),
+    )
+
+    expect(scrollToIndexMock).toHaveBeenCalledWith(5, { align: 'center' })
+    expect(onHandled).toHaveBeenCalledWith(11)
+  })
+
+  it('preserves timeline scrollTop across review round-trip and scrolls when commit changes while hidden', () => {
+    renderView(
+      buildProps({
+        selectedCommit: COMMITS[0],
+        isVisible: true,
+      }),
+    )
+
+    const scrollEl = Array.from(container.querySelectorAll('div')).find(
+      (el) => typeof getReactElementProps(el).onScroll === 'function',
+    ) as HTMLDivElement | undefined
+    expect(scrollEl).toBeDefined()
+
+    // 1. User scrolls timeline, enters dedicated review (isVisible=false), WebKit zeroes scrollTop
+    scrollEl!.scrollTop = 320
+    act(() => {
+      const handler = getReactElementProps<{
+        onScroll?: (event: { currentTarget: HTMLDivElement }) => void
+      }>(scrollEl!).onScroll
+      handler?.({ currentTarget: scrollEl! })
+    })
+    scrollToIndexMock.mockClear()
+
+    renderView(
+      buildProps({
+        selectedCommit: COMMITS[0],
+        isVisible: false,
+      }),
+    )
+    scrollEl!.scrollTop = 0
+
+    // 2. Return to timeline with same commit -> restores saved scrollTop without jumping
+    renderView(
+      buildProps({
+        selectedCommit: COMMITS[0],
+        isVisible: true,
+      }),
+    )
+    expect(measureMock).toHaveBeenCalled()
+    expect(scrollToIndexMock).not.toHaveBeenCalled()
+    expect(scrollEl!.scrollTop).toBe(320)
+
+    act(() => {
+      dom.flushRaf()
+    })
+    expect(scrollEl!.scrollTop).toBe(320)
+
+    // 3. Enter review again, switch commit via J/K while hidden, return -> scrolls to new commit
+    renderView(
+      buildProps({
+        selectedCommit: COMMITS[0],
+        isVisible: false,
+      }),
+    )
+    renderView(
+      buildProps({
+        selectedCommit: COMMITS[3],
+        isVisible: true,
+      }),
+    )
+    expect(scrollToIndexMock).toHaveBeenCalledWith(4, { align: 'center' })
+  })
+
+  it('opens single-file dedicated review on Enter key when shortcuts are enabled', () => {
+    const onOpenReview = vi.fn()
+
+    renderView(
+      buildProps({
+        selectedCommit: COMMITS[1],
+        shortcutsEnabled: true,
+        onOpenReview,
+      }),
+    )
+
+    act(() => {
+      dom.dispatchWindowKeyDown({ key: 'Enter' })
+    })
+
+    expect(onOpenReview).toHaveBeenCalledTimes(1)
+    expect(onOpenReview).toHaveBeenCalledWith('single', 0)
   })
 })

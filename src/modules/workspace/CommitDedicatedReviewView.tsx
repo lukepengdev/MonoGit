@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
+import { motion, useReducedMotion } from 'framer-motion'
 import {
   ArrowLeft,
   ChevronLeft,
@@ -10,6 +11,7 @@ import {
 } from 'lucide-react'
 import { Button, EmptyState, Kbd, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import { motionTransitions } from '@/lib/motion'
 import type { CommitFileChange, CommitRef, CommitSummary } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
@@ -122,6 +124,7 @@ export function CommitDedicatedReviewView({
 }: CommitDedicatedReviewViewProps) {
   const { t } = useI18n()
   const { codeFontSize } = useTheme()
+  const reducedMotion = useReducedMotion()
   const lineHeight = codeRowHeight(codeFontSize)
 
   const [drawerOpen, setDrawerOpen] = useState(true)
@@ -252,7 +255,7 @@ export function CommitDedicatedReviewView({
     if (!isVisible) return
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || hasOpenDialog()) return
+      if (event.defaultPrevented || event.isComposing || hasOpenDialog()) return
 
       if (event.key === 'Escape') {
         event.preventDefault()
@@ -649,19 +652,29 @@ export function CommitDedicatedReviewView({
   }
 
   return (
-    <section className="flex min-h-0 flex-1 flex-col bg-[var(--bg)]">
+    <motion.section
+      initial={reducedMotion ? false : { opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={
+        reducedMotion
+          ? motionTransitions.reduced
+          : { duration: 0.18, ease: [0.22, 1, 0.36, 1] }
+      }
+      className="flex min-h-0 flex-1 flex-col bg-[var(--bg)]"
+    >
       {/* 48px 专职审阅顶栏（覆盖侧栏与顶栏，仅保留顶部 44px 仓库标签栏） */}
       <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--bg)] px-4">
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          <button
-            type="button"
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={onClose}
-            className="focus-ring type-meta inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2.5 font-medium text-[var(--text-primary)] transition-[color,background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:bg-[var(--surface-hover)] cursor-pointer"
+            leftIcon={<ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.65} />}
+            className="h-7 shrink-0 px-2.5 type-meta font-medium"
           >
-            <ArrowLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
             <span>{t('review.backToHistory')}</span>
-            <Kbd className="min-w-0 px-1 py-0 text-[10px] leading-none">Esc</Kbd>
-          </button>
+            <Kbd className="h-[18px] min-w-[18px] px-1 py-0 leading-none">Esc</Kbd>
+          </Button>
 
           <span aria-hidden="true" className="h-4 w-px shrink-0 bg-[var(--border)]" />
 
@@ -676,7 +689,7 @@ export function CommitDedicatedReviewView({
           {primaryRef && (
             <CommitRefPill
               refItem={primaryRef}
-              maxWidthClass="hidden sm:inline-flex max-w-[140px]"
+              maxWidthClass="hidden md:inline-flex max-w-[140px]"
             />
           )}
         </div>
@@ -768,7 +781,10 @@ export function CommitDedicatedReviewView({
             <Button
               variant="secondary"
               size="icon-sm"
-              className="h-7 w-7"
+              className={cn(
+                'h-7 w-7',
+                !drawerOpen && 'border-[var(--border-hover)] bg-[var(--selected)]',
+              )}
               aria-pressed={drawerOpen}
               aria-label={t('review.toggleDrawerTooltip')}
               onClick={() => setDrawerOpen((prev) => !prev)}
@@ -780,9 +796,9 @@ export function CommitDedicatedReviewView({
       </header>
 
       {/* 主审阅区：可折叠 256px 文件清单 + 单文件 / 全部文件画布 */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {drawerOpen && (
-          <aside className="flex w-[240px] shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg)] lg:w-[256px]">
+          <aside className="flex w-[240px] shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg)] max-sm:absolute max-sm:inset-y-0 max-sm:left-0 max-sm:z-30 max-sm:shadow-[var(--shadow-elevated)] lg:w-[256px]">
             <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3.5">
               <span className="type-compact-medium text-[var(--text-primary)]">
                 {t('review.filesSummary', { count: commitFiles.length })}
@@ -856,7 +872,7 @@ export function CommitDedicatedReviewView({
                           className={cn(
                             'focus-ring relative flex min-h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1 text-left cursor-pointer transition-[color,background-color] duration-150',
                             active
-                              ? 'bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-[2px] before:bg-[var(--accent)]'
+                              ? 'bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0 before:top-1.5 before:bottom-1.5 before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
                               : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                           )}
                         >
@@ -871,7 +887,7 @@ export function CommitDedicatedReviewView({
                           <span className="min-w-0 flex-1">
                             <span
                               className={cn(
-                                'block truncate font-mono text-[12.5px] leading-[18px]',
+                                'type-compact block truncate font-mono',
                                 active
                                   ? 'font-medium text-[var(--text-primary)]'
                                   : 'text-[var(--text-secondary)]',
@@ -942,6 +958,6 @@ export function CommitDedicatedReviewView({
           />
         )}
       </div>
-    </section>
+    </motion.section>
   )
 }

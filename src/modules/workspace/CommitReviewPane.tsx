@@ -743,7 +743,7 @@ export function CommitReviewPane({
           {hasStats ? (
             <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
               <span className="text-[var(--success)]">+{file.additions ?? 0}</span>
-              <span className="text-[var(--danger)]">-{file.deletions ?? 0}</span>
+              <span className="text-[var(--danger)]">−{file.deletions ?? 0}</span>
             </span>
           ) : (
             isImage && (

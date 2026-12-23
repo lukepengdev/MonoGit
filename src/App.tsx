@@ -2633,6 +2633,9 @@ function MonoGitWorkspace() {
           historyShortcutsEnabled={
             !showOverview && !switcherOpen && historyReview === null && activeView === 'history'
           }
+          historyVisible={
+            !showOverview && historyReview === null && activeView === 'history'
+          }
           onOpenRepo={() => void handleOpenRepo()}
           onOpenHistory={() => setActiveView('history')}
           onRefreshStatus={() => effectiveRepoPath && void refreshRepoStatus(effectiveRepoPath)}

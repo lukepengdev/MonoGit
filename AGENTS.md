@@ -54,7 +54,7 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
 | `src/components/layout/`、`src/components/ui/` | 标签式壳层（`AppShell`/`RepoTabStrip`/`RepoSwitcher`/`Sidebar`/`TopBar`/`repo-tabs-core`/`repo-switcher-core`/`repo-sidebar-core`/`useSidebarRepoDnd`）与精简 Mono 2.0 共享组件库 |
 | `src/lib/`、`src/lib/i18n/` | Tauri IPC 封装、主题、动效曲线与前后端同步双语 i18n |
 | `src/modules/overview/` | 仓库总览台（`OverviewView`/`OverviewContextMenu`/`overview-helpers`/`useRepoSummaries`）：搜索、状态筛选、全部获取、分组管理与拖拽排序 |
-| `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台（`WorkspaceView`/`ChangesListPane`/`DiffViewerPane`/`HistoryView`/`WorktreesView`/`ImageCompareCanvas`/`ImageGalleryPane`/`BranchPopover`/`StashPopover`/`WorktreePopover`/`commit-graph`/`diff-helpers`/`image-helpers`/`image-preview`/`worktree-helpers`/`syntax`）与居中双栏设置弹窗 |
+| `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台（`WorkspaceView`/`ChangesListPane`/`DiffViewerPane`/`HistoryView`/`CommitDedicatedReviewView`/`CommitReviewPane`/`CommitRefPill`/`WorktreesView`/`ImageCompareCanvas`/`ImageGalleryPane`/`BranchPopover`/`StashPopover`/`WorktreePopover`/`commit-graph`/`diff-helpers`/`image-helpers`/`image-preview`/`worktree-helpers`/`syntax`）与居中双栏设置弹窗 |
 | `src-tauri/src/lib.rs`、`commands/mod.rs`、`tray.rs` | Tauri 2 应用启动、原生插件注册、38 个 IPC Commands 与状态栏/窗口驻留生命周期 |
 | `src-tauri/src/db/mod.rs`、`git/{mod,blob,status,diff,log,branch,stash,watcher,worktree}.rs`、`i18n.rs` | SQLite WAL 持久化与迁移、异步 Git CLI（状态/Diff/历史/分支/同步/储藏/多 Agent Worktree）、防抖文件监听与 Rust 双语本地化 |
 | `src-tauri/tauri.conf.json`、`capabilities/default.json` | 窗口元数据（`Overlay` 标题栏）、本地 CSP 与最小权限集 |

@@ -66,6 +66,7 @@ export interface WorkspaceViewProps {
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
   historyShortcutsEnabled?: boolean
+  historyVisible?: boolean
   onOpenRepo: () => void
   onOpenHistory?: () => void
   onRefreshStatus: () => void
@@ -162,6 +163,7 @@ export function WorkspaceView({
   commitFiles,
   loadingCommitFiles,
   historyShortcutsEnabled = true,
+  historyVisible = true,
   onOpenRepo,
   onOpenHistory,
   onRefreshStatus,
@@ -327,6 +329,7 @@ export function WorkspaceView({
           commitFiles={commitFiles}
           loadingCommitFiles={loadingCommitFiles}
           shortcutsEnabled={historyShortcutsEnabled}
+          isVisible={historyVisible}
           onHistoryScopeChange={onHistoryScopeChange}
           onRefresh={onRefreshHistory}
           onLoadMore={onLoadMoreHistory}

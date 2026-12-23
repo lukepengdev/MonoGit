@@ -16,19 +16,19 @@ const scrollToIndexMock = vi.fn()
 let lastVirtualizerCount = 0
 
 vi.mock('@tanstack/react-virtual', () => ({
-  useVirtualizer: (opts: { count: number }) => {
-    lastVirtualizerCount = opts.count
+  useVirtualizer: (opts: {
+    count: number
+    getItemKey?: (index: number) => unknown
+  }) => {
+    if (opts.getItemKey) {
+      lastVirtualizerCount = opts.count
+    }
     return {
       getVirtualItems: () => [],
-      getTotalSize: () => opts.count * 54,
+      getTotalSize: () => opts.count * 40,
       scrollToIndex: scrollToIndexMock,
     }
   },
-}))
-
-vi.mock('../CommitReviewPane', () => ({
-  CommitReviewPane: (props: { commit: CommitSummary }) =>
-    createElement('div', { 'data-selected-commit': props.commit.hash }),
 }))
 
 vi.mock('../ChangesListPane', () => ({
@@ -746,12 +746,12 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     expect(container.querySelector('[data-selected-commit]')?.getAttribute('data-selected-commit')).toBe(
       mainHash,
     )
-    expect(scrollToIndexMock).toHaveBeenCalledWith(2, { align: 'center' })
+    expect(scrollToIndexMock).toHaveBeenCalledWith(3, { align: 'center' })
 
     scrollToIndexMock.mockClear()
     tauriMocks.repoLogPage.mockClear()
 
-    // Click `feat/deep` in the left Sidebar -> checks out `feat/deep` and paginates 3 pages (index 205)
+    // Click `feat/deep` in the left Sidebar -> checks out `feat/deep` and paginates 3 pages (commit 205 -> virtual index 206 with day-header)
     const deepBtn = findSidebarBranchButton(container, 'feat/deep')
     await act(async () => {
       getReactButtonProps(deepBtn).onClick?.()
@@ -767,9 +767,9 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     expect(container.querySelector('[data-selected-commit]')?.getAttribute('data-selected-commit')).toBe(
       deepBranchHash,
     )
-    expect(scrollToIndexMock).toHaveBeenCalledWith(205, { align: 'center' })
+    expect(scrollToIndexMock).toHaveBeenCalledWith(206, { align: 'center' })
 
-    // Re-clicking ALREADY-current `feat/deep` in left Sidebar re-scrolls to index 205 without checkout
+    // Re-clicking ALREADY-current `feat/deep` in left Sidebar re-scrolls to virtual index 206 without checkout
     act(() => {
       dom.flushRaf()
     })
@@ -785,7 +785,7 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
 
     expect(tauriMocks.repoCheckout).not.toHaveBeenCalled()
     expect(tauriMocks.repoLogPage).not.toHaveBeenCalled()
-    expect(scrollToIndexMock).toHaveBeenCalledWith(205, { align: 'center' })
+    expect(scrollToIndexMock).toHaveBeenCalledWith(206, { align: 'center' })
   })
 
   it('switches to a WT worktree branch and scrolls HistoryView to that worktree HEAD commit', async () => {
@@ -868,7 +868,7 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     expect(container.querySelector('[data-selected-commit]')?.getAttribute('data-selected-commit')).toBe(
       wtHash,
     )
-    expect(scrollToIndexMock).toHaveBeenCalledWith(4, { align: 'center' })
+    expect(scrollToIndexMock).toHaveBeenCalledWith(5, { align: 'center' })
   })
 
   it('caps auto-pagination at MAX_BRANCH_LOCATE_PAGES and never hijacks scroll on silent watcher refreshes', async () => {
@@ -935,8 +935,8 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     })
 
     expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(MAX_BRANCH_LOCATE_PAGES)
-    // Falls back gracefully to HEAD (index 3) and scrolls there
-    expect(scrollToIndexMock).toHaveBeenCalledWith(3, { align: 'center' })
+    // Falls back gracefully to HEAD (commit index 3 -> virtual index 4 with day-header) and scrolls there
+    expect(scrollToIndexMock).toHaveBeenCalledWith(4, { align: 'center' })
   })
 
   it('preserves multi-page history depth and selected branch commit without yanking scroll on post-checkout onRepoChanged event', async () => {
@@ -1027,7 +1027,7 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     expect(container.querySelector('[data-selected-commit]')?.getAttribute('data-selected-commit')).toBe(
       deepBranchHash,
     )
-    expect(lastVirtualizerCount).toBe(250)
+    expect(lastVirtualizerCount).toBe(251)
 
     scrollToIndexMock.mockClear()
     tauriMocks.repoLogPage.mockClear()
@@ -1043,12 +1043,12 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
       dom.flushRaf()
     })
 
-    // Preserves all 3 pages (250 commits), keeps `feat/deep` selected, and does NOT hijack scroll
+    // Preserves all 3 pages (250 commits + 1 day-header), keeps `feat/deep` selected, and does NOT hijack scroll
     expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(3)
     expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(1, '/repos/MonoGit', 0, 100, false)
     expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(2, '/repos/MonoGit', 100, 100, false)
     expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(3, '/repos/MonoGit', 200, 100, false)
-    expect(lastVirtualizerCount).toBe(250)
+    expect(lastVirtualizerCount).toBe(251)
     expect(container.querySelector('[data-selected-commit]')?.getAttribute('data-selected-commit')).toBe(
       deepBranchHash,
     )
