@@ -7,7 +7,8 @@ use tauri::{AppHandle, State};
 use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
 use crate::git::blob::BlobSource;
 use crate::git::branch::{
-    BranchInfo, MergeResult, MergeStrategy, PushBranchesResult, SyncResult,
+    BranchInfo, ConflictResolution, MergePreview, MergeResult, MergeStrategy, PushBranchesResult,
+    SyncResult,
 };
 use crate::git::diff::FileDiff;
 use crate::git::log::{CommitFileChange, CommitLogPage, CommitSummary};
@@ -569,6 +570,7 @@ pub async fn repo_merge(
     path: String,
     target: String,
     strategy: Option<String>,
+    no_commit: Option<bool>,
 ) -> Result<MergeResult, String> {
     let parsed_strategy = MergeStrategy::parse(strategy.as_deref().unwrap_or("")).ok_or_else(|| {
         pick(
@@ -580,7 +582,59 @@ pub async fn repo_merge(
     })?;
     state
         .git
-        .merge_target(Path::new(path.trim()), &target, parsed_strategy)
+        .merge_target(
+            Path::new(path.trim()),
+            &target,
+            parsed_strategy,
+            no_commit.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_merge_preview(
+    state: State<'_, AppState>,
+    path: String,
+    target: String,
+) -> Result<MergePreview, String> {
+    state
+        .git
+        .merge_preview(Path::new(path.trim()), &target)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_merge_candidates(
+    state: State<'_, AppState>,
+    path: String,
+    source_ref: Option<String>,
+    skip: u32,
+    limit: u32,
+) -> Result<CommitLogPage, String> {
+    state
+        .git
+        .log_merge_candidates(Path::new(path.trim()), source_ref.as_deref(), skip, limit)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_resolve_conflict(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+    resolution: String,
+) -> Result<(), String> {
+    let parsed = ConflictResolution::parse(&resolution).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的冲突解决方式",
+            "Unsupported conflict resolution",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .resolve_conflict(Path::new(path.trim()), &file_path, parsed)
         .await
 }
 

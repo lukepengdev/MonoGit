@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   FolderOpen,
+  GitMerge,
   PanelLeft,
 } from 'lucide-react'
 import { Button, EmptyState, Kbd, Tooltip, hasOpenDialog } from '@/components/ui'
@@ -15,6 +16,7 @@ import { motionTransitions } from '@/lib/motion'
 import type { CommitFileChange, CommitRef, CommitSummary } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
+import type { MergeRequestTarget } from './BranchDialogs'
 import {
   formatCommitFileDisplay,
   isBinaryCommitFile,
@@ -62,6 +64,11 @@ export interface CommitDedicatedReviewViewProps {
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
   onCopyEmail?: (email: string) => void
+  currentBranchLabel?: string
+  isDetached?: boolean
+  isAlreadyAncestor?: boolean
+  mutating?: boolean
+  onRequestMergeCommit?: (target: MergeRequestTarget) => void
 }
 
 const REF_PRIORITY: Record<CommitRef['kind'], number> = {
@@ -123,6 +130,11 @@ export function CommitDedicatedReviewView({
   onCopyPath,
   onRevealPath,
   onCopyEmail,
+  currentBranchLabel = 'HEAD',
+  isDetached = false,
+  isAlreadyAncestor = false,
+  mutating = false,
+  onRequestMergeCommit,
 }: CommitDedicatedReviewViewProps) {
   const { t } = useI18n()
   const { codeFontSize } = useTheme()
@@ -806,6 +818,36 @@ export function CommitDedicatedReviewView({
               <PanelLeft className="h-3.5 w-3.5" strokeWidth={1.65} />
             </Button>
           </Tooltip>
+
+          {onRequestMergeCommit && (
+            <Tooltip
+              content={
+                isAlreadyAncestor
+                  ? t('workspace.history.alreadyAncestorTooltip')
+                  : t('history.menu.mergeCommitInto', { target: currentBranchLabel })
+              }
+              side="bottom"
+            >
+              <Button
+                variant="secondary"
+                size="sm"
+                className="h-7 px-2.5 type-meta"
+                disabled={mutating || isAlreadyAncestor || isDetached}
+                leftIcon={<GitMerge className="h-3 w-3" strokeWidth={1.65} />}
+                onClick={() =>
+                  onRequestMergeCommit({
+                    kind: 'commit',
+                    ref: commit.hash,
+                    displayName: commit.shortHash,
+                    shortHash: commit.shortHash,
+                    subject: commit.subject,
+                  })
+                }
+              >
+                {t('review.mergeAction')}
+              </Button>
+            </Tooltip>
+          )}
         </div>
       </header>
 

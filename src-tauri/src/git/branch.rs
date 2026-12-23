@@ -46,6 +46,40 @@ pub struct MergeResult {
     pub summary: String,
     pub has_conflicts: bool,
     pub conflicted_files: Vec<String>,
+    pub pending_commit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergePreview {
+    pub target_ref: String,
+    pub target_hash: String,
+    pub target_short_hash: String,
+    pub target_subject: String,
+    pub current_head_hash: Option<String>,
+    pub already_merged: bool,
+    pub can_fast_forward: bool,
+    pub incoming_count: u32,
+    pub head_ahead_count: u32,
+    pub merge_base_short_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictResolution {
+    Ours,
+    Theirs,
+    MarkResolved,
+}
+
+impl ConflictResolution {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "ours" => Some(Self::Ours),
+            "theirs" => Some(Self::Theirs),
+            "mark-resolved" => Some(Self::MarkResolved),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -302,6 +336,14 @@ pub fn parse_local_upstreams_output(raw: &str) -> std::collections::HashMap<Stri
     map
 }
 
+/// 解析 `git rev-list --left-right --count <left>...<right>` 输出的 `"<left>\t<right>"` 计数。
+pub fn parse_rev_list_left_right_count(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.split_whitespace();
+    let left = parts.next()?.parse::<u32>().ok()?;
+    let right = parts.next()?.parse::<u32>().ok()?;
+    Some((left, right))
+}
+
 /// 解析 `git push --porcelain` 标准输出中的单分支推送状态行（保留行首空格标记）。
 pub fn parse_push_porcelain_output(raw: &str) -> Vec<ParsedPushRefStatus> {
     let mut statuses = Vec::new();
@@ -485,5 +527,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parses_rev_list_left_right_counts_and_conflict_resolutions() {
+        assert_eq!(parse_rev_list_left_right_count("3\t7\n"), Some((3, 7)));
+        assert_eq!(parse_rev_list_left_right_count("0 12"), Some((0, 12)));
+        assert_eq!(parse_rev_list_left_right_count("invalid"), None);
+
+        assert_eq!(ConflictResolution::parse("ours"), Some(ConflictResolution::Ours));
+        assert_eq!(
+            ConflictResolution::parse(" theirs "),
+            Some(ConflictResolution::Theirs)
+        );
+        assert_eq!(
+            ConflictResolution::parse("mark-resolved"),
+            Some(ConflictResolution::MarkResolved)
+        );
+        assert_eq!(ConflictResolution::parse("unknown"), None);
     }
 }

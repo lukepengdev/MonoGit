@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   Images,
@@ -19,6 +20,7 @@ import { formatFileDir } from './diff-helpers'
 import { resolveWorkingImageSources } from './image-helpers'
 import { useCanvasBackground } from './image-preview'
 import { ImageMicroThumbnail } from './ImagePreviewParts'
+import { sortChangesWithConflictsFirst } from './merge-helpers'
 
 export interface ChangesListPaneProps {
   repoPath: string
@@ -135,7 +137,10 @@ export function ChangesListPane({
   }, [commitMessage, isMerging, status])
 
   const staged = useMemo(() => status?.staged ?? [], [status])
-  const unstaged = useMemo(() => status?.unstaged ?? [], [status])
+  const unstaged = useMemo(
+    () => sortChangesWithConflictsFirst(status?.unstaged ?? []),
+    [status],
+  )
   const unresolvedCount = useMemo(
     () => unstaged.filter((file) => file.status === 'U').length,
     [unstaged],
@@ -277,7 +282,7 @@ export function ChangesListPane({
           <p className="type-compact text-[var(--text-primary)]">
             {unresolvedCount > 0
               ? t('workspace.merge.inProgressDesc', { count: unresolvedCount })
-              : t('workspace.merge.allResolvedDesc')}
+              : t('workspace.merge.readyToCommitDesc')}
           </p>
           {onRequestAbortMerge && (
             <div className="flex justify-end">
@@ -408,7 +413,11 @@ export function ChangesListPane({
                     className={cn(
                       'focus-ring relative flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] border px-2 text-left cursor-pointer',
                       'transition-[color,background-color,border-color] duration-150',
-                      file.staged ? 'pr-8' : 'pr-14',
+                      file.staged
+                        ? 'pr-8'
+                        : file.status === 'U'
+                          ? 'pr-8'
+                          : 'pr-14',
                       isSelected
                         ? 'border-transparent bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0.5 before:top-2 before:bottom-2 before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
                         : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
@@ -467,6 +476,24 @@ export function ChangesListPane({
                           className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
                         >
                           <Minus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </button>
+                      </Tooltip>
+                    ) : file.status === 'U' ? (
+                      <Tooltip
+                        content={t('workspace.changes.markResolved')}
+                        side="top"
+                      >
+                        <button
+                          type="button"
+                          disabled={mutating}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            onStagePaths([file.path])
+                          }}
+                          aria-label={t('workspace.changes.markResolved')}
+                          className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+                        >
+                          <CheckCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
                         </button>
                       </Tooltip>
                     ) : (

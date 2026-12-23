@@ -23,9 +23,9 @@ use crate::i18n::{pick, AppLocale, LocaleState};
 use blob::{BlobSource, MAX_BLOB_BYTES};
 use branch::{
     parse_branches_output, parse_local_upstreams_output, parse_push_porcelain_output,
-    parse_remote_branches_output, split_remote_branch_name, validate_branch_name, validate_git_ref,
-    BranchInfo, MergeResult, MergeStrategy, PushBranchFailure, PushBranchesResult, PushRefOutcome,
-    SyncResult,
+    parse_remote_branches_output, parse_rev_list_left_right_count, split_remote_branch_name,
+    validate_branch_name, validate_git_ref, BranchInfo, ConflictResolution, MergePreview,
+    MergeResult, MergeStrategy, PushBranchFailure, PushBranchesResult, PushRefOutcome, SyncResult,
 };
 use diff::{
     build_hunk_patch, build_untracked_file_diff, parse_unified_diff, FileDiff, MAX_DIFF_BYTES,
@@ -1200,6 +1200,7 @@ impl GitService {
         repo_path: &Path,
         target: &str,
         strategy: MergeStrategy,
+        no_commit: bool,
     ) -> Result<MergeResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
@@ -1209,19 +1210,23 @@ impl GitService {
         }
 
         let mut args = vec!["merge"];
-        match strategy {
-            MergeStrategy::Default => {
+        match (strategy, no_commit) {
+            (MergeStrategy::Default, false) => {
                 args.push("--no-edit");
             }
-            MergeStrategy::NoFf => {
+            (MergeStrategy::Default, true) | (MergeStrategy::NoFf, true) => {
+                args.push("--no-ff");
+                args.push("--no-commit");
+            }
+            (MergeStrategy::NoFf, false) => {
                 args.push("--no-ff");
                 args.push("--no-edit");
             }
-            MergeStrategy::FfOnly => {
+            (MergeStrategy::FfOnly, _) => {
                 args.push("--ff-only");
                 args.push("--no-edit");
             }
-            MergeStrategy::Squash => {
+            (MergeStrategy::Squash, _) => {
                 args.push("--squash");
             }
         }
@@ -1229,21 +1234,38 @@ impl GitService {
 
         match self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await {
             Ok(output) => {
-                let summary = summarize_sync_output(&output, || match (locale, strategy) {
-                    (AppLocale::ZhCn, MergeStrategy::Squash) => {
-                        format!("已将 {trimmed} 压缩暂存至工作区")
+                let has_merge_head = self.read_merge_state(repo_path).await.is_some();
+                let already_up_to_date = output.to_ascii_lowercase().contains("already up to date");
+                let pending_commit = if strategy == MergeStrategy::Squash {
+                    !already_up_to_date
+                } else {
+                    no_commit && has_merge_head
+                };
+
+                let summary = summarize_sync_output(&output, || {
+                    match (locale, strategy, pending_commit) {
+                        (AppLocale::ZhCn, MergeStrategy::Squash, true) => {
+                            format!("已将 {trimmed} 压缩暂存至工作区")
+                        }
+                        (AppLocale::En, MergeStrategy::Squash, true) => {
+                            format!("Squashed {trimmed} into staging area")
+                        }
+                        (AppLocale::ZhCn, _, true) => {
+                            format!("已将 {trimmed} 合并至暂存区，请审阅后提交")
+                        }
+                        (AppLocale::En, _, true) => {
+                            format!("Merged {trimmed} into staging area; review and commit")
+                        }
+                        (AppLocale::ZhCn, _, false) => format!("已合并 {trimmed}"),
+                        (AppLocale::En, _, false) => format!("Merged {trimmed}"),
                     }
-                    (AppLocale::En, MergeStrategy::Squash) => {
-                        format!("Squashed {trimmed} into staging area")
-                    }
-                    (AppLocale::ZhCn, _) => format!("已合并 {trimmed}"),
-                    (AppLocale::En, _) => format!("Merged {trimmed}"),
                 });
                 Ok(MergeResult {
                     action: "merge".to_string(),
                     summary,
                     has_conflicts: false,
                     conflicted_files: Vec::new(),
+                    pending_commit,
                 })
             }
             Err(err) => {
@@ -1275,11 +1297,289 @@ impl GitService {
                         summary,
                         has_conflicts: true,
                         conflicted_files,
+                        pending_commit: true,
                     });
                 }
                 Err(err)
             }
         }
+    }
+
+    pub async fn merge_preview(
+        &self,
+        repo_path: &Path,
+        target: &str,
+    ) -> Result<MergePreview, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = target.trim();
+        if !validate_git_ref(trimmed) {
+            return Err(pick(locale, "非法的合并目标引用", "Invalid merge target").to_string());
+        }
+
+        let head_bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .map_err(|_| {
+                pick(
+                    locale,
+                    "当前分支尚无提交记录，无法预览合并",
+                    "Current branch has no commits yet; merge preview unavailable",
+                )
+                .to_string()
+            })?;
+        let head_hash = String::from_utf8_lossy(&head_bytes).trim().to_string();
+        if head_hash.is_empty() {
+            return Err(pick(
+                locale,
+                "当前分支尚无提交记录，无法预览合并",
+                "Current branch has no commits yet; merge preview unavailable",
+            )
+            .to_string());
+        }
+
+        let target_spec = format!("{trimmed}^{{commit}}");
+        let target_bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-parse", "--verify", &target_spec],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?;
+        let target_hash = String::from_utf8_lossy(&target_bytes).trim().to_string();
+        if target_hash.is_empty() {
+            return Err(pick(locale, "无法解析合并目标提交", "Unable to resolve target commit").to_string());
+        }
+
+        let meta_bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["log", "-1", "--format=%h%x1f%s", &target_hash],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?;
+        let meta_raw = String::from_utf8_lossy(&meta_bytes);
+        let mut meta_parts = meta_raw.trim_end_matches(['\r', '\n']).splitn(2, '\x1f');
+        let target_short_hash = meta_parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| target_hash.chars().take(7).collect());
+        let target_subject = meta_parts.next().map(str::trim).unwrap_or("").to_string();
+
+        let range_spec = format!("{head_hash}...{target_hash}");
+        let count_bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-list", "--left-right", "--count", &range_spec],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?;
+        let count_raw = String::from_utf8_lossy(&count_bytes);
+        let (head_ahead_count, incoming_count) =
+            parse_rev_list_left_right_count(&count_raw).unwrap_or((0, 0));
+
+        let merge_base_hash = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["merge-base", "HEAD", &target_hash],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+            .filter(|h| !h.is_empty());
+
+        let already_merged = incoming_count == 0;
+        let can_fast_forward = !already_merged
+            && head_ahead_count == 0
+            && merge_base_hash.as_deref() == Some(head_hash.as_str());
+        let merge_base_short_hash = merge_base_hash.map(|h| h.chars().take(7).collect());
+
+        Ok(MergePreview {
+            target_ref: trimmed.to_string(),
+            target_hash,
+            target_short_hash,
+            target_subject,
+            current_head_hash: Some(head_hash),
+            already_merged,
+            can_fast_forward,
+            incoming_count,
+            head_ahead_count,
+            merge_base_short_hash,
+        })
+    }
+
+    pub async fn log_merge_candidates(
+        &self,
+        repo_path: &Path,
+        source_ref: Option<&str>,
+        skip: u32,
+        limit: u32,
+    ) -> Result<CommitLogPage, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let clamped_limit = limit.clamp(1, 200);
+        let fetch_limit = clamped_limit + 1;
+        let skip_arg = format!("--skip={skip}");
+        let max_arg = format!("--max-count={fetch_limit}");
+
+        let has_head = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .is_ok();
+
+        if !has_head {
+            return Ok(CommitLogPage {
+                commits: Vec::new(),
+                has_more: false,
+                next_skip: skip,
+            });
+        }
+
+        let trimmed_source = source_ref.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(src) = trimmed_source {
+            if !validate_git_ref(src) {
+                return Err(pick(locale, "非法的来源引用", "Invalid source reference").to_string());
+            }
+        }
+
+        let mut args: Vec<&str> = vec!["log"];
+        if let Some(src) = trimmed_source {
+            args.push(src);
+        } else {
+            args.extend(["--branches", "--remotes", "--tags"]);
+        }
+        args.extend([
+            "--not",
+            "HEAD",
+            "--topo-order",
+            "--date-order",
+            "--decorate=full",
+            &skip_arg,
+            &max_arg,
+            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b%x1e",
+        ]);
+
+        let raw_bytes = self
+            .run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT)
+            .await?;
+        let raw = String::from_utf8_lossy(&raw_bytes);
+        let mut commits = parse_log_output(&raw);
+        let has_more = commits.len() > clamped_limit as usize;
+        if has_more {
+            commits.truncate(clamped_limit as usize);
+        }
+        let next_skip = skip.saturating_add(commits.len() as u32);
+
+        Ok(CommitLogPage {
+            commits,
+            has_more,
+            next_skip,
+        })
+    }
+
+    pub async fn resolve_conflict(
+        &self,
+        repo_path: &Path,
+        file_path: &str,
+        resolution: ConflictResolution,
+    ) -> Result<(), String> {
+        self.ensure_repo_dir(repo_path)?;
+        self.resolve_safe_repo_subpath(repo_path, file_path)?;
+
+        match resolution {
+            ConflictResolution::Ours => {
+                let stage_spec = format!(":2:{file_path}");
+                let has_ours = self
+                    .run_git_raw_no_locks(
+                        Some(repo_path),
+                        &["cat-file", "-e", &stage_spec],
+                        GIT_PROBE_TIMEOUT,
+                    )
+                    .await
+                    .is_ok();
+                if has_ours {
+                    self.run_git_raw(
+                        Some(repo_path),
+                        &["checkout", "--ours", "--", file_path],
+                        None,
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await?;
+                    self.run_git_raw(
+                        Some(repo_path),
+                        &["add", "--", file_path],
+                        None,
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await?;
+                } else {
+                    self.run_git_raw(
+                        Some(repo_path),
+                        &["rm", "-f", "--", file_path],
+                        None,
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await?;
+                }
+            }
+            ConflictResolution::Theirs => {
+                let stage_spec = format!(":3:{file_path}");
+                let has_theirs = self
+                    .run_git_raw_no_locks(
+                        Some(repo_path),
+                        &["cat-file", "-e", &stage_spec],
+                        GIT_PROBE_TIMEOUT,
+                    )
+                    .await
+                    .is_ok();
+                if has_theirs {
+                    self.run_git_raw(
+                        Some(repo_path),
+                        &["checkout", "--theirs", "--", file_path],
+                        None,
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await?;
+                    self.run_git_raw(
+                        Some(repo_path),
+                        &["add", "--", file_path],
+                        None,
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await?;
+                } else {
+                    self.run_git_raw(
+                        Some(repo_path),
+                        &["rm", "-f", "--", file_path],
+                        None,
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await?;
+                }
+            }
+            ConflictResolution::MarkResolved => {
+                self.run_git_raw(
+                    Some(repo_path),
+                    &["add", "-A", "--", file_path],
+                    None,
+                    GIT_IO_TIMEOUT,
+                )
+                .await?;
+            }
+        }
+
+        Ok(())
     }
 
     pub async fn merge_branch(
@@ -1293,7 +1593,7 @@ impl GitService {
             return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
         }
         let res = self
-            .merge_target(repo_path, trimmed, MergeStrategy::Default)
+            .merge_target(repo_path, trimmed, MergeStrategy::Default, false)
             .await?;
         if res.has_conflicts {
             return Err(res.summary);
@@ -3113,10 +3413,11 @@ mod tests {
 
         // 使用 --no-ff 合并历史提交点并验证当前分支已包含该提交
         let no_ff_res = git
-            .merge_target(dir.path(), &remote_tip.hash, MergeStrategy::NoFf)
+            .merge_target(dir.path(), &remote_tip.hash, MergeStrategy::NoFf, false)
             .await
             .unwrap();
         assert!(!no_ff_res.has_conflicts);
+        assert!(!no_ff_res.pending_commit);
         let after_merge_log = git.log_page(dir.path(), 0, 50, true).await.unwrap();
         assert!(after_merge_log
             .commits
@@ -3140,10 +3441,11 @@ mod tests {
         git.commit(dir.path(), "feat: squash item").await.unwrap();
         git.checkout_branch(dir.path(), "main").await.unwrap();
         let sq_res = git
-            .merge_target(dir.path(), "feat/squash-me", MergeStrategy::Squash)
+            .merge_target(dir.path(), "feat/squash-me", MergeStrategy::Squash, false)
             .await
             .unwrap();
         assert!(!sq_res.has_conflicts);
+        assert!(sq_res.pending_commit);
         let sq_status = git.status(dir.path()).await.unwrap();
         assert!(sq_status.staged.iter().any(|f| f.path == "squashed.txt"));
         git.commit(dir.path(), "feat: commit squashed").await.unwrap();
@@ -3162,10 +3464,11 @@ mod tests {
         git.commit(dir.path(), "feat: main side").await.unwrap();
 
         let conflict_res = git
-            .merge_target(dir.path(), "feat/conflict", MergeStrategy::NoFf)
+            .merge_target(dir.path(), "feat/conflict", MergeStrategy::NoFf, false)
             .await
             .unwrap();
         assert!(conflict_res.has_conflicts);
+        assert!(conflict_res.pending_commit);
         assert!(conflict_res
             .conflicted_files
             .contains(&"shared.txt".to_string()));
@@ -3622,5 +3925,210 @@ mod tests {
         let remaining = git.list_tags(local_a.path()).await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].name, "v1.0.0");
+    }
+
+    #[tokio::test]
+    async fn merge_preview_candidates_no_commit_and_conflict_resolution_flow() {
+        let dir = tempdir().expect("create temp repo");
+        assert!(StdCommand::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        for args in [
+            ["config", "user.name", "DeveloperDawn"],
+            ["config", "user.email", "dawn@monogit.dev"],
+        ] {
+            assert!(StdCommand::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        std::fs::write(dir.path().join("base.txt"), "v0\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let base = git.commit(dir.path(), "chore: base").await.unwrap();
+
+        // 在更新分支 feat/ahead 上连续提交两个节点
+        git.create_branch(dir.path(), "feat/ahead", None, true)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("step1.txt"), "s1\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let step1 = git.commit(dir.path(), "feat: step 1").await.unwrap();
+
+        std::fs::write(dir.path().join("step2.txt"), "s2\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let step2 = git.commit(dir.path(), "feat: step 2").await.unwrap();
+
+        git.create_tag(
+            dir.path(),
+            "v1.1.0-rc",
+            Some(&step2.hash),
+            Some("Annotated RC tag"),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // 切回落后的 main 分支
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+
+        // 候选查询：只应列出尚未合入 main 的节点（按分支与按全部分支一致）
+        let branch_candidates = git
+            .log_merge_candidates(dir.path(), Some("feat/ahead"), 0, 50)
+            .await
+            .unwrap();
+        assert_eq!(branch_candidates.commits.len(), 2);
+        assert_eq!(branch_candidates.commits[0].short_hash, step2.hash);
+        assert_eq!(branch_candidates.commits[1].short_hash, step1.hash);
+
+        let all_candidates = git
+            .log_merge_candidates(dir.path(), None, 0, 50)
+            .await
+            .unwrap();
+        assert_eq!(all_candidates.commits.len(), 2);
+
+        // 对中间节点 step1 做合并预检：可快进，仅合入 1 个提交
+        let mid_preview = git.merge_preview(dir.path(), &step1.hash).await.unwrap();
+        assert!(!mid_preview.already_merged);
+        assert!(mid_preview.can_fast_forward);
+        assert_eq!(mid_preview.incoming_count, 1);
+        assert_eq!(mid_preview.head_ahead_count, 0);
+        assert_eq!(mid_preview.merge_base_short_hash.as_deref(), Some(base.hash.as_str()));
+
+        // 对附注标签做合并预检：自动解包到 step2，合入 2 个提交
+        let tag_preview = git
+            .merge_preview(dir.path(), "refs/tags/v1.1.0-rc")
+            .await
+            .unwrap();
+        assert!(!tag_preview.already_merged);
+        assert!(tag_preview.can_fast_forward);
+        assert_eq!(tag_preview.incoming_count, 2);
+        assert_eq!(tag_preview.target_short_hash, step2.hash);
+
+        // 使用 --no-commit 合并中间节点 step1：即使可快进也应暂停并写入 MERGE_HEAD
+        let no_commit_res = git
+            .merge_target(dir.path(), &step1.hash, MergeStrategy::Default, true)
+            .await
+            .unwrap();
+        assert!(!no_commit_res.has_conflicts);
+        assert!(no_commit_res.pending_commit);
+        let no_commit_status = git.status(dir.path()).await.unwrap();
+        assert!(no_commit_status.is_merging);
+        assert!(no_commit_status.merge_head.is_some());
+        assert!(no_commit_status.staged.iter().any(|f| f.path == "step1.txt"));
+
+        // 提交完成 --no-commit 合并，随后校验候选仅剩 step2
+        git.commit(dir.path(), "merge: step 1").await.unwrap();
+        let after_step1_preview = git.merge_preview(dir.path(), &step1.hash).await.unwrap();
+        assert!(after_step1_preview.already_merged);
+        let remaining_candidates = git
+            .log_merge_candidates(dir.path(), Some("feat/ahead"), 0, 50)
+            .await
+            .unwrap();
+        assert_eq!(remaining_candidates.commits.len(), 1);
+        assert_eq!(remaining_candidates.commits[0].short_hash, step2.hash);
+
+        // 构造分叉 + 文本冲突 (UU) + 修改/删除冲突 (UD)
+        git.create_branch(dir.path(), "feat/diverged", Some(&base.hash), true)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("conflict.txt"), "feature-line\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: diverged branch").await.unwrap();
+
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+        std::fs::write(dir.path().join("conflict.txt"), "main-line\n").unwrap();
+        std::fs::write(dir.path().join("drop-in-theirs.txt"), "keep-or-drop\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: main conflict setup").await.unwrap();
+
+        // 在 feat/ud 分支删除 drop-in-theirs.txt 同时修改 conflict.txt
+        git.create_branch(dir.path(), "feat/ud", Some("HEAD"), true)
+            .await
+            .unwrap();
+        std::fs::remove_file(dir.path().join("drop-in-theirs.txt")).unwrap();
+        std::fs::write(dir.path().join("conflict.txt"), "ud-theirs-line\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: delete file and edit conflict").await.unwrap();
+
+        // 再切回 main 修改两个文件制造真实分叉
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+        std::fs::write(dir.path().join("conflict.txt"), "main-ud-line\n").unwrap();
+        std::fs::write(dir.path().join("drop-in-theirs.txt"), "modified-on-main\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: main diverged edits").await.unwrap();
+
+        let diverged_preview = git.merge_preview(dir.path(), "feat/ud").await.unwrap();
+        assert!(!diverged_preview.already_merged);
+        assert!(!diverged_preview.can_fast_forward);
+        assert_eq!(diverged_preview.incoming_count, 1);
+        assert!(diverged_preview.head_ahead_count >= 1);
+        assert!(diverged_preview.merge_base_short_hash.is_some());
+
+        let conflict_res = git
+            .merge_target(dir.path(), "feat/ud", MergeStrategy::Default, false)
+            .await
+            .unwrap();
+        assert!(conflict_res.has_conflicts);
+        assert!(conflict_res.pending_commit);
+        assert!(conflict_res.conflicted_files.contains(&"conflict.txt".to_string()));
+        assert!(conflict_res
+            .conflicted_files
+            .contains(&"drop-in-theirs.txt".to_string()));
+
+        // 验证 UU 冲突文件 diff_file 能解析出非空 hunks（Combined Diff）
+        let conflict_diff = git
+            .diff_file(dir.path(), "conflict.txt", false, false)
+            .await
+            .unwrap();
+        assert!(!conflict_diff.hunks.is_empty());
+
+        // 用 Theirs 解决文本冲突 + 用 Theirs 解决 UD 删除冲突（自动 git rm）
+        git.resolve_conflict(dir.path(), "conflict.txt", ConflictResolution::Theirs)
+            .await
+            .unwrap();
+        git.resolve_conflict(dir.path(), "drop-in-theirs.txt", ConflictResolution::Theirs)
+            .await
+            .unwrap();
+
+        let resolved_status = git.status(dir.path()).await.unwrap();
+        assert!(!resolved_status.unstaged.iter().any(|f| f.status == "U"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("conflict.txt")).unwrap(),
+            "ud-theirs-line\n"
+        );
+        assert!(!dir.path().join("drop-in-theirs.txt").exists());
+
+        // 也能走 MarkResolved 流程并最终完成合并提交
+        std::fs::write(dir.path().join("conflict.txt"), "manual-edit\n").unwrap();
+        git.resolve_conflict(dir.path(), "conflict.txt", ConflictResolution::MarkResolved)
+            .await
+            .unwrap();
+        git.commit(dir.path(), "merge: resolved conflicts").await.unwrap();
+        let clean_status = git.status(dir.path()).await.unwrap();
+        assert!(!clean_status.is_merging);
+
+        // 也验证 Ours 在另一分叉分支上的表现
+        let ours_conflict = git
+            .merge_target(dir.path(), "feat/diverged", MergeStrategy::Default, false)
+            .await
+            .unwrap();
+        assert!(ours_conflict.has_conflicts);
+        git.resolve_conflict(dir.path(), "conflict.txt", ConflictResolution::Ours)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("conflict.txt")).unwrap(),
+            "manual-edit\n"
+        );
+        git.merge_abort(dir.path()).await.unwrap();
     }
 }
