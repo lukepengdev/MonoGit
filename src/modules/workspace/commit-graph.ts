@@ -278,14 +278,125 @@ export function formatRelativeTime(
 export function refPillClasses(kind: CommitRef['kind']): string {
   switch (kind) {
     case 'head':
-      return 'border-[var(--info-border)] bg-[var(--info-soft)] text-[var(--info)]'
+      return 'border-transparent bg-[var(--accent)] text-[var(--on-accent)]'
     case 'local':
       return 'border-[var(--border-hover)] bg-[var(--surface)] text-[var(--text-primary)]'
     case 'tag':
-      return 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]'
+      return 'border-[var(--border)] bg-[var(--surface-raised)] text-[var(--text-secondary)]'
     default:
-      return 'border-[var(--border)] bg-[var(--surface-raised)] text-[var(--text-tertiary)]'
+      return 'border-[var(--border)] bg-transparent text-[var(--text-tertiary)]'
   }
+}
+
+export type CommitDayBucket = 'today' | 'yesterday' | 'earlier'
+
+/** 按本地自然日归类提交时间（今天 / 昨天 / 更早）。 */
+export function classifyCommitDay(
+  unixSeconds: number,
+  nowMs: number = Date.now(),
+): CommitDayBucket {
+  if (!unixSeconds || unixSeconds <= 0) return 'earlier'
+  const nowDate = new Date(nowMs)
+  const todayStartMs = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+  ).getTime()
+  const yesterdayStartMs = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate() - 1,
+  ).getTime()
+  const commitMs = unixSeconds * 1000
+  if (commitMs >= todayStartMs) return 'today'
+  if (commitMs >= yesterdayStartMs) return 'yesterday'
+  return 'earlier'
+}
+
+const CONVENTIONAL_PREFIX_RE = /^([a-z]+(?:\([^)]+\))?!?:\s*)(.*)$/
+
+/** 拆分 Conventional Commit 类型前缀与主题正文，便于时间轴弱化前缀提高扫读可读性。 */
+export function splitCommitSubject(subject: string): {
+  prefix: string | null
+  rest: string
+} {
+  const match = CONVENTIONAL_PREFIX_RE.exec(subject)
+  if (!match) {
+    return { prefix: null, rest: subject }
+  }
+  return { prefix: match[1], rest: match[2] }
+}
+
+/** 格式化检查器用的紧凑时间戳（当年 MM-DD HH:mm，跨年补年份）。 */
+export function formatCompactCommitDate(
+  unixSeconds: number,
+  nowMs: number = Date.now(),
+): string {
+  if (!unixSeconds || unixSeconds <= 0) return ''
+  const date = new Date(unixSeconds * 1000)
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  const hours = String(date.getHours()).padStart(2, '0')
+  const minutes = String(date.getMinutes()).padStart(2, '0')
+  const currentYear = new Date(nowMs).getFullYear()
+  if (date.getFullYear() === currentYear) {
+    return `${month}-${day} ${hours}:${minutes}`
+  }
+  return `${date.getFullYear()}-${month}-${day} ${hours}:${minutes}`
+}
+
+export type TimelineItem =
+  | { type: 'day-header'; key: string; bucket: CommitDayBucket }
+  | {
+      type: 'commit'
+      key: string
+      commit: CommitSummary
+      commitIndex: number
+      graphRow: GraphRow | null
+    }
+  | { type: 'load-more'; key: 'load-more-row' }
+
+/** 构建含日期分组头与分枝图行的虚拟滚动时间轴项目列表。 */
+export function buildTimelineItems(input: {
+  commits: readonly CommitSummary[]
+  graphLayout: CommitGraphLayout | null
+  isFiltered: boolean
+  showLoadMore: boolean
+  nowMs?: number
+}): { items: TimelineItem[]; virtualIndexByHash: Map<string, number> } {
+  const { commits, graphLayout, isFiltered, showLoadMore, nowMs = Date.now() } = input
+  const items: TimelineItem[] = []
+  const virtualIndexByHash = new Map<string, number>()
+  let lastBucket: CommitDayBucket | null = null
+
+  for (let i = 0; i < commits.length; i += 1) {
+    const commit = commits[i]
+    if (!isFiltered) {
+      const bucket = classifyCommitDay(commit.authoredAt, nowMs)
+      if (bucket !== lastBucket) {
+        lastBucket = bucket
+        items.push({
+          type: 'day-header',
+          key: `day:${bucket}:${i}`,
+          bucket,
+        })
+      }
+    }
+    virtualIndexByHash.set(commit.hash, items.length)
+    items.push({
+      type: 'commit',
+      key: commit.hash,
+      commit,
+      commitIndex: i,
+      graphRow: graphLayout?.rows[i] ?? null,
+    })
+  }
+
+  if (showLoadMore) {
+    items.push({ type: 'load-more', key: 'load-more-row' })
+  }
+
+  return { items, virtualIndexByHash }
 }
 
 export function formatCommitDate(unixSeconds: number, locale: Locale): string {

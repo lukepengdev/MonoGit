@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { WorktreeInfo } from '@/lib/tauri'
 import {
+  countWorktreeFilters,
+  filterWorktrees,
   formatWorktreeShortLabel,
   sanitizeWorktreeSlug,
+  splitWorktreePath,
   suggestWorktreePath,
 } from '../worktree-helpers'
 
@@ -60,5 +63,70 @@ describe('worktree-helpers', () => {
         branch: 'credit_account_installment',
       }),
     ).toBe('credit_account_installment')
+  })
+
+  it('splits worktree paths cleanly across posix and trailing-slash inputs', () => {
+    expect(splitWorktreePath('~/Documents/MonoGit')).toEqual({
+      parent: '~/Documents/',
+      name: 'MonoGit',
+    })
+    expect(splitWorktreePath('/Users/dev/MonoGit/')).toEqual({
+      parent: '/Users/dev/',
+      name: 'MonoGit',
+    })
+    expect(splitWorktreePath('C:\\work\\MonoGit')).toEqual({
+      parent: 'C:\\work\\',
+      name: 'MonoGit',
+    })
+    expect(splitWorktreePath('MonoGit')).toEqual({ parent: '', name: 'MonoGit' })
+    expect(splitWorktreePath('/')).toEqual({ parent: '', name: '/' })
+  })
+
+  it('counts and filters worktrees for agent and dirty tabs', () => {
+    const base: WorktreeInfo = {
+      path: '/repo',
+      rawPath: '/repo',
+      name: 'MonoGit',
+      agent: 'main',
+      head: 'abc',
+      shortHead: 'abc',
+      branch: 'main',
+      isMain: true,
+      isDetached: false,
+      isBare: false,
+      isLocked: false,
+      lockReason: null,
+      isPrunable: false,
+      pruneReason: null,
+      exists: true,
+      changeCount: 5,
+      isDirty: true,
+    }
+    const items: WorktreeInfo[] = [
+      base,
+      {
+        ...base,
+        path: '/wt-ag',
+        name: 'wt-ag',
+        agent: 'antigravity',
+        isMain: false,
+        changeCount: 0,
+        isDirty: false,
+      },
+      {
+        ...base,
+        path: '/wt-cx',
+        name: 'wt-cx',
+        agent: 'codex',
+        isMain: false,
+        changeCount: 2,
+        isDirty: true,
+      },
+    ]
+
+    expect(countWorktreeFilters(items)).toEqual({ all: 3, agent: 2, dirty: 2 })
+    expect(filterWorktrees(items, 'all')).toHaveLength(3)
+    expect(filterWorktrees(items, 'agent').map((w) => w.name)).toEqual(['wt-ag', 'wt-cx'])
+    expect(filterWorktrees(items, 'dirty').map((w) => w.name)).toEqual(['MonoGit', 'wt-cx'])
   })
 })

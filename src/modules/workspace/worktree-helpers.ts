@@ -40,3 +40,55 @@ export function formatWorktreeShortLabel(wt: Pick<WorktreeInfo, 'agent' | 'name'
   }
   return `${wt.name} · ${wt.shortHead}`
 }
+
+export type WorktreeFilter = 'all' | 'agent' | 'dirty'
+
+export const WORKTREE_FILTERS: readonly WorktreeFilter[] = ['all', 'agent', 'dirty']
+
+/** 将工作树完整路径拆分为次级父路径前缀与高亮末级目录名。 */
+export function splitWorktreePath(fullPath: string): { parent: string; name: string } {
+  const trimmed = fullPath.trim()
+  if (!trimmed) return { parent: '', name: '' }
+  const normalized = trimmed.replace(/[/\\]+$/, '') || trimmed
+  const slashIdx = Math.max(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'))
+  if (slashIdx < 0) {
+    return { parent: '', name: normalized }
+  }
+  const parent = normalized.slice(0, slashIdx + 1)
+  const name = normalized.slice(slashIdx + 1)
+  if (!name) {
+    return { parent: '', name: normalized }
+  }
+  return { parent, name }
+}
+
+/** 统计工作树筛选分段数量。 */
+export function countWorktreeFilters(
+  worktrees: readonly WorktreeInfo[],
+): Record<WorktreeFilter, number> {
+  let agent = 0
+  let dirty = 0
+  for (const wt of worktrees) {
+    if (!wt.isMain) agent += 1
+    if (wt.isDirty || wt.changeCount > 0) dirty += 1
+  }
+  return {
+    all: worktrees.length,
+    agent,
+    dirty,
+  }
+}
+
+/** 按选定条件筛选工作树列表。 */
+export function filterWorktrees(
+  worktrees: readonly WorktreeInfo[],
+  filter: WorktreeFilter,
+): WorktreeInfo[] {
+  if (filter === 'agent') {
+    return worktrees.filter((wt) => !wt.isMain)
+  }
+  if (filter === 'dirty') {
+    return worktrees.filter((wt) => wt.isDirty || wt.changeCount > 0)
+  }
+  return [...worktrees]
+}

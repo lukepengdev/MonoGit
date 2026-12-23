@@ -19,6 +19,7 @@ import type {
 } from '@/lib/tauri'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import { ChangesListPane } from './ChangesListPane'
+import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
 import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
 import { HistoryView, type HistoryScrollRequest } from './HistoryView'
 import { isImagePath, resolveWorkingImageSources, stepIndex } from './image-helpers'
@@ -64,11 +65,13 @@ export interface WorkspaceViewProps {
   onHistoryScrollRequestHandled?: (seq: number) => void
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
+  historyShortcutsEnabled?: boolean
   onOpenRepo: () => void
   onOpenHistory?: () => void
   onRefreshStatus: () => void
   onSelectFile: (file: StatusFile) => void
   onDiffModeChange: (mode: DiffViewMode) => void
+  onOpenHistoryReview: (mode: CommitReviewDisplayMode, fileIndex: number) => void
   onStagePaths: (paths: string[]) => void
   onUnstagePaths: (paths: string[]) => void
   onRequestDiscardFile: (file: StatusFile) => void
@@ -158,11 +161,13 @@ export function WorkspaceView({
   onHistoryScrollRequestHandled,
   commitFiles,
   loadingCommitFiles,
+  historyShortcutsEnabled = true,
   onOpenRepo,
   onOpenHistory,
   onRefreshStatus,
   onSelectFile,
   onDiffModeChange,
+  onOpenHistoryReview,
   onStagePaths,
   onUnstagePaths,
   onRequestDiscardFile,
@@ -307,7 +312,6 @@ export function WorkspaceView({
     <>
       {activeView === 'history' ? (
         <HistoryView
-          repoPath={effectiveRepoPath}
           branches={branches}
           currentBranch={currentBranchLabel}
           isDetached={Boolean(status?.isDetached)}
@@ -322,19 +326,17 @@ export function WorkspaceView({
           onScrollRequestHandled={onHistoryScrollRequestHandled}
           commitFiles={commitFiles}
           loadingCommitFiles={loadingCommitFiles}
-          diffMode={diffMode}
+          shortcutsEnabled={historyShortcutsEnabled}
           onHistoryScopeChange={onHistoryScopeChange}
           onRefresh={onRefreshHistory}
           onLoadMore={onLoadMoreHistory}
           onSelectCommit={onSelectCommit}
-          onDiffModeChange={onDiffModeChange}
+          onOpenReview={onOpenHistoryReview}
           onRequestMergeCommit={onRequestMergeCommit}
           onRequestCreateBranchFromCommit={onRequestCreateBranchFromCommit}
           onOpenCommitMenu={onOpenCommitMenu}
           onOpenBranchMenu={onOpenBranchMenu}
           onCopyHash={onCopyHash}
-          onCopyPath={onCopyPath}
-          onRevealPath={onRevealPath}
         />
       ) : activeView === 'worktrees' ? (
         <WorktreesView

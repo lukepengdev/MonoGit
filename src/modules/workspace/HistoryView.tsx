@@ -1,13 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
+  Check,
+  Copy,
+  GitBranch,
   GitCommitHorizontal,
+  GitMerge,
+  Maximize2,
   MoreHorizontal,
   RefreshCw,
   Search,
   X,
 } from 'lucide-react'
-import { Button, CapsuleBadge, EmptyState, Tooltip, hasOpenDialog } from '@/components/ui'
+import { Button, EmptyState, Kbd, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type {
   BranchInfo,
@@ -19,16 +24,26 @@ import { cn } from '@/lib/utils'
 import { computeCommitAncestors, resolveHeadCommitHash } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import {
+  buildTimelineItems,
   computeCommitGraph,
+  formatCompactCommitDate,
   formatRelativeTime,
   laneColorVar,
-  refPillClasses,
+  splitCommitSubject,
+  type CommitDayBucket,
   type GraphEdge,
   type GraphRow,
 } from './commit-graph'
-import { CommitReviewPane } from './CommitReviewPane'
-import type { DiffViewMode } from './DiffViewerPane'
-import { SegmentedControl } from './ImagePreviewParts'
+import {
+  formatCommitFileDisplay,
+  isBinaryCommitFile,
+  parseCommitBodyBlocks,
+  sumCommitStats,
+} from './commit-review-helpers'
+import { CommitRefPill } from './CommitRefPill'
+import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
+import { STATUS_BADGE_CLASSES } from './diff-rows'
+import { imageFormatLabel, isImagePath } from './image-helpers'
 
 export interface HistoryScrollRequest {
   commitHash: string
@@ -36,7 +51,6 @@ export interface HistoryScrollRequest {
 }
 
 export interface HistoryViewProps {
-  repoPath: string
   branches: readonly BranchInfo[]
   currentBranch: string
   isDetached: boolean
@@ -51,12 +65,12 @@ export interface HistoryViewProps {
   onScrollRequestHandled?: (seq: number) => void
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
-  diffMode: DiffViewMode
+  shortcutsEnabled?: boolean
   onHistoryScopeChange: (currentOnly: boolean) => void
   onRefresh: () => void
   onLoadMore: () => void
   onSelectCommit: (commit: CommitSummary) => void
-  onDiffModeChange: (mode: DiffViewMode) => void
+  onOpenReview: (mode: CommitReviewDisplayMode, fileIndex: number) => void
   onRequestMergeCommit: (target: MergeRequestTarget) => void
   onRequestCreateBranchFromCommit: (req: CreateBranchDialogRequest) => void
   onOpenCommitMenu: (
@@ -72,33 +86,15 @@ export interface HistoryViewProps {
     triggerEl: HTMLElement | null,
   ) => void
   onCopyHash: (hash: string) => void
-  onCopyPath: (path: string) => void
-  onRevealPath: (path: string) => void
 }
 
-const COMMIT_ROW_HEIGHT = 54
-const LANE_SPACING = 14
-const LANE_PADDING_X = 11
-const SINGLE_LANE_PADDING_X = 14
+const COMMIT_ROW_HEIGHT = 40
+const DAY_HEADER_HEIGHT = 34
+const LOAD_MORE_HEIGHT = 44
+const LANE_SPACING = 13
+const LANE_PADDING_X = 13
+const SINGLE_LANE_PADDING_X = 15
 const MAX_VISIBLE_LANES = 8
-
-const REF_PRIORITY: Record<CommitRef['kind'], number> = {
-  head: 0,
-  local: 1,
-  tag: 2,
-  remote: 3,
-}
-
-function pickPrimaryRef(refs: readonly CommitRef[]): CommitRef | null {
-  if (refs.length === 0) return null
-  let best = refs[0]
-  for (let i = 1; i < refs.length; i += 1) {
-    if ((REF_PRIORITY[refs[i].kind] ?? 9) < (REF_PRIORITY[best.kind] ?? 9)) {
-      best = refs[i]
-    }
-  }
-  return best
-}
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
@@ -141,11 +137,13 @@ function CommitGraphCell({
   row,
   svgWidth,
   paddingX,
+  hasHeadRef,
   selected,
 }: {
   row: GraphRow
   svgWidth: number
   paddingX: number
+  hasHeadRef: boolean
   selected: boolean
 }) {
   const midY = COMMIT_ROW_HEIGHT / 2
@@ -165,7 +163,7 @@ function CommitGraphCell({
           key={`${edge.kind}-${edge.fromCol}-${edge.toCol}-${idx}`}
           d={buildEdgePath(edge, COMMIT_ROW_HEIGHT, paddingX)}
           stroke={laneColorVar(edge.colorIndex)}
-          strokeWidth={1.5}
+          strokeWidth={1.6}
           strokeLinecap="round"
           fill="none"
         />
@@ -182,7 +180,7 @@ function CommitGraphCell({
           />
           <circle cx={nodeX} cy={midY} r={1.6} fill={nodeColor} />
         </>
-      ) : selected ? (
+      ) : hasHeadRef || selected ? (
         <circle
           cx={nodeX}
           cy={midY}
@@ -195,23 +193,38 @@ function CommitGraphCell({
         <circle
           cx={nodeX}
           cy={midY}
-          r={3.5}
+          r={3.6}
           fill="var(--bg)"
           stroke={nodeColor}
-          strokeWidth={1.5}
+          strokeWidth={1.65}
         />
       )}
     </svg>
   )
 }
 
+function DayHeaderLabel({ bucket }: { bucket: CommitDayBucket }) {
+  const { t } = useI18n()
+  const label =
+    bucket === 'today'
+      ? t('workspace.history.dayToday')
+      : bucket === 'yesterday'
+        ? t('workspace.history.dayYesterday')
+        : t('workspace.history.dayEarlier')
+
+  return (
+    <div className="flex h-full items-end px-4 pb-1 type-meta font-medium text-[var(--text-quaternary)]">
+      {label}
+    </div>
+  )
+}
+
 /**
- * 历史与分支图视图（⌘2）：
- * - 中栏：虚拟化提交历史 + 1.5px SVG 泳道 Commit Graph（分页加载 100 条/页）
- * - 右栏：文档流审阅画布 CommitReviewPane（提交说明 + 吸顶文件头 + 懒加载连续 Diff + 迷你大纲）
+ * 历史「宽时间轴 + 窄检查器」双段浏览视图（⌘2）：
+ * - 左宽栏：按日分组、40px 可读单行、前缀弱化、分支分级标签与 J/K/↵ 键盘导航
+ * - 右窄栏（344px）：提交说明摘要 + 文件清单，点击任意文件或「审阅全部」即进入全幅专职 Diff 审阅模式
  */
 export function HistoryView({
-  repoPath,
   branches,
   currentBranch,
   isDetached,
@@ -226,29 +239,52 @@ export function HistoryView({
   onScrollRequestHandled,
   commitFiles,
   loadingCommitFiles,
-  diffMode,
+  shortcutsEnabled = true,
   onHistoryScopeChange,
   onRefresh,
   onLoadMore,
   onSelectCommit,
-  onDiffModeChange,
+  onOpenReview,
   onRequestMergeCommit,
   onRequestCreateBranchFromCommit,
   onOpenCommitMenu,
   onOpenBranchMenu,
   onCopyHash,
-  onCopyPath,
-  onRevealPath,
 }: HistoryViewProps) {
   const { locale, t } = useI18n()
   const scrollRef = useRef<HTMLDivElement>(null)
+  const filesScrollRef = useRef<HTMLDivElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
   const [searchQuery, setSearchQuery] = useState('')
+  const [copiedHash, setCopiedHash] = useState(false)
+  const copiedTimerRef = useRef<number | null>(null)
   const handledScrollSeqRef = useRef<number>(0)
   const pendingScrollRafRef = useRef<number | null>(null)
   const didInitialScrollRef = useRef(false)
 
   const trimmedQuery = searchQuery.trim().toLowerCase()
   const isFiltered = trimmedQuery.length > 0
+
+  useEffect(() => {
+    setCopiedHash(false)
+    if (filesScrollRef.current) {
+      filesScrollRef.current.scrollTop = 0
+    }
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = null
+    }
+  }, [selectedCommit?.hash])
+
+  useEffect(
+    () => () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = null
+      }
+    },
+    [],
+  )
 
   const headHash = useMemo(
     () => resolveHeadCommitHash(commits, currentBranch, isDetached),
@@ -269,6 +305,7 @@ export function HistoryView({
   }
 
   const selectedIsAncestor = selectedCommit ? headAncestors.has(selectedCommit.hash) : true
+  const targetBranchLabel = isDetached ? 'HEAD' : currentBranch || 'HEAD'
 
   const visibleCommits = useMemo(() => {
     if (!isFiltered) return commits
@@ -299,13 +336,28 @@ export function HistoryView({
   }, [graphLayout])
 
   const showLoadMoreRow = hasMore && !isFiltered
-  const itemCount = visibleCommits.length + (showLoadMoreRow ? 1 : 0)
+  const { items: timelineItems, virtualIndexByHash } = useMemo(
+    () =>
+      buildTimelineItems({
+        commits: visibleCommits,
+        graphLayout,
+        isFiltered,
+        showLoadMore: showLoadMoreRow,
+      }),
+    [graphLayout, isFiltered, showLoadMoreRow, visibleCommits],
+  )
 
   const virtualizer = useVirtualizer({
-    count: itemCount,
+    count: timelineItems.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: (index) =>
-      index < visibleCommits.length ? COMMIT_ROW_HEIGHT : 44,
+    getItemKey: (index) => timelineItems[index]?.key ?? index,
+    estimateSize: (index) => {
+      const item = timelineItems[index]
+      if (!item) return COMMIT_ROW_HEIGHT
+      if (item.type === 'day-header') return DAY_HEADER_HEIGHT
+      if (item.type === 'load-more') return LOAD_MORE_HEIGHT
+      return COMMIT_ROW_HEIGHT
+    },
     overscan: 12,
   })
 
@@ -318,17 +370,17 @@ export function HistoryView({
       showLoadMoreRow &&
       !loading &&
       !loadingMore &&
-      lastVirtualIndex >= visibleCommits.length - 6
+      lastVirtualIndex >= timelineItems.length - 6
     ) {
       onLoadMore()
     }
   }, [
-    showLoadMoreRow,
+    lastVirtualIndex,
     loading,
     loadingMore,
-    lastVirtualIndex,
-    visibleCommits.length,
     onLoadMore,
+    showLoadMoreRow,
+    timelineItems.length,
   ])
 
   useEffect(() => {
@@ -339,18 +391,18 @@ export function HistoryView({
         pendingScrollRafRef.current = null
       }
     }
-  }, [repoPath])
+  }, [commits.length === 0])
 
   useEffect(() => {
     if (didInitialScrollRef.current || visibleCommits.length === 0) return
     didInitialScrollRef.current = true
     if (!scrollRequest && selectedCommit) {
-      const idx = visibleCommits.findIndex((c) => c.hash === selectedCommit.hash)
-      if (idx > 0) {
-        virtualizer.scrollToIndex(idx, { align: 'center' })
+      const vIdx = virtualIndexByHash.get(selectedCommit.hash)
+      if (vIdx !== undefined && vIdx > 0) {
+        virtualizer.scrollToIndex(vIdx, { align: 'center' })
       }
     }
-  }, [repoPath, scrollRequest, selectedCommit, virtualizer, visibleCommits])
+  }, [scrollRequest, selectedCommit, virtualIndexByHash, virtualizer, visibleCommits.length])
 
   useEffect(() => {
     if (!scrollRequest || handledScrollSeqRef.current === scrollRequest.seq) {
@@ -366,8 +418,8 @@ export function HistoryView({
       return
     }
 
-    const targetIdx = visibleCommits.findIndex((c) => c.hash === scrollRequest.commitHash)
-    if (targetIdx < 0) {
+    const vIdx = virtualIndexByHash.get(scrollRequest.commitHash)
+    if (vIdx === undefined) {
       if (isFiltered) {
         setSearchQuery('')
       }
@@ -375,13 +427,13 @@ export function HistoryView({
     }
 
     handledScrollSeqRef.current = scrollRequest.seq
-    virtualizer.scrollToIndex(targetIdx, { align: 'center' })
+    virtualizer.scrollToIndex(vIdx, { align: 'center' })
     if (pendingScrollRafRef.current !== null) {
       window.cancelAnimationFrame(pendingScrollRafRef.current)
     }
     const rafId = window.requestAnimationFrame(() => {
       pendingScrollRafRef.current = null
-      virtualizer.scrollToIndex(targetIdx, { align: 'center' })
+      virtualizer.scrollToIndex(vIdx, { align: 'center' })
     })
     pendingScrollRafRef.current = rafId
     onScrollRequestHandled?.(scrollRequest.seq)
@@ -392,94 +444,107 @@ export function HistoryView({
     loadingMore,
     onScrollRequestHandled,
     scrollRequest,
+    virtualIndexByHash,
     virtualizer,
-    visibleCommits,
   ])
 
-  // J / K 在提交列表内切换下一条 / 上一条提交
+  // J / K / ↑↓ 切换提交，↵ 进入专职审阅模式
   useEffect(() => {
+    if (!shortcutsEnabled) return
+
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return
+      if (event.defaultPrevented || event.isComposing) return
       if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
       if (hasOpenDialog() || isEditableTarget(event.target)) return
+
+      if (event.key === 'Enter') {
+        const targetEl = event.target instanceof HTMLElement ? event.target : null
+        const isNonTimelineInteractive =
+          targetEl !== null &&
+          !targetEl.closest('[data-timeline-commit="true"]') &&
+          Boolean(targetEl.closest('button, a, [role="button"], [role="menuitem"]'))
+        if (isNonTimelineInteractive || !selectedCommit) return
+        event.preventDefault()
+        onOpenReview('single', 0)
+        return
+      }
+
       const key = event.key.toLowerCase()
-      if (key !== 'j' && key !== 'k') return
+      if (key !== 'j' && key !== 'k' && event.key !== 'ArrowDown' && event.key !== 'ArrowUp') {
+        return
+      }
       if (visibleCommits.length === 0) return
 
       event.preventDefault()
       const currentIdx = selectedCommit
         ? visibleCommits.findIndex((c) => c.hash === selectedCommit.hash)
         : -1
-      const nextIdx =
-        key === 'j'
-          ? currentIdx < 0
-            ? 0
-            : Math.min(visibleCommits.length - 1, currentIdx + 1)
-          : currentIdx <= 0
-            ? 0
-            : currentIdx - 1
+      const isNext = key === 'j' || event.key === 'ArrowDown'
+      const nextIdx = isNext
+        ? currentIdx < 0
+          ? 0
+          : Math.min(visibleCommits.length - 1, currentIdx + 1)
+        : currentIdx <= 0
+          ? 0
+          : currentIdx - 1
       const nextCommit = visibleCommits[nextIdx]
       if (nextCommit && nextCommit.hash !== selectedCommit?.hash) {
         onSelectCommit(nextCommit)
       }
-      virtualizer.scrollToIndex(nextIdx, { align: 'auto' })
+      if (nextCommit) {
+        const vIdx = virtualIndexByHash.get(nextCommit.hash)
+        if (vIdx !== undefined) {
+          virtualizer.scrollToIndex(vIdx, { align: 'auto' })
+        }
+      }
     }
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [onSelectCommit, selectedCommit, virtualizer, visibleCommits])
+  }, [
+    onOpenReview,
+    onSelectCommit,
+    selectedCommit,
+    shortcutsEnabled,
+    virtualIndexByHash,
+    virtualizer,
+    visibleCommits,
+  ])
+
+  const selectedStats = useMemo(() => sumCommitStats(commitFiles), [commitFiles])
+  const selectedBodyBlocks = useMemo(
+    () => (selectedCommit ? parseCommitBodyBlocks(selectedCommit.body) : []),
+    [selectedCommit],
+  )
+
+  const filesVirtualizer = useVirtualizer({
+    count: commitFiles.length,
+    getScrollElement: () => filesScrollRef.current,
+    estimateSize: (idx) => {
+      const item = commitFiles[idx]
+      if (!item) return 34
+      return formatCommitFileDisplay(item).dirPath ? 48 : 34
+    },
+    overscan: 10,
+  })
+
+  const totalDelta = selectedStats.additions + selectedStats.deletions
+  const addRatioPct = totalDelta > 0 ? (selectedStats.additions / totalDelta) * 100 : 50
 
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-      {/* 中栏：提交历史 + 1.5px 泳道分支图 */}
-      <section className="flex h-[240px] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:h-auto md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
-        <div className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] px-3.5 xl:px-4">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className="type-compact-medium truncate text-[var(--text-primary)]">
-              {t('workspace.history.title')}
-            </span>
-            <CapsuleBadge variant="subtle" mono className="px-1.5">
-              {commits.length}
-              {hasMore ? '+' : ''}
-            </CapsuleBadge>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-1">
-            <SegmentedControl
-              size="sm"
-              ariaLabel={t('workspace.history.scopeAria')}
-              value={historyCurrentOnly ? 'current' : 'all'}
-              onChange={(next) => onHistoryScopeChange(next === 'current')}
-              options={[
-                { value: 'all', label: t('workspace.history.scopeAll') },
-                { value: 'current', label: t('workspace.history.scopeCurrent') },
-              ]}
-            />
-
-            <Tooltip content={t('workspace.history.refreshTooltip')} side="bottom">
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="h-7 w-7"
-                isLoading={loading}
-                aria-label={t('workspace.history.refreshTooltip')}
-                onClick={onRefresh}
-              >
-                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
-              </Button>
-            </Tooltip>
-          </div>
-        </div>
-
-        {/* 过滤栏 */}
-        <div className="shrink-0 px-3.5 pb-3 pt-3 xl:px-4">
-          <div className="flex h-9 items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] px-3 focus-within:border-[var(--border-hover)]">
+      {/* 左宽栏：高可读时间轴 */}
+      <section className="flex min-h-[220px] min-w-0 flex-1 flex-col bg-[var(--bg)] md:min-h-0">
+        {/* 52px 搜索、分支范围开关与刷新 */}
+        <div className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-[var(--border-subtle)] px-4">
+          <div className="flex h-8 min-w-[140px] flex-1 max-w-[340px] items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2.5 focus-within:border-[var(--border-hover)]">
             <Search
               aria-hidden="true"
               className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
               strokeWidth={1.65}
             />
             <input
+              ref={searchInputRef}
               type="text"
               value={searchQuery}
               onChange={(event) => setSearchQuery(event.target.value)}
@@ -490,7 +555,10 @@ export function HistoryView({
             {searchQuery && (
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
+                onClick={() => {
+                  setSearchQuery('')
+                  searchInputRef.current?.focus()
+                }}
                 aria-label={t('settings.search.clear')}
                 className="focus-ring inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
@@ -498,27 +566,82 @@ export function HistoryView({
               </button>
             )}
           </div>
+
+          <div
+            role="group"
+            aria-label={t('workspace.history.scopeAria')}
+            className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
+          >
+            {[
+              { value: 'all', label: t('workspace.history.scopeAll') },
+              { value: 'current', label: t('workspace.history.scopeCurrent') },
+            ].map((option) => {
+              const active = (historyCurrentOnly ? 'current' : 'all') === option.value
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onHistoryScopeChange(option.value === 'current')}
+                  className={cn(
+                    'type-meta focus-ring inline-flex h-[22px] items-center rounded-[var(--radius-xs)] border px-2 cursor-pointer transition-[color,background-color,border-color] duration-150',
+                    active
+                      ? 'border-[var(--border)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  {option.label}
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="flex-1" />
+
+          <span className="hidden shrink-0 items-center gap-1.5 type-meta text-[var(--text-quaternary)] xl:inline-flex">
+            <span>{t('workspace.history.navHintSwitch')}</span>
+            <span aria-hidden="true">·</span>
+            <Kbd className="min-w-0 px-1 py-0 text-[10px] leading-none">↵</Kbd>
+            <span>{t('workspace.history.navHintReview')}</span>
+          </span>
+
+          <Tooltip content={t('workspace.history.refreshTooltip')} side="bottom">
+            <Button
+              variant="secondary"
+              size="icon-sm"
+              className="h-7 w-7"
+              isLoading={loading}
+              aria-label={t('workspace.history.refreshTooltip')}
+              onClick={onRefresh}
+            >
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
+            </Button>
+          </Tooltip>
         </div>
 
-        {/* 虚拟滚动列表 */}
+        {/* 虚拟化提交时间轴 */}
         <div
           ref={scrollRef}
-          className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2"
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-3"
         >
           {loading && commits.length === 0 ? (
-            <div className="flex h-full items-center justify-center p-4">
+            <div className="flex h-full items-center justify-center p-6">
               <span className="type-compact text-[var(--text-tertiary)]">
                 {t('workspace.history.loading')}
               </span>
             </div>
           ) : commits.length === 0 ? (
             <div className="flex h-full items-center justify-center px-6 text-center">
-              <span className="type-compact text-[var(--text-tertiary)]">
-                {t('workspace.history.emptyTitle')}
-              </span>
+              <EmptyState
+                variant="embedded"
+                eyebrow="HISTORY"
+                title={t('workspace.history.emptyTitle')}
+                description={t('workspace.history.emptyDesc')}
+                className="max-w-[420px]"
+              />
             </div>
           ) : visibleCommits.length === 0 ? (
-            <div className="flex h-full items-center justify-center p-4 text-center">
+            <div className="flex h-full items-center justify-center p-6 text-center">
               <span className="type-compact text-[var(--text-tertiary)]">
                 {t('workspace.history.noMatches')}
               </span>
@@ -529,10 +652,13 @@ export function HistoryView({
               style={{ height: `${virtualizer.getTotalSize()}px` }}
             >
               {virtualItems.map((vItem) => {
-                if (vItem.index >= visibleCommits.length) {
+                const item = timelineItems[vItem.index]
+                if (!item) return null
+
+                if (item.type === 'day-header') {
                   return (
                     <div
-                      key="load-more-row"
+                      key={item.key}
                       style={{
                         position: 'absolute',
                         top: 0,
@@ -541,7 +667,25 @@ export function HistoryView({
                         height: `${vItem.size}px`,
                         transform: `translateY(${vItem.start}px)`,
                       }}
-                      className="flex items-center justify-center px-2"
+                    >
+                      <DayHeaderLabel bucket={item.bucket} />
+                    </div>
+                  )
+                }
+
+                if (item.type === 'load-more') {
+                  return (
+                    <div
+                      key={item.key}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vItem.size}px`,
+                        transform: `translateY(${vItem.start}px)`,
+                      }}
+                      className="flex items-center justify-center px-3"
                     >
                       <Button
                         variant="secondary"
@@ -555,15 +699,15 @@ export function HistoryView({
                   )
                 }
 
-                const commit = visibleCommits[vItem.index]
+                const { commit, graphRow } = item
                 const isSelected = selectedCommit?.hash === commit.hash
-                const graphRow = graphLayout?.rows[vItem.index] ?? null
-                const primaryRef = pickPrimaryRef(commit.refs)
-                const matchedBranch = primaryRef ? findBranchForRef(primaryRef) : null
+                const { prefix, rest } = splitCommitSubject(commit.subject)
+                const hasHeadRef = commit.refs.some((r) => r.kind === 'head')
+                const visibleRefs = commit.refs.slice(0, 2)
 
                 return (
                   <div
-                    key={commit.hash}
+                    key={item.key}
                     style={{
                       position: 'absolute',
                       top: 0,
@@ -572,11 +716,16 @@ export function HistoryView({
                       height: `${vItem.size}px`,
                       transform: `translateY(${vItem.start}px)`,
                     }}
-                    className="group relative flex items-center"
+                    className="px-1.5"
                   >
                     <button
                       type="button"
+                      data-timeline-commit="true"
                       onClick={() => onSelectCommit(commit)}
+                      onDoubleClick={() => {
+                        onSelectCommit(commit)
+                        onOpenReview('single', 0)
+                      }}
                       onContextMenu={(event) => {
                         event.preventDefault()
                         event.stopPropagation()
@@ -599,12 +748,11 @@ export function HistoryView({
                       aria-haspopup="menu"
                       aria-current={isSelected ? 'true' : undefined}
                       className={cn(
-                        'focus-ring flex h-full w-full items-center gap-1.5 rounded-[var(--radius-sm)] pr-3 text-left cursor-pointer',
-                        'transition-[color,background-color] duration-150',
+                        'focus-ring group relative flex h-full w-full items-center gap-2.5 rounded-[var(--radius-sm)] pr-3 text-left cursor-pointer transition-[color,background-color] duration-150',
                         graphRow ? 'pl-1' : 'pl-2.5',
                         isSelected
-                          ? 'bg-[var(--selected-strong)] text-[var(--text-primary)]'
-                          : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                          ? 'bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0 before:top-[9px] before:bottom-[9px] before:w-0.5 before:rounded-[2px] before:bg-[var(--accent)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                       )}
                     >
                       {graphRow ? (
@@ -612,6 +760,7 @@ export function HistoryView({
                           row={graphRow}
                           svgWidth={graphWidth}
                           paddingX={graphPaddingX}
+                          hasHeadRef={hasHeadRef}
                           selected={isSelected}
                         />
                       ) : (
@@ -622,20 +771,22 @@ export function HistoryView({
                         />
                       )}
 
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={cn(
-                              'min-w-0 flex-1 truncate',
-                              isSelected
-                                ? 'type-compact-medium text-[var(--text-primary)]'
-                                : 'type-compact text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]',
-                            )}
-                          >
-                            {commit.subject}
-                          </span>
-                          {primaryRef && (
-                            <span
+                      <span className="flex min-w-0 flex-1 items-center gap-2">
+                        <span className={cn('truncate type-compact', isSelected && 'font-medium')}>
+                          {prefix && (
+                            <span className="text-[var(--text-tertiary)]">{prefix}</span>
+                          )}
+                          <span className="text-[var(--text-primary)]">{rest}</span>
+                        </span>
+
+                        {visibleRefs.map((refItem) => {
+                          const matchedBranch = findBranchForRef(refItem)
+                          return (
+                            <CommitRefPill
+                              key={`${refItem.kind}:${refItem.name}`}
+                              refItem={refItem}
+                              maxWidthClass="max-w-[120px]"
+                              interactive={Boolean(matchedBranch)}
                               onContextMenu={
                                 matchedBranch
                                   ? (event) => {
@@ -650,62 +801,30 @@ export function HistoryView({
                                     }
                                   : undefined
                               }
-                              className={cn(
-                                'type-badge shrink-0 max-w-[84px] truncate rounded-[var(--radius-xs)] border px-1.5 py-0 font-mono',
-                                matchedBranch && 'cursor-context-menu hover:border-[var(--border-hover)]',
-                                refPillClasses(primaryRef.kind),
-                              )}
-                            >
-                              {primaryRef.name}
-                            </span>
-                          )}
-                          {commit.refs.length > 1 && (
-                            <span
-                              title={commit.refs.map((r) => r.name).join(', ')}
-                              className="type-badge shrink-0 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--surface-raised)] px-1 py-0 font-mono text-[var(--text-tertiary)]"
-                            >
-                              +{commit.refs.length - 1}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="type-meta-mono flex min-w-0 items-center gap-1.5 text-[var(--text-tertiary)]">
-                            <span className="shrink-0">{commit.shortHash}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="truncate">{commit.authorName}</span>
-                          </span>
-                          <span className="type-meta shrink-0 tabular-nums text-[var(--text-quaternary)]">
-                            {formatRelativeTime(commit.authoredAt, locale)}
-                          </span>
-                        </div>
-                      </div>
-                    </button>
-
-                    <Tooltip
-                      content={t('history.menu.ariaLabel', { hash: commit.shortHash })}
-                      side="right"
-                    >
-                      <button
-                        type="button"
-                        aria-haspopup="menu"
-                        aria-label={t('history.menu.ariaLabel', { hash: commit.shortHash })}
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          onSelectCommit(commit)
-                          const rect = event.currentTarget.getBoundingClientRect()
-                          onOpenCommitMenu(
-                            commit,
-                            rect.right + 4,
-                            rect.bottom + 4,
-                            event.currentTarget,
+                            />
                           )
-                        }}
-                        className="focus-ring pointer-events-none absolute right-1.5 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--surface)] text-[var(--text-tertiary)] opacity-0 shadow-[var(--shadow-subtle)] transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100 cursor-pointer"
-                      >
-                        <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
-                      </button>
-                    </Tooltip>
+                        })}
+
+                        {commit.refs.length > 2 && (
+                          <span
+                            title={commit.refs.map((r) => r.name).join(', ')}
+                            className="type-badge shrink-0 rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface-raised)] px-1.5 font-mono text-[var(--text-tertiary)]"
+                          >
+                            +{commit.refs.length - 2}
+                          </span>
+                        )}
+                      </span>
+
+                      <span className="hidden w-[104px] shrink-0 truncate type-meta text-[var(--text-tertiary)] lg:inline-block">
+                        {commit.authorName}
+                      </span>
+                      <span className="w-[66px] shrink-0 font-mono type-meta text-[var(--text-quaternary)]">
+                        {commit.shortHash}
+                      </span>
+                      <span className="w-[58px] shrink-0 text-right tabular-nums type-meta text-[var(--text-quaternary)]">
+                        {formatRelativeTime(commit.authoredAt, locale)}
+                      </span>
+                    </button>
                   </div>
                 )
               })}
@@ -714,10 +833,10 @@ export function HistoryView({
         </div>
       </section>
 
-      {/* 右栏：文档流审阅画布 */}
-      {!selectedCommit ? (
-        <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg)] p-4 sm:p-5">
-          <div className="flex flex-1 items-center justify-center rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)] p-6">
+      {/* 右窄栏（344px）：提交说明检查器 + 点击进入专职 Diff 审阅的文件清单 */}
+      <aside className="flex h-[320px] w-full shrink-0 flex-col gap-3 border-t border-[var(--border)] bg-[var(--bg)] p-3.5 md:h-auto md:w-[312px] md:border-l md:border-t-0 lg:w-[344px]">
+        {!selectedCommit ? (
+          <div className="flex min-h-0 flex-1 items-center justify-center rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)] p-5">
             {loading && commits.length === 0 ? (
               <span className="type-compact text-[var(--text-tertiary)]">
                 {t('workspace.history.loading')}
@@ -728,7 +847,7 @@ export function HistoryView({
                 eyebrow="HISTORY"
                 title={t('workspace.history.emptyTitle')}
                 description={t('workspace.history.emptyDesc')}
-                className="max-w-[440px]"
+                className="max-w-[300px]"
               />
             ) : (
               <EmptyState
@@ -736,33 +855,347 @@ export function HistoryView({
                 eyebrow="COMMIT INSPECTOR"
                 title={t('workspace.history.selectTitle')}
                 description={t('workspace.history.selectDesc')}
-                className="max-w-[440px]"
+                className="max-w-[300px]"
               />
             )}
           </div>
-        </div>
-      ) : (
-        <CommitReviewPane
-          repoPath={repoPath}
-          commit={selectedCommit}
-          commitFiles={commitFiles}
-          loadingCommitFiles={loadingCommitFiles}
-          branches={branches}
-          currentBranch={currentBranch}
-          isDetached={isDetached}
-          selectedIsAncestor={selectedIsAncestor}
-          mutating={mutating}
-          diffMode={diffMode}
-          onDiffModeChange={onDiffModeChange}
-          onRequestMergeCommit={onRequestMergeCommit}
-          onRequestCreateBranchFromCommit={onRequestCreateBranchFromCommit}
-          onOpenCommitMenu={onOpenCommitMenu}
-          onOpenBranchMenu={onOpenBranchMenu}
-          onCopyHash={onCopyHash}
-          onCopyPath={onCopyPath}
-          onRevealPath={onRevealPath}
-        />
-      )}
+        ) : (
+          <>
+            {/* 顶部提交信息卡 */}
+            <div className="shrink-0 rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)] p-4">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selectedCommit.refs.map((refItem) => {
+                  const matchedBranch = findBranchForRef(refItem)
+                  return (
+                    <CommitRefPill
+                      key={`insp-${refItem.kind}:${refItem.name}`}
+                      refItem={refItem}
+                      interactive={Boolean(matchedBranch)}
+                      onContextMenu={
+                        matchedBranch
+                          ? (event) => {
+                              event.preventDefault()
+                              event.stopPropagation()
+                              onOpenBranchMenu(
+                                matchedBranch,
+                                event.clientX,
+                                event.clientY,
+                                event.currentTarget,
+                              )
+                            }
+                          : undefined
+                      }
+                    />
+                  )
+                })}
+
+                {selectedCommit.parents.length > 1 && (
+                  <span className="type-badge inline-flex h-5 items-center rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface)] px-2 text-[var(--text-secondary)]">
+                    {t('workspace.history.mergeCommit')}
+                  </span>
+                )}
+
+                <Tooltip content={t('workspace.history.copyHash')} side="bottom">
+                  <button
+                    type="button"
+                    aria-label={t('workspace.history.copyHash')}
+                    onClick={() => {
+                      onCopyHash(selectedCommit.hash)
+                      setCopiedHash(true)
+                      if (copiedTimerRef.current !== null) {
+                        window.clearTimeout(copiedTimerRef.current)
+                      }
+                      copiedTimerRef.current = window.setTimeout(() => {
+                        copiedTimerRef.current = null
+                        setCopiedHash(false)
+                      }, 1400)
+                    }}
+                    className="focus-ring type-meta-mono ml-auto inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <span>{selectedCommit.shortHash}</span>
+                    {copiedHash ? (
+                      <Check className="h-3 w-3 text-[var(--success)]" strokeWidth={1.75} />
+                    ) : (
+                      <Copy className="h-3 w-3" strokeWidth={1.65} />
+                    )}
+                  </button>
+                </Tooltip>
+              </div>
+
+              <h2 className="type-panel-title mt-2.5 text-[var(--text-primary)] [overflow-wrap:anywhere]">
+                {selectedCommit.subject}
+              </h2>
+
+              {selectedBodyBlocks.length > 0 && (
+                <div className="mt-2 max-h-[160px] space-y-1.5 overflow-y-auto overscroll-contain type-compact text-[var(--text-secondary)]">
+                  {selectedBodyBlocks.map((block, idx) =>
+                    block.type === 'list' ? (
+                      <ul key={idx} className="list-disc space-y-0.5 pl-4">
+                        {block.items.map((entry, entryIdx) => (
+                          <li key={entryIdx} className="[overflow-wrap:anywhere]">
+                            {entry}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p key={idx} className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                        {block.text}
+                      </p>
+                    ),
+                  )}
+                </div>
+              )}
+
+              <div className="type-meta mt-3 flex flex-wrap items-center gap-2 text-[var(--text-tertiary)]">
+                <span
+                  aria-hidden="true"
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[11px] font-semibold text-[var(--on-accent)]"
+                >
+                  {(selectedCommit.authorName.trim()[0] || '?').toUpperCase()}
+                </span>
+                <span className="font-medium text-[var(--text-secondary)]">
+                  {selectedCommit.authorName}
+                </span>
+                <span aria-hidden="true" className="text-[var(--text-quaternary)]">
+                  ·
+                </span>
+                <span className="font-mono tabular-nums">
+                  {formatCompactCommitDate(selectedCommit.authoredAt)}
+                </span>
+                <span aria-hidden="true" className="text-[var(--text-quaternary)]">
+                  ·
+                </span>
+                <span>{formatRelativeTime(selectedCommit.authoredAt, locale)}</span>
+              </div>
+
+              <div className="mt-3 flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-3">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={mutating}
+                  className="h-7 px-2.5 type-meta"
+                  leftIcon={<GitBranch className="h-3 w-3" strokeWidth={1.65} />}
+                  onClick={() =>
+                    onRequestCreateBranchFromCommit({
+                      startPoint: selectedCommit.hash,
+                      startPointLabel: t('branch.create.startCommitOption', {
+                        hash: selectedCommit.shortHash,
+                        subject: selectedCommit.subject,
+                      }),
+                    })
+                  }
+                >
+                  {t('workspace.history.createBranchAction')}
+                </Button>
+
+                <Tooltip
+                  content={
+                    selectedIsAncestor
+                      ? t('workspace.history.alreadyAncestorTooltip')
+                      : t('history.menu.mergeCommitInto', { target: targetBranchLabel })
+                  }
+                  side="bottom"
+                >
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={mutating || selectedIsAncestor || isDetached}
+                    className="h-7 px-2.5 type-meta"
+                    leftIcon={<GitMerge className="h-3 w-3" strokeWidth={1.65} />}
+                    onClick={() =>
+                      onRequestMergeCommit({
+                        kind: 'commit',
+                        ref: selectedCommit.hash,
+                        displayName: selectedCommit.shortHash,
+                        shortHash: selectedCommit.shortHash,
+                      })
+                    }
+                  >
+                    {t('workspace.history.mergeShortAction')}
+                  </Button>
+                </Tooltip>
+
+                <Tooltip
+                  content={t('history.menu.ariaLabel', { hash: selectedCommit.shortHash })}
+                  side="bottom"
+                >
+                  <Button
+                    variant="secondary"
+                    size="icon-sm"
+                    className="ml-auto h-7 w-7"
+                    aria-haspopup="menu"
+                    aria-label={t('history.menu.ariaLabel', { hash: selectedCommit.shortHash })}
+                    onClick={(event) => {
+                      const rect = event.currentTarget.getBoundingClientRect()
+                      onOpenCommitMenu(
+                        selectedCommit,
+                        rect.left,
+                        rect.bottom + 4,
+                        event.currentTarget,
+                      )
+                    }}
+                  >
+                    <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
+                  </Button>
+                </Tooltip>
+              </div>
+            </div>
+
+            {/* 底部改动文件清单卡（点击即进专职审阅） */}
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+              <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
+                <span className="type-compact-medium text-[var(--text-primary)]">
+                  {t('review.filesSummary', { count: commitFiles.length })}
+                </span>
+
+                {totalDelta > 0 && (
+                  <>
+                    <span className="type-meta-mono flex items-center gap-1 tabular-nums">
+                      <span className="text-[var(--success)]">+{selectedStats.additions}</span>
+                      <span className="text-[var(--danger)]">−{selectedStats.deletions}</span>
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="flex h-1 w-10 shrink-0 overflow-hidden rounded-[var(--radius-pill)] bg-[var(--surface)]"
+                    >
+                      {selectedStats.additions > 0 && (
+                        <span
+                          style={{ width: `${addRatioPct}%` }}
+                          className="h-full bg-[var(--success)]"
+                        />
+                      )}
+                      {selectedStats.deletions > 0 && (
+                        <span
+                          style={{ width: `${100 - addRatioPct}%` }}
+                          className="h-full bg-[var(--danger)]"
+                        />
+                      )}
+                    </span>
+                  </>
+                )}
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={commitFiles.length === 0}
+                  className="ml-auto h-7 px-2.5 type-meta"
+                  leftIcon={<Maximize2 className="h-3 w-3" strokeWidth={1.65} />}
+                  onClick={() => onOpenReview('all', 0)}
+                >
+                  {t('workspace.history.reviewAllAction')}
+                </Button>
+              </div>
+
+              <div
+                ref={filesScrollRef}
+                className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5"
+              >
+                {loadingCommitFiles && commitFiles.length === 0 ? (
+                  <div className="py-8 text-center">
+                    <span className="type-compact text-[var(--text-tertiary)]">
+                      {t('workspace.changes.loading')}
+                    </span>
+                  </div>
+                ) : commitFiles.length === 0 ? (
+                  <div className="py-8 text-center">
+                    <span className="type-compact text-[var(--text-tertiary)]">
+                      {t('workspace.history.noFiles')}
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    className="relative w-full"
+                    style={{ height: `${filesVirtualizer.getTotalSize()}px` }}
+                  >
+                    {filesVirtualizer.getVirtualItems().map((vItem) => {
+                      const file = commitFiles[vItem.index]
+                      if (!file) return null
+                      const { fileName, dirPath, fullPath } = formatCommitFileDisplay(file)
+                      const statusColor =
+                        STATUS_BADGE_CLASSES[file.status] ?? 'text-[var(--text-tertiary)]'
+                      const fileIsImage = isImagePath(file.path)
+                      const fileIsBinary = isBinaryCommitFile(file)
+                      const hasFileStats = file.additions !== null || file.deletions !== null
+
+                      return (
+                        <div
+                          key={`${file.status}:${file.path}`}
+                          ref={filesVirtualizer.measureElement}
+                          data-index={vItem.index}
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            left: 0,
+                            width: '100%',
+                            transform: `translateY(${vItem.start}px)`,
+                          }}
+                        >
+                          <button
+                            type="button"
+                            title={fullPath}
+                            onClick={() => onOpenReview('single', vItem.index)}
+                            className="focus-ring group flex min-h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1 text-left transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] cursor-pointer"
+                          >
+                            <span
+                              className={cn(
+                                'type-badge w-3.5 shrink-0 text-center font-mono',
+                                statusColor,
+                              )}
+                            >
+                              {file.status}
+                            </span>
+
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate font-mono text-[12.5px] font-medium leading-[18px] text-[var(--text-primary)]">
+                                {fileName}
+                              </span>
+                              {dirPath && (
+                                <span className="type-meta block truncate text-[var(--text-quaternary)]">
+                                  {dirPath}
+                                </span>
+                              )}
+                            </span>
+
+                            <span className="shrink-0 text-[11px] text-[var(--text-tertiary)] opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                              {t('review.openCue')}
+                            </span>
+
+                            {fileIsImage ? (
+                              <span className="type-badge shrink-0 font-mono text-[var(--text-tertiary)]">
+                                {imageFormatLabel(file.path)}
+                              </span>
+                            ) : fileIsBinary ? (
+                              <span className="type-badge shrink-0 font-mono text-[var(--text-tertiary)]">
+                                BIN
+                              </span>
+                            ) : (
+                              hasFileStats && (
+                                <span className="type-meta-mono flex shrink-0 items-center gap-1 tabular-nums">
+                                  <span className="text-[var(--success)]">
+                                    +{file.additions ?? 0}
+                                  </span>
+                                  <span className="text-[var(--danger)]">
+                                    −{file.deletions ?? 0}
+                                  </span>
+                                </span>
+                              )
+                            )}
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center justify-between border-t border-[var(--border-subtle)] px-3.5 py-2 type-meta text-[var(--text-quaternary)]">
+                <span>{t('workspace.history.clickToReviewHint')}</span>
+                <Kbd className="min-w-0 px-1 py-0 text-[10px] leading-none">↵</Kbd>
+              </div>
+            </div>
+          </>
+        )}
+      </aside>
     </div>
   )
 }

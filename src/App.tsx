@@ -116,6 +116,10 @@ import {
   type MergeRequestTarget,
 } from '@/modules/workspace/BranchDialogs'
 import { BranchPopover } from '@/modules/workspace/BranchPopover'
+import {
+  CommitDedicatedReviewView,
+  type CommitReviewDisplayMode,
+} from '@/modules/workspace/CommitDedicatedReviewView'
 import type { DiffViewMode } from '@/modules/workspace/DiffViewerPane'
 import { GitContextMenu, type GitContextMenuState } from '@/modules/workspace/GitContextMenu'
 import type { HistoryScrollRequest } from '@/modules/workspace/HistoryView'
@@ -229,6 +233,10 @@ function MonoGitWorkspace() {
     useState<HistoryScrollRequest | null>(null)
   const [commitFiles, setCommitFiles] = useState<CommitFileChange[]>([])
   const [loadingCommitFiles, setLoadingCommitFiles] = useState(false)
+  const [historyReview, setHistoryReview] = useState<{
+    mode: CommitReviewDisplayMode
+    fileIndex: number
+  } | null>(null)
 
   const statusReqSeq = useRef(0)
   const diffReqSeq = useRef(0)
@@ -2246,6 +2254,7 @@ function MonoGitWorkspace() {
 
       const selectView = (view: WorkspaceViewId) => {
         event.preventDefault()
+        setHistoryReview(null)
         setActiveView(view)
         if (showOverview && activeRepoId) {
           setTabs((prev) => openRepoTab(prev, activeRepoId))
@@ -2329,6 +2338,16 @@ function MonoGitWorkspace() {
     () => computeCommitAncestors(commits, headHash),
     [commits, headHash],
   )
+
+  useEffect(() => {
+    if (activeView !== 'history' || !selectedCommit) {
+      setHistoryReview(null)
+    }
+  }, [activeView, selectedCommit])
+
+  useEffect(() => {
+    setHistoryReview(null)
+  }, [effectiveRepoPath])
 
   const syncContext = useMemo<SyncContext | null>(() => {
     if (!activeRepo) return null
@@ -2546,6 +2565,37 @@ function MonoGitWorkspace() {
         ahead={status?.ahead}
         behind={status?.behind}
         headerActions={headerActions}
+        dedicatedView={
+          activeView === 'history' &&
+          historyReview &&
+          selectedCommit &&
+          effectiveRepoPath ? (
+            <CommitDedicatedReviewView
+              repoPath={effectiveRepoPath}
+              commit={selectedCommit}
+              commits={commits}
+              commitFiles={commitFiles}
+              loadingCommitFiles={loadingCommitFiles}
+              diffMode={diffMode}
+              mode={historyReview.mode}
+              fileIndex={historyReview.fileIndex}
+              isVisible={!showOverview && !switcherOpen}
+              onModeChange={(mode) =>
+                setHistoryReview((prev) => (prev ? { ...prev, mode } : { mode, fileIndex: 0 }))
+              }
+              onFileIndexChange={(fileIndex) =>
+                setHistoryReview((prev) =>
+                  prev ? { ...prev, fileIndex } : { mode: 'single', fileIndex },
+                )
+              }
+              onDiffModeChange={setDiffMode}
+              onSelectCommit={handleSelectCommit}
+              onClose={() => setHistoryReview(null)}
+              onCopyPath={(path) => void handleCopyPath(path)}
+              onRevealPath={(path) => void handleRevealPath(path)}
+            />
+          ) : undefined
+        }
       >
         <WorkspaceView
           activeRepo={activeRepo}
@@ -2580,11 +2630,15 @@ function MonoGitWorkspace() {
           onHistoryScrollRequestHandled={handleHistoryScrollRequestHandled}
           commitFiles={commitFiles}
           loadingCommitFiles={loadingCommitFiles}
+          historyShortcutsEnabled={
+            !showOverview && !switcherOpen && historyReview === null && activeView === 'history'
+          }
           onOpenRepo={() => void handleOpenRepo()}
           onOpenHistory={() => setActiveView('history')}
           onRefreshStatus={() => effectiveRepoPath && void refreshRepoStatus(effectiveRepoPath)}
           onSelectFile={handleSelectFile}
           onDiffModeChange={setDiffMode}
+          onOpenHistoryReview={(mode, fileIndex) => setHistoryReview({ mode, fileIndex })}
           onStagePaths={(paths) => void handleStagePaths(paths)}
           onUnstagePaths={(paths) => void handleUnstagePaths(paths)}
           onRequestDiscardFile={(file) => setPendingDiscard({ type: 'file', file })}

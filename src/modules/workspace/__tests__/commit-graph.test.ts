@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import type { CommitSummary } from '@/lib/tauri'
 import {
+  buildTimelineItems,
+  classifyCommitDay,
   computeCommitGraph,
+  formatCompactCommitDate,
   formatRelativeTime,
   laneColorVar,
+  refPillClasses,
+  splitCommitSubject,
 } from '../commit-graph'
 
 function makeCommit(
@@ -101,5 +106,86 @@ describe('formatRelativeTime', () => {
     expect(formatRelativeTime(nowSec - 120, 'zh-CN', nowMs)).toBe('2 分钟前')
     expect(formatRelativeTime(nowSec - 7200, 'en', nowMs)).toBe('2h ago')
     expect(formatRelativeTime(nowSec - 3 * 86400, 'en', nowMs)).toBe('3d ago')
+  })
+})
+
+describe('timeline helpers & monochrome ref pills', () => {
+  it('splits conventional commit prefixes from subject body', () => {
+    expect(splitCommitSubject('feat(layout): align history')).toEqual({
+      prefix: 'feat(layout): ',
+      rest: 'align history',
+    })
+    expect(splitCommitSubject('fix!: handle edge')).toEqual({
+      prefix: 'fix!: ',
+      rest: 'handle edge',
+    })
+    expect(splitCommitSubject('Merge pull request #12')).toEqual({
+      prefix: null,
+      rest: 'Merge pull request #12',
+    })
+  })
+
+  it('classifies commit timestamps into local today, yesterday, and earlier buckets', () => {
+    const nowMs = new Date(2026, 5, 10, 15, 30, 0).getTime()
+    const todaySec = Math.floor(new Date(2026, 5, 10, 0, 5, 0).getTime() / 1000)
+    const yesterdaySec = Math.floor(new Date(2026, 5, 9, 23, 55, 0).getTime() / 1000)
+    const earlierSec = Math.floor(new Date(2026, 5, 8, 12, 0, 0).getTime() / 1000)
+
+    expect(classifyCommitDay(todaySec, nowMs)).toBe('today')
+    expect(classifyCommitDay(yesterdaySec, nowMs)).toBe('yesterday')
+    expect(classifyCommitDay(earlierSec, nowMs)).toBe('earlier')
+    expect(classifyCommitDay(0, nowMs)).toBe('earlier')
+  })
+
+  it('inserts day headers into timeline items only when unfiltered and tracks hash indexes', () => {
+    const nowMs = new Date(2026, 5, 10, 15, 30, 0).getTime()
+    const todaySec = Math.floor(new Date(2026, 5, 10, 11, 0, 0).getTime() / 1000)
+    const earlierSec = Math.floor(new Date(2026, 5, 7, 11, 0, 0).getTime() / 1000)
+    const commits = [
+      { ...makeCommit('h1', ['h2']), authoredAt: todaySec },
+      { ...makeCommit('h2', []), authoredAt: earlierSec },
+    ]
+    const graphLayout = computeCommitGraph(commits)
+
+    const grouped = buildTimelineItems({
+      commits,
+      graphLayout,
+      isFiltered: false,
+      showLoadMore: true,
+      nowMs,
+    })
+    expect(grouped.items.map((x) => x.type)).toEqual([
+      'day-header',
+      'commit',
+      'day-header',
+      'commit',
+      'load-more',
+    ])
+    expect(grouped.virtualIndexByHash.get('h1')).toBe(1)
+    expect(grouped.virtualIndexByHash.get('h2')).toBe(3)
+
+    const filtered = buildTimelineItems({
+      commits,
+      graphLayout: null,
+      isFiltered: true,
+      showLoadMore: false,
+      nowMs,
+    })
+    expect(filtered.items.map((x) => x.type)).toEqual(['commit', 'commit'])
+    expect(filtered.virtualIndexByHash.get('h2')).toBe(1)
+  })
+
+  it('formats compact inspector timestamps and monochrome ref pill hierarchy', () => {
+    const sameYearNow = new Date(2026, 11, 25, 12, 0, 0).getTime()
+    const sameYearTs = Math.floor(new Date(2026, 11, 23, 9, 5, 0).getTime() / 1000)
+    const prevYearTs = Math.floor(new Date(2025, 0, 4, 8, 7, 0).getTime() / 1000)
+
+    expect(formatCompactCommitDate(sameYearTs, sameYearNow)).toBe('12-23 09:05')
+    expect(formatCompactCommitDate(prevYearTs, sameYearNow)).toBe('2025-01-04 08:07')
+
+    expect(refPillClasses('head')).toContain('bg-[var(--accent)]')
+    expect(refPillClasses('local')).toContain('bg-[var(--surface)]')
+    expect(refPillClasses('tag')).toContain('bg-[var(--surface-raised)]')
+    expect(refPillClasses('remote')).toContain('bg-transparent')
   })
 })

@@ -9,6 +9,8 @@ export interface AppShellProps {
   /** 为 true 时显示总览台并隐藏当前仓库工作区（工作区保持挂载以保留界面状态） */
   showOverview: boolean
   overview: ReactNode
+  /** 专职审阅全幅模式：覆盖左侧栏与主内容顶栏，仅保留顶部 44px 仓库标签栏 */
+  dedicatedView?: ReactNode
   sidebar: Omit<SidebarProps, 'mobileOpen' | 'onMobileClose'>
   pageTitle: string
   branchLabel?: string | null
@@ -27,6 +29,7 @@ export function AppShell({
   tabStrip,
   showOverview,
   overview,
+  dedicatedView,
   sidebar,
   pageTitle,
   branchLabel,
@@ -60,8 +63,10 @@ export function AppShell({
   }, [mobileOpen])
 
   useEffect(() => {
-    if (showOverview) setMobileOpen(false)
-  }, [showOverview])
+    if (showOverview || dedicatedView) setMobileOpen(false)
+  }, [dedicatedView, showOverview])
+
+  const hasDedicatedView = !showOverview && Boolean(dedicatedView)
 
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-[var(--bg)] text-[var(--text-primary)]">
@@ -71,7 +76,16 @@ export function AppShell({
         {overview}
       </div>
 
-      <div className={cn('flex min-h-0 flex-1 overflow-hidden', showOverview && 'hidden')}>
+      {hasDedicatedView && (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{dedicatedView}</div>
+      )}
+
+      <div
+        className={cn(
+          'flex min-h-0 flex-1 overflow-hidden',
+          (showOverview || hasDedicatedView) && 'hidden',
+        )}
+      >
         <Sidebar {...sidebar} mobileOpen={mobileOpen} onMobileClose={() => setMobileOpen(false)} />
 
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg)]">
