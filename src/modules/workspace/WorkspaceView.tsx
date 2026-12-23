@@ -23,6 +23,7 @@ import type {
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import type { CreateTagDialogRequest } from './TagDialogs'
 import { ChangesListPane } from './ChangesListPane'
+import type { ChangesReviewDisplayMode } from './changes-review-helpers'
 import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
 import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
 import { HistoryView, type HistoryScrollRequest } from './HistoryView'
@@ -78,6 +79,7 @@ export interface WorkspaceViewProps {
   onRefreshStatus: () => void
   onSelectFile: (file: StatusFile) => void
   onDiffModeChange: (mode: DiffViewMode) => void
+  onOpenChangesReview?: (mode: ChangesReviewDisplayMode, file?: StatusFile | null) => void
   onOpenHistoryReview: (mode: CommitReviewDisplayMode, fileIndex: number) => void
   onStagePaths: (paths: string[]) => void
   onUnstagePaths: (paths: string[]) => void
@@ -186,6 +188,7 @@ export function WorkspaceView({
   onRefreshStatus,
   onSelectFile,
   onDiffModeChange,
+  onOpenChangesReview,
   onOpenHistoryReview,
   onStagePaths,
   onUnstagePaths,
@@ -418,6 +421,11 @@ export function WorkspaceView({
               setGalleryOpen((prev) => !prev)
               setReturnToGallery(false)
             }}
+            onOpenReview={
+              onOpenChangesReview
+                ? (mode) => onOpenChangesReview(mode, selectedFile)
+                : undefined
+            }
             headerSlot={
               <StashPopover
                 stashes={stashes}
@@ -488,6 +496,11 @@ export function WorkspaceView({
               onResolveConflict={onResolveConflict}
               onCopyPath={onCopyPath}
               onRevealPath={onRevealPath}
+              onOpenDedicatedReview={
+                onOpenChangesReview && selectedFile
+                  ? () => onOpenChangesReview('single', selectedFile)
+                  : undefined
+              }
               imageSources={selectedImageSources}
               imageNav={imageNav}
               onBackToGallery={returnToGallery ? () => setGalleryOpen(true) : undefined}

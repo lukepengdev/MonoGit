@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Images,
+  Maximize2,
   Minus,
   Plus,
   RefreshCw,
@@ -17,6 +18,7 @@ import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import type { RepoStatus, StatusFile } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { buildDefaultMergeCommitMessage } from './branch-helpers'
+import type { ChangesReviewDisplayMode } from './changes-review-helpers'
 import { formatFileDir } from './diff-helpers'
 import { resolveWorkingImageSources } from './image-helpers'
 import { useCanvasBackground } from './image-preview'
@@ -35,6 +37,7 @@ export interface ChangesListPaneProps {
   imageCount: number
   galleryOpen: boolean
   onToggleGallery: () => void
+  onOpenReview?: (mode: ChangesReviewDisplayMode) => void
   onSelectFile: (file: StatusFile) => void
   onRefresh: () => void
   onStagePaths: (paths: string[]) => void
@@ -99,6 +102,7 @@ export function ChangesListPane({
   imageCount,
   galleryOpen,
   onToggleGallery,
+  onOpenReview,
   onSelectFile,
   onRefresh,
   onStagePaths,
@@ -245,6 +249,18 @@ export function ChangesListPane({
         </div>
 
         <div className="flex items-center gap-1">
+          {totalCount > 0 && onOpenReview && (
+            <Tooltip content={t('workspace.changes.reviewAllTooltip')} side="bottom">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t('workspace.changes.reviewAllAction')}
+                onClick={() => onOpenReview('all')}
+              >
+                <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </Button>
+            </Tooltip>
+          )}
           {imageCount > 0 && (
             <Tooltip content={t('workspace.gallery.toggle')} side="bottom">
               <button

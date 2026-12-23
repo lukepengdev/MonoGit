@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Archive, Check, ChevronLeft, Copy, FolderOpen, GitCommitHorizontal } from 'lucide-react'
+import {
+  Archive,
+  Check,
+  ChevronLeft,
+  Copy,
+  FolderOpen,
+  GitCommitHorizontal,
+  Maximize2,
+} from 'lucide-react'
 import { Button, CapsuleBadge, EmptyState, Eyebrow, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type { ConflictResolution, DiffHunk, FileDiff, StatusFile } from '@/lib/tauri'
@@ -45,6 +53,7 @@ export interface DiffViewerPaneProps {
   onResolveConflict?: (path: string, resolution: ConflictResolution) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
+  onOpenDedicatedReview?: () => void
   /** 选中文件为图片时的前后版本来源，存在时以图片画布替代文本 Diff */
   imageSources?: ImageSourcePair | null
   imageNav?: ImageNav | null
@@ -99,6 +108,7 @@ export function DiffViewerPane({
   onResolveConflict,
   onCopyPath,
   onRevealPath,
+  onOpenDedicatedReview,
   imageSources = null,
   imageNav = null,
   onBackToGallery,
@@ -434,6 +444,20 @@ export function DiffViewerPane({
               <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
             </Button>
           </Tooltip>
+          {!readOnly && selectedFile && onOpenDedicatedReview && (
+            <Tooltip content={t('workspace.diff.expandReviewTooltip')} side="bottom">
+              <Button
+                variant="secondary"
+                size="sm"
+                aria-label={t('workspace.diff.expandReviewAction')}
+                leftIcon={<Maximize2 className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                onClick={onOpenDedicatedReview}
+                className="w-8 gap-0 px-0 xl:w-auto xl:gap-1.5 xl:px-2.5"
+              >
+                <span className="hidden xl:inline">{t('workspace.diff.expandReviewAction')}</span>
+              </Button>
+            </Tooltip>
+          )}
         </div>
       </div>
 

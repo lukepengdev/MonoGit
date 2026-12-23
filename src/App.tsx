@@ -150,6 +150,13 @@ import {
   type CreateTagDialogRequest,
 } from '@/modules/workspace/TagDialogs'
 import { BranchPopover } from '@/modules/workspace/BranchPopover'
+import { ChangesDedicatedReviewView } from '@/modules/workspace/ChangesDedicatedReviewView'
+import {
+  changeFileKey,
+  type ChangesReviewDisplayMode,
+  type ChangesReviewScope,
+} from '@/modules/workspace/changes-review-helpers'
+import type { WorkingTreeSeedDiff } from '@/modules/workspace/useWorkingTreeFileDiffs'
 import {
   CommitDedicatedReviewView,
   type CommitReviewDisplayMode,
@@ -316,6 +323,14 @@ function MonoGitWorkspace() {
     mode: CommitReviewDisplayMode
     fileIndex: number
   } | null>(null)
+  const [changesReview, setChangesReview] = useState<{
+    mode: ChangesReviewDisplayMode
+    scope: ChangesReviewScope
+    fileKey: string | null
+    seedDiff: WorkingTreeSeedDiff | null
+  } | null>(null)
+  const changesReviewOpenRef = useRef(false)
+  changesReviewOpenRef.current = changesReview !== null
 
   const statusReqSeq = useRef(0)
   const diffReqSeq = useRef(0)
@@ -342,6 +357,8 @@ function MonoGitWorkspace() {
 
   const selectedFileRef = useRef<StatusFile | null>(null)
   selectedFileRef.current = selectedFile
+  const activeDiffRef = useRef<FileDiff | null>(null)
+  activeDiffRef.current = activeDiff
   const activeViewRef = useRef<WorkspaceViewId>(activeView)
   activeViewRef.current = activeView
   const selectedCommitRef = useRef<CommitSummary | null>(null)
@@ -508,7 +525,9 @@ function MonoGitWorkspace() {
           preferredFile !== undefined ? preferredFile : selectedFileRef.current,
         )
         setSelectedFile(nextSelected)
-        await loadDiffFor(repoPath, nextSelected)
+        if (!changesReviewOpenRef.current) {
+          await loadDiffFor(repoPath, nextSelected)
+        }
       } catch (err) {
         if (statusReqSeq.current === seq) {
           toast({
@@ -1187,6 +1206,33 @@ function MonoGitWorkspace() {
     },
     [effectiveRepoPath, loadDiffFor],
   )
+
+  const handleOpenChangesReview = useCallback(
+    (mode: ChangesReviewDisplayMode, file?: StatusFile | null) => {
+      const targetFile = file ?? selectedFileRef.current
+      const currentDiff = activeDiffRef.current
+      const seedDiff =
+        targetFile &&
+        currentDiff &&
+        currentDiff.path === targetFile.path &&
+        currentDiff.staged === targetFile.staged
+          ? { file: targetFile, diff: currentDiff }
+          : null
+      changesReviewOpenRef.current = true
+      setChangesReview({
+        mode,
+        scope: 'all',
+        fileKey: targetFile ? changeFileKey(targetFile) : null,
+        seedDiff,
+      })
+    },
+    [],
+  )
+
+  const handleCloseChangesReview = useCallback(() => {
+    changesReviewOpenRef.current = false
+    setChangesReview(null)
+  }, [])
 
   const handleSelectCommit = useCallback(
     (commit: CommitSummary) => {
@@ -3734,6 +3780,7 @@ function MonoGitWorkspace() {
       const selectView = (view: WorkspaceViewId) => {
         event.preventDefault()
         setHistoryReview(null)
+        setChangesReview(null)
         setActiveView(view)
         if (showOverview && activeRepoId) {
           setTabs((prev) => openRepoTab(prev, activeRepoId))
@@ -3834,8 +3881,35 @@ function MonoGitWorkspace() {
   }, [activeView, selectedCommit])
 
   useEffect(() => {
+    if (activeView !== 'changes') {
+      changesReviewOpenRef.current = false
+      setChangesReview(null)
+    }
+  }, [activeView])
+
+  useEffect(() => {
     setHistoryReview(null)
+    changesReviewOpenRef.current = false
+    setChangesReview(null)
   }, [effectiveRepoPath])
+
+  const prevChangesReviewGuardRef = useRef<{ open: boolean; repoPath: string | null }>({
+    open: false,
+    repoPath: effectiveRepoPath,
+  })
+  useEffect(() => {
+    const prev = prevChangesReviewGuardRef.current
+    const isOpen = changesReview !== null
+    prevChangesReviewGuardRef.current = { open: isOpen, repoPath: effectiveRepoPath }
+    if (
+      prev.open &&
+      !isOpen &&
+      prev.repoPath === effectiveRepoPath &&
+      effectiveRepoPath
+    ) {
+      void loadDiffFor(effectiveRepoPath, selectedFileRef.current)
+    }
+  }, [changesReview, effectiveRepoPath, loadDiffFor])
 
   const syncContext = useMemo<SyncContext | null>(() => {
     if (!activeRepo) return null
@@ -4091,10 +4165,64 @@ function MonoGitWorkspace() {
         behind={status?.behind}
         headerActions={headerActions}
         dedicatedView={
-          activeView === 'history' &&
-          historyReview &&
-          selectedCommit &&
-          effectiveRepoPath ? (
+          activeView === 'changes' && changesReview && effectiveRepoPath ? (
+            <ChangesDedicatedReviewView
+              repoPath={effectiveRepoPath}
+              branchLabel={branchLabel ?? 'HEAD'}
+              status={status}
+              loadingStatus={loadingStatus}
+              mutating={mutating}
+              diffMode={diffMode}
+              mode={changesReview.mode}
+              scope={changesReview.scope}
+              activeFileKey={changesReview.fileKey}
+              seedDiff={changesReview.seedDiff}
+              isVisible={!showOverview && !switcherOpen}
+              onModeChange={(mode) =>
+                setChangesReview((prev) =>
+                  prev
+                    ? { ...prev, mode }
+                    : { mode, scope: 'all', fileKey: null, seedDiff: null },
+                )
+              }
+              onScopeChange={(scope) =>
+                setChangesReview((prev) =>
+                  prev
+                    ? { ...prev, scope }
+                    : { mode: 'all', scope, fileKey: null, seedDiff: null },
+                )
+              }
+              onActiveFileKeyChange={(fileKey, file) => {
+                setChangesReview((prev) =>
+                  prev && prev.fileKey !== fileKey ? { ...prev, fileKey } : prev,
+                )
+                if (file) {
+                  setSelectedFile(file)
+                }
+              }}
+              onDiffModeChange={setDiffMode}
+              onRefreshStatus={() =>
+                effectiveRepoPath && void refreshRepoStatus(effectiveRepoPath)
+              }
+              onClose={handleCloseChangesReview}
+              onStagePaths={(paths) => void handleStagePaths(paths)}
+              onUnstagePaths={(paths) => void handleUnstagePaths(paths)}
+              onRequestDiscardFile={(file) => setPendingDiscard({ type: 'file', file })}
+              onStageHunk={(diff, hunk) => void handleStageHunk(diff, hunk)}
+              onUnstageHunk={(diff, hunk) => void handleUnstageHunk(diff, hunk)}
+              onRequestDiscardHunk={(diff, hunk) =>
+                setPendingDiscard({ type: 'hunk', diff, hunk })
+              }
+              onResolveConflict={(path, resolution) =>
+                void handleResolveConflict(path, resolution)
+              }
+              onCopyPath={(path) => void handleCopyPath(path)}
+              onRevealPath={(path) => void handleRevealPath(path)}
+            />
+          ) : activeView === 'history' &&
+            historyReview &&
+            selectedCommit &&
+            effectiveRepoPath ? (
             <CommitDedicatedReviewView
               repoPath={effectiveRepoPath}
               commit={selectedCommit}
@@ -4174,6 +4302,7 @@ function MonoGitWorkspace() {
           onRefreshStatus={() => effectiveRepoPath && void refreshRepoStatus(effectiveRepoPath)}
           onSelectFile={handleSelectFile}
           onDiffModeChange={setDiffMode}
+          onOpenChangesReview={handleOpenChangesReview}
           onOpenHistoryReview={(mode, fileIndex) => setHistoryReview({ mode, fileIndex })}
           onStagePaths={(paths) => void handleStagePaths(paths)}
           onUnstagePaths={(paths) => void handleUnstagePaths(paths)}
