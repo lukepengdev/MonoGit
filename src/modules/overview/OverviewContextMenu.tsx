@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
@@ -6,12 +6,14 @@ import {
   ArrowUp,
   Check,
   Cloud,
+  Code2,
   Copy,
   FolderOpen,
   FolderPlus,
   Pin,
   PinOff,
   Plus,
+  Terminal,
   Trash2,
 } from 'lucide-react'
 import {
@@ -24,6 +26,11 @@ import {
   type SidebarReorderCommit,
 } from '@/components/layout/repo-sidebar-core'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
+import {
+  resolvePreferredEditor,
+  resolvePreferredTerminal,
+  useExternalTools,
+} from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import type { RepoGroupRecord, RepoRecord } from '@/lib/tauri'
@@ -56,6 +63,8 @@ export interface OverviewContextMenuProps {
   onTogglePinRepo: (repo: RepoRecord) => void
   onCopyRepoPath: (path: string) => void
   onRevealRepoPath: (path: string) => void
+  onOpenRepoInEditor?: (path: string) => void
+  onOpenRepoInTerminal?: (path: string) => void
   onCreateGroup: (name: string) => Promise<RepoGroupRecord | null>
   onToggleGroupCollapse: (id: string, collapsed: boolean) => void
   onRequestDeleteGroup: (group: RepoGroupRecord) => void
@@ -91,6 +100,8 @@ export function OverviewContextMenu({
   onTogglePinRepo,
   onCopyRepoPath,
   onRevealRepoPath,
+  onOpenRepoInEditor,
+  onOpenRepoInTerminal,
   onCreateGroup,
   onToggleGroupCollapse,
   onRequestDeleteGroup,
@@ -98,6 +109,21 @@ export function OverviewContextMenu({
   onStartRenameGroup,
 }: OverviewContextMenuProps) {
   const { t } = useI18n()
+  const { detected, editorPref, terminalPref } = useExternalTools()
+  const preferredEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        detected.editors,
+        editorPref,
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [detected.editors, editorPref, t],
+  )
+  const preferredTerminal = useMemo(
+    () => resolvePreferredTerminal(detected.terminals, terminalPref),
+    [detected.terminals, terminalPref],
+  )
   const reducedMotion = useReducedMotion()
   const menuRef = useRef<HTMLDivElement>(null)
   const [adjusted, setAdjusted] = useState<{
@@ -199,6 +225,38 @@ export function OverviewContextMenu({
 
     return (
       <>
+        {onOpenRepoInEditor && (
+          <button
+            type="button"
+            role="menuitem"
+            className={ITEM_CLASS}
+            onClick={() => {
+              onClose(false)
+              onOpenRepoInEditor(target.path)
+            }}
+          >
+            <Code2 aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+            <span className="truncate">
+              {t('externalTools.openInEditor', { editor: preferredEditor.name })}
+            </span>
+          </button>
+        )}
+        {onOpenRepoInTerminal && (
+          <button
+            type="button"
+            role="menuitem"
+            className={ITEM_CLASS}
+            onClick={() => {
+              onClose(false)
+              onOpenRepoInTerminal(target.path)
+            }}
+          >
+            <Terminal aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+            <span className="truncate">
+              {t('externalTools.openInTerminal', { terminal: preferredTerminal.name })}
+            </span>
+          </button>
+        )}
         <button
           type="button"
           role="menuitem"

@@ -74,6 +74,8 @@ export interface OverviewViewProps {
   onTogglePinRepo: (repo: RepoRecord) => void
   onCopyRepoPath: (path: string) => void
   onRevealRepoPath: (path: string) => void
+  onOpenRepoInEditor?: (path: string) => void
+  onOpenRepoInTerminal?: (path: string) => void
   onCreateGroup: (name: string) => Promise<RepoGroupRecord | null>
   onRenameGroup: (id: string, name: string) => Promise<boolean>
   onToggleGroupCollapse: (id: string, collapsed: boolean) => void
@@ -146,6 +148,8 @@ export function OverviewView({
   onTogglePinRepo,
   onCopyRepoPath,
   onRevealRepoPath,
+  onOpenRepoInEditor,
+  onOpenRepoInTerminal,
   onCreateGroup,
   onRenameGroup,
   onToggleGroupCollapse,
@@ -1031,6 +1035,8 @@ export function OverviewView({
         onTogglePinRepo={onTogglePinRepo}
         onCopyRepoPath={onCopyRepoPath}
         onRevealRepoPath={onRevealRepoPath}
+        onOpenRepoInEditor={onOpenRepoInEditor}
+        onOpenRepoInTerminal={onOpenRepoInTerminal}
         onCreateGroup={onCreateGroup}
         onToggleGroupCollapse={onToggleGroupCollapse}
         onRequestDeleteGroup={onRequestDeleteGroup}

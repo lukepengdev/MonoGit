@@ -4,6 +4,7 @@ import {
   Archive,
   Check,
   ChevronLeft,
+  Code2,
   Copy,
   FolderOpen,
   GitCommitHorizontal,
@@ -19,10 +20,15 @@ import {
   Tooltip,
   hasOpenDialog,
 } from '@/components/ui'
+import { resolvePreferredEditor, useExternalTools } from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import type { ConflictResolution, DiffHunk, FileDiff, StatusFile } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
+import {
+  ConflictResolverCanvas,
+  useConflictFile,
+} from './ConflictResolverCanvas'
 import {
   buildSplitRows,
   buildUnifiedRows,
@@ -55,7 +61,10 @@ import { SegmentedControl } from './ImagePreviewParts'
 
 export type DiffViewMode = 'unified' | 'split'
 
-export type DiffFileDescriptor = Pick<StatusFile, 'path' | 'origPath' | 'status' | 'staged'>
+export type DiffFileDescriptor = Pick<
+  StatusFile,
+  'path' | 'origPath' | 'status' | 'staged' | 'worktreeStamp'
+>
 
 export interface DiffViewerPaneProps {
   repoPath: string
@@ -84,6 +93,9 @@ export interface DiffViewerPaneProps {
   onUnstageLines?: (patch: LinePatchPayload) => void
   onRequestDiscardLines?: (patch: LinePatchPayload) => void
   onResolveConflict?: (path: string, resolution: ConflictResolution) => void
+  onSaveResolvedConflict?: (path: string, content: string) => Promise<void>
+  onOpenInEditor?: (filePath: string, line?: number, toolId?: string) => void
+  onOpenInTerminal?: (dirPath: string) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
   onOpenDedicatedReview?: () => void
@@ -144,6 +156,9 @@ export function DiffViewerPane({
   onUnstageLines,
   onRequestDiscardLines,
   onResolveConflict,
+  onSaveResolvedConflict,
+  onOpenInEditor,
+  onOpenInTerminal,
   onCopyPath,
   onRevealPath,
   onOpenDedicatedReview,
@@ -154,6 +169,17 @@ export function DiffViewerPane({
 }: DiffViewerPaneProps) {
   const { t } = useI18n()
   const { codeFontSize } = useTheme()
+  const { detected, editorPref } = useExternalTools()
+  const preferredEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        detected.editors,
+        editorPref,
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [detected.editors, editorPref, t],
+  )
   const lineHeight = codeRowHeight(codeFontSize)
   const scrollRef = useRef<HTMLDivElement>(null)
   const splitScrollResetKey = `${contextKey ?? ''}:${diff?.path ?? ''}:${diff?.staged ? 1 : 0}:${diffMode}`
@@ -166,6 +192,18 @@ export function DiffViewerPane({
   const [lineSelections, setLineSelections] = useState<LineSelectionMap>(() => new Map())
   const isSvg = selectedFile ? isVectorImage(selectedFile.path) : false
   const isConflicted = !readOnly && selectedFile?.status === 'U'
+  const {
+    data: conflictData,
+    loading: loadingConflict,
+    canBlockResolve,
+    externalEditDetected,
+  } = useConflictFile(repoPath, selectedFile, !readOnly && Boolean(onSaveResolvedConflict))
+  const showConflictBlockResolver = Boolean(
+    isConflicted &&
+      conflictData &&
+      (canBlockResolve || externalEditDetected) &&
+      onSaveResolvedConflict,
+  )
   const showImage = Boolean(selectedFile && imageSources && !(isSvg && svgShowSource))
   const canCompareImages = Boolean(imageSources?.before && imageSources?.after)
 
@@ -408,10 +446,14 @@ export function DiffViewerPane({
               <CapsuleBadge variant="subtle">{t('workspace.diff.untrackedBadge')}</CapsuleBadge>
             )}
             {isConflicted && (
-              <CapsuleBadge variant="danger">{t('workspace.diff.conflictBadge')}</CapsuleBadge>
+              <CapsuleBadge variant={externalEditDetected ? 'success' : 'danger'}>
+                {externalEditDetected
+                  ? t('workspace.conflict.externalEditBadge')
+                  : t('workspace.diff.conflictBadge')}
+              </CapsuleBadge>
             )}
 
-            {diff && !diff.isBinary && !diff.tooLarge && !showImage && (
+            {diff && !diff.isBinary && !diff.tooLarge && !showImage && !showConflictBlockResolver && (
               <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
                 <span className="text-[var(--success)]">+{diff.additions}</span>
                 <span className="text-[var(--danger)]">-{diff.deletions}</span>
@@ -485,8 +527,8 @@ export function DiffViewerPane({
             />
           )}
 
-          {/* Unified / Split 胶囊分段开关（仅选中文本文件时展示） */}
-          {selectedFile && !showImage && (
+          {/* Unified / Split 胶囊分段开关（仅选中非冲突块裁决的文本文件时展示） */}
+          {selectedFile && !showImage && !showConflictBlockResolver && (
             <div
               role="group"
               aria-label={t('workspace.diff.viewModeAria')}
@@ -542,6 +584,22 @@ export function DiffViewerPane({
             </>
           )}
 
+          {selectedFile && selectedFile.status !== 'D' && onOpenInEditor && !showConflictBlockResolver && (
+            <Tooltip
+              content={t('externalTools.openInEditor', { editor: preferredEditor.name })}
+              side="bottom"
+            >
+              <Button
+                variant="secondary"
+                size="icon-sm"
+                aria-label={t('externalTools.openInEditor', { editor: preferredEditor.name })}
+                onClick={() => onOpenInEditor(fullFilePath)}
+              >
+                <Code2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </Button>
+            </Tooltip>
+          )}
+
           <Tooltip content={t('topbar.copyPath')} side="bottom">
             <Button
               variant="secondary"
@@ -581,43 +639,47 @@ export function DiffViewerPane({
 
       {/* Diff 审阅主容器（16px 圆角 + surface-raised + 1px border） */}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
-        {isConflicted && selectedFile && onResolveConflict && (
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
-            <div className="min-w-0 flex-1 space-y-0.5">
-              <Eyebrow className="text-[var(--warning)]">CONFLICT</Eyebrow>
-              <p className="type-compact text-[var(--text-primary)]">
-                {t('workspace.diff.conflictBanner')}
-              </p>
+        {isConflicted &&
+          !showConflictBlockResolver &&
+          !(loadingConflict && !conflictData) &&
+          selectedFile &&
+          onResolveConflict && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <Eyebrow className="text-[var(--warning)]">CONFLICT</Eyebrow>
+                <p className="type-compact text-[var(--text-primary)]">
+                  {t('workspace.diff.conflictBanner')}
+                </p>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={mutating}
+                  onClick={() => onResolveConflict(selectedFile.path, 'ours')}
+                >
+                  {t('workspace.diff.resolveOurs')}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={mutating}
+                  onClick={() => onResolveConflict(selectedFile.path, 'theirs')}
+                >
+                  {t('workspace.diff.resolveTheirs')}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={mutating}
+                  leftIcon={<Check className="h-3.5 w-3.5" strokeWidth={1.85} />}
+                  onClick={() => onResolveConflict(selectedFile.path, 'mark-resolved')}
+                >
+                  {t('workspace.diff.markResolved')}
+                </Button>
+              </div>
             </div>
-            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={mutating}
-                onClick={() => onResolveConflict(selectedFile.path, 'ours')}
-              >
-                {t('workspace.diff.resolveOurs')}
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={mutating}
-                onClick={() => onResolveConflict(selectedFile.path, 'theirs')}
-              >
-                {t('workspace.diff.resolveTheirs')}
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={mutating}
-                leftIcon={<Check className="h-3.5 w-3.5" strokeWidth={1.85} />}
-                onClick={() => onResolveConflict(selectedFile.path, 'mark-resolved')}
-              >
-                {t('workspace.diff.markResolved')}
-              </Button>
-            </div>
-          </div>
-        )}
+          )}
 
         {!selectedFile ? (
           <div className="flex flex-1 items-center justify-center p-6">
@@ -666,6 +728,26 @@ export function DiffViewerPane({
                 className="max-w-[440px]"
               />
             )}
+          </div>
+        ) : showConflictBlockResolver && conflictData && onSaveResolvedConflict ? (
+          <ConflictResolverCanvas
+            repoPath={repoPath}
+            filePath={selectedFile.path}
+            conflictData={conflictData}
+            externalEditDetected={externalEditDetected}
+            mutating={mutating}
+            onSaveResolved={onSaveResolvedConflict}
+            onMarkResolved={(path) => onResolveConflict?.(path, 'mark-resolved')}
+            onOpenInEditor={(targetPath, line, toolId) =>
+              onOpenInEditor?.(targetPath, line, toolId)
+            }
+            onOpenInTerminal={(dirPath) => onOpenInTerminal?.(dirPath)}
+          />
+        ) : isConflicted && loadingConflict && !conflictData ? (
+          <div className="flex flex-1 items-center justify-center p-6">
+            <span className="type-compact text-[var(--text-tertiary)]">
+              {t('workspace.conflict.loading')}
+            </span>
           </div>
         ) : showImage && imageSources ? (
           <ImageCompareCanvas

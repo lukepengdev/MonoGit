@@ -344,6 +344,59 @@ export interface MergePreview {
 
 export type ConflictResolution = 'ours' | 'theirs' | 'mark-resolved'
 
+export interface ConflictContextSegment {
+  kind: 'context'
+  startLine: number
+  endLine: number
+  lines: string[]
+}
+
+export interface ConflictBlockSegment {
+  kind: 'conflict'
+  id: number
+  startLine: number
+  endLine: number
+  oursLabel: string
+  baseLabel: string | null
+  theirsLabel: string
+  oursLines: string[]
+  baseLines: string[] | null
+  theirsLines: string[]
+}
+
+export type ConflictSegment = ConflictContextSegment | ConflictBlockSegment
+
+export interface ConflictFileData {
+  path: string
+  exists: boolean
+  isBinary: boolean
+  tooLarge: boolean
+  byteSize: number
+  lineEnding: string
+  trailingNewline: boolean
+  hasConflictMarkers: boolean
+  hasMalformedMarkers: boolean
+  conflictCount: number
+  totalLines: number
+  oursLabel: string | null
+  theirsLabel: string | null
+  segments: ConflictSegment[]
+}
+
+export interface ExternalToolInfo {
+  id: string
+  name: string
+  kind: 'editor' | 'terminal'
+  available: boolean
+  commandPreview: string
+  executablePath: string | null
+}
+
+export interface DetectedExternalTools {
+  editors: ExternalToolInfo[]
+  terminals: ExternalToolInfo[]
+}
+
 export type WorktreeAgent = 'main' | 'codex' | 'antigravity' | 'claude' | 'cursor' | 'linked'
 export type WorktreeAddMode = 'new-branch' | 'existing-branch' | 'detach'
 
@@ -1466,6 +1519,124 @@ export async function repoResolveConflict(
 ): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_resolve_conflict', { path, filePath, resolution })
+}
+
+export async function repoReadConflictBlocks(
+  path: string,
+  filePath: string,
+): Promise<ConflictFileData> {
+  if (!isTauriRuntime()) {
+    return {
+      path: filePath,
+      exists: false,
+      isBinary: false,
+      tooLarge: false,
+      byteSize: 0,
+      lineEnding: '\n',
+      trailingNewline: true,
+      hasConflictMarkers: false,
+      hasMalformedMarkers: false,
+      conflictCount: 0,
+      totalLines: 0,
+      oursLabel: null,
+      theirsLabel: null,
+      segments: [],
+    }
+  }
+  return invoke<ConflictFileData>('repo_read_conflict_blocks', { path, filePath })
+}
+
+export async function repoWriteResolvedFile(
+  path: string,
+  filePath: string,
+  content: string,
+  stageAfter: boolean,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_write_resolved_file', {
+    path,
+    filePath,
+    content,
+    stageAfter,
+  })
+}
+
+export async function detectExternalTools(): Promise<DetectedExternalTools> {
+  if (!isTauriRuntime()) {
+    return {
+      editors: [
+        {
+          id: 'cursor',
+          name: 'Cursor',
+          kind: 'editor',
+          available: true,
+          commandPreview: 'cursor --goto {file}:{line}',
+          executablePath: null,
+        },
+        {
+          id: 'vscode',
+          name: 'VS Code',
+          kind: 'editor',
+          available: true,
+          commandPreview: 'code --goto {file}:{line}',
+          executablePath: null,
+        },
+        {
+          id: 'system',
+          name: 'System Default',
+          kind: 'editor',
+          available: true,
+          commandPreview: 'open {file}',
+          executablePath: null,
+        },
+      ],
+      terminals: [
+        {
+          id: 'iterm2',
+          name: 'iTerm2',
+          kind: 'terminal',
+          available: true,
+          commandPreview: 'open -a iTerm {dir}',
+          executablePath: null,
+        },
+        {
+          id: 'terminal',
+          name: 'Terminal.app',
+          kind: 'terminal',
+          available: true,
+          commandPreview: 'open -a Terminal {dir}',
+          executablePath: null,
+        },
+      ],
+    }
+  }
+  return invoke<DetectedExternalTools>('detect_external_tools')
+}
+
+export async function openInExternalEditor(options: {
+  filePath: string
+  line?: number | null
+  toolId?: string | null
+  customCommand?: string | null
+}): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('open_in_external_editor', {
+    filePath: options.filePath,
+    line: options.line ?? null,
+    toolId: options.toolId ?? null,
+    customCommand: options.customCommand ?? null,
+  })
+}
+
+export async function openInTerminal(options: {
+  dirPath: string
+  toolId?: string | null
+}): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('open_in_terminal', {
+    dirPath: options.dirPath,
+    toolId: options.toolId ?? null,
+  })
 }
 
 export async function repoMergeAbort(path: string): Promise<void> {

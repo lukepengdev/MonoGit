@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod db;
+pub mod external_tools;
 pub mod git;
 pub mod i18n;
 pub mod tray;
@@ -145,6 +146,11 @@ pub fn run() {
             commands::repo_merge_preview,
             commands::repo_merge_candidates,
             commands::repo_resolve_conflict,
+            commands::repo_read_conflict_blocks,
+            commands::repo_write_resolved_file,
+            commands::detect_external_tools,
+            commands::open_in_external_editor,
+            commands::open_in_terminal,
             commands::repo_merge_abort,
             commands::repo_merge_branch,
             commands::repo_fetch,

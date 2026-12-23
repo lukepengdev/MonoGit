@@ -47,6 +47,12 @@ import {
   writeLocalBoolPreference,
 } from '@/lib/desktop-behavior'
 import {
+  formatCommandTemplatePreview,
+  resolvePreferredEditor,
+  resolvePreferredTerminal,
+  useExternalTools,
+} from '@/lib/external-tools'
+import {
   SUPPORTED_LOCALES,
   useI18n,
   type Locale,
@@ -141,6 +147,32 @@ export function SettingsDialog({
   const [refreshingGit, setRefreshingGit] = useState(false)
   const [localGitEnv, setLocalGitEnv] = useState<GitEnvironment | null>(gitEnv)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const {
+    detected: externalTools,
+    editorPref,
+    terminalPref,
+    loading: loadingExternalTools,
+    refreshTools: refreshExternalTools,
+    setEditorPref,
+    setTerminalPref,
+  } = useExternalTools()
+  const [customEditorInput, setCustomEditorInput] = useState(() => editorPref.customCommand)
+
+  useEffect(() => {
+    setCustomEditorInput(editorPref.customCommand)
+  }, [editorPref.customCommand])
+
+  useEffect(() => {
+    if (editorPref.toolId !== 'custom') return
+    if (customEditorInput.trim() === editorPref.customCommand.trim()) return
+    const timer = window.setTimeout(() => {
+      void setEditorPref({
+        toolId: 'custom',
+        customCommand: customEditorInput,
+      })
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [customEditorInput, editorPref.customCommand, editorPref.toolId, setEditorPref])
 
   useEffect(() => {
     setLocalGitEnv(gitEnv)
@@ -333,6 +365,31 @@ export function SettingsDialog({
         keywords: ['language', 'chinese', 'english', '语言', '中文', '英文'],
       },
       {
+        id: 'externalTools',
+        section: 'general',
+        sectionLabel: t('settings.cat.general.label'),
+        title: t('settings.externalTools.sectionTitle'),
+        description: t('settings.externalTools.editorDesc'),
+        keywords: [
+          'external',
+          'editor',
+          'ide',
+          'cursor',
+          'vscode',
+          'zed',
+          'xcode',
+          'sublime',
+          'terminal',
+          'iterm',
+          'warp',
+          'ghostty',
+          '外部工具',
+          '编辑器',
+          '终端',
+          '自定义命令',
+        ],
+      },
+      {
         id: 'closeToTray',
         section: 'general',
         sectionLabel: t('settings.cat.general.label'),
@@ -429,6 +486,80 @@ export function SettingsDialog({
       })),
     ],
     [t],
+  )
+
+  const autoResolvedEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        externalTools.editors,
+        { toolId: 'auto', customCommand: '' },
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [externalTools.editors, t],
+  )
+
+  const activeResolvedEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        externalTools.editors,
+        { toolId: editorPref.toolId, customCommand: customEditorInput },
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [customEditorInput, editorPref.toolId, externalTools.editors, t],
+  )
+
+  const autoResolvedTerminal = useMemo(
+    () => resolvePreferredTerminal(externalTools.terminals, { toolId: 'auto' }),
+    [externalTools.terminals],
+  )
+
+  const editorOptions = useMemo(
+    () => [
+      {
+        value: 'auto',
+        label: t('settings.externalTools.autoOption', { name: autoResolvedEditor.name }),
+      },
+      ...externalTools.editors.map((tool) => ({
+        value: tool.id,
+        label: tool.id === 'system' ? t('settings.externalTools.systemDefault') : tool.name,
+        description: tool.available
+          ? t('settings.externalTools.detectedSuffix')
+          : t('settings.externalTools.notInstalledSuffix'),
+      })),
+      {
+        value: 'custom',
+        label: t('settings.externalTools.customOption'),
+      },
+    ],
+    [autoResolvedEditor.name, externalTools.editors, t],
+  )
+
+  const terminalOptions = useMemo(
+    () => [
+      {
+        value: 'auto',
+        label: t('settings.externalTools.autoOption', { name: autoResolvedTerminal.name }),
+      },
+      ...externalTools.terminals.map((tool) => ({
+        value: tool.id,
+        label: tool.name,
+        description: tool.available
+          ? t('settings.externalTools.detectedSuffix')
+          : t('settings.externalTools.notInstalledSuffix'),
+      })),
+    ],
+    [autoResolvedTerminal.name, externalTools.terminals, t],
+  )
+
+  const activeEditorCommandTemplate =
+    editorPref.toolId === 'custom'
+      ? customEditorInput.trim()
+      : activeResolvedEditor.commandPreview
+  const expandedCommandExample = useMemo(
+    () => formatCommandTemplatePreview(activeEditorCommandTemplate),
+    [activeEditorCommandTemplate],
   )
 
   const activeDescriptor = sections.find((s) => s.id === activeSection) ?? sections[0]
@@ -559,6 +690,108 @@ export function SettingsDialog({
                   }}
                   className="w-full sm:w-44"
                 />
+              </SettingRow>
+            </SettingCard>
+          </div>
+
+          <div>
+            <SectionHeader
+              eyebrow="EXTERNAL TOOLS"
+              title={t('settings.externalTools.sectionTitle')}
+              action={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  isLoading={loadingExternalTools}
+                  leftIcon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                  onClick={() => void refreshExternalTools()}
+                >
+                  {t('settings.externalTools.rescan')}
+                </Button>
+              }
+            />
+            <SettingCard className="rounded-[var(--radius-subpanel)]">
+              <SettingRow
+                label={t('settings.externalTools.editorLabel')}
+                description={t('settings.externalTools.editorDesc')}
+              >
+                <Select
+                  value={editorPref.toolId}
+                  options={editorOptions}
+                  ariaLabel={t('settings.externalTools.editorLabel')}
+                  onChange={(next) => {
+                    void setEditorPref({
+                      toolId: next,
+                      customCommand: customEditorInput,
+                    })
+                  }}
+                  className="w-full sm:w-52"
+                />
+              </SettingRow>
+
+              {editorPref.toolId === 'custom' && (
+                <>
+                  <CardDivider inset />
+                  <SettingRow
+                    label={t('settings.externalTools.customCommandLabel')}
+                    description={t('settings.externalTools.customCommandDesc')}
+                  >
+                    <input
+                      type="text"
+                      value={customEditorInput}
+                      onChange={(event) => {
+                        const nextValue = event.target.value
+                        setCustomEditorInput(nextValue)
+                      }}
+                      onBlur={() => {
+                        void setEditorPref({
+                          toolId: 'custom',
+                          customCommand: customEditorInput,
+                        })
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') {
+                          void setEditorPref({
+                            toolId: 'custom',
+                            customCommand: customEditorInput,
+                          })
+                        }
+                      }}
+                      aria-label={t('settings.externalTools.customCommandLabel')}
+                      placeholder={t('settings.externalTools.customCommandPlaceholder')}
+                      spellCheck={false}
+                      className="type-meta-mono focus-ring h-9 w-full rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] px-3 text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-quaternary)] transition-[border-color] duration-150 hover:border-[var(--border-hover)] sm:w-64"
+                    />
+                  </SettingRow>
+                </>
+              )}
+
+              <CardDivider inset />
+
+              <SettingRow
+                label={t('settings.externalTools.terminalLabel')}
+                description={t('settings.externalTools.terminalDesc')}
+              >
+                <Select
+                  value={terminalPref.toolId}
+                  options={terminalOptions}
+                  ariaLabel={t('settings.externalTools.terminalLabel')}
+                  onChange={(next) => {
+                    void setTerminalPref({ toolId: next })
+                  }}
+                  className="w-full sm:w-52"
+                />
+              </SettingRow>
+
+              <CardDivider inset />
+
+              <SettingRow label={t('settings.externalTools.previewLabel')}>
+                <span
+                  title={expandedCommandExample || undefined}
+                  className="type-meta-mono min-w-0 max-w-full truncate text-[var(--text-secondary)] sm:max-w-[300px]"
+                >
+                  {activeEditorCommandTemplate || t('settings.externalTools.previewEmpty')}
+                </span>
               </SettingRow>
             </SettingCard>
           </div>

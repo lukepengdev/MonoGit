@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   Check,
+  Code2,
   Copy,
   FolderOpen,
   FolderPlus,
@@ -9,6 +10,7 @@ import {
   Lock,
   Plus,
   RefreshCw,
+  Terminal,
   Trash2,
 } from 'lucide-react'
 import {
@@ -18,6 +20,11 @@ import {
   Tooltip,
   type SelectOption,
 } from '@/components/ui'
+import {
+  resolvePreferredEditor,
+  resolvePreferredTerminal,
+  useExternalTools,
+} from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import {
@@ -63,6 +70,8 @@ export interface WorktreesViewProps {
   onPruneWorktrees: () => Promise<void>
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
+  onOpenInEditor?: (path: string) => void
+  onOpenInTerminal?: (path: string) => void
 }
 
 function agentBadgeKey(agent: WorktreeAgent) {
@@ -326,8 +335,25 @@ export function WorktreesView({
   onPruneWorktrees,
   onCopyPath,
   onRevealPath,
+  onOpenInEditor,
+  onOpenInTerminal,
 }: WorktreesViewProps) {
   const { locale, t } = useI18n()
+  const { detected, editorPref, terminalPref } = useExternalTools()
+  const preferredEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        detected.editors,
+        editorPref,
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [detected.editors, editorPref, t],
+  )
+  const preferredTerminal = useMemo(
+    () => resolvePreferredTerminal(detected.terminals, terminalPref),
+    [detected.terminals, terminalPref],
+  )
   const shortcuts = useShortcuts()
   const refreshTooltip = appendShortcutHint(
     t('worktree.refreshTooltip'),
@@ -522,8 +548,52 @@ export function WorktreesView({
                       </div>
 
                       <div className="ml-auto flex shrink-0 items-center gap-3">
-                        {/* 左侧 3×28px 悬停图标槽（空槽占位以保证纵向对齐） */}
+                        {/* 左侧悬停图标槽（空槽占位以保证纵向对齐） */}
                         <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+                          {!isMissing && onOpenInEditor ? (
+                            <Tooltip
+                              content={t('externalTools.openInEditor', {
+                                editor: preferredEditor.name,
+                              })}
+                              side="top"
+                            >
+                              <button
+                                type="button"
+                                aria-label={t('externalTools.openInEditor', {
+                                  editor: preferredEditor.name,
+                                })}
+                                onClick={() => onOpenInEditor(wt.path)}
+                                className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <Code2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+                              </button>
+                            </Tooltip>
+                          ) : (
+                            <span aria-hidden="true" className="h-7 w-7 shrink-0" />
+                          )}
+
+                          {!isMissing && onOpenInTerminal ? (
+                            <Tooltip
+                              content={t('externalTools.openInTerminal', {
+                                terminal: preferredTerminal.name,
+                              })}
+                              side="top"
+                            >
+                              <button
+                                type="button"
+                                aria-label={t('externalTools.openInTerminal', {
+                                  terminal: preferredTerminal.name,
+                                })}
+                                onClick={() => onOpenInTerminal(wt.path)}
+                                className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <Terminal className="h-3.5 w-3.5" strokeWidth={1.65} />
+                              </button>
+                            </Tooltip>
+                          ) : (
+                            <span aria-hidden="true" className="h-7 w-7 shrink-0" />
+                          )}
+
                           <Tooltip content={t('topbar.copyPath')} side="top">
                             <button
                               type="button"

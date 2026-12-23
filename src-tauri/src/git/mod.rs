@@ -2,6 +2,7 @@ pub mod blame;
 pub mod blob;
 pub mod branch;
 pub mod commit_ops;
+pub mod conflict;
 pub mod diff;
 pub mod init_ignore;
 pub mod log;
@@ -37,6 +38,10 @@ use branch::{
 use commit_ops::{
     clean_git_commit_msg_text, compose_commit_message, parse_head_commit_output, CommitOpResult,
     HeadCommitInfo, InProgressOperation, ResetMode, ResetPreview, UndoCommitResult,
+};
+use conflict::{
+    has_residual_conflict_markers, parse_conflict_content, ConflictFileData,
+    MAX_CONFLICT_FILE_BYTES,
 };
 use diff::{
     build_hunk_patch, build_untracked_file_diff, parse_unified_diff, FileDiff, MAX_DIFF_BYTES,
@@ -2778,6 +2783,144 @@ impl GitService {
                 )
                 .await?;
             }
+        }
+
+        Ok(())
+    }
+
+    /// 读取并结构化解析工作区冲突文件的上下文段与冲突块（含 diff3 base、二进制与超大文件保护）。
+    pub async fn read_conflict_blocks(
+        &self,
+        repo_path: &Path,
+        file_path: &str,
+    ) -> Result<ConflictFileData, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let target = self.resolve_safe_repo_subpath(repo_path, file_path)?;
+        let file_path_owned = file_path.to_string();
+
+        tokio::task::spawn_blocking(move || {
+            let Ok(meta) = std::fs::metadata(&target) else {
+                return Ok(ConflictFileData::missing(&file_path_owned));
+            };
+            if !meta.is_file() {
+                return Ok(ConflictFileData::missing(&file_path_owned));
+            }
+            let byte_size = meta.len() as usize;
+            if byte_size > MAX_CONFLICT_FILE_BYTES {
+                return Ok(ConflictFileData::too_large(&file_path_owned, byte_size));
+            }
+            let bytes = std::fs::read(&target).map_err(|err| match locale {
+                AppLocale::ZhCn => format!("读取冲突文件失败: {err}"),
+                AppLocale::En => format!("Failed to read conflict file: {err}"),
+            })?;
+            Ok(parse_conflict_content(&file_path_owned, &bytes))
+        })
+        .await
+        .map_err(|err| match locale {
+            AppLocale::ZhCn => format!("读取冲突文件任务异常: {err}"),
+            AppLocale::En => format!("Conflict file read task failed: {err}"),
+        })?
+    }
+
+    /// 安全写回裁决后的冲突文件文本（阻断路径穿越与残留冲突标记），可选立即暂存标记已解决。
+    pub async fn write_resolved_file(
+        &self,
+        repo_path: &Path,
+        file_path: &str,
+        content: &str,
+        stage_after: bool,
+    ) -> Result<(), String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let target = self.resolve_safe_repo_subpath(repo_path, file_path)?;
+
+        if has_residual_conflict_markers(content) {
+            return Err(pick(
+                locale,
+                "文件中仍包含未解决的冲突标记，请裁决全部冲突块后再保存",
+                "File still contains unresolved conflict markers; resolve all blocks before saving",
+            )
+            .to_string());
+        }
+
+        let target_for_write = target.clone();
+        let canonical_root = std::fs::canonicalize(repo_path).map_err(|err| match locale {
+            AppLocale::ZhCn => format!("解析仓库路径失败: {err}"),
+            AppLocale::En => format!("Failed to canonicalize repository path: {err}"),
+        })?;
+        let bytes = content.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(sym_meta) = std::fs::symlink_metadata(&target_for_write) {
+                if sym_meta.file_type().is_symlink() {
+                    let canonical_link =
+                        std::fs::canonicalize(&target_for_write).map_err(|_| {
+                            pick(
+                                locale,
+                                "拒绝写入悬空符号链接路径",
+                                "Refusing to write through a dangling symbolic link",
+                            )
+                            .to_string()
+                        })?;
+                    if !canonical_link.starts_with(&canonical_root) {
+                        return Err(pick(
+                            locale,
+                            "符号链接目标超出仓库根目录范围",
+                            "Symbolic link target escapes repository root",
+                        )
+                        .to_string());
+                    }
+                }
+            }
+            if target_for_write.is_dir() {
+                return Err(pick(
+                    locale,
+                    "目标路径是目录而非文件",
+                    "Target path is a directory, not a file",
+                )
+                .to_string());
+            }
+            if let Some(parent) = target_for_write.parent() {
+                if !parent.exists() {
+                    return Err(pick(
+                        locale,
+                        "目标文件所在目录不存在",
+                        "Parent directory does not exist",
+                    )
+                    .to_string());
+                }
+                let canonical_parent = std::fs::canonicalize(parent).map_err(|err| match locale {
+                    AppLocale::ZhCn => format!("解析目标目录路径失败: {err}"),
+                    AppLocale::En => format!("Failed to canonicalize parent directory: {err}"),
+                })?;
+                if !canonical_parent.starts_with(&canonical_root) {
+                    return Err(pick(
+                        locale,
+                        "目标路径超出仓库根目录范围",
+                        "Target path escapes repository root",
+                    )
+                    .to_string());
+                }
+            }
+            std::fs::write(&target_for_write, &bytes).map_err(|err| match locale {
+                AppLocale::ZhCn => format!("写回冲突裁决结果失败: {err}"),
+                AppLocale::En => format!("Failed to write resolved file: {err}"),
+            })
+        })
+        .await
+        .map_err(|err| match locale {
+            AppLocale::ZhCn => format!("写入冲突文件任务异常: {err}"),
+            AppLocale::En => format!("Conflict file write task failed: {err}"),
+        })??;
+
+        if stage_after {
+            self.run_git_raw(
+                Some(repo_path),
+                &["add", "--", file_path],
+                None,
+                GIT_IO_TIMEOUT,
+            )
+            .await?;
         }
 
         Ok(())
@@ -9193,5 +9336,113 @@ export function build(items: Item[]) {
             .await
             .unwrap_err();
         assert!(master_err.contains("master"));
+    }
+
+    #[tokio::test]
+    async fn conflict_block_read_and_write_resolved_roundtrip() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        std::fs::write(dir.path().join("config.ts"), "export const A = 1\nexport const B = 2\n")
+            .unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "init").await.unwrap();
+
+        git.create_branch(dir.path(), "feat", None, true)
+            .await
+            .unwrap();
+        std::fs::write(
+            dir.path().join("config.ts"),
+            "export const A = 20\nexport const B = 2\n",
+        )
+        .unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat change").await.unwrap();
+
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+        std::fs::write(
+            dir.path().join("config.ts"),
+            "export const A = 10\nexport const B = 2\n",
+        )
+        .unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "main change").await.unwrap();
+
+        let merged = git
+            .merge_target(dir.path(), "feat", MergeStrategy::Default, false)
+            .await
+            .unwrap();
+        assert!(merged.has_conflicts);
+
+        // 1. 路径穿越、.git 访问与指向仓库外的悬空符号链接必须被拒绝
+        assert!(git
+            .read_conflict_blocks(dir.path(), "../outside.txt")
+            .await
+            .is_err());
+        assert!(git
+            .read_conflict_blocks(dir.path(), ".git/config")
+            .await
+            .is_err());
+        assert!(git
+            .write_resolved_file(dir.path(), "../outside.txt", "ok\n", false)
+            .await
+            .is_err());
+
+        #[cfg(unix)]
+        {
+            let outside_dir = tempfile::tempdir().unwrap();
+            let outside_target = outside_dir.path().join("escaped.txt");
+            let dangling_link = dir.path().join("dangling.ts");
+            std::os::unix::fs::symlink(&outside_target, &dangling_link).unwrap();
+            assert!(git
+                .write_resolved_file(dir.path(), "dangling.ts", "escaped\n", false)
+                .await
+                .is_err());
+            assert!(!outside_target.exists());
+            std::fs::remove_file(&dangling_link).unwrap();
+        }
+
+        // 2. 结构化读取冲突块
+        let parsed = git
+            .read_conflict_blocks(dir.path(), "config.ts")
+            .await
+            .unwrap();
+        assert!(parsed.exists);
+        assert!(parsed.has_conflict_markers);
+        assert!(!parsed.has_malformed_markers);
+        assert_eq!(parsed.conflict_count, 1);
+
+        // 3. 含残留冲突标记的文本必须拦截
+        assert!(git
+            .write_resolved_file(
+                dir.path(),
+                "config.ts",
+                "<<<<<<< HEAD\nexport const A = 10\n=======\nexport const A = 20\n>>>>>>> feat\n",
+                true,
+            )
+            .await
+            .is_err());
+
+        // 4. 写回净文本并自动暂存
+        git.write_resolved_file(
+            dir.path(),
+            "config.ts",
+            "export const A = 10\nexport const A2 = 20\nexport const B = 2\n",
+            true,
+        )
+        .await
+        .unwrap();
+
+        let after_read = git
+            .read_conflict_blocks(dir.path(), "config.ts")
+            .await
+            .unwrap();
+        assert!(!after_read.has_conflict_markers);
+        assert_eq!(after_read.conflict_count, 0);
+
+        let st = git.status(dir.path()).await.unwrap();
+        assert!(st.unstaged.iter().all(|f| f.status != "U"));
+        assert!(st.staged.iter().any(|f| f.path == "config.ts"));
     }
 }

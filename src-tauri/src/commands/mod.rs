@@ -5,6 +5,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
+use crate::external_tools::{self, DetectedExternalTools};
 use crate::git::blame::{FileBlameResult, FileHistoryPage, FileSnapshotResult};
 use crate::git::blob::BlobSource;
 use crate::git::branch::{
@@ -14,6 +15,7 @@ use crate::git::branch::{
 use crate::git::commit_ops::{
     CommitOpResult, ResetMode, ResetPreview, UndoCommitResult,
 };
+use crate::git::conflict::ConflictFileData;
 use crate::git::rebase::{PullStrategy, RebasePreview};
 use crate::git::diff::FileDiff;
 use crate::git::init_ignore::{
@@ -918,6 +920,66 @@ pub async fn repo_resolve_conflict(
         .git
         .resolve_conflict(Path::new(path.trim()), &file_path, parsed)
         .await
+}
+
+#[tauri::command]
+pub async fn repo_read_conflict_blocks(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+) -> Result<ConflictFileData, String> {
+    state
+        .git
+        .read_conflict_blocks(Path::new(path.trim()), &file_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_write_resolved_file(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+    content: String,
+    stage_after: bool,
+) -> Result<(), String> {
+    state
+        .git
+        .write_resolved_file(Path::new(path.trim()), &file_path, &content, stage_after)
+        .await
+}
+
+#[tauri::command]
+pub async fn detect_external_tools() -> Result<DetectedExternalTools, String> {
+    tokio::task::spawn_blocking(external_tools::detect_external_tools)
+        .await
+        .map_err(|err| format!("Failed to detect external tools: {err}"))
+}
+
+#[tauri::command]
+pub async fn open_in_external_editor(
+    state: State<'_, AppState>,
+    file_path: String,
+    line: Option<u32>,
+    tool_id: Option<String>,
+    custom_command: Option<String>,
+) -> Result<(), String> {
+    external_tools::open_in_external_editor(
+        &file_path,
+        line,
+        tool_id.as_deref(),
+        custom_command.as_deref(),
+        state.locale.current(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn open_in_terminal(
+    state: State<'_, AppState>,
+    dir_path: String,
+    tool_id: Option<String>,
+) -> Result<(), String> {
+    external_tools::open_in_terminal(&dir_path, tool_id.as_deref(), state.locale.current()).await
 }
 
 #[tauri::command]

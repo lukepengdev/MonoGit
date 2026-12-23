@@ -8,6 +8,7 @@ import {
   ArrowUp,
   CheckCheck,
   CloudDownload,
+  Code2,
   Copy,
   ExternalLink,
   Eye,
@@ -26,10 +27,16 @@ import {
   RotateCcw,
   Search,
   Tag,
+  Terminal,
   Trash2,
   UserCheck,
 } from 'lucide-react'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
+import {
+  resolvePreferredEditor,
+  resolvePreferredTerminal,
+  useExternalTools,
+} from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import type {
@@ -163,6 +170,8 @@ export interface GitContextMenuProps {
     rev?: string | null,
   ) => void
   onOpenCommitFileReview?: (fileIndex: number) => void
+  onOpenFileInEditor?: (path: string) => void
+  onOpenInTerminal?: (dirPath: string) => void
 }
 
 /**
@@ -228,8 +237,25 @@ export function GitContextMenu({
   onRevealFilePath,
   onOpenFileHistory,
   onOpenCommitFileReview,
+  onOpenFileInEditor,
+  onOpenInTerminal,
 }: GitContextMenuProps) {
   const { t } = useI18n()
+  const { detected, editorPref, terminalPref } = useExternalTools()
+  const preferredEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        detected.editors,
+        editorPref,
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [detected.editors, editorPref, t],
+  )
+  const preferredTerminal = useMemo(
+    () => resolvePreferredTerminal(detected.terminals, terminalPref),
+    [detected.terminals, terminalPref],
+  )
   const reducedMotion = useReducedMotion()
   const menuRef = useRef<HTMLDivElement>(null)
   const onCloseRef = useRef(onClose)
@@ -1842,9 +1868,59 @@ export function GitContextMenu({
                     </>
                   )}
 
-                  {(onCopyFilePath || onRevealFilePath) && (
+                  {(onOpenFileInEditor ||
+                    onOpenInTerminal ||
+                    onCopyFilePath ||
+                    onRevealFilePath) && (
                     <>
                       <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      {onOpenFileInEditor && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={file.status === 'D'}
+                          onClick={() => {
+                            onClose(false)
+                            onOpenFileInEditor(absPath)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Code2
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">
+                              {t('externalTools.openInEditor', { editor: preferredEditor.name })}
+                            </span>
+                          </span>
+                        </button>
+                      )}
+                      {onOpenInTerminal && activeWorktreePath && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onClose(false)
+                            onOpenInTerminal(activeWorktreePath)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Terminal
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">
+                              {t('externalTools.openInTerminal', {
+                                terminal: preferredTerminal.name,
+                              })}
+                            </span>
+                          </span>
+                        </button>
+                      )}
                       {onCopyFilePath && (
                         <button
                           type="button"

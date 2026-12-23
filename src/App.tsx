@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MotionConfig } from 'framer-motion'
-import { ArrowDown, ArrowUp, Download, FolderOpen, GitMerge } from 'lucide-react'
+import { ArrowDown, ArrowUp, Download, FolderOpen, GitMerge, Terminal } from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
 import { RepoSwitcher } from '@/components/layout/RepoSwitcher'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
@@ -30,6 +30,12 @@ import {
   useToast,
 } from '@/components/ui'
 import { clampContextMenuPosition, installNativeContextMenuGuard } from '@/lib/desktop-behavior'
+import {
+  launchExternalEditor,
+  launchExternalTerminal,
+  resolvePreferredTerminal,
+  useExternalTools,
+} from '@/lib/external-tools'
 import { I18nProvider, useI18n } from '@/lib/i18n'
 import {
   copyText,
@@ -117,6 +123,7 @@ import {
   repoWorktreePrune,
   repoWorktreeRemove,
   repoWorktrees,
+  repoWriteResolvedFile,
   revealInFileManager,
   type BranchInfo,
   type CommitFileChange,
@@ -178,6 +185,7 @@ import {
 } from '@/modules/workspace/TagDialogs'
 import { BranchPopover } from '@/modules/workspace/BranchPopover'
 import { ChangesDedicatedReviewView } from '@/modules/workspace/ChangesDedicatedReviewView'
+import { markConflictFileOpenedExternally } from '@/modules/workspace/ConflictResolverCanvas'
 import {
   changeFileKey,
   type ChangesReviewDisplayMode,
@@ -1730,6 +1738,70 @@ function MonoGitWorkspace() {
       }
     },
     [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
+  )
+
+  const handleSaveResolvedConflict = useCallback(
+    async (filePath: string, content: string) => {
+      if (!effectiveRepoPath) return
+      setMutating(true)
+      try {
+        await repoWriteResolvedFile(effectiveRepoPath, filePath, content, true)
+        toast({
+          title: t('workspace.conflict.savedToast', { path: filePath }),
+          variant: 'success',
+          duration: 2400,
+        })
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath),
+          loadWorktrees(effectiveRepoPath, true),
+        ])
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
+  )
+
+  const { detected: externalTools, terminalPref } = useExternalTools()
+  const preferredTerminal = useMemo(
+    () => resolvePreferredTerminal(externalTools.terminals, terminalPref),
+    [externalTools.terminals, terminalPref],
+  )
+
+  const handleOpenInEditor = useCallback(
+    async (filePath: string, line?: number, toolId?: string) => {
+      try {
+        await launchExternalEditor({ filePath, line, toolId })
+      } catch (err) {
+        toast({
+          title: t('externalTools.openFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
+  )
+
+  const handleOpenInTerminal = useCallback(
+    async (dirPath: string, toolId?: string) => {
+      try {
+        await launchExternalTerminal({ dirPath, toolId })
+      } catch (err) {
+        toast({
+          title: t('externalTools.openFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
   )
 
   const handleConfirmDiscard = useCallback(async () => {
@@ -5451,16 +5523,35 @@ function MonoGitWorkspace() {
         </div>
 
         {effectiveRepoPath && (
-          <Tooltip content={t('topbar.revealInFinder')} side="bottom">
-            <Button
-              variant="secondary"
-              size="icon-sm"
-              aria-label={t('topbar.revealInFinder')}
-              onClick={() => void handleRevealPath(effectiveRepoPath)}
+          <div className="flex items-center gap-1.5">
+            <Tooltip
+              content={t('externalTools.openRepoInTerminal', {
+                terminal: preferredTerminal.name,
+              })}
+              side="bottom"
             >
-              <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          </Tooltip>
+              <Button
+                variant="secondary"
+                size="icon-sm"
+                aria-label={t('externalTools.openRepoInTerminal', {
+                  terminal: preferredTerminal.name,
+                })}
+                onClick={() => void handleOpenInTerminal(effectiveRepoPath)}
+              >
+                <Terminal className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </Button>
+            </Tooltip>
+            <Tooltip content={t('topbar.revealInFinder')} side="bottom">
+              <Button
+                variant="secondary"
+                size="icon-sm"
+                aria-label={t('topbar.revealInFinder')}
+                onClick={() => void handleRevealPath(effectiveRepoPath)}
+              >
+                <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </Button>
+            </Tooltip>
+          </div>
         )}
       </>
     ) : undefined
@@ -5502,6 +5593,8 @@ function MonoGitWorkspace() {
             onTogglePinRepo={(repo) => void handleTogglePinRepo(repo)}
             onCopyRepoPath={(path) => void handleCopyPath(path)}
             onRevealRepoPath={(path) => void handleRevealPath(path)}
+            onOpenRepoInEditor={(path) => void handleOpenInEditor(path)}
+            onOpenRepoInTerminal={(path) => void handleOpenInTerminal(path)}
             onCreateGroup={handleCreateGroup}
             onRenameGroup={handleRenameGroup}
             onToggleGroupCollapse={(id, collapsed) => void handleToggleGroupCollapse(id, collapsed)}
@@ -5661,6 +5754,11 @@ function MonoGitWorkspace() {
               onResolveConflict={(path, resolution) =>
                 void handleResolveConflict(path, resolution)
               }
+              onSaveResolvedConflict={handleSaveResolvedConflict}
+              onOpenInEditor={(targetPath, line, toolId) =>
+                void handleOpenInEditor(targetPath, line, toolId)
+              }
+              onOpenInTerminal={(dirPath) => void handleOpenInTerminal(dirPath)}
               onCopyPath={(path) => void handleCopyPath(path)}
               onRevealPath={(path) => void handleRevealPath(path)}
             />
@@ -5775,6 +5873,11 @@ function MonoGitWorkspace() {
           onUnstageLines={(patch) => void handleApplyLinePatch(patch)}
           onRequestDiscardLines={(patch) => setPendingDiscard({ type: 'lines', patch })}
           onResolveConflict={(path, resolution) => void handleResolveConflict(path, resolution)}
+          onSaveResolvedConflict={handleSaveResolvedConflict}
+          onOpenInEditor={(targetPath, line, toolId) =>
+            void handleOpenInEditor(targetPath, line, toolId)
+          }
+          onOpenInTerminal={(dirPath) => void handleOpenInTerminal(dirPath)}
           onConfirmDiscard={handleConfirmDiscard}
           onCancelDiscard={() => setPendingDiscard(null)}
           onCommit={handleCommit}
@@ -5902,6 +6005,17 @@ function MonoGitWorkspace() {
           setFileHistoryView(null)
           setHistoryReview({ mode: 'single', fileIndex })
         }}
+        onOpenFileInEditor={(absPath) => {
+          if (
+            gitContextMenu?.kind === 'change-file' &&
+            gitContextMenu.file.status === 'U' &&
+            effectiveRepoPath
+          ) {
+            markConflictFileOpenedExternally(effectiveRepoPath, gitContextMenu.file.path)
+          }
+          void handleOpenInEditor(absPath)
+        }}
+        onOpenInTerminal={(dirPath) => void handleOpenInTerminal(dirPath)}
       />
 
       <CreateStashDialog

@@ -94,6 +94,9 @@ export interface WorkspaceViewProps {
   onUnstageLines?: (patch: LinePatchPayload) => void
   onRequestDiscardLines?: (patch: LinePatchPayload) => void
   onResolveConflict?: (path: string, resolution: ConflictResolution) => void
+  onSaveResolvedConflict?: (path: string, content: string) => Promise<void>
+  onOpenInEditor?: (filePath: string, line?: number, toolId?: string) => void
+  onOpenInTerminal?: (dirPath: string) => void
   onConfirmDiscard: () => Promise<void>
   onCancelDiscard: () => void
   onCommit: (message: string) => Promise<boolean>
@@ -230,6 +233,9 @@ export function WorkspaceView({
   onUnstageLines,
   onRequestDiscardLines,
   onResolveConflict,
+  onSaveResolvedConflict,
+  onOpenInEditor,
+  onOpenInTerminal,
   onConfirmDiscard,
   onCancelDiscard,
   onCommit,
@@ -454,6 +460,8 @@ export function WorkspaceView({
           onPruneWorktrees={onPruneWorktrees}
           onCopyPath={onCopyPath}
           onRevealPath={onRevealPath}
+          onOpenInEditor={onOpenInEditor ? (path) => onOpenInEditor(path) : undefined}
+          onOpenInTerminal={onOpenInTerminal}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
@@ -572,6 +580,9 @@ export function WorkspaceView({
               onUnstageLines={onUnstageLines}
               onRequestDiscardLines={onRequestDiscardLines}
               onResolveConflict={onResolveConflict}
+              onSaveResolvedConflict={onSaveResolvedConflict}
+              onOpenInEditor={onOpenInEditor}
+              onOpenInTerminal={onOpenInTerminal}
               onCopyPath={onCopyPath}
               onRevealPath={onRevealPath}
               onOpenDedicatedReview={
