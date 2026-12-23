@@ -51,6 +51,20 @@ import { ChangesReviewPane, WorkingHunkHeaderRow } from './ChangesReviewPane'
 import { formatCommitFileDisplay } from './commit-review-helpers'
 import { buildSplitRows, buildUnifiedRows } from './diff-helpers'
 import {
+  buildLinePatch,
+  canSelectLinesInDiff,
+  clearHunkLineSelection,
+  getHunkSelectionStats,
+  getValidHunkSelection,
+  hasAnyActiveLineSelection,
+  makeHunkSelectionKey,
+  pruneStaleLineSelections,
+  selectAllLinesInHunk,
+  toggleHunkLineSelection,
+  type LinePatchPayload,
+  type LineSelectionMap,
+} from './diff-line-patch'
+import {
   SplitLineRow,
   STATUS_BADGE_CLASSES,
   UnifiedLineRow,
@@ -95,6 +109,9 @@ export interface ChangesDedicatedReviewViewProps {
   onStageHunk: (diff: FileDiff, hunk: DiffHunk) => void
   onUnstageHunk: (diff: FileDiff, hunk: DiffHunk) => void
   onRequestDiscardHunk: (diff: FileDiff, hunk: DiffHunk) => void
+  onStageLines?: (patch: LinePatchPayload) => void
+  onUnstageLines?: (patch: LinePatchPayload) => void
+  onRequestDiscardLines?: (patch: LinePatchPayload) => void
   onResolveConflict?: (path: string, resolution: ConflictResolution) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
@@ -162,6 +179,9 @@ export function ChangesDedicatedReviewView({
   onStageHunk,
   onUnstageHunk,
   onRequestDiscardHunk,
+  onStageLines,
+  onUnstageLines,
+  onRequestDiscardLines,
   onResolveConflict,
   onCopyPath,
   onRevealPath,
@@ -187,6 +207,10 @@ export function ChangesDedicatedReviewView({
 
   const drawerScrollRef = useRef<HTMLDivElement>(null)
   const singleScrollRef = useRef<HTMLDivElement>(null)
+  const clearAllModeSelectionRef = useRef<(() => boolean) | null>(null)
+  const [singleLineSelections, setSingleLineSelections] = useState<LineSelectionMap>(
+    () => new Map(),
+  )
 
   const allFiles = useMemo(() => buildScopedChangeFiles(status, 'all'), [status])
   const scopedFiles = useMemo(() => buildScopedChangeFiles(status, scope), [status, scope])
@@ -321,6 +345,66 @@ export function ChangesDedicatedReviewView({
 
   const diffState = activeKey ? diffs.get(activeKey) : undefined
   const readyDiff = activeFile ? getReadyChangeDiff(diffs, activeFile) : null
+  const singleLineSelectionEnabled = useMemo(
+    () => canSelectLinesInDiff(readyDiff, { fileStatus: activeFile?.status }),
+    [activeFile?.status, readyDiff],
+  )
+  const singleFileSelectionKey = activeKey ?? ''
+  const singleHunksById = useMemo(
+    () => new Map((readyDiff?.hunks ?? []).map((hunk) => [hunk.id, hunk])),
+    [readyDiff],
+  )
+  const singleValidHunkSignatures = useMemo(() => {
+    const map = new Map<string, string>()
+    if (singleLineSelectionEnabled && readyDiff) {
+      for (const hunk of readyDiff.hunks) {
+        map.set(makeHunkSelectionKey(singleFileSelectionKey, hunk.id), hunk.rawPatch)
+      }
+    }
+    return map
+  }, [readyDiff, singleFileSelectionKey, singleLineSelectionEnabled])
+
+  useEffect(() => {
+    setSingleLineSelections((prev) => pruneStaleLineSelections(prev, singleValidHunkSignatures))
+  }, [singleValidHunkSignatures])
+
+  useEffect(() => {
+    setSingleLineSelections(new Map())
+  }, [activeKey, repoPath])
+
+  const handleToggleSingleLine = (hunkId: string, lineIndex: number, shiftKey: boolean) => {
+    if (!singleLineSelectionEnabled) return
+    const hunk = singleHunksById.get(hunkId)
+    if (!hunk) return
+    const selectionKey = makeHunkSelectionKey(singleFileSelectionKey, hunkId)
+    setSingleLineSelections((prev) =>
+      toggleHunkLineSelection({
+        selections: prev,
+        selectionKey,
+        hunk,
+        lineIndex,
+        shiftKey,
+      }),
+    )
+  }
+
+  const handleApplySingleSelectedLines = (
+    hunk: DiffHunk,
+    action: 'stage' | 'unstage' | 'discard',
+  ) => {
+    if (!readyDiff || !singleLineSelectionEnabled) return
+    const selectionKey = makeHunkSelectionKey(singleFileSelectionKey, hunk.id)
+    const selected = getValidHunkSelection(singleLineSelections, selectionKey, hunk)
+    const patch = buildLinePatch(readyDiff, hunk, selected, action)
+    if (!patch) return
+    if (action === 'stage') {
+      onStageLines?.(patch)
+    } else if (action === 'unstage') {
+      onUnstageLines?.(patch)
+    } else {
+      onRequestDiscardLines?.(patch)
+    }
+  }
 
   const language = useMemo(
     () => (activeFile ? detectLanguage(activeFile.path) : null),
@@ -393,6 +477,14 @@ export function ChangesDedicatedReviewView({
 
       if (event.key === 'Escape') {
         event.preventDefault()
+        if (mode === 'single') {
+          if (hasAnyActiveLineSelection(singleLineSelections, singleValidHunkSignatures)) {
+            setSingleLineSelections(new Map())
+            return
+          }
+        } else if (clearAllModeSelectionRef.current?.()) {
+          return
+        }
         onClose()
         return
       }
@@ -436,6 +528,8 @@ export function ChangesDedicatedReviewView({
     safeSingleIndex,
     scopedFiles,
     shortcuts,
+    singleLineSelections,
+    singleValidHunkSignatures,
   ])
 
   const prevFileTooltip = appendShortcutHint(
@@ -892,6 +986,17 @@ export function ChangesDedicatedReviewView({
                       const row = unifiedRows[vItem.index]
                       if (!row) return null
                       if (row.type === 'hunk-header') {
+                        const selectionKey = makeHunkSelectionKey(
+                          singleFileSelectionKey,
+                          row.hunk.id,
+                        )
+                        const selectedIndices = singleLineSelectionEnabled
+                          ? getValidHunkSelection(singleLineSelections, selectionKey, row.hunk)
+                          : null
+                        const stats =
+                          singleLineSelectionEnabled && selectedIndices
+                            ? getHunkSelectionStats(row.hunk, selectedIndices)
+                            : null
                         return (
                           <div
                             key={row.key}
@@ -910,6 +1015,27 @@ export function ChangesDedicatedReviewView({
                               file={activeFile}
                               mutating={mutating}
                               borderTop={vItem.index > 0}
+                              lineSelection={
+                                stats && stats.total > 0
+                                  ? {
+                                      stats,
+                                      onSelectAll: () =>
+                                        setSingleLineSelections((prev) =>
+                                          selectAllLinesInHunk(prev, selectionKey, row.hunk),
+                                        ),
+                                      onClear: () =>
+                                        setSingleLineSelections((prev) =>
+                                          clearHunkLineSelection(prev, selectionKey),
+                                        ),
+                                      onStageSelected: () =>
+                                        handleApplySingleSelectedLines(row.hunk, 'stage'),
+                                      onUnstageSelected: () =>
+                                        handleApplySingleSelectedLines(row.hunk, 'unstage'),
+                                      onRequestDiscardSelected: () =>
+                                        handleApplySingleSelectedLines(row.hunk, 'discard'),
+                                    }
+                                  : null
+                              }
                               onStageFilePath={(path) => onStagePaths([path])}
                               onStageHunk={onStageHunk}
                               onUnstageHunk={onUnstageHunk}
@@ -919,6 +1045,12 @@ export function ChangesDedicatedReviewView({
                           </div>
                         )
                       }
+                      const hunk = singleHunksById.get(row.hunkId)
+                      const selectionKey = makeHunkSelectionKey(singleFileSelectionKey, row.hunkId)
+                      const selectedIndices =
+                        singleLineSelectionEnabled && hunk
+                          ? getValidHunkSelection(singleLineSelections, selectionKey, hunk)
+                          : null
                       return (
                         <div
                           key={row.key}
@@ -931,7 +1063,22 @@ export function ChangesDedicatedReviewView({
                             transform: `translateY(${vItem.start}px)`,
                           }}
                         >
-                          <UnifiedLineRow row={row} language={language} />
+                          <UnifiedLineRow
+                            row={row}
+                            language={language}
+                            lineSelection={
+                              singleLineSelectionEnabled && selectedIndices
+                                ? {
+                                    enabled: true,
+                                    selected: selectedIndices.has(row.lineIndex),
+                                    hunkHasSelection: selectedIndices.size > 0,
+                                    disabled: mutating,
+                                    onToggle: (shiftKey) =>
+                                      handleToggleSingleLine(row.hunkId, row.lineIndex, shiftKey),
+                                  }
+                                : undefined
+                            }
+                          />
                         </div>
                       )
                     }
@@ -939,6 +1086,17 @@ export function ChangesDedicatedReviewView({
                     const row = splitRows[vItem.index]
                     if (!row) return null
                     if (row.type === 'hunk-header') {
+                      const selectionKey = makeHunkSelectionKey(
+                        singleFileSelectionKey,
+                        row.hunk.id,
+                      )
+                      const selectedIndices = singleLineSelectionEnabled
+                        ? getValidHunkSelection(singleLineSelections, selectionKey, row.hunk)
+                        : null
+                      const stats =
+                        singleLineSelectionEnabled && selectedIndices
+                          ? getHunkSelectionStats(row.hunk, selectedIndices)
+                          : null
                       return (
                         <div
                           key={row.key}
@@ -957,6 +1115,27 @@ export function ChangesDedicatedReviewView({
                             file={activeFile}
                             mutating={mutating}
                             borderTop={vItem.index > 0}
+                            lineSelection={
+                              stats && stats.total > 0
+                                ? {
+                                    stats,
+                                    onSelectAll: () =>
+                                      setSingleLineSelections((prev) =>
+                                        selectAllLinesInHunk(prev, selectionKey, row.hunk),
+                                      ),
+                                    onClear: () =>
+                                      setSingleLineSelections((prev) =>
+                                        clearHunkLineSelection(prev, selectionKey),
+                                      ),
+                                    onStageSelected: () =>
+                                      handleApplySingleSelectedLines(row.hunk, 'stage'),
+                                    onUnstageSelected: () =>
+                                      handleApplySingleSelectedLines(row.hunk, 'unstage'),
+                                    onRequestDiscardSelected: () =>
+                                      handleApplySingleSelectedLines(row.hunk, 'discard'),
+                                  }
+                                : null
+                            }
                             onStageFilePath={(path) => onStagePaths([path])}
                             onStageHunk={onStageHunk}
                             onUnstageHunk={onUnstageHunk}
@@ -966,6 +1145,16 @@ export function ChangesDedicatedReviewView({
                         </div>
                       )
                     }
+
+                    const splitHunk = singleHunksById.get(row.hunkId)
+                    const splitSelectionKey = makeHunkSelectionKey(
+                      singleFileSelectionKey,
+                      row.hunkId,
+                    )
+                    const splitSelected =
+                      singleLineSelectionEnabled && splitHunk
+                        ? getValidHunkSelection(singleLineSelections, splitSelectionKey, splitHunk)
+                        : null
 
                     return (
                       <div
@@ -983,6 +1172,46 @@ export function ChangesDedicatedReviewView({
                         <SplitLineRow
                           row={row}
                           language={language}
+                          leftSelection={
+                            singleLineSelectionEnabled && splitSelected
+                              ? {
+                                  enabled: true,
+                                  selected: Boolean(
+                                    row.left && splitSelected.has(row.left.lineIndex),
+                                  ),
+                                  hunkHasSelection: splitSelected.size > 0,
+                                  disabled: mutating,
+                                  onToggle: row.left
+                                    ? (shiftKey) =>
+                                        handleToggleSingleLine(
+                                          row.left!.hunkId,
+                                          row.left!.lineIndex,
+                                          shiftKey,
+                                        )
+                                    : undefined,
+                                }
+                              : undefined
+                          }
+                          rightSelection={
+                            singleLineSelectionEnabled && splitSelected
+                              ? {
+                                  enabled: true,
+                                  selected: Boolean(
+                                    row.right && splitSelected.has(row.right.lineIndex),
+                                  ),
+                                  hunkHasSelection: splitSelected.size > 0,
+                                  disabled: mutating,
+                                  onToggle: row.right
+                                    ? (shiftKey) =>
+                                        handleToggleSingleLine(
+                                          row.right!.hunkId,
+                                          row.right!.lineIndex,
+                                          shiftKey,
+                                        )
+                                    : undefined,
+                                }
+                              : undefined
+                          }
                           scrollInsideCell
                           codeScrollKey={splitScrollKey}
                           initialScrollLeft={getInitialScrollLeft(`${splitScrollKey}:L`)}
@@ -1457,6 +1686,7 @@ export function ChangesDedicatedReviewView({
             isVisible={isVisible}
             hideOutline={drawerOpen}
             jumpFileRequest={jumpFileRequest}
+            clearSelectionRef={clearAllModeSelectionRef}
             emptyState={renderEmptyScopeState()}
             onActiveFileChange={(nextKey) => {
               setAllModeActiveFileKey(nextKey)
@@ -1475,6 +1705,9 @@ export function ChangesDedicatedReviewView({
             onStageHunk={onStageHunk}
             onUnstageHunk={onUnstageHunk}
             onRequestDiscardHunk={onRequestDiscardHunk}
+            onStageLines={onStageLines}
+            onUnstageLines={onUnstageLines}
+            onRequestDiscardLines={onRequestDiscardLines}
             onResolveConflict={onResolveConflict}
             onCopyPath={onCopyPath}
             onRevealPath={onRevealPath}

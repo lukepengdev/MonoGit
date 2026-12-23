@@ -765,4 +765,221 @@ describe('ChangesDedicatedReviewView', () => {
       }
     }
   })
+
+  it('supports line-level selection, Shift range select, Esc clearing before close, Split independence, and blocks untracked/conflict files', () => {
+    const unstagedFile = makeStatusFile('src/sync.ts')
+    const stagedFile = makeStatusFile('src/staged.ts', { staged: true })
+    const untrackedFile = makeStatusFile('src/new.ts', { status: '?' })
+    const conflictFile = makeStatusFile('src/conflict.ts', { status: 'U' })
+
+    const richDiff = makeDiff('src/sync.ts', {
+      additions: 3,
+      deletions: 1,
+      fileHeader: 'diff --git a/src/sync.ts b/src/sync.ts\n--- a/src/sync.ts\n+++ b/src/sync.ts\n',
+      hunks: [
+        {
+          id: 'hunk-0',
+          header: '@@ -1,3 +1,5 @@ fn sync',
+          oldStart: 1,
+          oldLines: 3,
+          newStart: 1,
+          newLines: 5,
+          rawPatch:
+            '@@ -1,3 +1,5 @@ fn sync\n keep1\n-oldLine\n+newLine\n+debugLine\n keep2\n+tailLine\n',
+          lines: [
+            { kind: 'context', oldLine: 1, newLine: 1, content: 'keep1' },
+            { kind: 'delete', oldLine: 2, newLine: null, content: 'oldLine' },
+            { kind: 'add', oldLine: null, newLine: 2, content: 'newLine' },
+            { kind: 'add', oldLine: null, newLine: 3, content: 'debugLine' },
+            { kind: 'context', oldLine: 3, newLine: 4, content: 'keep2' },
+            { kind: 'add', oldLine: null, newLine: 5, content: 'tailLine' },
+          ],
+        },
+      ],
+    })
+
+    const onStageLines = vi.fn()
+    const onUnstageLines = vi.fn()
+    const onRequestDiscardLines = vi.fn()
+    const onClose = vi.fn()
+
+    const clickWithShift = (btn: HTMLButtonElement | undefined, shiftKey = false) => {
+      expect(btn).toBeDefined()
+      act(() => {
+        const props = getReactElementProps<{
+          onClick?: (event: { stopPropagation: () => void; shiftKey: boolean }) => void
+        }>(btn!)
+        props.onClick?.({ stopPropagation: () => {}, shiftKey })
+      })
+    }
+
+    const getCheckboxes = () =>
+      (Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]).filter(
+        (btn) => btn.getAttribute('role') === 'checkbox',
+      )
+
+    // 1. Unified single-file: single click + Shift range select -> stage & discard -> Esc clears selection before closing
+    renderView(
+      buildProps({
+        status: makeStatus({ unstaged: [unstagedFile] }),
+        activeFileKey: changeFileKey(unstagedFile),
+        seedDiff: { file: unstagedFile, diff: richDiff },
+        diffMode: 'unified',
+        onStageLines,
+        onUnstageLines,
+        onRequestDiscardLines,
+        onClose,
+      }),
+    )
+
+    const checkboxes = getCheckboxes()
+    expect(checkboxes).toHaveLength(4)
+
+    clickWithShift(checkboxes[0], false) // delete oldLine
+    clickWithShift(checkboxes[2], true) // Shift+click add debugLine -> selects 3 lines (+2 / −1)
+
+    expect(container.textContent).toContain('已选 3 行 (+2 / −1)')
+    expect(container.textContent).toContain('全选此块')
+    expect(container.textContent).toContain('清空')
+    expect(container.textContent).toContain('丢弃所选行')
+    expect(container.textContent).toContain('暂存所选行')
+
+    const actionButtons = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]
+    clickButton(actionButtons.find((btn) => (btn.textContent ?? '').trim() === '暂存所选行'))
+    expect(onStageLines).toHaveBeenCalledTimes(1)
+    expect(onStageLines.mock.calls[0][0]).toMatchObject({
+      path: 'src/sync.ts',
+      action: 'stage',
+      selectedCount: 3,
+      additions: 2,
+      deletions: 1,
+    })
+
+    clickButton(actionButtons.find((btn) => (btn.textContent ?? '').trim() === '丢弃所选行'))
+    expect(onRequestDiscardLines).toHaveBeenCalledTimes(1)
+    expect(onRequestDiscardLines.mock.calls[0][0]).toMatchObject({
+      path: 'src/sync.ts',
+      action: 'discard',
+      selectedCount: 3,
+    })
+
+    // First Esc clears line selection instead of closing dedicated review
+    act(() => {
+      dom.dispatchWindowKeyDown({ key: 'Escape' })
+    })
+    expect(onClose).not.toHaveBeenCalled()
+    expect(container.textContent).not.toContain('已选 3 行')
+
+    // Second Esc closes dedicated review when no lines remain selected
+    act(() => {
+      dom.dispatchWindowKeyDown({ key: 'Escape' })
+    })
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    // 2. Split view: left delete and right add are independently selectable
+    renderView(
+      buildProps({
+        status: makeStatus({ unstaged: [unstagedFile] }),
+        activeFileKey: changeFileKey(unstagedFile),
+        seedDiff: { file: unstagedFile, diff: richDiff },
+        diffMode: 'split',
+        onStageLines,
+      }),
+    )
+    const splitCheckboxes = getCheckboxes()
+    expect(splitCheckboxes).toHaveLength(4)
+    // Click only the right-side '+newLine' checkbox (index 1 in paired delete/add row)
+    clickWithShift(splitCheckboxes[1], false)
+    expect(container.textContent).toContain('已选 1 行 (+1 / −0)')
+    const splitButtons = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]
+    clickButton(splitButtons.find((btn) => (btn.textContent ?? '').trim() === '暂存所选行'))
+    expect(onStageLines).toHaveBeenCalledTimes(2)
+    expect(onStageLines.mock.calls[1][0]).toMatchObject({
+      action: 'stage',
+      selectedCount: 1,
+      additions: 1,
+      deletions: 0,
+    })
+
+    // 3. Staged file: shows unstage selected action (no discard button)
+    const stagedDiff = makeDiff('src/staged.ts', {
+      staged: true,
+      fileHeader: 'diff --git a/src/staged.ts b/src/staged.ts\n--- a/src/staged.ts\n+++ b/src/staged.ts\n',
+    })
+    renderView(
+      buildProps({
+        status: makeStatus({ staged: [stagedFile], unstaged: [] }),
+        activeFileKey: changeFileKey(stagedFile),
+        seedDiff: { file: stagedFile, diff: stagedDiff },
+        diffMode: 'unified',
+        onUnstageLines,
+      }),
+    )
+    const stagedCheckboxes = getCheckboxes()
+    expect(stagedCheckboxes).toHaveLength(2)
+    clickWithShift(stagedCheckboxes[1], false)
+    expect(container.textContent).toContain('取消暂存所选行')
+    expect(container.textContent).not.toContain('丢弃所选行')
+    const stagedBtns = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]
+    clickButton(stagedBtns.find((btn) => (btn.textContent ?? '').trim() === '取消暂存所选行'))
+    expect(onUnstageLines).toHaveBeenCalledTimes(1)
+    expect(onUnstageLines.mock.calls[0][0]).toMatchObject({
+      path: 'src/staged.ts',
+      action: 'unstage',
+      selectedCount: 1,
+      additions: 1,
+      deletions: 0,
+    })
+
+    // 4. All-files continuous review mode: line selection works and Esc clears before closing
+    onClose.mockClear()
+    renderView(
+      buildProps({
+        mode: 'all',
+        status: makeStatus({ unstaged: [unstagedFile] }),
+        activeFileKey: changeFileKey(unstagedFile),
+        seedDiff: { file: unstagedFile, diff: richDiff },
+        diffMode: 'unified',
+        onStageLines,
+        onClose,
+      }),
+    )
+    const allModeCheckboxes = getCheckboxes()
+    expect(allModeCheckboxes).toHaveLength(4)
+    clickWithShift(allModeCheckboxes[0], false)
+    expect(container.textContent).toContain('已选 1 行 (+0 / −1)')
+    act(() => {
+      dom.dispatchWindowKeyDown({ key: 'Escape' })
+    })
+    expect(onClose).not.toHaveBeenCalled()
+    expect(container.textContent).not.toContain('已选 1 行')
+    act(() => {
+      dom.dispatchWindowKeyDown({ key: 'Escape' })
+    })
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    // 5. Untracked (?) and conflicted (U) files do NOT enable line selection
+    renderView(
+      buildProps({
+        mode: 'single',
+        status: makeStatus({ unstaged: [untrackedFile] }),
+        activeFileKey: changeFileKey(untrackedFile),
+        seedDiff: {
+          file: untrackedFile,
+          diff: makeDiff('src/new.ts', { isUntracked: true, fileHeader: '' }),
+        },
+      }),
+    )
+    expect(getCheckboxes()).toHaveLength(0)
+
+    renderView(
+      buildProps({
+        mode: 'single',
+        status: makeStatus({ unstaged: [conflictFile] }),
+        activeFileKey: changeFileKey(conflictFile),
+        seedDiff: { file: conflictFile, diff: makeDiff('src/conflict.ts') },
+      }),
+    )
+    expect(getCheckboxes()).toHaveLength(0)
+  })
 })

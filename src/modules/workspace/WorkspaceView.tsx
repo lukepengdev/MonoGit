@@ -26,6 +26,7 @@ import type { CreateTagDialogRequest } from './TagDialogs'
 import { ChangesListPane } from './ChangesListPane'
 import type { ChangesReviewDisplayMode } from './changes-review-helpers'
 import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
+import type { LinePatchPayload } from './diff-line-patch'
 import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
 import { HistoryView, type HistoryScrollRequest } from './HistoryView'
 import { isImagePath, resolveWorkingImageSources, stepIndex } from './image-helpers'
@@ -36,6 +37,7 @@ import { WorktreesView } from './WorktreesView'
 export type PendingDiscard =
   | { type: 'file'; file: StatusFile }
   | { type: 'hunk'; diff: FileDiff; hunk: DiffHunk }
+  | { type: 'lines'; patch: LinePatchPayload }
 
 export interface WorkspaceViewProps {
   activeRepo: RepoRecord | null
@@ -70,6 +72,7 @@ export interface WorkspaceViewProps {
   onHistoryScrollRequestHandled?: (seq: number) => void
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
+  changesShortcutsEnabled?: boolean
   historyShortcutsEnabled?: boolean
   historyVisible?: boolean
   onOpenRepo: () => void
@@ -86,6 +89,9 @@ export interface WorkspaceViewProps {
   onStageHunk: (diff: FileDiff, hunk: DiffHunk) => void
   onUnstageHunk: (diff: FileDiff, hunk: DiffHunk) => void
   onRequestDiscardHunk: (diff: FileDiff, hunk: DiffHunk) => void
+  onStageLines?: (patch: LinePatchPayload) => void
+  onUnstageLines?: (patch: LinePatchPayload) => void
+  onRequestDiscardLines?: (patch: LinePatchPayload) => void
   onResolveConflict?: (path: string, resolution: ConflictResolution) => void
   onConfirmDiscard: () => Promise<void>
   onCancelDiscard: () => void
@@ -185,6 +191,7 @@ export function WorkspaceView({
   onHistoryScrollRequestHandled,
   commitFiles,
   loadingCommitFiles,
+  changesShortcutsEnabled = true,
   historyShortcutsEnabled = true,
   historyVisible = true,
   onOpenRepo,
@@ -201,6 +208,9 @@ export function WorkspaceView({
   onStageHunk,
   onUnstageHunk,
   onRequestDiscardHunk,
+  onStageLines,
+  onUnstageLines,
+  onRequestDiscardLines,
   onResolveConflict,
   onConfirmDiscard,
   onCancelDiscard,
@@ -509,6 +519,7 @@ export function WorkspaceView({
           ) : (
             <DiffViewerPane
               repoPath={effectiveRepoPath}
+              shortcutsEnabled={changesShortcutsEnabled}
               selectedFile={selectedFile}
               diff={activeDiff}
               loading={loadingDiff}
@@ -527,6 +538,9 @@ export function WorkspaceView({
               onStageHunk={onStageHunk}
               onUnstageHunk={onUnstageHunk}
               onRequestDiscardHunk={onRequestDiscardHunk}
+              onStageLines={onStageLines}
+              onUnstageLines={onUnstageLines}
+              onRequestDiscardLines={onRequestDiscardLines}
               onResolveConflict={onResolveConflict}
               onCopyPath={onCopyPath}
               onRevealPath={onRevealPath}
@@ -543,26 +557,35 @@ export function WorkspaceView({
         </div>
       )}
 
-      {/* 丢弃文件/Hunk 确认弹窗 */}
+      {/* 丢弃文件/Hunk/选中行确认弹窗 */}
       <ConfirmDialog
         open={pendingDiscard !== null}
         onOpenChange={(open) => {
           if (!open && !mutating) onCancelDiscard()
         }}
         title={
-          pendingDiscard?.type === 'hunk'
-            ? t('workspace.discard.hunkTitle')
-            : t('workspace.discard.fileTitle')
+          pendingDiscard?.type === 'lines'
+            ? t('workspace.discard.linesTitle')
+            : pendingDiscard?.type === 'hunk'
+              ? t('workspace.discard.hunkTitle')
+              : t('workspace.discard.fileTitle')
         }
         description={
-          pendingDiscard?.type === 'hunk'
-            ? t('workspace.discard.hunkDesc', {
-                path: pendingDiscard.diff.path,
-                header: pendingDiscard.hunk.header,
+          pendingDiscard?.type === 'lines'
+            ? t('workspace.discard.linesDesc', {
+                path: pendingDiscard.patch.path,
+                count: pendingDiscard.patch.selectedCount,
+                additions: pendingDiscard.patch.additions,
+                deletions: pendingDiscard.patch.deletions,
               })
-            : pendingDiscard?.type === 'file'
-              ? t('workspace.discard.fileDesc', { path: pendingDiscard.file.path })
-              : ''
+            : pendingDiscard?.type === 'hunk'
+              ? t('workspace.discard.hunkDesc', {
+                  path: pendingDiscard.diff.path,
+                  header: pendingDiscard.hunk.header,
+                })
+              : pendingDiscard?.type === 'file'
+                ? t('workspace.discard.fileDesc', { path: pendingDiscard.file.path })
+                : ''
         }
         confirmText={t('workspace.discard.confirmAction')}
         destructive

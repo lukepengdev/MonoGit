@@ -202,6 +202,7 @@ import {
 import { StashDedicatedReviewView } from '@/modules/workspace/StashDedicatedReviewView'
 import { WorktreePopover } from '@/modules/workspace/WorktreePopover'
 import { WorkspaceView, type PendingDiscard } from '@/modules/workspace/WorkspaceView'
+import type { LinePatchPayload } from '@/modules/workspace/diff-line-patch'
 import {
   MAX_BRANCH_LOCATE_PAGES,
   computeCommitAncestors,
@@ -1559,6 +1560,34 @@ function MonoGitWorkspace() {
     [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
   )
 
+  const handleApplyLinePatch = useCallback(
+    async (patch: LinePatchPayload) => {
+      if (!effectiveRepoPath) return
+      setMutating(true)
+      try {
+        await repoApplyHunk(
+          effectiveRepoPath,
+          patch.fileHeader,
+          patch.hunkRawPatch,
+          patch.action,
+        )
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath),
+          loadWorktrees(effectiveRepoPath, true),
+        ])
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadWorktrees, refreshRepoStatus, t, toast],
+  )
+
   const openMergeDialog = useCallback((target: MergeRequestTarget | null = null) => {
     setMergeDialog({ open: true, target })
   }, [])
@@ -1608,6 +1637,13 @@ function MonoGitWorkspace() {
         } else {
           await repoDiscard(effectiveRepoPath, [file.path], [])
         }
+      } else if (pendingDiscard.type === 'lines') {
+        await repoApplyHunk(
+          effectiveRepoPath,
+          pendingDiscard.patch.fileHeader,
+          pendingDiscard.patch.hunkRawPatch,
+          'discard',
+        )
       } else {
         await repoApplyHunk(
           effectiveRepoPath,
@@ -5188,6 +5224,9 @@ function MonoGitWorkspace() {
               onRequestDiscardHunk={(diff, hunk) =>
                 setPendingDiscard({ type: 'hunk', diff, hunk })
               }
+              onStageLines={(patch) => void handleApplyLinePatch(patch)}
+              onUnstageLines={(patch) => void handleApplyLinePatch(patch)}
+              onRequestDiscardLines={(patch) => setPendingDiscard({ type: 'lines', patch })}
               onResolveConflict={(path, resolution) =>
                 void handleResolveConflict(path, resolution)
               }
@@ -5264,6 +5303,13 @@ function MonoGitWorkspace() {
           onHistoryScrollRequestHandled={handleHistoryScrollRequestHandled}
           commitFiles={commitFiles}
           loadingCommitFiles={loadingCommitFiles}
+          changesShortcutsEnabled={
+            !showOverview &&
+            !switcherOpen &&
+            changesReview === null &&
+            stashReview === null &&
+            activeView === 'changes'
+          }
           historyShortcutsEnabled={
             !showOverview && !switcherOpen && historyReview === null && activeView === 'history'
           }
@@ -5287,6 +5333,9 @@ function MonoGitWorkspace() {
           onStageHunk={(diff, hunk) => void handleStageHunk(diff, hunk)}
           onUnstageHunk={(diff, hunk) => void handleUnstageHunk(diff, hunk)}
           onRequestDiscardHunk={(diff, hunk) => setPendingDiscard({ type: 'hunk', diff, hunk })}
+          onStageLines={(patch) => void handleApplyLinePatch(patch)}
+          onUnstageLines={(patch) => void handleApplyLinePatch(patch)}
+          onRequestDiscardLines={(patch) => setPendingDiscard({ type: 'lines', patch })}
           onResolveConflict={(path, resolution) => void handleResolveConflict(path, resolution)}
           onConfirmDiscard={handleConfirmDiscard}
           onCancelDiscard={() => setPendingDiscard(null)}

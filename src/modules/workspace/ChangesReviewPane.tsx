@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type MutableRefObject,
   type ReactNode,
 } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
@@ -46,9 +47,24 @@ import {
   type FileDiffState,
 } from './commit-review-helpers'
 import {
+  buildLinePatch,
+  canSelectLinesInDiff,
+  clearHunkLineSelection,
+  getHunkSelectionStats,
+  getValidHunkSelection,
+  hasAnyActiveLineSelection,
+  makeHunkSelectionKey,
+  pruneStaleLineSelections,
+  selectAllLinesInHunk,
+  toggleHunkLineSelection,
+  type LinePatchPayload,
+  type LineSelectionMap,
+} from './diff-line-patch'
+import {
   SplitLineRow,
   STATUS_BADGE_CLASSES,
   UnifiedLineRow,
+  WorkingHunkHeaderRow,
   useSyncedCodeScroll,
 } from './diff-rows'
 import type { DiffViewMode } from './DiffViewerPane'
@@ -90,6 +106,7 @@ export interface ChangesReviewPaneProps {
   isVisible?: boolean
   hideOutline?: boolean
   jumpFileRequest?: { fileKey: string; seq: number } | null
+  clearSelectionRef?: MutableRefObject<(() => boolean) | null>
   emptyState?: ReactNode
   onActiveFileChange?: (fileKey: string | null) => void
   onFocusSingleFile?: (file: StatusFile) => void
@@ -99,6 +116,9 @@ export interface ChangesReviewPaneProps {
   onStageHunk: (diff: FileDiff, hunk: DiffHunk) => void
   onUnstageHunk: (diff: FileDiff, hunk: DiffHunk) => void
   onRequestDiscardHunk: (diff: FileDiff, hunk: DiffHunk) => void
+  onStageLines?: (patch: LinePatchPayload) => void
+  onUnstageLines?: (patch: LinePatchPayload) => void
+  onRequestDiscardLines?: (patch: LinePatchPayload) => void
   onResolveConflict?: (path: string, resolution: ConflictResolution) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
@@ -151,107 +171,7 @@ function ChangeRatioBar({
   )
 }
 
-/** 可交互的 Hunk 标题栏（工作区单文件与全部文件审阅共用） */
-export function WorkingHunkHeaderRow({
-  diff,
-  hunk,
-  file,
-  mutating,
-  borderTop = true,
-  borderBottom = true,
-  onStageFilePath,
-  onStageHunk,
-  onUnstageHunk,
-  onRequestDiscardFile,
-  onRequestDiscardHunk,
-}: {
-  diff: FileDiff | null
-  hunk: DiffHunk
-  file: StatusFile
-  mutating: boolean
-  borderTop?: boolean
-  borderBottom?: boolean
-  onStageFilePath: (path: string) => void
-  onStageHunk: (diff: FileDiff, hunk: DiffHunk) => void
-  onUnstageHunk: (diff: FileDiff, hunk: DiffHunk) => void
-  onRequestDiscardFile: (file: StatusFile) => void
-  onRequestDiscardHunk: (diff: FileDiff, hunk: DiffHunk) => void
-}) {
-  const { t } = useI18n()
-  const isConflicted = !file.staged && file.status === 'U'
-
-  return (
-    <div
-      className={cn(
-        'flex h-[34px] items-center justify-between gap-3 border-[var(--border-subtle)] bg-[var(--surface)] px-3',
-        borderTop && 'border-t',
-        borderBottom && 'border-b',
-      )}
-    >
-      <span className="type-meta-mono min-w-0 truncate text-[var(--text-tertiary)]">
-        {hunk.header}
-      </span>
-
-      {!isConflicted && diff && (
-        <div className="flex shrink-0 items-center gap-1.5">
-          {diff.isUntracked ? (
-            <>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={mutating}
-                className="h-6 px-2 type-meta hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
-                onClick={() => onRequestDiscardFile(file)}
-              >
-                {t('workspace.diff.discard')}
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={mutating}
-                className="h-6 px-2 type-meta"
-                onClick={() => onStageFilePath(diff.path)}
-              >
-                {t('workspace.diff.stage')}
-              </Button>
-            </>
-          ) : diff.staged ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={mutating}
-              className="h-6 px-2 type-meta"
-              onClick={() => onUnstageHunk(diff, hunk)}
-            >
-              {t('workspace.diff.hunkUnstage')}
-            </Button>
-          ) : (
-            <>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={mutating}
-                className="h-6 px-2 type-meta hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
-                onClick={() => onRequestDiscardHunk(diff, hunk)}
-              >
-                {t('workspace.diff.hunkDiscard')}
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={mutating}
-                className="h-6 px-2 type-meta"
-                onClick={() => onStageHunk(diff, hunk)}
-              >
-                {t('workspace.diff.hunkStage')}
-              </Button>
-            </>
-          )}
-        </div>
-      )}
-    </div>
-  )
-}
+export { WorkingHunkHeaderRow } from './diff-rows'
 
 /**
  * 工作区「全部文件」连续文档流审阅画布：
@@ -278,6 +198,7 @@ export function ChangesReviewPane({
   isVisible = true,
   hideOutline = false,
   jumpFileRequest = null,
+  clearSelectionRef,
   emptyState,
   onActiveFileChange,
   onFocusSingleFile,
@@ -287,6 +208,9 @@ export function ChangesReviewPane({
   onStageHunk,
   onUnstageHunk,
   onRequestDiscardHunk,
+  onStageLines,
+  onUnstageLines,
+  onRequestDiscardLines,
   onResolveConflict,
   onCopyPath,
   onRevealPath,
@@ -322,6 +246,99 @@ export function ChangesReviewPane({
   const [headerHeight, setHeaderHeight] = useState(0)
   const [scrollbarWidth, setScrollbarWidth] = useState(0)
   const [compareMode, setCompareMode] = useImageCompareMode()
+  const [lineSelections, setLineSelections] = useState<LineSelectionMap>(() => new Map())
+
+  const { validHunkSignatures, selectableHunksByKey } = useMemo(() => {
+    const sigs = new Map<string, string>()
+    const lookup = new Map<string, { diff: FileDiff; hunk: DiffHunk }>()
+    for (const file of files) {
+      const readyDiff = getReadyChangeDiff(diffs, file)
+      if (!canSelectLinesInDiff(readyDiff, { fileStatus: file.status }) || !readyDiff) continue
+      const fKey = changeFileKey(file)
+      for (const hunk of readyDiff.hunks) {
+        const sKey = makeHunkSelectionKey(fKey, hunk.id)
+        sigs.set(sKey, hunk.rawPatch)
+        lookup.set(sKey, { diff: readyDiff, hunk })
+      }
+    }
+    return { validHunkSignatures: sigs, selectableHunksByKey: lookup }
+  }, [diffs, files])
+
+  useEffect(() => {
+    setLineSelections((prev) => pruneStaleLineSelections(prev, validHunkSignatures))
+  }, [validHunkSignatures])
+
+  useEffect(() => {
+    setLineSelections(new Map())
+  }, [scopeKey])
+
+  const hasActiveLineSelection = useMemo(
+    () => hasAnyActiveLineSelection(lineSelections, validHunkSignatures),
+    [lineSelections, validHunkSignatures],
+  )
+
+  useEffect(() => {
+    if (!clearSelectionRef) return
+    clearSelectionRef.current = () => {
+      if (!hasActiveLineSelection) return false
+      setLineSelections(new Map())
+      return true
+    }
+    return () => {
+      clearSelectionRef.current = null
+    }
+  }, [clearSelectionRef, hasActiveLineSelection])
+
+  // 当未由外层接管 Esc 时，提供独立 Esc 清空行选区能力
+  useEffect(() => {
+    if (!isVisible || clearSelectionRef || !hasActiveLineSelection) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || hasOpenDialog()) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setLineSelections(new Map())
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [clearSelectionRef, hasActiveLineSelection, isVisible])
+
+  const handleToggleLine = useCallback(
+    (fileKey: string, hunkId: string, lineIndex: number, shiftKey: boolean) => {
+      const selectionKey = makeHunkSelectionKey(fileKey, hunkId)
+      const entry = selectableHunksByKey.get(selectionKey)
+      if (!entry) return
+      setLineSelections((prev) =>
+        toggleHunkLineSelection({
+          selections: prev,
+          selectionKey,
+          hunk: entry.hunk,
+          lineIndex,
+          shiftKey,
+        }),
+      )
+    },
+    [selectableHunksByKey],
+  )
+
+  const handleApplySelectedLines = useCallback(
+    (fileKey: string, hunkId: string, action: 'stage' | 'unstage' | 'discard') => {
+      const selectionKey = makeHunkSelectionKey(fileKey, hunkId)
+      const entry = selectableHunksByKey.get(selectionKey)
+      if (!entry) return
+      const selected = getValidHunkSelection(lineSelections, selectionKey, entry.hunk)
+      const patch = buildLinePatch(entry.diff, entry.hunk, selected, action)
+      if (!patch) return
+      if (action === 'stage') {
+        onStageLines?.(patch)
+      } else if (action === 'unstage') {
+        onUnstageLines?.(patch)
+      } else {
+        onRequestDiscardLines?.(patch)
+      }
+    },
+    [lineSelections, onRequestDiscardLines, onStageLines, onUnstageLines, selectableHunksByKey],
+  )
 
   const [expandedState, setExpandedState] = useState<{
     scopeKey: string
@@ -1562,6 +1579,15 @@ export function ChangesReviewPane({
                 if (row.type === 'hunk-header') {
                   const isFirstContentRow = rows[vItem.index - 1]?.type === 'file-header'
                   const readyDiff = getReadyChangeDiff(diffs, file)
+                  const selectionKey = makeHunkSelectionKey(fileKey, row.hunk.id)
+                  const canSelect = selectableHunksByKey.has(selectionKey)
+                  const selectedIndices = canSelect
+                    ? getValidHunkSelection(lineSelections, selectionKey, row.hunk)
+                    : null
+                  const selectionStats =
+                    canSelect && selectedIndices
+                      ? getHunkSelectionStats(row.hunk, selectedIndices)
+                      : null
                   return (
                     <div
                       key={row.key}
@@ -1588,6 +1614,27 @@ export function ChangesReviewPane({
                             mutating={mutating}
                             borderTop={!isFirstContentRow}
                             borderBottom={!row.isLastInFile}
+                            lineSelection={
+                              selectionStats && selectionStats.total > 0
+                                ? {
+                                    stats: selectionStats,
+                                    onSelectAll: () =>
+                                      setLineSelections((prev) =>
+                                        selectAllLinesInHunk(prev, selectionKey, row.hunk),
+                                      ),
+                                    onClear: () =>
+                                      setLineSelections((prev) =>
+                                        clearHunkLineSelection(prev, selectionKey),
+                                      ),
+                                    onStageSelected: () =>
+                                      handleApplySelectedLines(fileKey, row.hunk.id, 'stage'),
+                                    onUnstageSelected: () =>
+                                      handleApplySelectedLines(fileKey, row.hunk.id, 'unstage'),
+                                    onRequestDiscardSelected: () =>
+                                      handleApplySelectedLines(fileKey, row.hunk.id, 'discard'),
+                                  }
+                                : null
+                            }
                             onStageFilePath={(path) => onStagePaths([path])}
                             onStageHunk={onStageHunk}
                             onUnstageHunk={onUnstageHunk}
@@ -1609,6 +1656,12 @@ export function ChangesReviewPane({
                 const initialScrollLeftRight = isSplit
                   ? getInitialScrollLeft(`${scrollKey}:R`)
                   : 0
+                const rowHunkId = row.row.hunkId
+                const rowSelectionKey = makeHunkSelectionKey(fileKey, rowHunkId)
+                const rowHunkEntry = selectableHunksByKey.get(rowSelectionKey)
+                const rowSelected = rowHunkEntry
+                  ? getValidHunkSelection(lineSelections, rowSelectionKey, rowHunkEntry.hunk)
+                  : null
 
                 return (
                   <div
@@ -1631,6 +1684,23 @@ export function ChangesReviewPane({
                           <UnifiedLineRow
                             row={row.row}
                             language={language}
+                            lineSelection={
+                              rowSelected
+                                ? {
+                                    enabled: true,
+                                    selected: rowSelected.has(row.row.lineIndex),
+                                    hunkHasSelection: rowSelected.size > 0,
+                                    disabled: mutating,
+                                    onToggle: (shiftKey) =>
+                                      handleToggleLine(
+                                        fileKey,
+                                        row.row.hunkId,
+                                        row.row.lineIndex,
+                                        shiftKey,
+                                      ),
+                                  }
+                                : undefined
+                            }
                             scrollInsideCell
                             codeScrollKey={scrollKey}
                             initialScrollLeft={initialScrollLeft}
@@ -1640,6 +1710,48 @@ export function ChangesReviewPane({
                           <SplitLineRow
                             row={row.row}
                             language={language}
+                            leftSelection={
+                              rowSelected
+                                ? {
+                                    enabled: true,
+                                    selected: Boolean(
+                                      row.row.left && rowSelected.has(row.row.left.lineIndex),
+                                    ),
+                                    hunkHasSelection: rowSelected.size > 0,
+                                    disabled: mutating,
+                                    onToggle: row.row.left
+                                      ? (shiftKey) =>
+                                          handleToggleLine(
+                                            fileKey,
+                                            row.row.left!.hunkId,
+                                            row.row.left!.lineIndex,
+                                            shiftKey,
+                                          )
+                                      : undefined,
+                                  }
+                                : undefined
+                            }
+                            rightSelection={
+                              rowSelected
+                                ? {
+                                    enabled: true,
+                                    selected: Boolean(
+                                      row.row.right && rowSelected.has(row.row.right.lineIndex),
+                                    ),
+                                    hunkHasSelection: rowSelected.size > 0,
+                                    disabled: mutating,
+                                    onToggle: row.row.right
+                                      ? (shiftKey) =>
+                                          handleToggleLine(
+                                            fileKey,
+                                            row.row.right!.hunkId,
+                                            row.row.right!.lineIndex,
+                                            shiftKey,
+                                          )
+                                      : undefined,
+                                  }
+                                : undefined
+                            }
                             scrollInsideCell
                             codeScrollKey={scrollKey}
                             initialScrollLeft={initialScrollLeft}

@@ -14,6 +14,8 @@ export type UnifiedRow =
   | {
       type: 'line'
       key: string
+      hunkId: string
+      lineIndex: number
       kind: DiffLineKind
       oldLine: number | null
       newLine: number | null
@@ -22,6 +24,8 @@ export type UnifiedRow =
     }
 
 export interface SplitCell {
+  hunkId: string
+  lineIndex: number
   kind: DiffLineKind
   lineNumber: number | null
   content: string
@@ -37,6 +41,7 @@ export type SplitRow =
   | {
       type: 'split-line'
       key: string
+      hunkId: string
       left: SplitCell | null
       right: SplitCell | null
     }
@@ -195,6 +200,8 @@ export function buildUnifiedRows(diff: FileDiff): UnifiedRow[] {
           rows.push({
             type: 'line',
             key: `${hunk.id}-d-${idx}-${d}`,
+            hunkId: hunk.id,
+            lineIndex: idx + d,
             kind: dl.kind,
             oldLine: dl.oldLine,
             newLine: dl.newLine,
@@ -208,6 +215,8 @@ export function buildUnifiedRows(diff: FileDiff): UnifiedRow[] {
           rows.push({
             type: 'line',
             key: `${hunk.id}-a-${idx}-${a}`,
+            hunkId: hunk.id,
+            lineIndex: idx + block.deleteLines.length + a,
             kind: al.kind,
             oldLine: al.oldLine,
             newLine: al.newLine,
@@ -223,6 +232,8 @@ export function buildUnifiedRows(diff: FileDiff): UnifiedRow[] {
       rows.push({
         type: 'line',
         key: `${hunk.id}-c-${idx}`,
+        hunkId: hunk.id,
+        lineIndex: idx,
         kind: line.kind,
         oldLine: line.oldLine,
         newLine: line.newLine,
@@ -268,8 +279,11 @@ export function buildSplitRows(diff: FileDiff): SplitRow[] {
           rows.push({
             type: 'split-line',
             key: `${hunk.id}-s-${idx}-${k}`,
+            hunkId: hunk.id,
             left: dl
               ? {
+                  hunkId: hunk.id,
+                  lineIndex: idx + k,
                   kind: dl.kind,
                   lineNumber: dl.oldLine,
                   content: dl.content,
@@ -278,6 +292,8 @@ export function buildSplitRows(diff: FileDiff): SplitRow[] {
               : null,
             right: al
               ? {
+                  hunkId: hunk.id,
+                  lineIndex: idx + block.deleteLines.length + k,
                   kind: al.kind,
                   lineNumber: al.newLine,
                   content: al.content,
@@ -295,7 +311,10 @@ export function buildSplitRows(diff: FileDiff): SplitRow[] {
         rows.push({
           type: 'split-line',
           key: `${hunk.id}-nn-${idx}`,
+          hunkId: hunk.id,
           left: {
+            hunkId: hunk.id,
+            lineIndex: idx,
             kind: 'noNewline',
             lineNumber: null,
             content: line.content,
@@ -306,12 +325,17 @@ export function buildSplitRows(diff: FileDiff): SplitRow[] {
         rows.push({
           type: 'split-line',
           key: `${hunk.id}-c-${idx}`,
+          hunkId: hunk.id,
           left: {
+            hunkId: hunk.id,
+            lineIndex: idx,
             kind: line.kind,
             lineNumber: line.oldLine,
             content: line.content,
           },
           right: {
+            hunkId: hunk.id,
+            lineIndex: idx,
             kind: line.kind,
             lineNumber: line.newLine,
             content: line.content,
