@@ -1,8 +1,16 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
+
+use crate::git::diff::MAX_DIFF_BYTES;
+
+pub const MAX_UNTRACKED_STAT_FILES: usize = 256;
+pub const MAX_UNTRACKED_STAT_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+const BINARY_PROBE_LEN: usize = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -11,6 +19,8 @@ pub struct StatusFile {
     pub orig_path: Option<String>,
     pub status: String,
     pub staged: bool,
+    pub additions: Option<u32>,
+    pub deletions: Option<u32>,
     /// HEAD / 暂存区对象哈希与工作区文件戳：供前端图片预览按内容缓存，避免无关刷新重复读取
     pub head_oid: Option<String>,
     pub index_oid: Option<String>,
@@ -24,6 +34,8 @@ impl StatusFile {
             orig_path,
             status,
             staged,
+            additions: None,
+            deletions: None,
             head_oid: None,
             index_oid: None,
             worktree_stamp: None,
@@ -35,6 +47,124 @@ impl StatusFile {
         self.index_oid = Some(index_oid.to_string());
         self
     }
+}
+
+/// 按文件路径回填 `--numstat` 统计的增删行数（跳过未跟踪与冲突条目）。
+pub fn merge_status_numstat(
+    files: &mut [StatusFile],
+    stats: &HashMap<String, (Option<u32>, Option<u32>)>,
+) {
+    for file in files {
+        if file.status == "?" || file.status == "U" {
+            continue;
+        }
+        if let Some(&(additions, deletions)) = stats.get(&file.path) {
+            file.additions = additions;
+            file.deletions = deletions;
+        }
+    }
+}
+
+/// 流式统计未跟踪文件行数与读取字节数；遇到二进制空字节、超限或非普通文件返回 None。
+pub fn count_untracked_file_lines(path: &Path) -> (Option<u32>, u64) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (None, 0);
+    };
+    if meta.file_type().is_symlink() {
+        return (Some(1), 0);
+    }
+    if !meta.is_file() {
+        return (None, 0);
+    }
+    let len = meta.len();
+    if len == 0 {
+        return (Some(0), 0);
+    }
+    if len > MAX_DIFF_BYTES as u64 {
+        return (None, 0);
+    }
+
+    let Ok(mut file) = File::open(path) else {
+        return (None, 0);
+    };
+
+    let mut buf = [0u8; BINARY_PROBE_LEN];
+    let mut total_read: u64 = 0;
+    let mut newlines: u64 = 0;
+    let mut last_byte: Option<u8> = None;
+
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let next_total = total_read.saturating_add(n as u64);
+                if next_total > MAX_DIFF_BYTES as u64 {
+                    return (None, next_total);
+                }
+                if total_read < BINARY_PROBE_LEN as u64 {
+                    let probe_end = (BINARY_PROBE_LEN as u64 - total_read).min(n as u64) as usize;
+                    if buf[..probe_end].contains(&0) {
+                        return (None, next_total);
+                    }
+                }
+                newlines += buf[..n].iter().filter(|&&b| b == b'\n').count() as u64;
+                last_byte = Some(buf[n - 1]);
+                total_read = next_total;
+            }
+            Err(_) => return (None, total_read),
+        }
+    }
+
+    if total_read == 0 {
+        return (Some(0), 0);
+    }
+
+    let lines = newlines + u64::from(last_byte != Some(b'\n'));
+    (Some(lines.min(u32::MAX as u64) as u32), total_read)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeMetaEntry {
+    pub stamp: Option<String>,
+    pub untracked_additions: Option<u32>,
+}
+
+/// 批量采集工作区文件戳与受预算保护的未跟踪文件行数（entries: `(rel_path, need_stamp, is_untracked)`）。
+pub fn collect_worktree_metadata(
+    repo_path: &Path,
+    entries: &[(String, bool, bool)],
+) -> Vec<WorktreeMetaEntry> {
+    let mut results = Vec::with_capacity(entries.len());
+    let mut untracked_files: usize = 0;
+    let mut untracked_bytes: u64 = 0;
+
+    for (rel_path, need_stamp, is_untracked) in entries {
+        let full_path = repo_path.join(rel_path);
+        let stamp = if *need_stamp {
+            worktree_stamp(&full_path)
+        } else {
+            None
+        };
+
+        let untracked_additions = if *is_untracked
+            && untracked_files < MAX_UNTRACKED_STAT_FILES
+            && untracked_bytes < MAX_UNTRACKED_STAT_TOTAL_BYTES
+        {
+            untracked_files += 1;
+            let (lines, bytes_read) = count_untracked_file_lines(&full_path);
+            untracked_bytes = untracked_bytes.saturating_add(bytes_read);
+            lines
+        } else {
+            None
+        };
+
+        results.push(WorktreeMetaEntry {
+            stamp,
+            untracked_additions,
+        });
+    }
+
+    results
 }
 
 /// 工作区文件戳（修改时间纳秒 + 字节数），文件不存在或非普通文件时返回 None。
@@ -388,5 +518,71 @@ mod tests {
         let status = parse_porcelain_v2_z(raw);
         assert!(status.is_detached);
         assert_eq!(status.branch, "");
+    }
+
+    #[test]
+    fn counts_untracked_file_lines_across_text_binary_size_and_special_entries() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let empty = dir.path().join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(count_untracked_file_lines(&empty), (Some(0), 0));
+
+        let lf = dir.path().join("lf.txt");
+        std::fs::write(&lf, b"line1\nline2\n").unwrap();
+        assert_eq!(count_untracked_file_lines(&lf), (Some(2), 12));
+
+        let crlf = dir.path().join("crlf.txt");
+        std::fs::write(&crlf, b"a\r\nb\r\n").unwrap();
+        assert_eq!(count_untracked_file_lines(&crlf), (Some(2), 6));
+
+        let no_eol = dir.path().join("no_eol.txt");
+        std::fs::write(&no_eol, b"first\nsecond").unwrap();
+        assert_eq!(count_untracked_file_lines(&no_eol), (Some(2), 12));
+
+        let bin = dir.path().join("bin.dat");
+        std::fs::write(&bin, b"PNG\x00data").unwrap();
+        assert_eq!(count_untracked_file_lines(&bin).0, None);
+
+        let too_large = dir.path().join("huge.txt");
+        std::fs::write(&too_large, vec![b'a'; MAX_DIFF_BYTES + 1]).unwrap();
+        assert_eq!(count_untracked_file_lines(&too_large), (None, 0));
+
+        let sub_dir = dir.path().join("subdir");
+        std::fs::create_dir(&sub_dir).unwrap();
+        assert_eq!(count_untracked_file_lines(&sub_dir), (None, 0));
+        assert_eq!(count_untracked_file_lines(&dir.path().join("missing.txt")), (None, 0));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&lf, &link).unwrap();
+            assert_eq!(count_untracked_file_lines(&link), (Some(1), 0));
+        }
+    }
+
+    #[test]
+    fn merges_numstat_into_status_files_including_binary_reset() {
+        let mut files = vec![
+            StatusFile::new("src/a.rs".to_string(), None, "M".to_string(), true),
+            StatusFile::new("assets/logo.png".to_string(), None, "M".to_string(), false),
+            StatusFile::new("notes/todo.txt".to_string(), None, "?".to_string(), false),
+        ];
+        files[1].additions = Some(3);
+        files[1].deletions = Some(1);
+
+        let mut stats = HashMap::new();
+        stats.insert("src/a.rs".to_string(), (Some(12), Some(4)));
+        stats.insert("assets/logo.png".to_string(), (None, None));
+        stats.insert("notes/todo.txt".to_string(), (Some(99), Some(0)));
+
+        merge_status_numstat(&mut files, &stats);
+
+        assert_eq!(files[0].additions, Some(12));
+        assert_eq!(files[0].deletions, Some(4));
+        assert_eq!(files[1].additions, None);
+        assert_eq!(files[1].deletions, None);
+        assert_eq!(files[2].additions, None);
+        assert_eq!(files[2].deletions, None);
     }
 }

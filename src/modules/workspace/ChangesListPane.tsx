@@ -18,7 +18,11 @@ import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import type { RepoStatus, StatusFile } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { buildDefaultMergeCommitMessage } from './branch-helpers'
-import type { ChangesReviewDisplayMode } from './changes-review-helpers'
+import {
+  resolveChangeFileStats,
+  sumStatusStats,
+  type ChangesReviewDisplayMode,
+} from './changes-review-helpers'
 import { formatFileDir } from './diff-helpers'
 import { resolveWorkingImageSources } from './image-helpers'
 import { useCanvasBackground } from './image-preview'
@@ -53,6 +57,9 @@ type FlatRow =
       key: string
       group: 'staged' | 'unstaged'
       count: number
+      additions: number
+      deletions: number
+      showGroupStats: boolean
       collapsed: boolean
     }
   | {
@@ -147,6 +154,15 @@ export function ChangesListPane({
     () => sortChangesWithConflictsFirst(status?.unstaged ?? []),
     [status],
   )
+  const stagedStats = useMemo(() => sumStatusStats(staged), [staged])
+  const unstagedStats = useMemo(() => sumStatusStats(unstaged), [unstaged])
+  const totalStats = useMemo(
+    () => ({
+      additions: stagedStats.additions + unstagedStats.additions,
+      deletions: stagedStats.deletions + unstagedStats.deletions,
+    }),
+    [stagedStats, unstagedStats],
+  )
   const unresolvedCount = useMemo(
     () => unstaged.filter((file) => file.status === 'U').length,
     [unstaged],
@@ -155,12 +171,17 @@ export function ChangesListPane({
 
   const flatRows = useMemo<FlatRow[]>(() => {
     const rows: FlatRow[] = []
+    const hasBothGroups = staged.length > 0 && unstaged.length > 0
     if (staged.length > 0) {
       rows.push({
         type: 'header',
         key: 'header-staged',
         group: 'staged',
         count: staged.length,
+        additions: stagedStats.additions,
+        deletions: stagedStats.deletions,
+        showGroupStats:
+          hasBothGroups && (stagedStats.additions > 0 || stagedStats.deletions > 0),
         collapsed: stagedCollapsed,
       })
       if (!stagedCollapsed) {
@@ -180,6 +201,10 @@ export function ChangesListPane({
         key: 'header-unstaged',
         group: 'unstaged',
         count: unstaged.length,
+        additions: unstagedStats.additions,
+        deletions: unstagedStats.deletions,
+        showGroupStats:
+          hasBothGroups && (unstagedStats.additions > 0 || unstagedStats.deletions > 0),
         collapsed: unstagedCollapsed,
       })
       if (!unstagedCollapsed) {
@@ -194,7 +219,7 @@ export function ChangesListPane({
     }
 
     return rows
-  }, [staged, unstaged, stagedCollapsed, unstagedCollapsed])
+  }, [staged, unstaged, stagedCollapsed, unstagedCollapsed, stagedStats, unstagedStats])
 
   const virtualizer = useVirtualizer({
     count: flatRows.length,
@@ -296,6 +321,37 @@ export function ChangesListPane({
         </div>
       </div>
 
+      {/* 工作区增删总行数汇总条 */}
+      {totalCount > 0 && (totalStats.additions > 0 || totalStats.deletions > 0) && (() => {
+        const lineTotal = totalStats.additions + totalStats.deletions
+        const addPct = lineTotal > 0 ? (totalStats.additions / lineTotal) * 100 : 0
+        const delPct = lineTotal > 0 ? (totalStats.deletions / lineTotal) * 100 : 0
+        const statsLabel = t('workspace.changes.lineStatsAria', totalStats)
+        return (
+          <div
+            title={statsLabel}
+            aria-label={statsLabel}
+            className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4"
+          >
+            <span className="type-meta-mono flex items-center gap-2 tabular-nums">
+              <span className="text-[var(--success)]">+{totalStats.additions}</span>
+              <span className="text-[var(--danger)]">−{totalStats.deletions}</span>
+            </span>
+            <span
+              aria-hidden="true"
+              className="flex h-1 w-14 shrink-0 overflow-hidden rounded-[var(--radius-pill)] bg-[var(--surface-raised)]"
+            >
+              {totalStats.additions > 0 && (
+                <span style={{ width: `${addPct}%` }} className="h-full bg-[var(--success)]" />
+              )}
+              {totalStats.deletions > 0 && (
+                <span style={{ width: `${delPct}%` }} className="h-full bg-[var(--danger)]" />
+              )}
+            </span>
+          </div>
+        )
+      })()}
+
       {/* 合并进行中状态横幅（MERGE_HEAD） */}
       {isMerging && (
         <div className="mx-3 mt-3 shrink-0 space-y-2 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2.5">
@@ -395,6 +451,12 @@ export function ChangesListPane({
                       <span className="type-meta-mono text-[var(--text-tertiary)]">
                         {row.count}
                       </span>
+                      {row.showGroupStats && (
+                        <span className="type-meta-mono ml-1 flex shrink-0 items-center gap-1 tabular-nums">
+                          <span className="text-[var(--success)]">+{row.additions}</span>
+                          <span className="text-[var(--danger)]">−{row.deletions}</span>
+                        </span>
+                      )}
                     </button>
 
                     <button
@@ -420,6 +482,7 @@ export function ChangesListPane({
               const statusColor =
                 STATUS_BADGE_CLASSES[file.status] ?? 'text-[var(--text-tertiary)]'
               const imageSources = resolveWorkingImageSources(file)
+              const fileStats = resolveChangeFileStats(file)
 
               return (
                 <div
@@ -441,11 +504,9 @@ export function ChangesListPane({
                     className={cn(
                       'focus-ring relative flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] border px-2 text-left cursor-pointer',
                       'transition-[color,background-color,border-color] duration-150',
-                      file.staged
-                        ? 'pr-8'
-                        : file.status === 'U'
-                          ? 'pr-8'
-                          : 'pr-14',
+                      file.staged || file.status === 'U'
+                        ? 'group-hover:pr-8 group-focus-within:pr-8'
+                        : 'group-hover:pr-14 group-focus-within:pr-14',
                       isSelected
                         ? 'border-transparent bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0.5 before:top-2 before:bottom-2 before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
                         : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
@@ -472,7 +533,8 @@ export function ChangesListPane({
                     <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
                       <span
                         className={cn(
-                          'type-compact shrink-0 truncate max-w-[65%] text-[var(--text-primary)]',
+                          'type-compact truncate text-[var(--text-primary)]',
+                          dirPath ? 'shrink-0 max-w-[65%]' : 'min-w-0',
                           isSelected && 'font-medium',
                         )}
                       >
@@ -484,10 +546,17 @@ export function ChangesListPane({
                         </span>
                       )}
                     </span>
+
+                    {fileStats && (
+                      <span className="type-meta-mono flex shrink-0 items-center gap-1 tabular-nums group-hover:hidden group-focus-within:hidden">
+                        <span className="text-[var(--success)]">+{fileStats.additions}</span>
+                        <span className="text-[var(--danger)]">−{fileStats.deletions}</span>
+                      </span>
+                    )}
                   </button>
 
                   {/* 悬停快捷操作 */}
-                  <div className="absolute right-1.5 flex items-center gap-0.5 opacity-0 transition-[opacity] duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+                  <div className="pointer-events-none absolute right-1.5 flex items-center gap-0.5 opacity-0 transition-[opacity] duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
                     {file.staged ? (
                       <Tooltip
                         content={t('workspace.changes.unstageFile')}

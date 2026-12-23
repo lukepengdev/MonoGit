@@ -703,4 +703,66 @@ describe('ChangesDedicatedReviewView', () => {
 
     expect(mockedRepoDiffFile).toHaveBeenCalledWith('/repos/MonoGit', 'src/app.ts', false, false)
   })
+
+  it('displays StatusFile line stats immediately in header, drawer, group headers, and single bar before diff loads and updates by scope', () => {
+    const mockedRepoDiffFile = vi.mocked(repoDiffFile)
+    const prevImpl = mockedRepoDiffFile.getMockImplementation()
+    mockedRepoDiffFile.mockImplementation(() => new Promise(() => {}))
+
+    try {
+      const stagedFile = makeStatusFile('src/staged.ts', {
+        staged: true,
+        additions: 12,
+        deletions: 4,
+      })
+      const unstagedFile = makeStatusFile('src/app.ts', {
+        staged: false,
+        additions: 5,
+        deletions: 2,
+      })
+
+      const baseProps = buildProps({
+        status: makeStatus({ staged: [stagedFile], unstaged: [unstagedFile] }),
+        activeFileKey: changeFileKey(unstagedFile),
+        seedDiff: null,
+        scope: 'all',
+      })
+      renderView(baseProps)
+
+      const headerEl = container.querySelector('header')
+      const asideEl = container.querySelector('aside')
+      expect(headerEl?.textContent).toContain('+17')
+      expect(headerEl?.textContent).toContain('−6')
+      expect(asideEl?.textContent).toContain('+17')
+      expect(asideEl?.textContent).toContain('−6')
+      expect(asideEl?.textContent).toContain('+12')
+      expect(asideEl?.textContent).toContain('−4')
+      expect(asideEl?.textContent).toContain('+5')
+      expect(asideEl?.textContent).toContain('−2')
+      expect(container.textContent).toContain('+5')
+      expect(container.textContent).toContain('−2')
+
+      // 切换范围为「已暂存」，抽屉汇总与文件列表立即切换为仅已暂存统计，顶栏仍显示仓库总计
+      renderView({
+        ...baseProps,
+        scope: 'staged',
+        activeFileKey: changeFileKey(stagedFile),
+      })
+
+      const stagedHeaderEl = container.querySelector('header')
+      const stagedAsideEl = container.querySelector('aside')
+      expect(stagedHeaderEl?.textContent).toContain('+17')
+      expect(stagedHeaderEl?.textContent).toContain('−6')
+      expect(stagedAsideEl?.textContent).toContain('+12')
+      expect(stagedAsideEl?.textContent).toContain('−4')
+      expect(stagedAsideEl?.textContent).not.toContain('+17')
+      expect(stagedAsideEl?.textContent).not.toContain('+5')
+    } finally {
+      if (prevImpl) {
+        mockedRepoDiffFile.mockImplementation(prevImpl)
+      } else {
+        mockedRepoDiffFile.mockReset()
+      }
+    }
+  })
 })

@@ -151,6 +151,50 @@ export function isChangeFileExpanded(
   return autoCollapseChangeReason(file, totalFiles) === null
 }
 
+export interface LineDiffStats {
+  additions: number
+  deletions: number
+}
+
+/** 汇总工作区变更文件列表的新增与删除总行数。 */
+export function sumStatusStats(
+  files: readonly Pick<StatusFile, 'additions' | 'deletions'>[],
+): LineDiffStats {
+  let additions = 0
+  let deletions = 0
+  for (const file of files) {
+    additions += file.additions ?? 0
+    deletions += file.deletions ?? 0
+  }
+  return { additions, deletions }
+}
+
+/** 解析单个工作区文件的增删行数：已加载正常文本 Diff 优先，否则回退至 StatusFile 统计。 */
+export function resolveChangeFileStats(
+  file: Pick<StatusFile, 'additions' | 'deletions'>,
+  diffState?: FileDiffState,
+): LineDiffStats | null {
+  if (diffState?.status === 'ready') {
+    if (diffState.diff.isBinary) return null
+    if (!diffState.diff.tooLarge) {
+      return {
+        additions: diffState.diff.additions,
+        deletions: diffState.diff.deletions,
+      }
+    }
+  }
+  if (
+    (file.additions !== undefined && file.additions !== null) ||
+    (file.deletions !== undefined && file.deletions !== null)
+  ) {
+    return {
+      additions: file.additions ?? 0,
+      deletions: file.deletions ?? 0,
+    }
+  }
+  return null
+}
+
 /** 判断差异状态是否包含可执行 Hunk 操作的正常文本差异 */
 export function getReadyChangeDiff(
   diffs: ReadonlyMap<string, FileDiffState>,

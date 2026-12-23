@@ -47,8 +47,8 @@ use remote::{
 };
 use stash::{parse_stash_list, validate_stash_ref, StashEntry};
 use status::{
-    count_changed_paths, parse_last_commit_line, parse_porcelain_v2_z, RepoStatus,
-    RepoStatusSummary,
+    collect_worktree_metadata, count_changed_paths, merge_status_numstat, parse_last_commit_line,
+    parse_porcelain_v2_z, RepoStatus, RepoStatusSummary,
 };
 use tag::{parse_tags_output, validate_tag_name, TagInfo};
 use worktree::{count_porcelain_v1_z_changes, parse_worktree_list_porcelain_z, WorktreeInfo};
@@ -234,10 +234,81 @@ impl GitService {
         if status.branch.is_empty() {
             status.branch = "HEAD".to_string();
         }
-        for file in status.unstaged.iter_mut().filter(|f| f.status != "D") {
-            file.worktree_stamp = status::worktree_stamp(&repo_path.join(&file.path));
+
+        let need_staged_stats = !status.staged.is_empty();
+        let need_unstaged_stats = status
+            .unstaged
+            .iter()
+            .any(|f| f.status != "?" && f.status != "U");
+        let worktree_inputs: Vec<(String, bool, bool)> = status
+            .unstaged
+            .iter()
+            .map(|f| (f.path.clone(), f.status != "D", f.status == "?"))
+            .collect();
+        let repo_path_owned = repo_path.to_path_buf();
+
+        let staged_stats_fut = async {
+            if !need_staged_stats {
+                return None;
+            }
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["diff", "--cached", "--no-ext-diff", "--numstat", "-M", "-z"],
+                GIT_IO_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|out| parse_numstat_z(&out))
+        };
+
+        let unstaged_stats_fut = async {
+            if !need_unstaged_stats {
+                return None;
+            }
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["diff", "--no-ext-diff", "--numstat", "-M", "-z"],
+                GIT_IO_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|out| parse_numstat_z(&out))
+        };
+
+        let worktree_meta_fut = async {
+            if worktree_inputs.is_empty() {
+                return Vec::new();
+            }
+            tokio::task::spawn_blocking(move || {
+                collect_worktree_metadata(&repo_path_owned, &worktree_inputs)
+            })
+            .await
+            .unwrap_or_default()
+        };
+
+        let (staged_stats, unstaged_stats, worktree_meta, merge_state) = tokio::join!(
+            staged_stats_fut,
+            unstaged_stats_fut,
+            worktree_meta_fut,
+            self.read_merge_state(repo_path),
+        );
+
+        if let Some(stats) = staged_stats.as_ref() {
+            merge_status_numstat(&mut status.staged, stats);
         }
-        if let Some((merge_head, merge_message)) = self.read_merge_state(repo_path).await {
+        if let Some(stats) = unstaged_stats.as_ref() {
+            merge_status_numstat(&mut status.unstaged, stats);
+        }
+        for (file, meta) in status.unstaged.iter_mut().zip(worktree_meta) {
+            file.worktree_stamp = meta.stamp;
+            if file.status == "?" {
+                if let Some(lines) = meta.untracked_additions {
+                    file.additions = Some(lines);
+                    file.deletions = Some(0);
+                }
+            }
+        }
+        if let Some((merge_head, merge_message)) = merge_state {
             status.is_merging = true;
             status.merge_head = Some(merge_head);
             status.merge_message = merge_message;
@@ -5757,5 +5828,118 @@ mod tests {
             .unwrap_err();
         assert_eq!(cancel_err.0, RemoteErrorKind::Cancelled);
         assert!(!prepared_cancel.target_path.exists());
+    }
+
+    #[tokio::test]
+    async fn status_reports_line_stats_for_staged_unstaged_dual_renamed_and_untracked() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        // 1. 初始提交前（unborn HEAD）暂存文件即可采集行数
+        std::fs::write(dir.path().join("init.txt"), "one\ntwo\nthree\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let unborn_status = git.status(dir.path()).await.unwrap();
+        assert_eq!(unborn_status.staged.len(), 1);
+        assert_eq!(unborn_status.staged[0].additions, Some(3));
+        assert_eq!(unborn_status.staged[0].deletions, Some(0));
+
+        // 创建初始提交作为后续比较基线
+        std::fs::write(dir.path().join("dual.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        std::fs::write(
+            dir.path().join("rename_old.txt"),
+            "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("delete_staged.txt"), "d1\nd2\n").unwrap();
+        std::fs::write(dir.path().join("delete_unstaged.txt"), "u1\nu2\nu3\n").unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"\x89PNG\x00\x01").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: seed").await.unwrap();
+
+        // 2. 构造暂存变更：新增、重命名+修改、删除、二进制修改、MM 暂存部分
+        std::fs::write(dir.path().join("staged_new.txt"), "n1\nn2\n").unwrap();
+        std::fs::remove_file(dir.path().join("rename_old.txt")).unwrap();
+        std::fs::write(
+            dir.path().join("rename_new.txt"),
+            "line1\nline2\nline3\nline4-edited\nline5\nline6\nline7\nline8\nline9\n",
+        )
+        .unwrap();
+        std::fs::remove_file(dir.path().join("delete_staged.txt")).unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"\x89PNG\x00\x02\x03").unwrap();
+        std::fs::write(dir.path().join("dual.txt"), "alpha\nbeta-staged\ngamma\ndelta\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+
+        // 3. 构造未暂存变更：MM 工作区部分、删除、中文路径无尾换行未跟踪文本、空未跟踪、二进制未跟踪
+        std::fs::write(
+            dir.path().join("dual.txt"),
+            "alpha\nbeta-staged\ndelta\nepsilon\n",
+        )
+        .unwrap();
+        std::fs::remove_file(dir.path().join("delete_unstaged.txt")).unwrap();
+        std::fs::create_dir_all(dir.path().join("笔记")).unwrap();
+        std::fs::write(dir.path().join("笔记/说明.md"), "第一行\r\n第二行").unwrap();
+        std::fs::write(dir.path().join("empty.txt"), b"").unwrap();
+        std::fs::write(dir.path().join("untracked.bin"), b"\x00\x01\x02").unwrap();
+
+        let status = git.status(dir.path()).await.unwrap();
+
+        fn find_file<'a>(list: &'a [status::StatusFile], path: &str) -> &'a status::StatusFile {
+            list.iter()
+                .find(|item| item.path == path)
+                .unwrap_or_else(|| panic!("missing status file {path}"))
+        }
+
+        let staged_new = find_file(&status.staged, "staged_new.txt");
+        assert_eq!((staged_new.additions, staged_new.deletions), (Some(2), Some(0)));
+
+        let renamed = find_file(&status.staged, "rename_new.txt");
+        assert_eq!(renamed.status, "R");
+        assert_eq!((renamed.additions, renamed.deletions), (Some(2), Some(1)));
+
+        let deleted_staged = find_file(&status.staged, "delete_staged.txt");
+        assert_eq!(
+            (deleted_staged.additions, deleted_staged.deletions),
+            (Some(0), Some(2))
+        );
+
+        let bin_staged = find_file(&status.staged, "bin.dat");
+        assert_eq!((bin_staged.additions, bin_staged.deletions), (None, None));
+
+        let dual_staged = find_file(&status.staged, "dual.txt");
+        assert_eq!(
+            (dual_staged.additions, dual_staged.deletions),
+            (Some(2), Some(1))
+        );
+
+        let dual_unstaged = find_file(&status.unstaged, "dual.txt");
+        assert_eq!(
+            (dual_unstaged.additions, dual_unstaged.deletions),
+            (Some(1), Some(1))
+        );
+
+        let deleted_unstaged = find_file(&status.unstaged, "delete_unstaged.txt");
+        assert_eq!(
+            (deleted_unstaged.additions, deleted_unstaged.deletions),
+            (Some(0), Some(3))
+        );
+
+        let untracked_zh = find_file(&status.unstaged, "笔记/说明.md");
+        assert_eq!(
+            (untracked_zh.additions, untracked_zh.deletions),
+            (Some(2), Some(0))
+        );
+
+        let untracked_empty = find_file(&status.unstaged, "empty.txt");
+        assert_eq!(
+            (untracked_empty.additions, untracked_empty.deletions),
+            (Some(0), Some(0))
+        );
+
+        let untracked_bin = find_file(&status.unstaged, "untracked.bin");
+        assert_eq!(
+            (untracked_bin.additions, untracked_bin.deletions),
+            (None, None)
+        );
     }
 }

@@ -40,7 +40,9 @@ import {
   buildScopedChangeFiles,
   changeFileKey,
   getReadyChangeDiff,
+  resolveChangeFileStats,
   resolveNextActiveChangeIndex,
+  sumStatusStats,
   type ChangesReviewDisplayMode,
   type ChangesReviewScope,
 } from './changes-review-helpers'
@@ -103,6 +105,8 @@ type RailRow =
       key: string
       group: 'staged' | 'unstaged'
       count: number
+      additions: number
+      deletions: number
     }
   | {
       type: 'file'
@@ -188,6 +192,16 @@ export function ChangesDedicatedReviewView({
   const stagedCount = status?.staged.length ?? 0
   const unstagedCount = status?.unstaged.length ?? 0
   const totalCount = stagedCount + unstagedCount
+  const stagedStats = useMemo(() => sumStatusStats(status?.staged ?? []), [status])
+  const unstagedStats = useMemo(() => sumStatusStats(status?.unstaged ?? []), [status])
+  const totalStats = useMemo(
+    () => ({
+      additions: stagedStats.additions + unstagedStats.additions,
+      deletions: stagedStats.deletions + unstagedStats.deletions,
+    }),
+    [stagedStats, unstagedStats],
+  )
+  const scopedStats = useMemo(() => sumStatusStats(scopedFiles), [scopedFiles])
   const isMerging = Boolean(status?.isMerging)
   const unresolvedCount = useMemo(
     () => (status?.unstaged ?? []).filter((file) => file.status === 'U').length,
@@ -243,12 +257,26 @@ export function ChangesDedicatedReviewView({
       const stagedItems = scopedFiles.filter((file) => file.staged)
       const unstagedItems = scopedFiles.filter((file) => !file.staged)
       const rows: RailRow[] = [
-        { type: 'header', key: 'hdr:staged', group: 'staged', count: stagedItems.length },
+        {
+          type: 'header',
+          key: 'hdr:staged',
+          group: 'staged',
+          count: stagedItems.length,
+          additions: stagedStats.additions,
+          deletions: stagedStats.deletions,
+        },
         ...stagedItems.map((file) => {
           const key = changeFileKey(file)
           return { type: 'file' as const, key, fileKey: key, file }
         }),
-        { type: 'header', key: 'hdr:unstaged', group: 'unstaged', count: unstagedItems.length },
+        {
+          type: 'header',
+          key: 'hdr:unstaged',
+          group: 'unstaged',
+          count: unstagedItems.length,
+          additions: unstagedStats.additions,
+          deletions: unstagedStats.deletions,
+        },
         ...unstagedItems.map((file) => {
           const key = changeFileKey(file)
           return { type: 'file' as const, key, fileKey: key, file }
@@ -260,7 +288,7 @@ export function ChangesDedicatedReviewView({
       const key = changeFileKey(file)
       return { type: 'file', key, fileKey: key, file }
     })
-  }, [scope, scopedFiles, stagedCount, unstagedCount])
+  }, [scope, scopedFiles, stagedCount, unstagedCount, stagedStats, unstagedStats])
 
   const svgSourceKeys = useMemo(
     () =>
@@ -559,6 +587,7 @@ export function ChangesDedicatedReviewView({
     const { fullPath } = formatCommitFileDisplay(activeFile)
     const statusColor = STATUS_BADGE_CLASSES[activeFile.status] ?? 'text-[var(--text-tertiary)]'
     const absolutePath = `${repoPath}/${activeFile.path}`
+    const activeStats = resolveChangeFileStats(activeFile, diffState)
 
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)]">
@@ -594,10 +623,10 @@ export function ChangesDedicatedReviewView({
                 {imageFormatLabel(activeFile.path)}
               </span>
             ) : (
-              readyDiff && (
+              activeStats && (
                 <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
-                  <span className="text-[var(--success)]">+{readyDiff.additions}</span>
-                  <span className="text-[var(--danger)]">−{readyDiff.deletions}</span>
+                  <span className="text-[var(--success)]">+{activeStats.additions}</span>
+                  <span className="text-[var(--danger)]">−{activeStats.deletions}</span>
                 </span>
               )
             )}
@@ -1026,6 +1055,13 @@ export function ChangesDedicatedReviewView({
             })}
           </span>
 
+          {(totalStats.additions > 0 || totalStats.deletions > 0) && (
+            <span className="type-meta-mono hidden shrink-0 items-center gap-1.5 tabular-nums lg:inline-flex">
+              <span className="text-[var(--success)]">+{totalStats.additions}</span>
+              <span className="text-[var(--danger)]">−{totalStats.deletions}</span>
+            </span>
+          )}
+
           {isMerging && (
             <CapsuleBadge variant="warning" dot className="hidden sm:inline-flex">
               {t('workspace.merge.mergingBadge')}
@@ -1156,9 +1192,17 @@ export function ChangesDedicatedReviewView({
         {drawerOpen && (
           <aside className="flex w-[240px] shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg)] max-sm:absolute max-sm:inset-y-0 max-sm:left-0 max-sm:z-30 max-sm:shadow-[var(--shadow-elevated)] lg:w-[256px]">
             <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5">
-              <span className="type-compact-medium truncate text-[var(--text-primary)]">
-                {t('review.filesSummary', { count: scopedFiles.length })}
-              </span>
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="type-compact-medium truncate text-[var(--text-primary)]">
+                  {t('review.filesSummary', { count: scopedFiles.length })}
+                </span>
+                {(scopedStats.additions > 0 || scopedStats.deletions > 0) && (
+                  <span className="type-meta-mono flex shrink-0 items-center gap-1 tabular-nums">
+                    <span className="text-[var(--success)]">+{scopedStats.additions}</span>
+                    <span className="text-[var(--danger)]">−{scopedStats.deletions}</span>
+                  </span>
+                )}
+              </div>
               {(showQuickStageAll || showQuickUnstageAll || (scope === 'all' && stagedCount > 0)) && (
                 <button
                   type="button"
@@ -1215,16 +1259,24 @@ export function ChangesDedicatedReviewView({
                             width: '100%',
                             transform: `translateY(${vItem.start}px)`,
                           }}
-                          className="flex h-7 items-center justify-between px-2.5 pt-1"
+                          className="flex h-7 items-center justify-between gap-2 px-2.5 pt-1"
                         >
-                          <span className="type-meta font-medium text-[var(--text-tertiary)]">
-                            {row.group === 'staged'
-                              ? t('workspace.changes.stagedGroup')
-                              : t('workspace.changes.unstagedGroup')}
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span className="type-meta font-medium text-[var(--text-tertiary)]">
+                              {row.group === 'staged'
+                                ? t('workspace.changes.stagedGroup')
+                                : t('workspace.changes.unstagedGroup')}
+                            </span>
+                            <span className="type-meta-mono tabular-nums text-[var(--text-quaternary)]">
+                              {row.count}
+                            </span>
                           </span>
-                          <span className="type-meta-mono tabular-nums text-[var(--text-quaternary)]">
-                            {row.count}
-                          </span>
+                          {(row.additions > 0 || row.deletions > 0) && (
+                            <span className="type-meta-mono flex shrink-0 items-center gap-1 tabular-nums">
+                              <span className="text-[var(--success)]">+{row.additions}</span>
+                              <span className="text-[var(--danger)]">−{row.deletions}</span>
+                            </span>
+                          )}
                         </div>
                       )
                     }
@@ -1235,10 +1287,10 @@ export function ChangesDedicatedReviewView({
                     const statusColor =
                       STATUS_BADGE_CLASSES[file.status] ?? 'text-[var(--text-tertiary)]'
                     const fileIsImage = isImagePath(file.path) && file.status !== 'U'
-                    const itemReadyDiff = getReadyChangeDiff(diffs, file)
                     const itemDiffState = diffs.get(fileKey)
                     const itemIsBinary =
                       itemDiffState?.status === 'ready' && itemDiffState.diff.isBinary
+                    const itemStats = resolveChangeFileStats(file, itemDiffState)
 
                     return (
                       <div
@@ -1309,13 +1361,13 @@ export function ChangesDedicatedReviewView({
                               BIN
                             </span>
                           ) : (
-                            itemReadyDiff && (
+                            itemStats && (
                               <span className="type-meta-mono flex shrink-0 items-center gap-1 tabular-nums group-hover:hidden group-focus-within:hidden">
                                 <span className="text-[var(--success)]">
-                                  +{itemReadyDiff.additions}
+                                  +{itemStats.additions}
                                 </span>
                                 <span className="text-[var(--danger)]">
-                                  −{itemReadyDiff.deletions}
+                                  −{itemStats.deletions}
                                 </span>
                               </span>
                             )

@@ -7,7 +7,9 @@ import {
   changeFileKey,
   changeFileSignature,
   isChangeFileExpanded,
+  resolveChangeFileStats,
   resolveNextActiveChangeIndex,
+  sumStatusStats,
 } from '../changes-review-helpers'
 import type { FileDiffState } from '../commit-review-helpers'
 
@@ -306,5 +308,64 @@ describe('buildChangesReviewRows', () => {
     expect(split.rows[2]).toMatchObject({
       type: 'split-line',
     })
+  })
+})
+
+describe('sumStatusStats & resolveChangeFileStats', () => {
+  it('sums additions and deletions across status files safely', () => {
+    expect(sumStatusStats([])).toEqual({ additions: 0, deletions: 0 })
+    expect(
+      sumStatusStats([
+        makeStatusFile('src/a.ts', { additions: 5, deletions: 2 }),
+        makeStatusFile('assets/logo.png', { additions: null, deletions: null }),
+        makeStatusFile('src/b.ts', { additions: undefined, deletions: 3 }),
+        makeStatusFile('src/c.ts', { additions: 4, deletions: undefined }),
+      ]),
+    ).toEqual({ additions: 9, deletions: 5 })
+  })
+
+  it('prefers ready non-large diff stats, hides binary stats, and falls back to StatusFile stats', () => {
+    const fileWithStats = makeStatusFile('src/a.ts', { additions: 10, deletions: 4 })
+    const fileWithoutStats = makeStatusFile('src/b.ts')
+    const fileWithZero = makeStatusFile('src/empty.txt', { additions: 0, deletions: 0 })
+
+    // 未加载 Diff 时回退到 StatusFile 统计
+    expect(resolveChangeFileStats(fileWithStats)).toEqual({ additions: 10, deletions: 4 })
+    expect(resolveChangeFileStats(fileWithStats, { status: 'loading' })).toEqual({
+      additions: 10,
+      deletions: 4,
+    })
+    expect(resolveChangeFileStats(fileWithoutStats)).toBeNull()
+    expect(resolveChangeFileStats(fileWithZero)).toEqual({ additions: 0, deletions: 0 })
+
+    // 已加载正常 Diff 优先于 StatusFile 统计
+    expect(
+      resolveChangeFileStats(fileWithStats, {
+        status: 'ready',
+        diff: makeDiff('src/a.ts', { additions: 12, deletions: 6 }),
+      }),
+    ).toEqual({ additions: 12, deletions: 6 })
+
+    // 二进制 Diff 返回 null（即使 StatusFile 曾带数值）
+    expect(
+      resolveChangeFileStats(fileWithStats, {
+        status: 'ready',
+        diff: makeDiff('src/a.ts', { isBinary: true, additions: 0, deletions: 0, hunks: [] }),
+      }),
+    ).toBeNull()
+
+    // tooLarge 的 Diff 回退至 StatusFile 统计（或 null）
+    expect(
+      resolveChangeFileStats(fileWithStats, {
+        status: 'ready',
+        diff: makeDiff('src/a.ts', { tooLarge: true, additions: 0, deletions: 0, hunks: [] }),
+      }),
+    ).toEqual({ additions: 10, deletions: 4 })
+    expect(
+      resolveChangeFileStats(fileWithoutStats, {
+        status: 'ready',
+        diff: makeDiff('src/b.ts', { tooLarge: true, additions: 0, deletions: 0, hunks: [] }),
+      }),
+    ).toBeNull()
   })
 })

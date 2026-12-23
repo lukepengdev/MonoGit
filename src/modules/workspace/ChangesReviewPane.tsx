@@ -33,6 +33,8 @@ import {
   changeFileKey,
   getReadyChangeDiff,
   isChangeFileExpanded,
+  resolveChangeFileStats,
+  sumStatusStats,
   type ChangesReviewScope,
 } from './changes-review-helpers'
 import {
@@ -362,6 +364,8 @@ export function ChangesReviewPane({
     () => files.filter((file) => !file.staged && file.status !== 'U').map((file) => file.path),
     [files],
   )
+
+  const scopedStats = useMemo(() => sumStatusStats(files), [files])
 
   const allExpanded =
     files.length > 0 &&
@@ -936,21 +940,15 @@ export function ChangesReviewPane({
       files.map((file) => {
         const key = changeFileKey(file)
         const state = diffs.get(key)
-        const readyDiff = state?.status === 'ready' ? state.diff : null
+        const stats = resolveChangeFileStats(file, state)
         return {
           key,
           path: file.path,
           origPath: file.origPath,
           status: file.status,
-          additions:
-            readyDiff && !readyDiff.isBinary && !readyDiff.tooLarge
-              ? readyDiff.additions
-              : null,
-          deletions:
-            readyDiff && !readyDiff.isBinary && !readyDiff.tooLarge
-              ? readyDiff.deletions
-              : null,
-          isBinary: readyDiff ? readyDiff.isBinary : false,
+          additions: stats ? stats.additions : null,
+          deletions: stats ? stats.deletions : null,
+          isBinary: state?.status === 'ready' ? state.diff.isBinary : false,
         }
       }),
     [diffs, files],
@@ -974,7 +972,7 @@ export function ChangesReviewPane({
     const svgShowSource = isSvg && svgSourceKeys.has(fileKey)
     const showImageControls = isExpanded && isImage
     const isConflicted = !file.staged && file.status === 'U'
-    const readyDiff = getReadyChangeDiff(diffs, file)
+    const fileStats = resolveChangeFileStats(file, diffs.get(fileKey))
     const collapseLabel = !isExpanded ? formatCollapseLabel(collapseReason) : null
 
     return (
@@ -1047,15 +1045,15 @@ export function ChangesReviewPane({
             </CapsuleBadge>
           )}
 
-          {readyDiff ? (
+          {fileStats ? (
             <>
               <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
-                <span className="text-[var(--success)]">+{readyDiff.additions}</span>
-                <span className="text-[var(--danger)]">−{readyDiff.deletions}</span>
+                <span className="text-[var(--success)]">+{fileStats.additions}</span>
+                <span className="text-[var(--danger)]">−{fileStats.deletions}</span>
               </span>
               <ChangeRatioBar
-                additions={readyDiff.additions}
-                deletions={readyDiff.deletions}
+                additions={fileStats.additions}
+                deletions={fileStats.deletions}
                 widthClass="w-10 hidden lg:flex"
               />
             </>
@@ -1183,6 +1181,20 @@ export function ChangesReviewPane({
               unstaged: unstagedCount,
             })}
           </span>
+
+          {(scopedStats.additions > 0 || scopedStats.deletions > 0) && (
+            <>
+              <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
+                <span className="text-[var(--success)]">+{scopedStats.additions}</span>
+                <span className="text-[var(--danger)]">−{scopedStats.deletions}</span>
+              </span>
+              <ChangeRatioBar
+                additions={scopedStats.additions}
+                deletions={scopedStats.deletions}
+                widthClass="w-12 hidden sm:flex"
+              />
+            </>
+          )}
 
           {isMerging && (
             <CapsuleBadge variant="warning" dot>

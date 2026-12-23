@@ -61,6 +61,9 @@ export interface StatusFile {
   origPath: string | null
   status: string
   staged: boolean
+  /** 增删行数（二进制、冲突或超大未跟踪文件为 null） */
+  additions?: number | null
+  deletions?: number | null
   /** 内容标识（图片预览缓存使用）：HEAD / 暂存区对象哈希与工作区文件戳 */
   headOid?: string | null
   indexOid?: string | null
