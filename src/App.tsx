@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MotionConfig } from 'framer-motion'
 import { ArrowDown, ArrowUp, Download, FolderOpen } from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
+import { RepoSwitcher } from '@/components/layout/RepoSwitcher'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
 import type { SidebarReorderCommit } from '@/components/layout/repo-sidebar-core'
+import { recordRecentRepo } from '@/components/layout/repo-switcher-core'
 import {
   EMPTY_REPO_TABS,
   REPO_TABS_KV_KEY,
@@ -101,7 +103,7 @@ import {
 } from '@/lib/tauri'
 import { ThemeProvider } from '@/lib/theme'
 import { OverviewView } from '@/modules/overview/OverviewView'
-import { mergeLiveStatus } from '@/modules/overview/overview-helpers'
+import { countChangedPaths, mergeLiveStatus } from '@/modules/overview/overview-helpers'
 import { useRepoSummaries } from '@/modules/overview/useRepoSummaries'
 import { SettingsDialog, type SettingsSectionId } from '@/modules/settings/SettingsDialog'
 import {
@@ -175,6 +177,8 @@ function MonoGitWorkspace() {
   const [checkingGit, setCheckingGit] = useState(true)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('general')
+  const [switcherOpen, setSwitcherOpen] = useState(false)
+  const [recentRepoIds, setRecentRepoIds] = useState<string[]>([])
 
   // 工作区变更状态（M1）
   const [status, setStatus] = useState<RepoStatus | null>(null)
@@ -287,6 +291,15 @@ function MonoGitWorkspace() {
       ])
       setGroups(groupItems)
       setRepos(list)
+      setRecentRepoIds((prev) => {
+        const known = new Set(list.map((item) => item.id))
+        const kept = prev.filter((id) => known.has(id))
+        if (kept.length > 0) return kept
+        return [...list]
+          .sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)
+          .slice(0, 8)
+          .map((item) => item.id)
+      })
       // 首次启动无标签存档时沿用旧版行为：自动打开列表中的第一个仓库
       setTabs(
         reconcileRepoTabs(
@@ -600,11 +613,21 @@ function MonoGitWorkspace() {
     void refreshGitEnv()
   }, [loadRepos, refreshGitEnv])
 
-  // 仓库被移除（含删除分组后重载）时同步剔除失效标签
+  // 仓库被移除（含删除分组后重载）时同步剔除失效标签与最近记录
   useEffect(() => {
     if (!tabsHydrated) return
     setTabs((prev) => reconcileRepoTabs(prev, repos.map((item) => item.id), null))
+    setRecentRepoIds((prev) => {
+      const known = new Set(repos.map((item) => item.id))
+      const next = prev.filter((id) => known.has(id))
+      return next.length === prev.length ? prev : next
+    })
   }, [repos, tabsHydrated])
+
+  useEffect(() => {
+    if (!tabs.activeId) return
+    setRecentRepoIds((prev) => recordRecentRepo(prev, tabs.activeId!))
+  }, [tabs.activeId])
 
   // 当前仓库跟随激活标签；停留总览时保留上一个仓库的工作区，关闭其标签后释放
   useEffect(() => {
@@ -1975,13 +1998,11 @@ function MonoGitWorkspace() {
     return merged ? { ...summaries, [activeRepo.path]: merged } : summaries
   }, [activeRepo, effectiveRepoPath, status, summaries])
 
-  const tabChangeCounts = useMemo(() => {
-    const counts: Record<string, number> = {}
-    for (const repo of repos) {
-      counts[repo.id] = liveSummaries[repo.path]?.changeCount ?? 0
-    }
-    return counts
-  }, [liveSummaries, repos])
+  const activeRepoChangeCount = useMemo(() => {
+    if (!activeRepo) return 0
+    if (status) return countChangedPaths(status)
+    return liveSummaries[activeRepo.path]?.changeCount ?? 0
+  }, [activeRepo, liveSummaries, status])
 
   const handleFetchAll = useCallback(async () => {
     if (fetchingAll || repos.length === 0) return
@@ -2025,8 +2046,8 @@ function MonoGitWorkspace() {
     toast,
   ])
 
-  // 全局快捷键：⌘1/⌘2/⌘3 切换视图，⌘O 打开本地仓库，⌘R 刷新，⌘, 开关设置弹窗，
-  // ⌘T 打开总览并聚焦搜索，⌃Tab / ⌃⇧Tab 与 ⌘⇧] / ⌘⇧[ 循环切换标签
+  // 全局快捷键：⌘1/⌘2/⌘3 切换视图，⌘P / ⌘K 打开仓库快速切换器，⌘O 打开本地仓库，⌘R 刷新，
+  // ⌘, 开关设置弹窗，⌘T 打开总览并聚焦搜索，⌃Tab / ⌃⇧Tab 与 ⌘⇧] / ⌘⇧[ 循环切换标签
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const cycleDelta =
@@ -2054,6 +2075,19 @@ function MonoGitWorkspace() {
       if (key === ',') {
         event.preventDefault()
         setSettingsOpen((prev) => !prev)
+        return
+      }
+
+      if (key === 'p' || key === 'k') {
+        if (switcherOpen) {
+          event.preventDefault()
+          setSwitcherOpen(false)
+          return
+        }
+        if (hasOpenDialog()) return
+        event.preventDefault()
+        setSwitcherOpen(true)
+        void refreshSummaries(allRepoPaths)
         return
       }
 
@@ -2110,6 +2144,7 @@ function MonoGitWorkspace() {
     refreshRepoStatus,
     refreshSummaries,
     showOverview,
+    switcherOpen,
   ])
 
   const lastPendingRemoveRepoRef = useRef<RepoRecord | null>(null)
@@ -2302,7 +2337,7 @@ function MonoGitWorkspace() {
           repos,
           openRepoIds: tabs.openIds,
           activeRepoTabId: tabs.activeId,
-          changeCounts: tabChangeCounts,
+          summaries: liveSummaries,
           settingsOpen,
           onSelectOverview: handleShowOverview,
           onSelectRepo: handleOpenRepoTab,
@@ -2340,6 +2375,7 @@ function MonoGitWorkspace() {
         sidebar={{
           hasActiveRepo: activeRepo !== null,
           activeView,
+          changeCount: activeRepoChangeCount,
           worktreeCount: activeRepo ? worktrees.length : 0,
           branches: activeRepo ? branches : [],
           isDetached: Boolean(status?.isDetached),
@@ -2511,6 +2547,18 @@ function MonoGitWorkspace() {
         destructive
         isLoading={mutating}
         onConfirm={handleConfirmAbortMerge}
+      />
+
+      <RepoSwitcher
+        open={switcherOpen}
+        onOpenChange={setSwitcherOpen}
+        repos={repos}
+        groups={groups}
+        summaries={liveSummaries}
+        recentRepoIds={recentRepoIds}
+        activeRepoId={tabs.activeId}
+        onSelectRepo={handleOpenRepoTab}
+        onAddRepo={() => void handleOpenRepo()}
       />
 
       <SettingsDialog

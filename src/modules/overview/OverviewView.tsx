@@ -486,12 +486,16 @@ export function OverviewView({
             ) : summary ? (
               <>
                 {summary.changeCount > 0 ? (
-                  <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
+                  <span
+                    title={t('tabs.changeCount', { count: summary.changeCount })}
+                    aria-label={t('tabs.changeCount', { count: summary.changeCount })}
+                    className="type-meta-mono inline-flex items-center gap-1.5 text-[var(--text-secondary)]"
+                  >
                     <span
                       aria-hidden="true"
                       className="h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--warning)]"
                     />
-                    {t('tabs.changeCount', { count: summary.changeCount })}
+                    {summary.changeCount}
                   </span>
                 ) : (
                   <span className="text-[var(--text-quaternary)]">{t('overview.clean')}</span>
@@ -528,7 +532,7 @@ export function OverviewView({
   const renderGrid = (list: readonly RepoRecord[]) => (
     <ul
       role="list"
-      className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(216px,1fr))]"
+      className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(240px,1fr))]"
     >
       {list.map(renderCard)}
     </ul>
@@ -561,9 +565,9 @@ export function OverviewView({
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg)]">
       {/* 工具栏：搜索 + 状态筛选 + 批量操作 */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 pb-4 pt-5 sm:px-6">
-        <label className="flex h-8 w-full items-center gap-2 rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface-raised)] px-3 text-[var(--text-tertiary)] transition-[border-color] duration-150 focus-within:border-[var(--border-hover)] sm:w-[300px]">
-          <Search aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+      <div className="flex shrink-0 flex-wrap items-center gap-2.5 px-6 pb-4 pt-6 sm:px-8">
+        <label className="flex h-9 w-full items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3 text-[var(--text-tertiary)] transition-[border-color] duration-150 focus-within:border-[var(--border-hover)] sm:w-[340px]">
+          <Search aria-hidden="true" className="h-4 w-4 shrink-0" strokeWidth={1.65} />
           <input
             ref={searchRef}
             type="search"
@@ -606,7 +610,7 @@ export function OverviewView({
         <div
           role="group"
           aria-label={t('overview.filterAria')}
-          className="inline-flex h-8 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
+          className="inline-flex h-9 items-center gap-0.5 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-[3px]"
         >
           {OVERVIEW_FILTERS.map((key) => {
             const active = filter === key
@@ -617,21 +621,23 @@ export function OverviewView({
                 aria-pressed={active}
                 onClick={() => setFilter(key)}
                 className={cn(
-                  'focus-ring inline-flex h-[26px] items-center gap-1.5 rounded-[var(--radius-pill)] border px-2.5 cursor-pointer',
+                  'focus-ring inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 cursor-pointer',
                   'transition-[color,background-color,border-color] duration-150',
                   active
-                    ? 'type-compact-medium border-[var(--border-hover)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                    ? 'type-compact-medium border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
                     : 'type-compact border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                 )}
               >
                 <span>{t(FILTER_LABEL_KEYS[key])}</span>
-                <span className="type-meta-mono text-[var(--text-quaternary)]">{counts[key]}</span>
+                <span className="type-badge font-mono tabular-nums text-[var(--text-quaternary)]">
+                  {counts[key]}
+                </span>
               </button>
             )
           })}
         </div>
 
-        <div className="ml-auto flex items-center gap-1.5">
+        <div className="ml-auto flex items-center gap-2">
           <Tooltip content={t('overview.fetchAllTooltip')} side="bottom">
             <Button
               variant="secondary"
@@ -640,6 +646,7 @@ export function OverviewView({
               disabled={fetchingAll || repos.length === 0}
               leftIcon={<Download className="h-3.5 w-3.5" strokeWidth={1.65} />}
               onClick={onFetchAll}
+              className="h-9 rounded-[var(--radius-control)] px-3"
             >
               {t('overview.fetchAll')}
             </Button>
@@ -647,7 +654,7 @@ export function OverviewView({
           <Tooltip content={t('shell.sidebar.newGroupTooltip')} side="bottom">
             <Button
               variant="secondary"
-              size="icon-sm"
+              size="icon"
               aria-label={t('shell.sidebar.newGroupTooltip')}
               onClick={() => {
                 setContextMenu(null)
@@ -659,10 +666,11 @@ export function OverviewView({
           </Tooltip>
           <Tooltip content={t('shell.sidebar.openRepoTooltip')} side="bottom">
             <Button
-              variant="primary"
+              variant="secondary"
               size="sm"
-              leftIcon={<FolderPlus className="h-3.5 w-3.5" strokeWidth={1.65} />}
+              leftIcon={<Plus className="h-3.5 w-3.5" strokeWidth={1.75} />}
               onClick={() => onAddRepo(null)}
+              className="h-9 rounded-[var(--radius-control)] px-3"
             >
               {t('shell.sidebar.openRepo')}
             </Button>
@@ -671,7 +679,7 @@ export function OverviewView({
       </div>
 
       {/* 分区卡片画布 */}
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 pb-8 pt-2 sm:px-6">
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-6 pb-8 pt-2 sm:px-8">
         {isEmpty ? (
           <div className="mx-auto flex h-full max-w-[540px] items-center">
             <EmptyState

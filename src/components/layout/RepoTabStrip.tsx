@@ -10,19 +10,18 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
-import { ChevronDown, Copy, FolderOpen, Plus, Settings, X } from 'lucide-react'
+import { ChevronDown, Copy, FolderGit2, FolderOpen, LayoutGrid, Plus, Settings, X } from 'lucide-react'
 import { Tooltip, useFloatingPopover } from '@/components/ui'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
-import { isTauriRuntime, type RepoRecord } from '@/lib/tauri'
+import { isTauriRuntime, type RepoRecord, type RepoStatusSummary } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
-import { BrandMark } from './BrandMark'
 import { computeTabOverflow } from './repo-tabs-core'
 
-const TAB_GAP = 4
-const OVERFLOW_TRIGGER_WIDTH = 52
-const NEW_TAB_WIDTH = 28
+const TAB_GAP = 2
+const OVERFLOW_TRIGGER_WIDTH = 48
+const NEW_TAB_WIDTH = 30
 const DRAG_THRESHOLD_PX = 5
 const TAB_MENU_WIDTH = 208
 const TAB_MENU_HEIGHT = 168
@@ -32,7 +31,7 @@ export interface RepoTabStripProps {
   openRepoIds: readonly string[]
   /** null 表示当前停留在「总览」标签 */
   activeRepoTabId: string | null
-  changeCounts: Readonly<Record<string, number>>
+  summaries: Readonly<Record<string, RepoStatusSummary>>
   settingsOpen: boolean
   onSelectOverview: () => void
   onSelectRepo: (id: string) => void
@@ -60,7 +59,7 @@ function sameWidths(a: readonly number[], b: readonly number[]): boolean {
 }
 
 /**
- * 顶部仓库标签栏（占据 macOS 标题栏区域，登记于 tokens.css 例外 #1）：
+ * 顶部仓库标签栏（占据 macOS 标题栏区域，登记于 tokens.css 例外 #1 / #7）：
  * 总览标签常驻最左；仓库标签宽度随完整名称自适应，放不下的收进溢出菜单；
  * 支持拖拽重排、中键关闭、右键菜单与方向键切换焦点。
  */
@@ -68,7 +67,7 @@ export function RepoTabStrip({
   repos,
   openRepoIds,
   activeRepoTabId,
-  changeCounts,
+  summaries,
   settingsOpen,
   onSelectOverview,
   onSelectRepo,
@@ -116,7 +115,10 @@ export function RepoTabStrip({
   }, [])
 
   const measureKey = tabs
-    .map((repo) => `${repo.id}:${repo.name}:${changeCounts[repo.id] ?? 0}:${repo.id === activeRepoTabId}`)
+    .map(
+      (repo) =>
+        `${repo.id}:${repo.name}:${summaries[repo.path]?.changeCount ?? 0}:${repo.id === activeRepoTabId}`,
+    )
     .join('|')
 
   useLayoutEffect(() => {
@@ -301,7 +303,7 @@ export function RepoTabStrip({
   }
 
   const renderTabBody = (repo: RepoRecord) => {
-    const count = changeCounts[repo.id] ?? 0
+    const count = summaries[repo.path]?.changeCount ?? 0
     return (
       <>
         <span className="whitespace-nowrap">{repo.name}</span>
@@ -320,22 +322,22 @@ export function RepoTabStrip({
 
   const tabShellClass = (active: boolean) =>
     cn(
-      'group relative flex h-7 shrink-0 items-center rounded-[var(--radius-pill)] border',
-      'transition-[color,background-color,border-color,opacity] duration-150',
+      'group relative flex h-[30px] shrink-0 items-center rounded-[var(--radius-sm)]',
+      'transition-[color,background-color,opacity] duration-150',
       active
-        ? 'border-[var(--border-hover)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-        : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+        ? 'bg-[var(--surface)] text-[var(--text-primary)]'
+        : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
     )
 
   const tabButtonClass = (active: boolean) =>
     cn(
-      'no-drag focus-ring flex h-full items-center gap-1.5 rounded-[var(--radius-pill)] pl-3 pr-7 cursor-pointer',
+      'no-drag focus-ring flex h-full items-center gap-1.5 rounded-[var(--radius-sm)] pl-2.5 pr-7 cursor-pointer',
       active ? 'type-compact-medium' : 'type-compact',
     )
 
   const overviewActive = activeRepoTabId === null
   const iconButtonClass =
-    'no-drag focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-pill)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer'
+    'no-drag focus-ring inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer'
 
   const tabMenuTree = (
     <AnimatePresence>
@@ -435,32 +437,53 @@ export function RepoTabStrip({
             const delta = event.key === 'ArrowDown' ? 1 : -1
             items[(idx + delta + items.length) % items.length]?.focus()
           }}
-          className="fixed z-[65] w-[280px] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)]"
+          className="fixed z-[65] w-[280px] overflow-y-auto overscroll-contain rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-elevated)]"
         >
-          {hiddenTabs.map((repo) => (
-            <button
-              key={repo.id}
-              type="button"
-              role="menuitem"
-              title={repo.path}
-              onClick={() => {
-                setOverflowOpen(false)
-                onSelectRepo(repo.id)
-              }}
-              className="type-compact focus-ring flex min-h-8 w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[var(--text-primary)] transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]"
-            >
-              <span className="min-w-0 [overflow-wrap:anywhere]">{repo.name}</span>
-              {(changeCounts[repo.id] ?? 0) > 0 && (
-                <span className="type-meta-mono inline-flex shrink-0 items-center gap-1 text-[var(--text-tertiary)]">
-                  <span
-                    aria-hidden="true"
-                    className="h-[5px] w-[5px] rounded-[var(--radius-pill)] bg-[var(--warning)]"
-                  />
-                  {changeCounts[repo.id]}
-                </span>
-              )}
-            </button>
-          ))}
+          {hiddenTabs.map((repo) => {
+            const summary = summaries[repo.path]
+            const changeCount = summary?.changeCount ?? 0
+            const ahead = summary?.ahead ?? 0
+            const behind = summary?.behind ?? 0
+            return (
+              <button
+                key={repo.id}
+                type="button"
+                role="menuitem"
+                title={repo.path}
+                onClick={() => {
+                  setOverflowOpen(false)
+                  onSelectRepo(repo.id)
+                }}
+                className="type-compact focus-ring flex min-h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[var(--text-primary)] transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]"
+              >
+                <FolderGit2
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                  strokeWidth={1.65}
+                />
+                <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{repo.name}</span>
+                {(changeCount > 0 || ahead > 0 || behind > 0) && (
+                  <span className="ml-auto flex shrink-0 items-center gap-2 pl-2">
+                    {changeCount > 0 && (
+                      <span className="type-meta-mono inline-flex items-center gap-1 text-[var(--text-secondary)]">
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--warning)]"
+                        />
+                        {changeCount}
+                      </span>
+                    )}
+                    {ahead > 0 && (
+                      <span className="type-meta-mono text-[var(--text-tertiary)]">↑{ahead}</span>
+                    )}
+                    {behind > 0 && (
+                      <span className="type-meta-mono text-[var(--text-tertiary)]">↓{behind}</span>
+                    )}
+                  </span>
+                )}
+              </button>
+            )
+          })}
         </motion.div>
       )}
     </AnimatePresence>
@@ -470,7 +493,7 @@ export function RepoTabStrip({
     <div
       ref={stripRef}
       data-tauri-drag-region
-      className="relative flex h-[var(--tabbar-height)] shrink-0 items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg)] pr-2"
+      className="relative flex h-[var(--tabbar-height)] shrink-0 items-center gap-0.5 border-b border-[var(--border)] bg-[var(--surface-raised)] pr-2.5"
       style={{ paddingLeft: desktopRuntime ? 'var(--traffic-light-safe-width)' : '12px' }}
     >
       <Tooltip content={t('tabs.overviewTooltip')} side="bottom" className="no-drag shrink-0">
@@ -487,19 +510,19 @@ export function RepoTabStrip({
             overviewActive ? 'type-compact-medium' : 'type-compact',
           )}
         >
-          <BrandMark className="h-4 w-4" />
+          <LayoutGrid aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
           <span>{t('tabs.overview')}</span>
         </button>
       </Tooltip>
 
-      <span aria-hidden="true" className="mx-1 h-4 w-px shrink-0 bg-[var(--border)]" />
+      <span aria-hidden="true" className="mx-1.5 h-4 w-px shrink-0 bg-[var(--border)]" />
 
       <div
         ref={containerRef}
         data-tauri-drag-region
         role="tablist"
         aria-label={t('tabs.ariaLabel')}
-        className="flex h-full min-w-0 flex-1 items-center gap-1 overflow-hidden"
+        className="flex h-full min-w-0 flex-1 items-center gap-0.5 overflow-hidden"
       >
         {visible.map((idx) => {
           const repo = tabs[idx]
@@ -561,8 +584,8 @@ export function RepoTabStrip({
                 aria-label={t('tabs.close', { name: repo.name })}
                 onClick={() => onCloseRepo(repo.id)}
                 className={cn(
-                  'no-drag focus-ring absolute right-1 inline-flex h-5 w-5 items-center justify-center rounded-[var(--radius-pill)] text-[var(--text-tertiary)] transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer',
-                  active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+                  'no-drag focus-ring absolute right-1.5 inline-flex h-[18px] w-[18px] items-center justify-center rounded-[var(--radius-2xs)] text-[var(--text-tertiary)] transition-[opacity,color,background-color] duration-150 hover:bg-[var(--selected-strong)] hover:text-[var(--text-primary)] cursor-pointer',
+                  active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100',
                 )}
               >
                 <X className="h-3 w-3" strokeWidth={1.75} />
@@ -581,9 +604,9 @@ export function RepoTabStrip({
               aria-label={t('tabs.more', { count: hiddenTabs.length })}
               onClick={() => setOverflowOpen((prev) => !prev)}
               className={cn(
-                'no-drag focus-ring inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--radius-pill)] px-2.5 transition-[color,background-color] duration-150 cursor-pointer',
+                'no-drag focus-ring inline-flex h-[30px] shrink-0 items-center gap-1 rounded-[var(--radius-sm)] px-2 transition-[color,background-color] duration-150 cursor-pointer',
                 overflowOpen
-                  ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                  ? 'bg-[var(--surface)] text-[var(--text-primary)]'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
               )}
             >

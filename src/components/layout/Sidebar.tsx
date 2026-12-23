@@ -23,6 +23,7 @@ export type WorkspaceViewId = 'changes' | 'history' | 'worktrees'
 export interface SidebarProps {
   hasActiveRepo: boolean
   activeView: WorkspaceViewId
+  changeCount?: number
   worktreeCount?: number
   branches?: readonly BranchInfo[]
   isDetached?: boolean
@@ -45,6 +46,7 @@ export interface SidebarProps {
 function SidebarContent({
   hasActiveRepo,
   activeView,
+  changeCount = 0,
   worktreeCount = 0,
   branches = [],
   isDetached = false,
@@ -83,6 +85,7 @@ function SidebarContent({
       label: t('shell.nav.changes'),
       shortcut: 1,
       icon: GitPullRequestDraft,
+      count: changeCount > 0 ? changeCount : undefined,
     },
     {
       id: 'history',
@@ -145,7 +148,7 @@ function SidebarContent({
                     num: item.shortcut,
                   })}
                   className={cn(
-                    'group focus-ring flex h-9 w-full items-center justify-between gap-2 rounded-[var(--radius-control)] border px-3 text-left cursor-pointer',
+                    'group focus-ring flex h-[34px] w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border px-2.5 text-left cursor-pointer',
                     'transition-[color,background-color,border-color] duration-150',
                     active
                       ? 'type-body-medium border-transparent bg-[var(--selected)] text-[var(--text-primary)]'
@@ -302,30 +305,30 @@ function SidebarContent({
                                 )
                               }}
                               className={cn(
-                                'focus-ring flex h-8 w-full items-center justify-between gap-1.5 rounded-[var(--radius-sm)] border px-2 pr-7 text-left cursor-pointer',
+                                'focus-ring flex min-h-7 w-full items-start justify-between gap-1.5 rounded-[var(--radius-xs)] border px-2 py-1 pr-7 text-left cursor-pointer',
                                 'transition-[color,background-color,border-color] duration-150',
                                 isCur
                                   ? 'border-transparent bg-transparent text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                                   : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                               )}
                             >
-                              <span className="flex min-w-0 items-center gap-1.5">
+                              <span className="flex min-w-0 flex-1 items-start gap-1.5">
                                 {isCur ? (
                                   <Check
                                     aria-hidden="true"
-                                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]"
+                                    className="mt-[3px] h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]"
                                     strokeWidth={1.8}
                                   />
                                 ) : (
                                   <GitBranch
                                     aria-hidden="true"
-                                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                                    className="mt-[3px] h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
                                     strokeWidth={1.65}
                                   />
                                 )}
                                 <span
                                   className={cn(
-                                    'type-compact truncate font-mono',
+                                    'type-compact min-w-0 flex-1 font-mono [overflow-wrap:anywhere]',
                                     isCur && 'font-medium',
                                   )}
                                 >
@@ -333,7 +336,7 @@ function SidebarContent({
                                 </span>
                               </span>
 
-                              <span className="flex shrink-0 items-center gap-1">
+                              <span className="mt-[1px] flex shrink-0 items-center gap-1">
                                 {occupiedElsewhere && (
                                   <span className="type-badge rounded-[var(--radius-2xs)] border border-[var(--border)] px-1 text-[var(--text-tertiary)]">
                                     WT
@@ -370,7 +373,7 @@ function SidebarContent({
                                     event.currentTarget,
                                   )
                                 }}
-                                className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                                className="focus-ring absolute right-1 top-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
                               >
                                 <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
                               </button>
@@ -435,14 +438,14 @@ function SidebarContent({
                                   event.currentTarget,
                                 )
                               }}
-                              className="focus-ring flex h-8 w-full items-center gap-1.5 rounded-[var(--radius-sm)] border border-transparent px-2 pr-7 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                              className="focus-ring flex min-h-7 w-full items-start gap-1.5 rounded-[var(--radius-xs)] border border-transparent px-2 py-1 pr-7 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
                             >
                               <Cloud
                                 aria-hidden="true"
-                                className="h-3.5 w-3.5 shrink-0"
+                                className="mt-[3px] h-3.5 w-3.5 shrink-0"
                                 strokeWidth={1.65}
                               />
-                              <span className="type-compact truncate font-mono">
+                              <span className="type-compact min-w-0 flex-1 font-mono [overflow-wrap:anywhere]">
                                 {branch.name}
                               </span>
                             </button>
@@ -469,7 +472,7 @@ function SidebarContent({
                                     event.currentTarget,
                                   )
                                 }}
-                                className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                                className="focus-ring absolute right-1 top-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
                               >
                                 <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
                               </button>

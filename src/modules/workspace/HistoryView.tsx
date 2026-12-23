@@ -356,9 +356,9 @@ export function HistoryView({
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       {/* 中栏：提交历史 + 1.5px 泳道分支图 */}
       <section className="flex h-[240px] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:h-auto md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
-        <div className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 px-3.5 xl:px-4">
+        <div className="flex h-[52px] shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] px-3.5 xl:px-4">
           <div className="flex min-w-0 items-center gap-1.5">
-            <span className="type-body-medium truncate text-[var(--text-primary)]">
+            <span className="type-compact-medium truncate text-[var(--text-primary)]">
               {t('workspace.history.title')}
             </span>
             <CapsuleBadge variant="subtle" mono className="px-1.5">
@@ -395,7 +395,7 @@ export function HistoryView({
         </div>
 
         {/* 过滤栏 */}
-        <div className="shrink-0 px-3.5 pb-3 xl:px-4">
+        <div className="shrink-0 px-3.5 pb-3 pt-3 xl:px-4">
           <div className="flex h-9 items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] px-3 focus-within:border-[var(--border-hover)]">
             <Search
               aria-hidden="true"

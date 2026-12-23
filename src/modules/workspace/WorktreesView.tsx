@@ -29,7 +29,6 @@ import {
   type WorktreeAgent,
   type WorktreeInfo,
 } from '@/lib/tauri'
-import { cn } from '@/lib/utils'
 import { sanitizeWorktreeSlug, suggestWorktreePath } from './worktree-helpers'
 
 export interface WorktreesViewProps {
@@ -324,138 +323,135 @@ export function WorktreesView({
 
   return (
     <section className="flex min-h-0 flex-1 flex-col bg-[var(--bg)]">
-      {/* 顶部工具条 */}
-      <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-[var(--border-subtle)] px-4 py-1.5 sm:px-5">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="type-compact-medium truncate text-[var(--text-primary)]">
-            {t('worktree.title')}
-          </span>
-          <CapsuleBadge variant="subtle" mono>
-            {worktrees.length}
-          </CapsuleBadge>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {hasPrunable && (
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={mutating}
-              onClick={() => void onPruneWorktrees()}
-            >
-              {t('worktree.pruneButton')}
-            </Button>
-          )}
-
-          <Tooltip content={t('worktree.refreshTooltip')} side="bottom">
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              isLoading={loading}
-              aria-label={t('worktree.refreshTooltip')}
-              onClick={onRefresh}
-            >
-              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          </Tooltip>
-
-          <Button
-            variant="primary"
-            size="sm"
-            leftIcon={<Plus className="h-3.5 w-3.5" strokeWidth={1.75} />}
-            onClick={() => setCreateOpen(true)}
-          >
-            {t('worktree.createButton')}
-          </Button>
-        </div>
-      </div>
-
       {/* 列表画布 */}
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
         {loading && worktrees.length === 0 ? (
-          <div className="flex flex-1 items-center justify-center p-5">
+          <div className="flex flex-1 items-center justify-center p-6">
             <span className="type-compact text-[var(--text-tertiary)]">
               {t('worktree.loading')}
             </span>
           </div>
         ) : (
-          <div className="flex w-full flex-1 flex-col gap-4 p-4 sm:p-5">
-            {worktrees.map((wt) => {
-              const isActive = wt.path === activeWorktreePath
-              const canSwitch = wt.exists && !wt.isBare && !isActive
-              const canRemove = !wt.isMain && !wt.isLocked
+          <div className="flex w-full flex-1 flex-col gap-4 p-5 sm:p-6">
+            {/* 画布顶部操作行 */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2">
+                <h2 className="type-panel-title truncate text-[var(--text-primary)]">
+                  {t('worktree.title')}
+                </h2>
+                <span className="type-meta-mono text-[var(--text-quaternary)]">
+                  {worktrees.length}
+                </span>
+              </div>
 
-              return (
-                <article
-                  key={wt.path}
-                  className={cn(
-                    'shrink-0 rounded-[var(--radius-card)] border bg-[var(--surface)] p-4 transition-[border-color] duration-150 sm:p-5',
-                    isActive
-                      ? 'border-[var(--border-hover)]'
-                      : 'border-[var(--border)] hover:border-[var(--border-hover)]',
-                  )}
+              <div className="flex flex-wrap items-center gap-2">
+                {hasPrunable && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={mutating}
+                    onClick={() => void onPruneWorktrees()}
+                  >
+                    {t('worktree.pruneButton')}
+                  </Button>
+                )}
+
+                <Tooltip content={t('worktree.refreshTooltip')} side="bottom">
+                  <Button
+                    variant="secondary"
+                    size="icon-sm"
+                    isLoading={loading}
+                    aria-label={t('worktree.refreshTooltip')}
+                    onClick={onRefresh}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
+                  </Button>
+                </Tooltip>
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  leftIcon={<Plus className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                  onClick={() => setCreateOpen(true)}
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1 space-y-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <FolderTree
-                          aria-hidden="true"
-                          className="h-4 w-4 shrink-0 text-[var(--text-tertiary)]"
-                          strokeWidth={1.65}
-                        />
-                        <span className="type-body-medium min-w-0 break-all font-mono text-[var(--text-primary)]">
-                          {wt.name}
-                        </span>
+                  {t('worktree.createButton')}
+                </Button>
+              </div>
+            </div>
 
-                        <CapsuleBadge variant={wt.isMain ? 'outlined' : 'subtle'}>
-                          {t(agentBadgeKey(wt.agent))}
-                        </CapsuleBadge>
+            {/* 统一工作树列表面板 */}
+            <div className="overflow-hidden rounded-[var(--radius-card)] border border-[var(--border)] bg-[var(--surface)] divide-y divide-[var(--border-subtle)]">
+              {worktrees.map((wt) => {
+                const isActive = wt.path === activeWorktreePath
+                const canSwitch = wt.exists && !wt.isBare && !isActive
+                const canRemove = !wt.isMain && !wt.isLocked
 
-                        {isActive && (
-                          <CapsuleBadge variant="success" dot>
-                            {t('worktree.activeBadge')}
+                return (
+                  <div
+                    key={wt.path}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-[background-color] duration-150 hover:bg-[var(--surface-hover)] sm:px-5"
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-3">
+                      <FolderTree
+                        aria-hidden="true"
+                        className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="type-compact-medium font-mono text-[var(--text-primary)] [overflow-wrap:anywhere]">
+                            {wt.name}
+                          </span>
+
+                          <CapsuleBadge variant={wt.isMain ? 'outlined' : 'subtle'}>
+                            {t(agentBadgeKey(wt.agent))}
                           </CapsuleBadge>
-                        )}
-                      </div>
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        {wt.branch ? (
-                          <CapsuleBadge variant="info" mono>
-                            <span className="inline-flex items-center gap-1">
-                              <GitBranch aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
-                              <span>{wt.branch}</span>
+                          {isActive && (
+                            <CapsuleBadge variant="success" dot>
+                              {t('worktree.activeBadge')}
+                            </CapsuleBadge>
+                          )}
+                        </div>
+
+                        <div className="type-meta flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[var(--text-tertiary)]">
+                          {wt.branch ? (
+                            <span className="type-meta-mono inline-flex items-center gap-1 text-[var(--text-secondary)]">
+                              <GitBranch aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.7} />
+                              <span className="[overflow-wrap:anywhere]">{wt.branch}</span>
                             </span>
-                          </CapsuleBadge>
-                        ) : (
-                          <CapsuleBadge variant="warning" mono>
-                            {t('worktree.detachedBadge')} @ {wt.shortHead}
-                          </CapsuleBadge>
-                        )}
+                          ) : (
+                            <span className="type-meta-mono inline-flex items-center gap-1 text-[var(--warning)]">
+                              {t('worktree.detachedBadge')} @ {wt.shortHead}
+                            </span>
+                          )}
 
-                        {wt.isPrunable || !wt.exists ? (
-                          <CapsuleBadge variant="danger">
-                            {t('worktree.prunableBadge')}
-                          </CapsuleBadge>
-                        ) : wt.isLocked ? (
-                          <CapsuleBadge variant="warning">
-                            <span className="inline-flex items-center gap-1">
-                              <Lock aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
+                          {wt.isPrunable || !wt.exists ? (
+                            <span className="text-[var(--danger)]">{t('worktree.prunableBadge')}</span>
+                          ) : wt.isLocked ? (
+                            <span className="inline-flex items-center gap-1 text-[var(--warning)]">
+                              <Lock aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.7} />
                               <span>{t('worktree.lockedBadge')}</span>
                             </span>
-                          </CapsuleBadge>
-                        ) : wt.isDirty ? (
-                          <CapsuleBadge variant="warning" mono>
-                            {t('worktree.dirtyBadge', { count: wt.changeCount })}
-                          </CapsuleBadge>
-                        ) : (
-                          <CapsuleBadge variant="success">
-                            {t('worktree.cleanBadge')}
-                          </CapsuleBadge>
-                        )}
-                      </div>
+                          ) : wt.isDirty ? (
+                            <span className="type-meta-mono inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
+                              <span
+                                aria-hidden="true"
+                                className="h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--warning)]"
+                              />
+                              {t('worktree.dirtyBadge', { count: wt.changeCount })}
+                            </span>
+                          ) : (
+                            <span className="text-[var(--text-tertiary)]">
+                              {t('worktree.cleanBadge')}
+                            </span>
+                          )}
+                        </div>
 
-                      <div className="type-meta-mono truncate text-[var(--text-tertiary)]">
-                        {wt.path}
+                        <div className="type-meta-mono text-[var(--text-quaternary)] [overflow-wrap:anywhere]">
+                          {wt.path}
+                        </div>
                       </div>
                     </div>
 
@@ -511,9 +507,9 @@ export function WorktreesView({
                       )}
                     </div>
                   </div>
-                </article>
-              )
-            })}
+                )
+              })}
+            </div>
 
             {worktrees.length <= 1 && (
               <EmptyState

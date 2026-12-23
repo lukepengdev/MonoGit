@@ -51,7 +51,7 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
 | `LICENSE`、`CHANGELOG.md`、`README.md`、`docs/` | MIT 协议、更新日志、项目说明、产品设计文档（`PRODUCT_DESIGN.md`）与架构文档（`ARCHITECTURE.md`） |
 | `DevelopDocument` | 相对软链接至 `../SharedDevelopDocument`，提供共享设计指南与版本号管理规范 |
 | `src/styles/tokens.css`、`src/index.css` | Mono 2.0 桌面端设计令牌（含 Git 例外登记表）与 14 档桌面字阶样式 |
-| `src/components/layout/`、`src/components/ui/` | 标签式壳层（`AppShell`/`RepoTabStrip`/`Sidebar`/`TopBar`/`BrandMark`/`repo-tabs-core`/`repo-sidebar-core`/`useSidebarRepoDnd`）与精简 Mono 2.0 共享组件库 |
+| `src/components/layout/`、`src/components/ui/` | 标签式壳层（`AppShell`/`RepoTabStrip`/`RepoSwitcher`/`Sidebar`/`TopBar`/`repo-tabs-core`/`repo-switcher-core`/`repo-sidebar-core`/`useSidebarRepoDnd`）与精简 Mono 2.0 共享组件库 |
 | `src/lib/`、`src/lib/i18n/` | Tauri IPC 封装、主题、动效曲线与前后端同步双语 i18n |
 | `src/modules/overview/` | 仓库总览台（`OverviewView`/`OverviewContextMenu`/`overview-helpers`/`useRepoSummaries`）：搜索、状态筛选、全部获取、分组管理与拖拽排序 |
 | `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台（`WorkspaceView`/`ChangesListPane`/`DiffViewerPane`/`HistoryView`/`WorktreesView`/`ImageCompareCanvas`/`ImageGalleryPane`/`BranchPopover`/`StashPopover`/`WorktreePopover`/`commit-graph`/`diff-helpers`/`image-helpers`/`image-preview`/`worktree-helpers`/`syntax`）与居中双栏设置弹窗 |

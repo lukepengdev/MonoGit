@@ -350,6 +350,7 @@ export function WorkspaceView({
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           <ChangesListPane
             repoPath={effectiveRepoPath}
+            branchLabel={currentBranchLabel}
             status={status}
             loading={loadingStatus}
             mutating={mutating}

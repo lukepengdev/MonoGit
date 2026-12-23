@@ -21,7 +21,7 @@ export interface AppShellProps {
 
 /**
  * MonoGit 桌面主壳层：
- * 顶部 40px 仓库标签栏（占据标题栏区域）+ 总览台 / 当前仓库工作区（232px 侧栏 + 56px 顶栏 + 视口锁定画布）。
+ * 顶部 44px 仓库标签栏（占据标题栏区域）+ 总览台 / 当前仓库工作区（232px 侧栏 + 56px 顶栏 + 视口锁定画布）。
  */
 export function AppShell({
   tabStrip,

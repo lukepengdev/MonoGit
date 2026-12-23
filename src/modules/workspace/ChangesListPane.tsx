@@ -22,6 +22,7 @@ import { ImageMicroThumbnail } from './ImagePreviewParts'
 
 export interface ChangesListPaneProps {
   repoPath: string
+  branchLabel?: string
   status: RepoStatus | null
   loading: boolean
   mutating: boolean
@@ -64,12 +65,28 @@ const STATUS_BADGE_CLASSES: Record<string, string> = {
   '?': 'text-[var(--text-tertiary)]',
 }
 
+function renderCommitBranchLabel(template: string, branch: string): ReactNode {
+  const token = '{branch}'
+  const idx = template.indexOf(token)
+  if (idx === -1) return template
+  const prefix = template.slice(0, idx).trim()
+  const suffix = template.slice(idx + token.length).trim()
+  return (
+    <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+      {prefix && <span className="shrink-0">{prefix}</span>}
+      <span className="max-w-[140px] truncate font-mono">{branch}</span>
+      {suffix && <span className="shrink-0">{suffix}</span>}
+    </span>
+  )
+}
+
 /**
  * 中栏工作区变更列表与提交区：
  * 采用 @tanstack/react-virtual 虚拟滚动，严格收敛列表行高至 32px（tokens.css 例外 #4）。
  */
 export function ChangesListPane({
   repoPath,
+  branchLabel,
   status,
   loading,
   mutating,
@@ -200,7 +217,7 @@ export function ChangesListPane({
   return (
     <section className="flex h-[280px] max-h-[48%] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:h-auto md:max-h-none md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
       {/* 头部 */}
-      <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-4">
+      <div className="flex h-[52px] shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-4">
         <div className="flex min-w-0 items-center gap-2">
           <span className="type-compact-medium truncate text-[var(--text-primary)]">
             {t('workspace.changes.title')}
@@ -498,17 +515,8 @@ export function ChangesListPane({
         )}
       </div>
 
-      {/* 底部提交区：无变更且无草稿且非合并态时收敛为紧凑提示条 */}
-      {totalCount === 0 && !isMerging && commitMessage.trim().length === 0 ? (
-        <div className="flex h-11 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] px-4">
-          <span className="type-meta text-[var(--text-quaternary)]">
-            {t('workspace.changes.noCommitChanges')}
-          </span>
-          <span className="type-meta-mono tabular-nums text-[var(--text-quaternary)]">
-            0
-          </span>
-        </div>
-      ) : (
+      {/* 底部提交区：无变更且无草稿且非合并态时不占位，保留居中空白态呼吸感 */}
+      {totalCount === 0 && !isMerging && commitMessage.trim().length === 0 ? null : (
         <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-3">
           <Textarea
             rows={3}
@@ -532,9 +540,15 @@ export function ChangesListPane({
               ? unresolvedCount > 0
                 ? t('workspace.merge.unresolvedHint')
                 : t('workspace.merge.completeAction')
-              : t('workspace.changes.commitSummary', {
-                  count: staged.length,
-                })}
+              : renderCommitBranchLabel(
+                  staged.length > 0
+                    ? t('workspace.changes.commitToBranchCount', {
+                        branch: '{branch}',
+                        count: staged.length,
+                      })
+                    : t('workspace.changes.commitToBranch', { branch: '{branch}' }),
+                  branchLabel || 'HEAD',
+                )}
           </Button>
         </div>
       )}

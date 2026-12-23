@@ -136,8 +136,8 @@ export function ImageGalleryPane({
   const activeKey = activeFile ? fileKey(activeFile) : null
 
   return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)] p-4 sm:p-5">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-1">
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)] px-4 pb-4 sm:px-5 sm:pb-5">
+      <div className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 px-1 py-2">
         <div className="flex min-w-0 items-center gap-2">
           <span className="type-compact-medium truncate text-[var(--text-primary)]">
             {t('workspace.gallery.title')}
