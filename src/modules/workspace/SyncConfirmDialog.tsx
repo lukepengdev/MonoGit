@@ -15,7 +15,9 @@ import {
   getDefaultSelectedPushBranches,
   hasNonDefaultUpstreamDisplay,
   isNoRemoteBlockedSync,
+  resolveDefaultSelectedPushRemotes,
   sortPushableBranches,
+  togglePushRemoteSelection,
   toggleRangeBranchSelection,
   toggleSelectAllVisible,
   type SyncAction,
@@ -32,8 +34,14 @@ export interface SyncConfirmDialogProps {
   branches?: readonly BranchInfo[]
   tags?: readonly TagInfo[]
   remotes?: readonly RemoteInfo[]
+  defaultPushRemotes?: readonly string[]
   onCancel: () => void
-  onConfirm: (action: SyncAction, selectedBranches?: string[], pushTags?: boolean) => void
+  onConfirm: (
+    action: SyncAction,
+    selectedBranches?: string[],
+    pushTags?: boolean,
+    targetRemotes?: string[],
+  ) => void
   onConfigureRemotes?: () => void
 }
 
@@ -69,6 +77,7 @@ export function SyncConfirmDialog({
   branches = [],
   tags = [],
   remotes,
+  defaultPushRemotes,
   onCancel,
   onConfirm,
   onConfigureRemotes,
@@ -98,6 +107,7 @@ export function SyncConfirmDialog({
   const displayRemotes = open ? remotes : lastRemotesRef.current
 
   const [selectedNames, setSelectedNames] = useState<Set<string>>(() => new Set())
+  const [selectedRemoteNames, setSelectedRemoteNames] = useState<string[]>([])
   const [query, setQuery] = useState('')
   const [pushTags, setPushTags] = useState(false)
   const hasUserInteractedRef = useRef(false)
@@ -115,6 +125,8 @@ export function SyncConfirmDialog({
   }, [displayAction, displayBranches])
 
   const noRemoteMode = isNoRemoteBlockedSync(displayAction, displayRemotes)
+  const showRemoteSelector =
+    !noRemoteMode && displayAction === 'push' && (displayRemotes?.length ?? 0) >= 2
   const isMultiPushMode = !noRemoteMode && displayAction === 'push' && sortedLocalBranches.length > 0
 
   useEffect(() => {
@@ -133,8 +145,16 @@ export function SyncConfirmDialog({
           Boolean(context?.isDetached),
         )
         setSelectedNames(new Set(defaults))
+        if (remotes && remotes.length >= 2) {
+          setSelectedRemoteNames(
+            resolveDefaultSelectedPushRemotes(remotes, defaultPushRemotes),
+          )
+        } else {
+          setSelectedRemoteNames([])
+        }
       } else {
         setSelectedNames(new Set())
+        setSelectedRemoteNames([])
       }
       return
     }
@@ -161,7 +181,17 @@ export function SyncConfirmDialog({
       }
       return changed ? next : prev
     })
-  }, [action, context?.isDetached, open, sortedLocalBranches])
+
+    if (remotes && remotes.length >= 2) {
+      const validRemoteSet = new Set(remotes.map((r) => r.name))
+      setSelectedRemoteNames((prev) => {
+        const filtered = prev.filter((name) => validRemoteSet.has(name))
+        return filtered.length === prev.length ? prev : filtered
+      })
+    } else {
+      setSelectedRemoteNames([])
+    }
+  }, [action, context?.isDetached, defaultPushRemotes, open, remotes, sortedLocalBranches])
 
   const filteredBranches = useMemo(
     () => filterPushableBranches(sortedLocalBranches, query),
@@ -193,8 +223,13 @@ export function SyncConfirmDialog({
   )
 
   const selectionSummary = useMemo(
-    () => buildPushSelectionSummary(selectedBranchInfos, t),
-    [selectedBranchInfos, t],
+    () =>
+      buildPushSelectionSummary(
+        selectedBranchInfos,
+        t,
+        showRemoteSelector ? selectedRemoteNames : undefined,
+      ),
+    [selectedBranchInfos, selectedRemoteNames, showRemoteSelector, t],
   )
 
   const virtualizer = useVirtualizer({
@@ -252,20 +287,111 @@ export function SyncConfirmDialog({
     setSelectedNames(new Set())
   }
 
+  const handleToggleRemote = (remoteName: string) => {
+    setSelectedRemoteNames((prev) =>
+      togglePushRemoteSelection(displayRemotes ?? [], prev, remoteName),
+    )
+  }
+
+  const handleToggleAllRemotes = () => {
+    const allNames = (displayRemotes ?? []).map((r) => r.name)
+    if (allNames.length === 0) return
+    setSelectedRemoteNames((prev) => (prev.length === allNames.length ? [] : allNames))
+  }
+
   const canPushTags = isMultiPushMode && tags.length > 0
   const effectivePushTags = canPushTags && pushTags
+  const hasMissingRemoteSelection = showRemoteSelector && selectedRemoteNames.length === 0
   const confirmDisabled = noRemoteMode
     ? !onConfigureRemotes
-    : isMultiPushMode && orderedSelectedNames.length === 0 && !effectivePushTags
+    : hasMissingRemoteSelection ||
+      (isMultiPushMode && orderedSelectedNames.length === 0 && !effectivePushTags)
   const confirmLabel = noRemoteMode
     ? t('sync.noRemote.configureAction')
-    : isMultiPushMode
-      ? orderedSelectedNames.length === 0 && effectivePushTags
-        ? t('sync.push.confirmTagsOnly')
-        : orderedSelectedNames.length > 1
-          ? t('sync.push.confirmCount', { count: orderedSelectedNames.length })
-          : t('topbar.push')
-      : (content?.confirmLabel ?? t('ui.confirm'))
+    : showRemoteSelector && selectedRemoteNames.length > 1
+      ? t('sync.push.confirmRemotes', { count: selectedRemoteNames.length })
+      : isMultiPushMode
+        ? orderedSelectedNames.length === 0 && effectivePushTags
+          ? t('sync.push.confirmTagsOnly')
+          : orderedSelectedNames.length > 1
+            ? t('sync.push.confirmCount', { count: orderedSelectedNames.length })
+            : t('topbar.push')
+        : (content?.confirmLabel ?? t('ui.confirm'))
+
+  const remoteSelectorSection = showRemoteSelector && displayRemotes && (
+    <div className="space-y-2 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] p-3">
+      <div className="flex items-center justify-between gap-2">
+        <span className="type-compact-medium text-[var(--text-secondary)]">
+          {t('sync.push.targetRemotesLabel')}
+        </span>
+        {displayRemotes.length >= 3 && (
+          <button
+            type="button"
+            onClick={handleToggleAllRemotes}
+            className="focus-ring type-meta cursor-pointer rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+          >
+            {t('sync.push.selectAllRemotes')}
+          </button>
+        )}
+      </div>
+
+      <div
+        role="group"
+        aria-label={t('sync.push.targetRemotesLabel')}
+        className="flex flex-wrap gap-1.5"
+      >
+        {displayRemotes.map((remote) => {
+          const checked = selectedRemoteNames.includes(remote.name)
+          return (
+            <button
+              key={remote.name}
+              type="button"
+              role="checkbox"
+              aria-checked={checked}
+              onClick={() => handleToggleRemote(remote.name)}
+              className={cn(
+                'focus-ring inline-flex min-h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-[var(--radius-pill)] border px-2.5 py-1 text-left transition-[background-color,border-color,color] duration-150',
+                checked
+                  ? 'border-transparent bg-[var(--accent)] text-[var(--on-accent)]'
+                  : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[var(--radius-pill)] border',
+                  checked
+                    ? 'border-transparent bg-[var(--on-accent)]/20 text-[var(--on-accent)]'
+                    : 'border-[var(--border-hover)] text-transparent',
+                )}
+              >
+                <Check className="h-2.5 w-2.5" strokeWidth={2.4} />
+              </span>
+              <span className="type-compact-medium truncate font-mono">
+                {remote.name}
+              </span>
+              {remote.host && (
+                <span
+                  className={cn(
+                    'type-meta truncate font-mono',
+                    checked ? 'opacity-75' : 'text-[var(--text-quaternary)]',
+                  )}
+                >
+                  {remote.host}
+                </span>
+              )}
+            </button>
+          )
+        })}
+      </div>
+
+      {hasMissingRemoteSelection && (
+        <p className="type-meta text-[var(--danger)]">
+          {t('sync.push.emptyRemoteSelectionHint')}
+        </p>
+      )}
+    </div>
+  )
 
   return (
     <Dialog
@@ -285,7 +411,7 @@ export function SyncConfirmDialog({
           ? formatRepoDisplay(displayContext)
           : undefined
       }
-      size={noRemoteMode ? 'sm' : isMultiPushMode ? 'md' : 'sm'}
+      size={noRemoteMode ? 'sm' : isMultiPushMode || showRemoteSelector ? 'md' : 'sm'}
       initialFocusRef={cancelRef}
       footer={
         <>
@@ -308,11 +434,15 @@ export function SyncConfirmDialog({
                 onConfigureRemotes?.()
                 return
               }
+              if (hasMissingRemoteSelection) return
+              const targetRemotesArg = showRemoteSelector
+                ? selectedRemoteNames
+                : undefined
               if (isMultiPushMode) {
                 if (orderedSelectedNames.length === 0 && !effectivePushTags) return
-                onConfirm('push', orderedSelectedNames, effectivePushTags)
+                onConfirm('push', orderedSelectedNames, effectivePushTags, targetRemotesArg)
               } else {
-                onConfirm(action)
+                onConfirm(action, undefined, undefined, targetRemotesArg)
               }
             }}
           >
@@ -330,6 +460,7 @@ export function SyncConfirmDialog({
         </div>
       ) : isMultiPushMode ? (
         <div className="space-y-3">
+          {remoteSelectorSection}
           <div className="overflow-hidden rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)]">
             {sortedLocalBranches.length > 1 && (
               <div className="flex h-9 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface)] px-3">
@@ -536,7 +667,9 @@ export function SyncConfirmDialog({
             >
               <MonoCheckbox state={pushTags ? 'all' : 'none'} />
               <span className="type-compact-medium truncate">
-                {t('sync.push.alsoPushTags', { count: tags.length })}
+                {showRemoteSelector && selectedRemoteNames.length > 1
+                  ? t('sync.push.alsoPushTagsToSelected', { count: tags.length })
+                  : t('sync.push.alsoPushTags', { count: tags.length })}
               </span>
             </button>
           )}
@@ -545,7 +678,12 @@ export function SyncConfirmDialog({
             effectivePushTags ? (
               <div className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3.5 py-2.5">
                 <span className="type-compact-medium min-w-0 truncate text-[var(--text-primary)]">
-                  {t('sync.push.tagsOnlySummary', { count: tags.length })}
+                  {showRemoteSelector && selectedRemoteNames.length > 0
+                    ? t('sync.push.tagsOnlyToRemotes', {
+                        count: tags.length,
+                        remotes: selectedRemoteNames.join(' · '),
+                      })
+                    : t('sync.push.tagsOnlySummary', { count: tags.length })}
                 </span>
               </div>
             ) : (
@@ -585,6 +723,7 @@ export function SyncConfirmDialog({
       ) : (
         content && (
           <div className="space-y-3">
+            {remoteSelectorSection}
             <dl className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
               {content.rows.map((row) => (
                 <div

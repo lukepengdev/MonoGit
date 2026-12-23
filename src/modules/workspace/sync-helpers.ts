@@ -43,6 +43,87 @@ export interface PushSelectionSummary {
   warning: string | null
 }
 
+export const PUSH_REMOTES_KV_KEY = 'workspace.pushRemotesByRepo'
+
+function normalizePushRemotesMap(
+  input: Readonly<Record<string, unknown>>,
+): Record<string, string[]> {
+  const result: Record<string, string[]> = {}
+  for (const [repoKey, value] of Object.entries(input)) {
+    const cleanKey = repoKey.trim()
+    if (!cleanKey || !Array.isArray(value)) continue
+    const seen = new Set<string>()
+    const list: string[] = []
+    for (const item of value) {
+      if (typeof item !== 'string') continue
+      const trimmed = item.trim()
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed)
+        list.push(trimmed)
+      }
+    }
+    if (list.length > 0) {
+      result[cleanKey] = list
+    }
+  }
+  return result
+}
+
+export function parsePushRemotesMap(
+  raw: string | null | undefined,
+): Record<string, string[]> {
+  if (!raw) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+    return normalizePushRemotesMap(parsed as Readonly<Record<string, unknown>>)
+  } catch {
+    return {}
+  }
+}
+
+export function serializePushRemotesMap(
+  map: Readonly<Record<string, readonly string[]>>,
+): string {
+  return JSON.stringify(normalizePushRemotesMap(map))
+}
+
+/** 按当前远端列表解析默认勾选的目标远端（优先恢复记忆集合，缺失时回退至默认主远端）。 */
+export function resolveDefaultSelectedPushRemotes(
+  remotes: readonly Pick<RemoteInfo, 'name' | 'isDefault'>[],
+  savedNames?: readonly string[],
+): string[] {
+  if (remotes.length === 0) return []
+  if (savedNames && savedNames.length > 0) {
+    const savedSet = new Set(savedNames.map((name) => name.trim()).filter(Boolean))
+    const matched = remotes
+      .map((remote) => remote.name)
+      .filter((name) => savedSet.has(name))
+    if (matched.length > 0) {
+      return matched
+    }
+  }
+  const primary = remotes.find((remote) => remote.isDefault) ?? remotes[0]
+  return primary ? [primary.name] : []
+}
+
+/** 切换目标远端勾选态并始终按配置列表顺序规范化输出。 */
+export function togglePushRemoteSelection(
+  remotes: readonly Pick<RemoteInfo, 'name'>[],
+  current: readonly string[],
+  targetName: string,
+): string[] {
+  const next = new Set(current)
+  if (next.has(targetName)) {
+    next.delete(targetName)
+  } else {
+    next.add(targetName)
+  }
+  return remotes.map((remote) => remote.name).filter((name) => next.has(name))
+}
+
 export function formatRepoDisplay(ctx: SyncContext): string {
   return ctx.worktreeLabel ? `${ctx.repoName} · ${ctx.worktreeLabel}` : ctx.repoName
 }
@@ -343,6 +424,7 @@ export function hasNonDefaultUpstreamDisplay(
 export function buildPushSelectionSummary(
   selectedBranches: readonly BranchInfo[],
   t: SyncTranslateFn,
+  selectedRemotes?: readonly string[],
 ): PushSelectionSummary {
   if (selectedBranches.length === 0) {
     return {
@@ -352,14 +434,28 @@ export function buildPushSelectionSummary(
     }
   }
 
+  const normalizedRemotes = (selectedRemotes ?? [])
+    .map((remote) => remote.trim())
+    .filter(Boolean)
+
   if (selectedBranches.length === 1) {
     const branch = selectedBranches[0]
-    const primaryText = branch.upstream
-      ? t('sync.confirm.pushTargetUpstream', {
+    const useExplicitRemotes =
+      normalizedRemotes.length > 1 ||
+      (normalizedRemotes.length === 1 &&
+        (!branch.upstream || !branch.upstream.startsWith(`${normalizedRemotes[0]}/`)))
+
+    const primaryText = useExplicitRemotes
+      ? t('sync.push.singleBranchToRemotes', {
           branch: branch.name,
-          upstream: branch.upstream,
+          remotes: normalizedRemotes.join(' · '),
         })
-      : t('sync.confirm.pushTargetPublish', { branch: branch.name })
+      : branch.upstream
+        ? t('sync.confirm.pushTargetUpstream', {
+            branch: branch.name,
+            upstream: branch.upstream,
+          })
+        : t('sync.confirm.pushTargetPublish', { branch: branch.name })
 
     const secondaryText = !branch.upstream
       ? t('sync.confirm.pushCommitsPublish')
@@ -425,8 +521,14 @@ export function buildPushSelectionSummary(
     })
   }
 
+  const remotesDisplay = normalizedRemotes.join(' · ')
   return {
-    primaryText: t('sync.push.multiSummary', { count: selectedBranches.length }),
+    primaryText: remotesDisplay
+      ? t('sync.push.multiSummaryToRemotes', {
+          count: selectedBranches.length,
+          remotes: remotesDisplay,
+        })
+      : t('sync.push.multiSummary', { count: selectedBranches.length }),
     secondaryText: secondaryParts.join(' · '),
     warning,
   }

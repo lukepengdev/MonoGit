@@ -162,6 +162,12 @@ const zhCnMessages = {
   'topbar.syncDone': '{action}完成',
   'topbar.syncFailed': '{action}失败',
   'topbar.pushPartialDone': '部分分支推送失败',
+  'topbar.pushMultiDone': '已推送至 {remotes}',
+  'topbar.pushMultiPartialTitle': '部分远端推送失败（{succeeded}/{total} 成功）',
+  'topbar.pushMultiFailedTitle': '推送至 {count} 个远端失败',
+  'topbar.pushRetryFailed': '重试失败远端',
+  'topbar.pushRetryOne': '重试 {remote}',
+  'topbar.pushRemoteSucceeded': '{remote}：已推送',
 
   // Sync Confirm Dialog
   'sync.confirm.repoLabel': '仓库',
@@ -209,6 +215,14 @@ const zhCnMessages = {
   'sync.push.alsoPushTags': '同时推送全部本地标签（{count}）',
   'sync.push.confirmTagsOnly': '推送标签',
   'sync.push.tagsOnlySummary': '将推送全部 {count} 个本地标签',
+  'sync.push.targetRemotesLabel': '目标远端',
+  'sync.push.selectAllRemotes': '全选',
+  'sync.push.emptyRemoteSelectionHint': '请至少选择一个目标远程仓库',
+  'sync.push.confirmRemotes': '推送至 {count} 个远端',
+  'sync.push.singleBranchToRemotes': '{branch} → {remotes}',
+  'sync.push.multiSummaryToRemotes': '将推送 {count} 个分支至 {remotes}',
+  'sync.push.tagsOnlyToRemotes': '将推送全部 {count} 个本地标签至 {remotes}',
+  'sync.push.alsoPushTagsToSelected': '同时推送全部本地标签（{count}）至已选远端',
 
   // Branch & Stash
   'branch.switcherAria': '切换或创建分支',
@@ -1070,6 +1084,12 @@ const enMessages: Record<MessageKey, string> = {
   'topbar.syncDone': '{action} completed',
   'topbar.syncFailed': '{action} failed',
   'topbar.pushPartialDone': 'Push partially failed',
+  'topbar.pushMultiDone': 'Pushed to {remotes}',
+  'topbar.pushMultiPartialTitle': 'Push partially failed ({succeeded}/{total} succeeded)',
+  'topbar.pushMultiFailedTitle': 'Failed to push to {count} remotes',
+  'topbar.pushRetryFailed': 'Retry Failed',
+  'topbar.pushRetryOne': 'Retry {remote}',
+  'topbar.pushRemoteSucceeded': '{remote}: pushed',
 
   // Sync Confirm Dialog
   'sync.confirm.repoLabel': 'Repository',
@@ -1117,6 +1137,14 @@ const enMessages: Record<MessageKey, string> = {
   'sync.push.alsoPushTags': 'Also push all local tags ({count})',
   'sync.push.confirmTagsOnly': 'Push Tags',
   'sync.push.tagsOnlySummary': 'Push all {count} local tags',
+  'sync.push.targetRemotesLabel': 'Target Remotes',
+  'sync.push.selectAllRemotes': 'Select all',
+  'sync.push.emptyRemoteSelectionHint': 'Select at least one target remote',
+  'sync.push.confirmRemotes': 'Push to {count} Remotes',
+  'sync.push.singleBranchToRemotes': '{branch} → {remotes}',
+  'sync.push.multiSummaryToRemotes': 'Push {count} branches to {remotes}',
+  'sync.push.tagsOnlyToRemotes': 'Push all {count} local tags to {remotes}',
+  'sync.push.alsoPushTagsToSelected': 'Also push all local tags ({count}) to selected remotes',
 
   // Branch & Stash
   'branch.switcherAria': 'Switch or create branch',

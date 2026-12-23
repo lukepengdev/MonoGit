@@ -16,11 +16,17 @@ import { Tooltip } from './tooltip'
 
 export type ToastVariant = 'neutral' | 'success' | 'warning' | 'info' | 'danger'
 
+export interface ToastAction {
+  label: string
+  onClick: () => void
+}
+
 export interface ToastOptions {
   title: string
   description?: string
   variant?: ToastVariant
   duration?: number
+  action?: ToastAction
 }
 
 interface ToastItem extends ToastOptions {
@@ -61,6 +67,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       description: options.description,
       variant: options.variant ?? 'neutral',
       duration: options.duration ?? 4000,
+      action: options.action,
     }
     setToasts((prev) => [...prev.slice(-3), item])
   }, [])
@@ -95,7 +102,7 @@ function ToastCard({
   const { t } = useI18n()
   const [paused, setPaused] = useState(false)
   const reducedMotion = useReducedMotion()
-  const isCompact = !item.description && item.variant !== 'danger'
+  const isCompact = !item.description && !item.action && item.variant !== 'danger'
 
   useEffect(() => {
     if (paused) return
@@ -138,9 +145,24 @@ function ToastCard({
           <div className="min-w-0 flex-1">
             <p className="type-compact-medium text-[var(--text-primary)]">{item.title}</p>
             {item.description && (
-              <p className="type-meta mt-0.5 break-words text-[var(--text-secondary)]">
+              <p className="type-meta mt-0.5 whitespace-pre-line break-words text-[var(--text-secondary)]">
                 {item.description}
               </p>
+            )}
+            {item.action && (
+              <div className="mt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const act = item.action
+                    onDismiss(item.id)
+                    act?.onClick()
+                  }}
+                  className="focus-ring type-meta inline-flex h-7 cursor-pointer items-center rounded-[var(--radius-xs)] border border-[var(--border-hover)] bg-[var(--surface-raised)] px-2.5 font-medium text-[var(--text-primary)] transition-[background-color,border-color] duration-150 hover:bg-[var(--surface-hover)]"
+                >
+                  {item.action.label}
+                </button>
+              </div>
             )}
           </div>
 

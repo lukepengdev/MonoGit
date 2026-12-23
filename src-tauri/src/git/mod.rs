@@ -1774,12 +1774,14 @@ impl GitService {
     }
 
     pub async fn push(&self, repo_path: &Path) -> Result<SyncResult, String> {
-        self.push_with_auth(repo_path, None).await
+        self.push_with_options(repo_path, None, None, None).await
     }
 
-    pub async fn push_with_auth(
+    pub async fn push_with_options(
         &self,
         repo_path: &Path,
+        target_remote: Option<&str>,
+        set_upstream: Option<bool>,
         auth: Option<&RemoteAuthInput>,
     ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
@@ -1794,6 +1796,25 @@ impl GitService {
             .to_string());
         }
 
+        let default_remote = if remotes.iter().any(|r| r == "origin") {
+            "origin".to_string()
+        } else {
+            remotes[0].clone()
+        };
+
+        let explicit_remote = target_remote.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(remote_name) = explicit_remote {
+            if !validate_remote_name(remote_name) {
+                return Err(pick(locale, "非法的远端名称", "Invalid remote name").to_string());
+            }
+            if !remotes.iter().any(|item| item == remote_name) {
+                return Err(match locale {
+                    AppLocale::ZhCn => format!("远程仓库 “{remote_name}” 不存在"),
+                    AppLocale::En => format!("Remote '{remote_name}' does not exist"),
+                });
+            }
+        }
+
         let upstream = self
             .run_git(
                 Some(repo_path),
@@ -1803,29 +1824,55 @@ impl GitService {
             .await
             .ok();
 
-        let (used_remote, output) = if let Some(up) = upstream.as_deref() {
+        let (used_remote, output) = if let Some(remote_name) = explicit_remote {
+            let is_detached = self
+                .run_git(
+                    Some(repo_path),
+                    &["symbolic-ref", "--quiet", "HEAD"],
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await
+                .is_err();
+            let should_set_upstream = set_upstream
+                .unwrap_or(remote_name == default_remote.as_str())
+                && !is_detached
+                && upstream.is_none();
+            let out = if should_set_upstream {
+                self.run_git_remote_text(
+                    Some(repo_path),
+                    &["push", "-u", "--", remote_name, "HEAD"],
+                    auth,
+                    GIT_NETWORK_TIMEOUT,
+                )
+                .await?
+            } else {
+                self.run_git_remote_text(
+                    Some(repo_path),
+                    &["push", "--", remote_name, "HEAD"],
+                    auth,
+                    GIT_NETWORK_TIMEOUT,
+                )
+                .await?
+            };
+            (remote_name.to_string(), out)
+        } else if let Some(up) = upstream.as_deref() {
             let out = self
                 .run_git_remote_text(Some(repo_path), &["push"], auth, GIT_NETWORK_TIMEOUT)
                 .await?;
             let remote = split_remote_branch_name(up.trim(), &remotes)
                 .map(|(r, _)| r)
-                .unwrap_or_else(|| remotes[0].clone());
+                .unwrap_or_else(|| default_remote.clone());
             (remote, out)
         } else {
-            let target_remote = if remotes.iter().any(|r| r == "origin") {
-                "origin".to_string()
-            } else {
-                remotes[0].clone()
-            };
             let out = self
                 .run_git_remote_text(
                     Some(repo_path),
-                    &["push", "-u", &target_remote, "HEAD"],
+                    &["push", "-u", "--", &default_remote, "HEAD"],
                     auth,
                     GIT_NETWORK_TIMEOUT,
                 )
                 .await?;
-            (target_remote, out)
+            (default_remote, out)
         };
 
         self.maybe_approve_remote_auth(repo_path, &used_remote, auth)
@@ -1845,14 +1892,16 @@ impl GitService {
         repo_path: &Path,
         branches: &[String],
     ) -> Result<PushBranchesResult, String> {
-        self.push_branches_with_auth(repo_path, branches, None)
+        self.push_branches_with_options(repo_path, branches, None, None, None)
             .await
     }
 
-    pub async fn push_branches_with_auth(
+    pub async fn push_branches_with_options(
         &self,
         repo_path: &Path,
         branches: &[String],
+        target_remote: Option<&str>,
+        set_upstream: Option<bool>,
         auth: Option<&RemoteAuthInput>,
     ) -> Result<PushBranchesResult, String> {
         let locale = self.locale.current();
@@ -1901,6 +1950,19 @@ impl GitService {
             remotes[0].clone()
         };
 
+        let explicit_remote = target_remote.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(remote_name) = explicit_remote {
+            if !validate_remote_name(remote_name) {
+                return Err(pick(locale, "非法的远端名称", "Invalid remote name").to_string());
+            }
+            if !remotes.iter().any(|item| item == remote_name) {
+                return Err(match locale {
+                    AppLocale::ZhCn => format!("远程仓库 “{remote_name}” 不存在"),
+                    AppLocale::En => format!("Remote '{remote_name}' does not exist"),
+                });
+            }
+        }
+
         let upstream_bytes = self
             .run_git_raw_no_locks(
                 Some(repo_path),
@@ -1918,11 +1980,10 @@ impl GitService {
         struct PushTargetSpec {
             local_branch: String,
             remote_branch: String,
-            needs_set_upstream: bool,
         }
         struct PushBatch {
             remote: String,
-            allow_set_upstream: bool,
+            set_upstream: bool,
             items: Vec<PushTargetSpec>,
         }
 
@@ -1949,7 +2010,24 @@ impl GitService {
             };
 
             let (remote, remote_branch, needs_set_upstream, tracks_local_branch) =
-                if let Some(rel) = raw_upstream.strip_prefix("refs/remotes/") {
+                if let Some(target) = explicit_remote {
+                    if let Some(rel) = raw_upstream.strip_prefix("refs/remotes/") {
+                        if let Some((_, remote_branch)) = split_remote_branch_name(rel, &remotes)
+                            .filter(|(r, _)| r.as_str() == target)
+                        {
+                            (target.to_string(), remote_branch, false, false)
+                        } else {
+                            // 已跟踪其他远端（如 origin），推向副远端时不改写 upstream
+                            (target.to_string(), branch.clone(), false, false)
+                        }
+                    } else if raw_upstream.is_empty() {
+                        (target.to_string(), branch.clone(), true, false)
+                    } else if raw_upstream.starts_with("refs/heads/") {
+                        (target.to_string(), branch.clone(), false, true)
+                    } else {
+                        (target.to_string(), branch.clone(), false, false)
+                    }
+                } else if let Some(rel) = raw_upstream.strip_prefix("refs/remotes/") {
                     if let Some((remote, remote_branch)) =
                         split_remote_branch_name(rel, &remotes)
                             .filter(|(remote, _)| remotes.iter().any(|r| r == remote))
@@ -1967,8 +2045,10 @@ impl GitService {
                     (default_remote.clone(), branch.clone(), true, false)
                 };
 
-            let allow_set_upstream = !tracks_local_branch;
-            let key = (remote.clone(), allow_set_upstream);
+            let allow_set_upstream =
+                set_upstream.unwrap_or(remote == default_remote) && !tracks_local_branch;
+            let should_set_upstream = allow_set_upstream && needs_set_upstream;
+            let key = (remote.clone(), should_set_upstream);
             let idx = match batch_index.get(&key) {
                 Some(&existing) => existing,
                 None => {
@@ -1976,7 +2056,7 @@ impl GitService {
                     batch_index.insert(key, next);
                     batches.push(PushBatch {
                         remote,
-                        allow_set_upstream,
+                        set_upstream: should_set_upstream,
                         items: Vec::new(),
                     });
                     next
@@ -1985,7 +2065,6 @@ impl GitService {
             batches[idx].items.push(PushTargetSpec {
                 local_branch: branch.clone(),
                 remote_branch,
-                needs_set_upstream,
             });
         }
 
@@ -2004,12 +2083,15 @@ impl GitService {
             for chunk in batch.items.chunks(MAX_REFSPECS_PER_PUSH) {
                 let refspecs: Vec<String> = chunk
                     .iter()
-                    .map(|item| format!("refs/heads/{}:refs/heads/{}", item.local_branch, item.remote_branch))
+                    .map(|item| {
+                        format!("refs/heads/{}:refs/heads/{}", item.local_branch, item.remote_branch)
+                    })
                     .collect();
                 let mut args: Vec<&str> = vec!["push", "--porcelain"];
-                if batch.allow_set_upstream && chunk.iter().any(|item| item.needs_set_upstream) {
+                if batch.set_upstream {
                     args.push("-u");
                 }
+                args.push("--");
                 args.push(&batch.remote);
                 for refspec in &refspecs {
                     args.push(refspec);
@@ -2662,21 +2744,36 @@ impl GitService {
     }
 
     pub async fn push_tags(&self, repo_path: &Path) -> Result<SyncResult, String> {
-        self.push_tags_with_auth(repo_path, None).await
+        self.push_tags_with_options(repo_path, None, None).await
     }
 
-    pub async fn push_tags_with_auth(
+    pub async fn push_tags_with_options(
         &self,
         repo_path: &Path,
+        target_remote: Option<&str>,
         auth: Option<&RemoteAuthInput>,
     ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
-        let remote = self.resolve_default_remote(repo_path).await?;
+        let remote = if let Some(trimmed) = target_remote.map(str::trim).filter(|s| !s.is_empty()) {
+            if !validate_remote_name(trimmed) {
+                return Err(pick(locale, "非法的远端名称", "Invalid remote name").to_string());
+            }
+            let remotes = self.list_remotes(repo_path).await?;
+            if !remotes.iter().any(|item| item == trimmed) {
+                return Err(match locale {
+                    AppLocale::ZhCn => format!("远程仓库 “{trimmed}” 不存在"),
+                    AppLocale::En => format!("Remote '{trimmed}' does not exist"),
+                });
+            }
+            trimmed.to_string()
+        } else {
+            self.resolve_default_remote(repo_path).await?
+        };
         let output = self
             .run_git_remote_text(
                 Some(repo_path),
-                &["push", &remote, "--tags"],
+                &["push", "--tags", "--", &remote],
                 auth,
                 GIT_NETWORK_TIMEOUT,
             )
@@ -4839,6 +4936,156 @@ mod tests {
             .is_err());
         assert!(git
             .push_branches(local.path(), &["feat/behind".to_string()])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn push_branches_and_tags_to_multiple_remotes_preserves_primary_upstream() {
+        let origin_dir = tempdir().expect("create bare origin dir");
+        let github_dir = tempdir().expect("create bare github dir");
+        for bare in [origin_dir.path(), github_dir.path()] {
+            assert!(StdCommand::new("git")
+                .args(["init", "--bare"])
+                .current_dir(bare)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let local = init_temp_repo();
+        let origin_url = origin_dir.path().to_string_lossy().into_owned();
+        let github_url = github_dir.path().to_string_lossy().into_owned();
+        for (name, url) in [("origin", &origin_url), ("github", &github_url)] {
+            assert!(StdCommand::new("git")
+                .args(["remote", "add", name, url])
+                .current_dir(local.path())
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let locale = Arc::new(LocaleState::new(AppLocale::En));
+        let git = GitService::with_locale(locale);
+
+        std::fs::write(local.path().join("app.txt"), "v1\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "chore: init").await.unwrap();
+        git.push_branch(local.path(), "main").await.unwrap();
+
+        git.create_branch(local.path(), "feat/new", Some("main"), true)
+            .await
+            .unwrap();
+        std::fs::write(local.path().join("feat.txt"), "feat\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "feat: new feature").await.unwrap();
+        git.create_tag(local.path(), "v1.0.0", None, None, false)
+            .await
+            .unwrap();
+
+        let branch_list = vec!["main".to_string(), "feat/new".to_string()];
+        let (origin_res, github_res) = tokio::try_join!(
+            git.push_branches_with_options(
+                local.path(),
+                &branch_list,
+                Some("origin"),
+                Some(true),
+                None,
+            ),
+            git.push_branches_with_options(
+                local.path(),
+                &branch_list,
+                Some("github"),
+                Some(false),
+                None,
+            ),
+        )
+        .unwrap();
+        assert!(origin_res.failed.is_empty());
+        assert!(github_res.failed.is_empty());
+
+        let (origin_tags, github_tags) = tokio::try_join!(
+            git.push_tags_with_options(local.path(), Some("origin"), None),
+            git.push_tags_with_options(local.path(), Some("github"), None),
+        )
+        .unwrap();
+        assert_eq!(origin_tags.action, "push-tags");
+        assert_eq!(github_tags.action, "push-tags");
+
+        // 两个裸仓均收到分支与标签
+        for bare in [origin_dir.path(), github_dir.path()] {
+            for ref_name in [
+                "refs/heads/main",
+                "refs/heads/feat/new",
+                "refs/tags/v1.0.0",
+            ] {
+                assert!(StdCommand::new("git")
+                    .args(["show-ref", "--verify", "--quiet", ref_name])
+                    .current_dir(bare)
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+        }
+
+        // 新分支上游只绑定 origin，不会被 github 覆盖
+        let feat_upstream = StdCommand::new("git")
+            .args([
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "feat/new@{u}",
+            ])
+            .current_dir(local.path())
+            .output()
+            .unwrap();
+        assert!(feat_upstream.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&feat_upstream.stdout).trim(),
+            "origin/feat/new"
+        );
+
+        // 仅推送未发布分支至副远端且 set_upstream=false 时不自动绑定 upstream
+        git.create_branch(local.path(), "feat/gh-only", Some("main"), true)
+            .await
+            .unwrap();
+        std::fs::write(local.path().join("gh.txt"), "gh\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "feat: gh only").await.unwrap();
+
+        let gh_only = git
+            .push_branches_with_options(
+                local.path(),
+                &["feat/gh-only".to_string()],
+                Some("github"),
+                Some(false),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(gh_only.failed.is_empty());
+
+        let gh_upstream = StdCommand::new("git")
+            .args([
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "feat/gh-only@{u}",
+            ])
+            .current_dir(local.path())
+            .output()
+            .unwrap();
+        assert!(!gh_upstream.status.success());
+
+        // 不存在的远端报错
+        assert!(git
+            .push_branches_with_options(
+                local.path(),
+                &["main".to_string()],
+                Some("nonexistent"),
+                Some(false),
+                None,
+            )
             .await
             .is_err());
     }

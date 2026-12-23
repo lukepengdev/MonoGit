@@ -168,7 +168,10 @@ import {
   type BranchCommitTarget,
 } from '@/modules/workspace/branch-helpers'
 import {
+  PUSH_REMOTES_KV_KEY,
   buildSyncTooltip,
+  parsePushRemotesMap,
+  serializePushRemotesMap,
   type SyncAction,
   type SyncContext,
 } from '@/modules/workspace/sync-helpers'
@@ -250,6 +253,7 @@ function MonoGitWorkspace() {
   const [tags, setTags] = useState<TagInfo[]>([])
   const [remotes, setRemotes] = useState<RemoteInfo[]>([])
   const [remotesLoadedPath, setRemotesLoadedPath] = useState<string | null>(null)
+  const [pushRemotesByRepo, setPushRemotesByRepo] = useState<Record<string, string[]>>({})
   const [cloneDialogState, setCloneDialogState] = useState<{
     open: boolean
     groupId: string | null
@@ -318,8 +322,18 @@ function MonoGitWorkspace() {
   const branchesReqSeq = useRef(0)
   const tagsReqSeq = useRef(0)
   const remotesReqSeq = useRef(0)
-  const authResolverRef = useRef<((auth: RemoteAuthInput | null) => void) | null>(null)
-  const authPromiseRef = useRef<Promise<RemoteAuthInput | null> | null>(null)
+  const authQueueRef = useRef<
+    Array<{
+      host: string
+      reason?: string | null
+      resolve: (auth: RemoteAuthInput | null) => void
+    }>
+  >([])
+  const activeAuthEntryRef = useRef<{
+    host: string
+    reason?: string | null
+    resolve: (auth: RemoteAuthInput | null) => void
+  } | null>(null)
   const stashesReqSeq = useRef(0)
   const worktreesReqSeq = useRef(0)
   const historyReqSeq = useRef(0)
@@ -388,13 +402,15 @@ function MonoGitWorkspace() {
 
   const loadRepos = useCallback(async () => {
     try {
-      const [groupItems, list, storedTabs] = await Promise.all([
+      const [groupItems, list, storedTabs, storedPushRemotes] = await Promise.all([
         repoGroupList(),
         repoList(),
         kvGet(REPO_TABS_KV_KEY).catch(() => null),
+        kvGet(PUSH_REMOTES_KV_KEY).catch(() => null),
       ])
       setGroups(groupItems)
       setRepos(list)
+      setPushRemotesByRepo(parsePushRemotesMap(storedPushRemotes?.value))
       setRecentRepoIds((prev) => {
         const known = new Set(list.map((item) => item.id))
         const kept = prev.filter((id) => known.has(id))
@@ -580,29 +596,66 @@ function MonoGitWorkspace() {
     }
   }, [])
 
+  const showNextAuthPrompt = useCallback(() => {
+    if (activeAuthEntryRef.current) return
+    const next = authQueueRef.current.shift()
+    if (!next) {
+      setCredentialPrompt(null)
+      return
+    }
+    activeAuthEntryRef.current = next
+    setCredentialPrompt({ host: next.host, reason: next.reason })
+  }, [])
+
   const requestRemoteAuth = useCallback(
     (host: string, reason?: string | null): Promise<RemoteAuthInput | null> => {
-      if (authPromiseRef.current) {
-        return authPromiseRef.current
-      }
-      const promise = new Promise<RemoteAuthInput | null>((resolve) => {
-        authResolverRef.current = (value) => {
-          authResolverRef.current = null
-          authPromiseRef.current = null
-          resolve(value)
-        }
-        setCredentialPrompt({ host, reason })
+      return new Promise<RemoteAuthInput | null>((resolve) => {
+        authQueueRef.current.push({ host, reason, resolve })
+        showNextAuthPrompt()
       })
-      authPromiseRef.current = promise
-      return promise
+    },
+    [showNextAuthPrompt],
+  )
+
+  const settleRemoteAuthPrompt = useCallback(
+    (auth: RemoteAuthInput | null) => {
+      const current = activeAuthEntryRef.current
+      activeAuthEntryRef.current = null
+      current?.resolve(auth)
+      if (authQueueRef.current.length > 0) {
+        showNextAuthPrompt()
+      } else {
+        setCredentialPrompt(null)
+      }
+    },
+    [showNextAuthPrompt],
+  )
+
+  const pushRemotesRepoKey = activeRepoBasePath ?? effectiveRepoPath
+
+  const saveRepoPushRemotes = useCallback(
+    (repoKey: string | null, selected: readonly string[]) => {
+      if (!repoKey) return
+      const normalized = Array.from(
+        new Set(selected.map((name) => name.trim()).filter(Boolean)),
+      )
+      if (normalized.length === 0) return
+      setPushRemotesByRepo((prev) => {
+        const existing = prev[repoKey]
+        if (
+          existing &&
+          existing.length === normalized.length &&
+          existing.every((val, idx) => val === normalized[idx])
+        ) {
+          return prev
+        }
+        const next = { ...prev, [repoKey]: normalized }
+        void kvSet(PUSH_REMOTES_KV_KEY, serializePushRemotesMap(next), true).catch(() => {})
+        return next
+      })
     },
     [],
   )
-
-  const settleRemoteAuthPrompt = useCallback((auth: RemoteAuthInput | null) => {
-    setCredentialPrompt(null)
-    authResolverRef.current?.(auth)
-  }, [])
 
   const formatRemoteErrorDescription = useCallback(
     (err: unknown): string => {
@@ -1974,9 +2027,24 @@ function MonoGitWorkspace() {
     }
   }, [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast])
 
+  const handleSyncRef = useRef<
+    (
+      action: SyncAction,
+      selectedBranches?: string[],
+      pushTags?: boolean,
+      targetRemotes?: string[],
+    ) => Promise<void>
+  >(async () => {})
+
   const handleSync = useCallback(
-    async (action: SyncAction, selectedBranches?: string[], pushTags = false) => {
+    async (
+      action: SyncAction,
+      selectedBranches?: string[],
+      pushTags = false,
+      targetRemotes?: string[],
+    ) => {
       if (!effectiveRepoPath || syncingAction) return
+      const repoPath = effectiveRepoPath
       setSyncingAction(action)
       const actionLabel =
         action === 'fetch'
@@ -1984,16 +2052,156 @@ function MonoGitWorkspace() {
           : action === 'pull'
             ? t('topbar.pull')
             : t('topbar.push')
+
+      const cleanTargets = (targetRemotes ?? [])
+        .map((item) => item.trim())
+        .filter(Boolean)
+
+      if (action === 'push' && cleanTargets.length > 0) {
+        const primaryRemoteName =
+          remotes.find((r) => r.isDefault)?.name ??
+          (remotes.some((r) => r.name === 'origin') ? 'origin' : remotes[0]?.name) ??
+          null
+
+        interface RemotePushOutcome {
+          remoteName: string
+          ok: boolean
+          summaryLine: string
+        }
+
+        const pushSingleRemote = async (
+          remoteName: string,
+        ): Promise<RemotePushOutcome> => {
+          const isPrimary = primaryRemoteName !== null && remoteName === primaryRemoteName
+          const hostHint = resolveAuthHostHint(remoteName)
+          try {
+            let branchSummary = ''
+            let partial = false
+            if (selectedBranches && selectedBranches.length > 0) {
+              const res = await runWithRemoteAuth(hostHint, (auth) =>
+                repoPushBranches(repoPath, selectedBranches, {
+                  remote: remoteName,
+                  setUpstream: isPrimary,
+                  auth,
+                }),
+              )
+              branchSummary = res.summary
+              partial = res.failed.length > 0
+            } else if (!pushTags) {
+              const res = await runWithRemoteAuth(hostHint, (auth) =>
+                repoPush(repoPath, {
+                  remote: remoteName,
+                  setUpstream: isPrimary,
+                  auth,
+                }),
+              )
+              branchSummary = res.summary
+            }
+
+            let tagsSummary = ''
+            if (pushTags) {
+              try {
+                const tagsRes = await runWithRemoteAuth(hostHint, (auth) =>
+                  repoPushTags(repoPath, { remote: remoteName, auth }),
+                )
+                tagsSummary = tagsRes.summary
+              } catch (tagErr) {
+                const tagErrMsg = formatRemoteErrorDescription(tagErr)
+                const merged = [branchSummary, tagErrMsg].filter(Boolean).join(' · ')
+                return {
+                  remoteName,
+                  ok: false,
+                  summaryLine: `${remoteName} · ${merged}`,
+                }
+              }
+            }
+
+            const mergedSummary =
+              [branchSummary, tagsSummary].filter(Boolean).join(' · ') ||
+              t('topbar.pushRemoteSucceeded', { remote: remoteName })
+            return {
+              remoteName,
+              ok: !partial,
+              summaryLine: partial
+                ? `${remoteName} · ${mergedSummary}`
+                : t('topbar.pushRemoteSucceeded', { remote: remoteName }),
+            }
+          } catch (err) {
+            return {
+              remoteName,
+              ok: false,
+              summaryLine: `${remoteName} · ${formatRemoteErrorDescription(err)}`,
+            }
+          }
+        }
+
+        try {
+          const outcomes = await Promise.all(cleanTargets.map(pushSingleRemote))
+          await Promise.all([
+            refreshRepoStatus(repoPath),
+            loadBranches(repoPath),
+            loadTags(repoPath, true),
+            loadWorktrees(repoPath, true),
+            refreshHistory(repoPath),
+          ])
+
+          const succeededCount = outcomes.filter((item) => item.ok).length
+          const failedRemotes = outcomes.filter((item) => !item.ok)
+
+          if (failedRemotes.length === 0) {
+            toast({
+              title:
+                cleanTargets.length > 1
+                  ? t('topbar.pushMultiDone', { remotes: cleanTargets.join(' · ') })
+                  : selectedBranches && selectedBranches.length === 0 && pushTags
+                    ? t('tag.toast.pushedAll')
+                    : t('topbar.syncDone', { action: actionLabel }),
+              variant: 'success',
+              duration: 2800,
+            })
+          } else {
+            const retryNames = failedRemotes.map((item) => item.remoteName)
+            toast({
+              title:
+                succeededCount > 0
+                  ? t('topbar.pushMultiPartialTitle', {
+                      succeeded: succeededCount,
+                      total: outcomes.length,
+                    })
+                  : cleanTargets.length > 1
+                    ? t('topbar.pushMultiFailedTitle', { count: outcomes.length })
+                    : t('topbar.syncFailed', { action: actionLabel }),
+              description: outcomes.map((item) => item.summaryLine).join('\n'),
+              variant: succeededCount > 0 ? 'warning' : 'danger',
+              duration: 6500,
+              action: {
+                label:
+                  retryNames.length === 1
+                    ? t('topbar.pushRetryOne', { remote: retryNames[0] })
+                    : t('topbar.pushRetryFailed'),
+                onClick: () => {
+                  if (effectiveRepoPathRef.current !== repoPath) return
+                  void handleSyncRef.current('push', selectedBranches, pushTags, retryNames)
+                },
+              },
+            })
+          }
+        } finally {
+          setSyncingAction(null)
+        }
+        return
+      }
+
       const hostHint = resolveAuthHostHint(status?.upstream)
       try {
         if (action === 'push' && selectedBranches && selectedBranches.length > 0) {
           const res = await runWithRemoteAuth(hostHint, (auth) =>
-            repoPushBranches(effectiveRepoPath, selectedBranches, auth),
+            repoPushBranches(repoPath, selectedBranches, { auth }),
           )
           if (pushTags) {
             try {
               const tagsRes = await runWithRemoteAuth(hostHint, (auth) =>
-                repoPushTags(effectiveRepoPath, auth),
+                repoPushTags(repoPath, { auth }),
               )
               if (res.failed.length > 0) {
                 toast({
@@ -2040,7 +2248,7 @@ function MonoGitWorkspace() {
           }
         } else if (action === 'push' && pushTags) {
           const res = await runWithRemoteAuth(hostHint, (auth) =>
-            repoPushTags(effectiveRepoPath, auth),
+            repoPushTags(repoPath, { auth }),
           )
           toast({
             title: t('tag.toast.pushedAll'),
@@ -2052,14 +2260,14 @@ function MonoGitWorkspace() {
           const res =
             action === 'fetch'
               ? await runWithRemoteAuth(hostHint, (auth) =>
-                  repoFetch(effectiveRepoPath, { auth }),
+                  repoFetch(repoPath, { auth }),
                 )
               : action === 'pull'
                 ? await runWithRemoteAuth(hostHint, (auth) =>
-                    repoPull(effectiveRepoPath, auth),
+                    repoPull(repoPath, auth),
                   )
                 : await runWithRemoteAuth(hostHint, (auth) =>
-                    repoPush(effectiveRepoPath, auth),
+                    repoPush(repoPath, { auth }),
                   )
           toast({
             title: t('topbar.syncDone', { action: actionLabel }),
@@ -2069,11 +2277,11 @@ function MonoGitWorkspace() {
           })
         }
         await Promise.all([
-          refreshRepoStatus(effectiveRepoPath),
-          loadBranches(effectiveRepoPath),
-          loadTags(effectiveRepoPath, true),
-          loadWorktrees(effectiveRepoPath, true),
-          refreshHistory(effectiveRepoPath),
+          refreshRepoStatus(repoPath),
+          loadBranches(repoPath),
+          loadTags(repoPath, true),
+          loadWorktrees(repoPath, true),
+          refreshHistory(repoPath),
         ])
       } catch (err) {
         toast({
@@ -2093,6 +2301,7 @@ function MonoGitWorkspace() {
       loadWorktrees,
       refreshHistory,
       refreshRepoStatus,
+      remotes,
       resolveAuthHostHint,
       runWithRemoteAuth,
       status?.upstream,
@@ -2101,13 +2310,22 @@ function MonoGitWorkspace() {
       toast,
     ],
   )
+  handleSyncRef.current = handleSync
 
   const handleConfirmSync = useCallback(
-    (action: SyncAction, selectedBranches?: string[], pushTags = false) => {
+    (
+      action: SyncAction,
+      selectedBranches?: string[],
+      pushTags = false,
+      targetRemotes?: string[],
+    ) => {
       setPendingSyncAction(null)
-      void handleSync(action, selectedBranches, pushTags)
+      if (action === 'push' && targetRemotes && targetRemotes.length > 0) {
+        saveRepoPushRemotes(pushRemotesRepoKey, targetRemotes)
+      }
+      void handleSync(action, selectedBranches, pushTags, targetRemotes)
     },
-    [handleSync],
+    [handleSync, pushRemotesRepoKey, saveRepoPushRemotes],
   )
 
   const handleFocusTag = useCallback(
@@ -2767,6 +2985,13 @@ function MonoGitWorkspace() {
       await repoRemove(target.id)
       setPendingRemoveRepo(null)
       setRepos((prev) => prev.filter((item) => item.id !== target.id))
+      setPushRemotesByRepo((prev) => {
+        if (!(target.path in prev)) return prev
+        const next = { ...prev }
+        delete next[target.path]
+        void kvSet(PUSH_REMOTES_KV_KEY, serializePushRemotesMap(next), true).catch(() => {})
+        return next
+      })
       setTabs((prev) => closeRepoTab(prev, target.id))
       toast({
         title: t('workspace.toast.repoRemoved', { name: target.name }),
@@ -4154,6 +4379,9 @@ function MonoGitWorkspace() {
         branches={branches}
         tags={tags}
         remotes={remotesLoadedPath === effectiveRepoPath ? remotes : undefined}
+        defaultPushRemotes={
+          pushRemotesRepoKey ? pushRemotesByRepo[pushRemotesRepoKey] : undefined
+        }
         onCancel={() => setPendingSyncAction(null)}
         onConfirm={handleConfirmSync}
         onConfigureRemotes={() => handleOpenActiveRemoteConfig({ mode: 'add' })}

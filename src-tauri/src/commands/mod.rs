@@ -558,11 +558,19 @@ pub async fn repo_push_branches(
     state: State<'_, AppState>,
     path: String,
     branches: Vec<String>,
+    remote: Option<String>,
+    set_upstream: Option<bool>,
     auth: Option<RemoteAuthInput>,
 ) -> Result<PushBranchesResult, String> {
     state
         .git
-        .push_branches_with_auth(Path::new(path.trim()), &branches, auth.as_ref())
+        .push_branches_with_options(
+            Path::new(path.trim()),
+            &branches,
+            remote.as_deref(),
+            set_upstream,
+            auth.as_ref(),
+        )
         .await
 }
 
@@ -701,11 +709,18 @@ pub async fn repo_pull(
 pub async fn repo_push(
     state: State<'_, AppState>,
     path: String,
+    remote: Option<String>,
+    set_upstream: Option<bool>,
     auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
     state
         .git
-        .push_with_auth(Path::new(path.trim()), auth.as_ref())
+        .push_with_options(
+            Path::new(path.trim()),
+            remote.as_deref(),
+            set_upstream,
+            auth.as_ref(),
+        )
         .await
 }
 
@@ -887,11 +902,12 @@ pub async fn repo_push_tag(
 pub async fn repo_push_tags(
     state: State<'_, AppState>,
     path: String,
+    remote: Option<String>,
     auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
     state
         .git
-        .push_tags_with_auth(Path::new(path.trim()), auth.as_ref())
+        .push_tags_with_options(Path::new(path.trim()), remote.as_deref(), auth.as_ref())
         .await
 }
 

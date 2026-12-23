@@ -11,7 +11,11 @@ import {
   getDefaultSelectedPushBranches,
   hasNonDefaultUpstreamDisplay,
   isNoRemoteBlockedSync,
+  parsePushRemotesMap,
+  resolveDefaultSelectedPushRemotes,
+  serializePushRemotesMap,
   sortPushableBranches,
+  togglePushRemoteSelection,
   toggleRangeBranchSelection,
   toggleSelectAllVisible,
   type SyncContext,
@@ -350,5 +354,58 @@ describe('multi-branch push selection helpers', () => {
     expect(multiAllSyncedZh.primaryText).toBe('将推送 2 个分支')
     expect(multiAllSyncedZh.secondaryText).toBe('无待推送的提交')
     expect(multiAllSyncedZh.warning).toBeNull()
+
+    const singleToDualZh = buildPushSelectionSummary(
+      [makeBranch({ name: 'main', upstream: 'origin/main', ahead: 1 })],
+      zhT,
+      ['origin', 'github'],
+    )
+    expect(singleToDualZh.primaryText).toBe('main → origin · github')
+
+    const singleToOverrideZh = buildPushSelectionSummary(
+      [makeBranch({ name: 'main', upstream: 'origin/main', ahead: 1 })],
+      zhT,
+      ['github'],
+    )
+    expect(singleToOverrideZh.primaryText).toBe('main → github')
+
+    const multiToDualEn = buildPushSelectionSummary(
+      [
+        makeBranch({ name: 'main', upstream: 'origin/main', ahead: 1 }),
+        makeBranch({ name: 'dev', upstream: 'origin/dev', ahead: 2 }),
+      ],
+      enT,
+      ['origin', 'github'],
+    )
+    expect(multiToDualEn.primaryText).toBe('Push 2 branches to origin · github')
+  })
+
+  it('parses, resolves, toggles, and serializes per-repo push remote preferences', () => {
+    const remotes = [
+      { name: 'origin', isDefault: true },
+      { name: 'github', isDefault: false },
+      { name: 'backup', isDefault: false },
+    ]
+
+    expect(resolveDefaultSelectedPushRemotes(remotes)).toEqual(['origin'])
+    expect(resolveDefaultSelectedPushRemotes(remotes, ['deleted-remote'])).toEqual(['origin'])
+    expect(
+      resolveDefaultSelectedPushRemotes(remotes, ['github', 'origin', 'deleted-remote']),
+    ).toEqual(['origin', 'github'])
+
+    const added = togglePushRemoteSelection(remotes, ['origin'], 'github')
+    expect(added).toEqual(['origin', 'github'])
+    const removed = togglePushRemoteSelection(remotes, added, 'origin')
+    expect(removed).toEqual(['github'])
+
+    const serialized = serializePushRemotesMap({
+      '/repos/demo': ['origin', 'github', 'origin'],
+      '/repos/empty': [],
+    })
+    expect(parsePushRemotesMap(serialized)).toEqual({
+      '/repos/demo': ['origin', 'github'],
+    })
+    expect(parsePushRemotesMap('not-json')).toEqual({})
+    expect(parsePushRemotesMap('["invalid"]')).toEqual({})
   })
 })

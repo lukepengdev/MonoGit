@@ -50,7 +50,7 @@ flowchart LR
 - **强制执行超时与并发保护**：所有命令包裹 `tokio::time::timeout`（M0 探测默认 `10s`），避免坏网络或异常锁文件导致后台任务无限挂起；
 - **多 Agent Worktree 与 Detached HEAD 兼容**：对只读历史/分支/工作树探测命令统一注入 `--no-optional-locks` 避免与外部 AI Agent（Codex / Antigravity / Claude / Cursor）并发争抢 `.git/index.lock`；`repo_log_page` 使用 `git log --all HEAD` 让 Codex detached HEAD 上的提交在历史视图可见；当分支已被其他工作树占用时直接切换 MonoGit 活跃工作区上下文而非执行必败的 `git switch`。
 - **未出生分支（Unborn HEAD）安全处理**：对于刚 `git init` 且尚无任何 commit 的仓库，`git rev-parse --abbrev-ref HEAD` 会报错；`inspect_repo` 采用「先 `git symbolic-ref --short HEAD`，再 `git rev-parse --short HEAD`，最终兜底 `"HEAD"`」的三级策略。
-- **远程仓库输入防护、凭据隔离与可取消克隆**：前后端双重校验远端名称（同分支安全命名）、URL（拦截 `-` 开头参数注入、控制字符及 `ext::` / `fd::` 危险传输协议）与目标文件夹名，所有命令参数经 `--` 隔离；错误返回前强制脱敏 `https://user:pass@` 并通过结构化前缀区分 `auth-required` / `host-key-unverified` / `ssh-key-rejected` 等错因；HTTPS 临时鉴权采用 `0o700` RAII `AskpassGuard` 通过子进程环境变量注入并在任务结束后立即销毁（可选调用 `git credential approve` 存入系统钥匙串，SQLite 零明文存密）；`CloneManager` 为 `git clone --progress` 提供 `120s` 无输出停滞超时、按 `100ms` 节流推送 `monogit://clone-progress` 事件以及基于预创建标记的安全目录回滚清理。
+- **远程仓库输入防护、凭据隔离与可取消克隆**：前后端双重校验远端名称（同分支安全命名）、URL（拦截 `-` 开头参数注入、控制字符及 `ext::` / `fd::` 危险传输协议）与目标文件夹名，所有命令参数经 `--` 隔离；错误返回前强制脱敏 `https://user:pass@` 并通过结构化前缀区分 `auth-required` / `host-key-unverified` / `ssh-key-rejected` 等错因；HTTPS 临时鉴权采用 `0o700` RAII `AskpassGuard` 通过子进程环境变量注入并在任务结束后立即销毁（可选调用 `git credential approve` 存入系统钥匙串，SQLite 零明文存密），前端通过 FIFO 串行凭据队列按 Host 隔离并发多远端 401 重试；多远端并发推送仅对主远端按需写入 `-u`，副远端绝不改写本地分支 upstream；`CloneManager` 为 `git clone --progress` 提供 `120s` 无输出停滞超时、按 `100ms` 节流推送 `monogit://clone-progress` 事件以及基于预创建标记的安全目录回滚清理。
 
 ---
 
@@ -76,7 +76,7 @@ flowchart LR
 | 表名 | 用途 | 核心字段 |
 | :--- | :--- | :--- |
 | `schema_migrations` | 版本化迁移记录 | `version` (PK), `name`, `applied_at` |
-| `app_kv` | 主题、语言、后台驻留与 `workspace.defaultCloneDir` 等键值配置 | `key` (PK), `value`, `is_raw`, `updated_at` |
+| `app_kv` | 主题、语言、后台驻留、`workspace.defaultCloneDir` 与 `workspace.pushRemotesByRepo` 等键值配置 | `key` (PK), `value`, `is_raw`, `updated_at` |
 | `repositories` | 本地 Git 仓库书签与最近访问排序 | `id` (PK), `path` (UNIQUE), `name`, `head_label`, `pinned_at`, `last_opened_at`, `created_at` |
 
 ---
@@ -115,7 +115,7 @@ flowchart LR
 | `repo_merge_branch` | `path, branch` | `SyncResult` | 执行 `git merge --no-edit <branch>` 合并本地分支 |
 | `repo_fetch` | `path, remote?, auth?` | `SyncResult` | 支持全远端 `--all --prune` 或指定 `remote` 获取，兼容 `AskpassGuard` 临时 HTTPS 鉴权 |
 | `repo_pull` | `path, auth?` | `SyncResult` | 拉取当前分支远端更新（支持 `AskpassGuard` 临时 HTTPS 鉴权） |
-| `repo_push` | `path, auth?` | `SyncResult` | 推送本地提交至远端（无上游时自动关联 `-u <remote> HEAD`，支持 `AskpassGuard`） |
+| `repo_push` | `path, remote?, setUpstream?, auth?` | `SyncResult` | 推送本地提交至指定或默认远端（支持主上游保护 `setUpstream` 控制与 `AskpassGuard`） |
 | `repo_stash_list` | `path: String` | `Vec<StashEntry>` | 读取当前仓库储藏条目列表 |
 | `repo_stash_push` | `path, message, includeUntracked` | `()` | 储藏工作区本地变更（可选包含未跟踪文件） |
 | `repo_stash_apply` | `path, reference` | `()` | 校验 `stash@{N}` 后应用储藏 |
@@ -137,7 +137,7 @@ flowchart LR
 | `repo_clone_cancel` | `taskId: String` | `bool` | 向指定克隆任务发送即时取消信号并在新建目录下执行安全回滚清理 |
 | `default_clone_dir` | 无 | `Option<String>` | 读取最近记忆的克隆父目录或回退至系统用户文档目录 |
 
-> 同步分支/标签类命令（`repo_push_branch`、`repo_push_branches`、`repo_delete_remote_branch`、`repo_push_tag`、`repo_push_tags`、`repo_delete_remote_tag`）同样接收可选 `auth?: RemoteAuthInput` 以支持 HTTPS 401 重试闭环。
+> 同步分支/标签类命令（`repo_push_branch`、`repo_push_branches`、`repo_delete_remote_branch`、`repo_push_tag`、`repo_push_tags`、`repo_delete_remote_tag`）同样接收可选 `auth?: RemoteAuthInput` 以支持 HTTPS 401 重试闭环；其中 `repo_push_branches` 与 `repo_push_tags` 还支持可选 `remote`（及 `repo_push_branches` 的 `setUpstream`）以驱动并发多远端推送与失败单远端重试。
 
 ### 5.2 M3 后续预留扩展接口（规划）
 - **M3 后续**：三方冲突块解析、本地 AI 提交摘要与变更审阅命令

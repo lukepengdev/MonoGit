@@ -998,7 +998,7 @@ export async function repoPushBranch(
 export async function repoPushBranches(
   path: string,
   branches: string[],
-  auth?: RemoteAuthInput | null,
+  options?: RepoPushOptions,
 ): Promise<PushBranchesResult> {
   if (!isTauriRuntime()) {
     return { action: 'push', pushed: [...branches], upToDate: [], failed: [], summary: '' }
@@ -1006,7 +1006,9 @@ export async function repoPushBranches(
   return invoke<PushBranchesResult>('repo_push_branches', {
     path,
     branches,
-    auth: auth ?? null,
+    remote: options?.remote ?? null,
+    setUpstream: options?.setUpstream ?? null,
+    auth: options?.auth ?? null,
   })
 }
 
@@ -1108,14 +1110,25 @@ export async function repoPull(
   return invoke<SyncResult>('repo_pull', { path, auth: auth ?? null })
 }
 
+export interface RepoPushOptions {
+  remote?: string | null
+  setUpstream?: boolean
+  auth?: RemoteAuthInput | null
+}
+
 export async function repoPush(
   path: string,
-  auth?: RemoteAuthInput | null,
+  options?: RepoPushOptions,
 ): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'push', summary: '' }
   }
-  return invoke<SyncResult>('repo_push', { path, auth: auth ?? null })
+  return invoke<SyncResult>('repo_push', {
+    path,
+    remote: options?.remote ?? null,
+    setUpstream: options?.setUpstream ?? null,
+    auth: options?.auth ?? null,
+  })
 }
 
 export async function repoStashList(path: string): Promise<StashEntry[]> {
@@ -1287,12 +1300,16 @@ export async function repoPushTag(
 
 export async function repoPushTags(
   path: string,
-  auth?: RemoteAuthInput | null,
+  options?: Pick<RepoPushOptions, 'remote' | 'auth'>,
 ): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'push-tags', summary: '' }
   }
-  return invoke<SyncResult>('repo_push_tags', { path, auth: auth ?? null })
+  return invoke<SyncResult>('repo_push_tags', {
+    path,
+    remote: options?.remote ?? null,
+    auth: options?.auth ?? null,
+  })
 }
 
 export async function repoDeleteRemoteTag(
