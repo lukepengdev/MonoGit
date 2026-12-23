@@ -7,7 +7,9 @@ import {
   Copy,
   FolderOpen,
   GitCommitHorizontal,
+  History,
   Maximize2,
+  UserCheck,
 } from 'lucide-react'
 import {
   Button,
@@ -45,6 +47,7 @@ import {
   WorkingHunkHeaderRow,
   useSyncedCodeScroll,
 } from './diff-rows'
+import type { FileHistoryDisplayMode } from './file-history-helpers'
 import { detectLanguage } from './syntax'
 import { isVectorImage, type ImageSourcePair } from './image-helpers'
 import { ImageCompareCanvas, useImageCompareMode, type ImageNav } from './ImageCompareCanvas'
@@ -84,6 +87,7 @@ export interface DiffViewerPaneProps {
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
   onOpenDedicatedReview?: () => void
+  onOpenFileHistory?: (filePath: string, mode: FileHistoryDisplayMode) => void
   /** 选中文件为图片时的前后版本来源，存在时以图片画布替代文本 Diff */
   imageSources?: ImageSourcePair | null
   imageNav?: ImageNav | null
@@ -143,6 +147,7 @@ export function DiffViewerPane({
   onCopyPath,
   onRevealPath,
   onOpenDedicatedReview,
+  onOpenFileHistory,
   imageSources = null,
   imageNav = null,
   onBackToGallery,
@@ -510,6 +515,31 @@ export function DiffViewerPane({
                 )
               })}
             </div>
+          )}
+
+          {selectedFile && selectedFile.status !== '?' && onOpenFileHistory && (
+            <>
+              <Tooltip content={t('workspace.diff.fileHistoryAction')} side="bottom">
+                <Button
+                  variant="secondary"
+                  size="icon-sm"
+                  aria-label={t('workspace.diff.fileHistoryAction')}
+                  onClick={() => onOpenFileHistory(selectedFile.path, 'history')}
+                >
+                  <History className="h-3.5 w-3.5" strokeWidth={1.65} />
+                </Button>
+              </Tooltip>
+              <Tooltip content={t('workspace.diff.fileBlameAction')} side="bottom">
+                <Button
+                  variant="secondary"
+                  size="icon-sm"
+                  aria-label={t('workspace.diff.fileBlameAction')}
+                  onClick={() => onOpenFileHistory(selectedFile.path, 'blame')}
+                >
+                  <UserCheck className="h-3.5 w-3.5" strokeWidth={1.65} />
+                </Button>
+              </Tooltip>
+            </>
           )}
 
           <Tooltip content={t('topbar.copyPath')} side="bottom">

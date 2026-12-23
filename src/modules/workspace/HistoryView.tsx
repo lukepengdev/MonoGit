@@ -1,26 +1,42 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useVirtualizer } from '@tanstack/react-virtual'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
   Check,
+  ChevronDown,
   Copy,
+  Filter,
   GitBranch,
   GitCommitHorizontal,
   GitMerge,
+  History,
   Maximize2,
   MoreHorizontal,
   RefreshCw,
   Search,
   Tag,
+  UserCheck,
   X,
 } from 'lucide-react'
-import { Button, EmptyState, Kbd, Tooltip, hasOpenDialog } from '@/components/ui'
+import {
+  Button,
+  EmptyState,
+  Kbd,
+  Switch,
+  Tooltip,
+  hasOpenDialog,
+  useFloatingPopover,
+} from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import type {
   BranchInfo,
   CommitFileChange,
   CommitRef,
   CommitSummary,
+  LogSearchMode,
   TagInfo,
 } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
@@ -49,6 +65,17 @@ import {
 import { CommitRefPill } from './CommitRefPill'
 import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
 import { STATUS_BADGE_CLASSES } from './diff-rows'
+import {
+  DEFAULT_HISTORY_SEARCH_FILTERS,
+  HISTORY_SEARCH_MODES,
+  HISTORY_TIME_RANGES,
+  areHistoryFiltersEqual,
+  countAdvancedHistoryFilters,
+  hasActiveHistoryFilters,
+  type FileHistoryDisplayMode,
+  type HistorySearchFilters,
+  type HistoryTimeRange,
+} from './file-history-helpers'
 import { imageFormatLabel, isImagePath } from './image-helpers'
 
 export interface HistoryScrollRequest {
@@ -102,6 +129,21 @@ export interface HistoryViewProps {
   ) => void
   onCopyHash: (hash: string) => void
   onCopyEmail?: (email: string) => void
+  searchFilters?: HistorySearchFilters
+  onSearchFiltersChange?: (filters: HistorySearchFilters) => void
+  onOpenFileHistory?: (
+    filePath: string,
+    mode: FileHistoryDisplayMode,
+    rev?: string | null,
+  ) => void
+  onOpenCommitFileMenu?: (
+    commit: CommitSummary,
+    file: CommitFileChange,
+    fileIndex: number,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
 }
 
 const COMMIT_ROW_HEIGHT = 40
@@ -269,8 +311,13 @@ export function HistoryView({
   onOpenTagMenu,
   onCopyHash,
   onCopyEmail,
+  searchFilters,
+  onSearchFiltersChange,
+  onOpenFileHistory,
+  onOpenCommitFileMenu,
 }: HistoryViewProps) {
   const { locale, t } = useI18n()
+  const reducedMotion = useReducedMotion()
   const shortcuts = useShortcuts()
   const openReviewHint = shortcuts.format('historyOpenReview')
   const refreshTooltip = appendShortcutHint(
@@ -281,7 +328,20 @@ export function HistoryView({
   const scrollRef = useRef<HTMLDivElement>(null)
   const filesScrollRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
-  const [searchQuery, setSearchQuery] = useState('')
+  const modeTriggerRef = useRef<HTMLButtonElement>(null)
+  const modePanelRef = useRef<HTMLUListElement>(null)
+  const filterTriggerRef = useRef<HTMLButtonElement>(null)
+  const filterPanelRef = useRef<HTMLDivElement>(null)
+
+  const isBackendSearch = Boolean(onSearchFiltersChange)
+  const activeFilters = searchFilters ?? DEFAULT_HISTORY_SEARCH_FILTERS
+  const [searchQuery, setSearchQuery] = useState(activeFilters.query)
+  const [modeMenuOpen, setModeMenuOpen] = useState(false)
+  const [modeActiveIndex, setModeActiveIndex] = useState(0)
+  const [filterPopoverOpen, setFilterPopoverOpen] = useState(false)
+  const searchDebounceRef = useRef<number | null>(null)
+  const lastSubmittedFiltersRef = useRef<HistorySearchFilters>(activeFilters)
+
   const [copiedHash, setCopiedHash] = useState(false)
   const [copiedEmail, setCopiedEmail] = useState(false)
   const copiedTimerRef = useRef<number | null>(null)
@@ -296,8 +356,146 @@ export function HistoryView({
   const wasVisibleRef = useRef(isVisible)
   const hiddenCommitHashRef = useRef<string | null>(null)
 
+  // 外部重置搜索条件（例如切换仓库）时同步输入框草稿
+  useEffect(() => {
+    if (!isBackendSearch) return
+    if (
+      activeFilters.query !== lastSubmittedFiltersRef.current.query ||
+      activeFilters.mode !== lastSubmittedFiltersRef.current.mode ||
+      activeFilters.timeRange !== lastSubmittedFiltersRef.current.timeRange ||
+      activeFilters.hideMerges !== lastSubmittedFiltersRef.current.hideMerges
+    ) {
+      lastSubmittedFiltersRef.current = activeFilters
+      setSearchQuery(activeFilters.query)
+    }
+  }, [activeFilters, isBackendSearch])
+
+  useEffect(
+    () => () => {
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current)
+        searchDebounceRef.current = null
+      }
+    },
+    [],
+  )
+
+  const commitFiltersImmediately = useCallback(
+    (next: HistorySearchFilters) => {
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current)
+        searchDebounceRef.current = null
+      }
+      lastSubmittedFiltersRef.current = next
+      onSearchFiltersChange?.(next)
+    },
+    [onSearchFiltersChange],
+  )
+
+  const handleQueryInputChange = useCallback(
+    (nextValue: string) => {
+      setSearchQuery(nextValue)
+      if (!onSearchFiltersChange) return
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current)
+      }
+      const nextFilters: HistorySearchFilters = {
+        ...activeFilters,
+        query: nextValue,
+      }
+      if (nextValue.trim().length === 0) {
+        if (!areHistoryFiltersEqual(lastSubmittedFiltersRef.current, nextFilters)) {
+          commitFiltersImmediately(nextFilters)
+        }
+        return
+      }
+      searchDebounceRef.current = window.setTimeout(() => {
+        searchDebounceRef.current = null
+        if (!areHistoryFiltersEqual(lastSubmittedFiltersRef.current, nextFilters)) {
+          lastSubmittedFiltersRef.current = nextFilters
+          onSearchFiltersChange(nextFilters)
+        }
+      }, 260)
+    },
+    [activeFilters, commitFiltersImmediately, onSearchFiltersChange],
+  )
+
+  const handleModeMenuClose = useCallback((restoreFocus: boolean) => {
+    setModeMenuOpen(false)
+    if (restoreFocus) {
+      modeTriggerRef.current?.focus()
+    }
+  }, [])
+
+  const modePopoverPos = useFloatingPopover({
+    open: modeMenuOpen,
+    onClose: handleModeMenuClose,
+    triggerRef: modeTriggerRef,
+    panelRef: modePanelRef,
+    align: 'start',
+    preferredSide: 'bottom',
+    sideOffset: 6,
+    preferredWidth: 168,
+    estimatedHeight: 196,
+  })
+
+  const handleFilterPopoverClose = useCallback((restoreFocus: boolean) => {
+    setFilterPopoverOpen(false)
+    if (restoreFocus) {
+      filterTriggerRef.current?.focus()
+    }
+  }, [])
+
+  const filterPopoverPos = useFloatingPopover({
+    open: filterPopoverOpen,
+    onClose: handleFilterPopoverClose,
+    triggerRef: filterTriggerRef,
+    panelRef: filterPanelRef,
+    align: 'start',
+    preferredSide: 'bottom',
+    sideOffset: 6,
+    preferredWidth: 268,
+    estimatedHeight: 170,
+  })
+
+  const modeLabel = useCallback(
+    (mode: LogSearchMode): string => {
+      switch (mode) {
+        case 'subject':
+          return t('workspace.history.searchMode.subject')
+        case 'author':
+          return t('workspace.history.searchMode.author')
+        case 'path':
+          return t('workspace.history.searchMode.path')
+        case 'pickaxe':
+          return t('workspace.history.searchMode.pickaxe')
+        default:
+          return t('workspace.history.searchMode.all')
+      }
+    },
+    [t],
+  )
+
+  const searchPlaceholder = useMemo(() => {
+    if (!isBackendSearch) return t('workspace.history.searchPlaceholder')
+    switch (activeFilters.mode) {
+      case 'subject':
+        return t('workspace.history.searchPlaceholder.subject')
+      case 'author':
+        return t('workspace.history.searchPlaceholder.author')
+      case 'path':
+        return t('workspace.history.searchPlaceholder.path')
+      case 'pickaxe':
+        return t('workspace.history.searchPlaceholder.pickaxe')
+      default:
+        return t('workspace.history.searchPlaceholder.all')
+    }
+  }, [activeFilters.mode, isBackendSearch, t])
+
   const trimmedQuery = searchQuery.trim().toLowerCase()
-  const isFiltered = trimmedQuery.length > 0
+  const advancedFilterCount = countAdvancedHistoryFilters(activeFilters)
+  const hasBackendFilters = isBackendSearch && hasActiveHistoryFilters(activeFilters)
+  const isFiltered = isBackendSearch ? hasBackendFilters : trimmedQuery.length > 0
 
   useEffect(() => {
     setCopiedHash(false)
@@ -374,7 +572,7 @@ export function HistoryView({
   const targetBranchLabel = isDetached ? 'HEAD' : currentBranch || 'HEAD'
 
   const visibleCommits = useMemo(() => {
-    if (!isFiltered) return commits
+    if (isBackendSearch || !isFiltered) return commits
     return commits.filter(
       (c) =>
         c.subject.toLowerCase().includes(trimmedQuery) ||
@@ -384,7 +582,7 @@ export function HistoryView({
         c.authorEmail.toLowerCase().includes(trimmedQuery) ||
         c.refs.some((r) => r.name.toLowerCase().includes(trimmedQuery)),
     )
-  }, [commits, isFiltered, trimmedQuery])
+  }, [commits, isBackendSearch, isFiltered, trimmedQuery])
 
   const graphLayout = useMemo(
     () => (isFiltered ? null : computeCommitGraph(commits)),
@@ -402,7 +600,7 @@ export function HistoryView({
     }
   }, [graphLayout])
 
-  const showLoadMoreRow = hasMore && !isFiltered
+  const showLoadMoreRow = hasMore && (isBackendSearch || !isFiltered)
   const { items: timelineItems, virtualIndexByHash } = useMemo(
     () =>
       buildTimelineItems({
@@ -542,6 +740,9 @@ export function HistoryView({
     if (vIdx === undefined) {
       if (isFiltered) {
         setSearchQuery('')
+        if (isBackendSearch) {
+          commitFiltersImmediately(DEFAULT_HISTORY_SEARCH_FILTERS)
+        }
       }
       return
     }
@@ -558,7 +759,9 @@ export function HistoryView({
     pendingScrollRafRef.current = rafId
     onScrollRequestHandled?.(scrollRequest.seq)
   }, [
+    commitFiltersImmediately,
     commits,
+    isBackendSearch,
     isFiltered,
     loading,
     loadingMore,
@@ -666,37 +869,147 @@ export function HistoryView({
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       {/* 左宽栏：高可读时间轴 */}
       <section className="flex min-h-[220px] min-w-0 flex-1 flex-col bg-[var(--bg)] md:min-h-0">
-        {/* 52px 搜索、分支范围开关与刷新 */}
-        <div className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-[var(--border-subtle)] px-4">
-          <div className="flex h-8 min-w-[140px] flex-1 max-w-[340px] items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2.5 focus-within:border-[var(--border-hover)]">
+        {/* 52px 搜索（前置维度下拉）、高级筛选、分支范围开关与刷新 */}
+        <div className="flex h-[52px] shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] px-4">
+          <div className="flex h-8 min-w-[180px] flex-1 max-w-[440px] items-center overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] focus-within:border-[var(--border-hover)]">
+            {isBackendSearch && (
+              <button
+                ref={modeTriggerRef}
+                type="button"
+                aria-label={t('workspace.history.searchModeAria')}
+                aria-haspopup="listbox"
+                aria-expanded={modeMenuOpen}
+                onClick={() => {
+                  const idx = HISTORY_SEARCH_MODES.indexOf(activeFilters.mode)
+                  setModeActiveIndex(idx >= 0 ? idx : 0)
+                  setModeMenuOpen((prev) => !prev)
+                }}
+                onKeyDown={(event) => {
+                  if (!modeMenuOpen) {
+                    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                      event.preventDefault()
+                      const idx = HISTORY_SEARCH_MODES.indexOf(activeFilters.mode)
+                      setModeActiveIndex(idx >= 0 ? idx : 0)
+                      setModeMenuOpen(true)
+                    }
+                    return
+                  }
+                  if (event.key === 'ArrowDown') {
+                    event.preventDefault()
+                    setModeActiveIndex((i) => Math.min(HISTORY_SEARCH_MODES.length - 1, i + 1))
+                  } else if (event.key === 'ArrowUp') {
+                    event.preventDefault()
+                    setModeActiveIndex((i) => Math.max(0, i - 1))
+                  } else if (event.key === 'Home') {
+                    event.preventDefault()
+                    setModeActiveIndex(0)
+                  } else if (event.key === 'End') {
+                    event.preventDefault()
+                    setModeActiveIndex(HISTORY_SEARCH_MODES.length - 1)
+                  } else if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    const chosen = HISTORY_SEARCH_MODES[modeActiveIndex]
+                    if (chosen) {
+                      setModeMenuOpen(false)
+                      commitFiltersImmediately({
+                        ...activeFilters,
+                        query: searchQuery,
+                        mode: chosen,
+                      })
+                      searchInputRef.current?.focus()
+                    }
+                  }
+                }}
+                className="type-meta focus-ring inline-flex h-full shrink-0 items-center gap-1 border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] px-2.5 font-medium text-[var(--text-primary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] cursor-pointer"
+              >
+                <span>{modeLabel(activeFilters.mode)}</span>
+                <ChevronDown
+                  aria-hidden="true"
+                  className={cn(
+                    'h-3 w-3 text-[var(--text-tertiary)] transition-transform duration-150',
+                    modeMenuOpen && 'rotate-180',
+                  )}
+                  strokeWidth={1.75}
+                />
+              </button>
+            )}
+
             <Search
               aria-hidden="true"
-              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+              className="ml-2.5 h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
               strokeWidth={1.65}
             />
             <input
               ref={searchInputRef}
               type="text"
               value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder={t('workspace.history.searchPlaceholder')}
-              aria-label={t('workspace.history.searchPlaceholder')}
-              className="type-compact w-full bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] outline-none"
+              onChange={(event) => handleQueryInputChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && isBackendSearch) {
+                  event.preventDefault()
+                  commitFiltersImmediately({ ...activeFilters, query: searchQuery })
+                } else if (event.key === 'Escape' && searchQuery) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  setSearchQuery('')
+                  if (isBackendSearch) {
+                    commitFiltersImmediately({ ...activeFilters, query: '' })
+                  }
+                }
+              }}
+              placeholder={searchPlaceholder}
+              aria-label={searchPlaceholder}
+              className="type-compact h-full w-full bg-transparent px-2 text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] outline-none"
             />
             {searchQuery && (
               <button
                 type="button"
                 onClick={() => {
                   setSearchQuery('')
+                  if (isBackendSearch) {
+                    commitFiltersImmediately({ ...activeFilters, query: '' })
+                  }
                   searchInputRef.current?.focus()
                 }}
                 aria-label={t('settings.search.clear')}
-                className="focus-ring inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                className="focus-ring mr-1.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <X className="h-3 w-3" strokeWidth={1.75} />
               </button>
             )}
           </div>
+
+          {isBackendSearch && (
+            <button
+              ref={filterTriggerRef}
+              type="button"
+              aria-haspopup="dialog"
+              aria-expanded={filterPopoverOpen}
+              onClick={() => setFilterPopoverOpen((prev) => !prev)}
+              className={cn(
+                'type-meta focus-ring inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 cursor-pointer transition-[color,background-color,border-color] duration-150',
+                advancedFilterCount > 0 || filterPopoverOpen
+                  ? 'border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)]'
+                  : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              <Filter aria-hidden="true" className="h-3.5 w-3.5 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+              <span>{t('workspace.history.filterAction')}</span>
+              {advancedFilterCount > 0 && (
+                <span className="type-badge inline-flex h-4 min-w-4 items-center justify-center rounded-[var(--radius-pill)] bg-[var(--info-soft)] px-1 font-mono tabular-nums text-[var(--info)]">
+                  {advancedFilterCount}
+                </span>
+              )}
+              <ChevronDown
+                aria-hidden="true"
+                className={cn(
+                  'h-3 w-3 text-[var(--text-tertiary)] transition-transform duration-150',
+                  filterPopoverOpen && 'rotate-180',
+                )}
+                strokeWidth={1.75}
+              />
+            </button>
+          )}
 
           <div
             role="group"
@@ -754,6 +1067,98 @@ export function HistoryView({
           </Tooltip>
         </div>
 
+        {/* 激活筛选胶囊条（仅激活后端检索或高级过滤时显示） */}
+        {hasBackendFilters && (
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--surface-raised)] px-4 py-1.5">
+            <span className="type-meta text-[var(--text-tertiary)]">
+              {t('workspace.history.activeFiltersLabel')}
+            </span>
+
+            {activeFilters.query.trim().length > 0 && (
+              <span className="type-badge inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--info-border)] bg-[var(--info-soft)] px-2 py-0.5 font-mono text-[var(--info)]">
+                <span className="max-w-[220px] truncate">
+                  {modeLabel(activeFilters.mode)}: {activeFilters.query.trim()}
+                </span>
+                <button
+                  type="button"
+                  aria-label={t('settings.search.clear')}
+                  onClick={() => {
+                    setSearchQuery('')
+                    commitFiltersImmediately({ ...activeFilters, query: '' })
+                  }}
+                  className="focus-ring inline-flex h-3.5 w-3.5 items-center justify-center rounded-full hover:bg-[var(--surface)]/60 cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" strokeWidth={2} />
+                </button>
+              </span>
+            )}
+
+            {activeFilters.timeRange !== 'all' && (
+              <span className="type-badge inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[var(--text-secondary)]">
+                <span>
+                  {activeFilters.timeRange === '7d'
+                    ? t('workspace.history.activeChipTime7d')
+                    : t('workspace.history.activeChipTime30d')}
+                </span>
+                <button
+                  type="button"
+                  aria-label={t('workspace.history.filterReset')}
+                  onClick={() =>
+                    commitFiltersImmediately({
+                      ...activeFilters,
+                      query: searchQuery,
+                      timeRange: 'all',
+                    })
+                  }
+                  className="focus-ring inline-flex h-3.5 w-3.5 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" strokeWidth={2} />
+                </button>
+              </span>
+            )}
+
+            {activeFilters.hideMerges && (
+              <span className="type-badge inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[var(--text-secondary)]">
+                <span>{t('workspace.history.activeChipHideMerges')}</span>
+                <button
+                  type="button"
+                  aria-label={t('workspace.history.filterReset')}
+                  onClick={() =>
+                    commitFiltersImmediately({
+                      ...activeFilters,
+                      query: searchQuery,
+                      hideMerges: false,
+                    })
+                  }
+                  className="focus-ring inline-flex h-3.5 w-3.5 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" strokeWidth={2} />
+                </button>
+              </span>
+            )}
+
+            <div className="ml-auto flex items-center gap-2.5">
+              <span className="type-meta-mono tabular-nums text-[var(--text-tertiary)]">
+                {loading
+                  ? t('workspace.history.searching')
+                  : hasMore
+                    ? t('workspace.history.searchHitCountMore', { count: visibleCommits.length })
+                    : t('workspace.history.searchHitCount', { count: visibleCommits.length })}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('')
+                  commitFiltersImmediately(DEFAULT_HISTORY_SEARCH_FILTERS)
+                }}
+                className="type-meta focus-ring rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                {t('workspace.history.filterReset')}
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* 虚拟化提交时间轴 */}
         <div
           ref={scrollRef}
@@ -772,13 +1177,34 @@ export function HistoryView({
             </div>
           ) : commits.length === 0 ? (
             <div className="flex h-full items-center justify-center px-6 text-center">
-              <EmptyState
-                variant="embedded"
-                eyebrow="HISTORY"
-                title={t('workspace.history.emptyTitle')}
-                description={t('workspace.history.emptyDesc')}
-                className="max-w-[420px]"
-              />
+              {hasBackendFilters ? (
+                <EmptyState
+                  variant="embedded"
+                  eyebrow="SEARCH"
+                  title={t('workspace.history.noMatches')}
+                  action={
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setSearchQuery('')
+                        commitFiltersImmediately(DEFAULT_HISTORY_SEARCH_FILTERS)
+                      }}
+                    >
+                      {t('workspace.history.filterReset')}
+                    </Button>
+                  }
+                  className="max-w-[420px]"
+                />
+              ) : (
+                <EmptyState
+                  variant="embedded"
+                  eyebrow="HISTORY"
+                  title={t('workspace.history.emptyTitle')}
+                  description={t('workspace.history.emptyDesc')}
+                  className="max-w-[420px]"
+                />
+              )}
             </div>
           ) : visibleCommits.length === 0 ? (
             <div className="flex h-full items-center justify-center p-6 text-center">
@@ -1372,6 +1798,26 @@ export function HistoryView({
                           key={`${file.status}:${file.path}`}
                           ref={filesVirtualizer.measureElement}
                           data-index={vItem.index}
+                          onContextMenu={
+                            onOpenCommitFileMenu && selectedCommit
+                              ? (event) => {
+                                  event.preventDefault()
+                                  event.stopPropagation()
+                                  const triggerBtn =
+                                    event.currentTarget.querySelector<HTMLElement>(
+                                      '[data-commit-file-btn="true"]',
+                                    ) ?? event.currentTarget
+                                  onOpenCommitFileMenu(
+                                    selectedCommit,
+                                    file,
+                                    vItem.index,
+                                    event.clientX,
+                                    event.clientY,
+                                    triggerBtn,
+                                  )
+                                }
+                              : undefined
+                          }
                           style={{
                             position: 'absolute',
                             top: 0,
@@ -1380,57 +1826,110 @@ export function HistoryView({
                             transform: `translateY(${vItem.start}px)`,
                           }}
                         >
-                          <button
-                            type="button"
-                            title={fullPath}
-                            onClick={() => onOpenReview('single', vItem.index)}
-                            className="focus-ring group flex min-h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1 text-left transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] cursor-pointer"
-                          >
-                            <span
-                              className={cn(
-                                'type-badge w-3.5 shrink-0 text-center font-mono',
-                                statusColor,
-                              )}
+                          <div className="group flex min-h-8 w-full items-center gap-1 rounded-[var(--radius-sm)] pr-1.5 transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]">
+                            <button
+                              type="button"
+                              data-commit-file-btn="true"
+                              title={fullPath}
+                              onClick={() => onOpenReview('single', vItem.index)}
+                              onKeyDown={
+                                onOpenCommitFileMenu && selectedCommit
+                                  ? (event) => {
+                                      if (event.shiftKey && event.key === 'F10') {
+                                        event.preventDefault()
+                                        const rect = event.currentTarget.getBoundingClientRect()
+                                        onOpenCommitFileMenu(
+                                          selectedCommit,
+                                          file,
+                                          vItem.index,
+                                          rect.right - 24,
+                                          rect.bottom + 2,
+                                          event.currentTarget,
+                                        )
+                                      }
+                                    }
+                                  : undefined
+                              }
+                              aria-haspopup={onOpenCommitFileMenu ? 'menu' : undefined}
+                              className="focus-ring flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1 text-left cursor-pointer"
                             >
-                              {file.status}
-                            </span>
-
-                            <span className="min-w-0 flex-1">
-                              <span className="type-compact-medium block truncate font-mono text-[var(--text-primary)]">
-                                {fileName}
+                              <span
+                                className={cn(
+                                  'type-badge w-3.5 shrink-0 text-center font-mono',
+                                  statusColor,
+                                )}
+                              >
+                                {file.status}
                               </span>
-                              {dirPath && (
-                                <span className="type-meta block truncate text-[var(--text-quaternary)]">
-                                  {dirPath}
+
+                              <span className="min-w-0 flex-1">
+                                <span className="type-compact-medium block truncate font-mono text-[var(--text-primary)]">
+                                  {fileName}
                                 </span>
+                                {dirPath && (
+                                  <span className="type-meta block truncate text-[var(--text-quaternary)]">
+                                    {dirPath}
+                                  </span>
+                                )}
+                              </span>
+
+                              {fileIsImage ? (
+                                <span className="type-badge shrink-0 font-mono text-[var(--text-tertiary)] group-hover:hidden">
+                                  {imageFormatLabel(file.path)}
+                                </span>
+                              ) : fileIsBinary ? (
+                                <span className="type-badge shrink-0 font-mono text-[var(--text-tertiary)] group-hover:hidden">
+                                  BIN
+                                </span>
+                              ) : (
+                                hasFileStats && (
+                                  <span className="type-meta-mono flex shrink-0 items-center gap-1 tabular-nums group-hover:hidden">
+                                    <span className="text-[var(--success)]">
+                                      +{file.additions ?? 0}
+                                    </span>
+                                    <span className="text-[var(--danger)]">
+                                      −{file.deletions ?? 0}
+                                    </span>
+                                  </span>
+                                )
                               )}
-                            </span>
+                            </button>
 
-                            <span className="type-meta shrink-0 text-[var(--text-tertiary)] opacity-0 transition-opacity duration-150 group-hover:opacity-100">
-                              {t('review.openCue')}
-                            </span>
-
-                            {fileIsImage ? (
-                              <span className="type-badge shrink-0 font-mono text-[var(--text-tertiary)]">
-                                {imageFormatLabel(file.path)}
-                              </span>
-                            ) : fileIsBinary ? (
-                              <span className="type-badge shrink-0 font-mono text-[var(--text-tertiary)]">
-                                BIN
-                              </span>
-                            ) : (
-                              hasFileStats && (
-                                <span className="type-meta-mono flex shrink-0 items-center gap-1 tabular-nums">
-                                  <span className="text-[var(--success)]">
-                                    +{file.additions ?? 0}
-                                  </span>
-                                  <span className="text-[var(--danger)]">
-                                    −{file.deletions ?? 0}
-                                  </span>
-                                </span>
-                              )
+                            {onOpenFileHistory && (
+                              <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
+                                <Tooltip content={t('workspace.history.fileActionHistory')} side="top">
+                                  <button
+                                    type="button"
+                                    aria-label={t('workspace.history.fileActionHistory')}
+                                    onClick={(event) => {
+                                      event.stopPropagation()
+                                      onOpenFileHistory(file.path, 'history')
+                                    }}
+                                    className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] cursor-pointer"
+                                  >
+                                    <History className="h-3.5 w-3.5" strokeWidth={1.65} />
+                                  </button>
+                                </Tooltip>
+                                <Tooltip content={t('workspace.history.fileActionBlame')} side="top">
+                                  <button
+                                    type="button"
+                                    aria-label={t('workspace.history.fileActionBlame')}
+                                    onClick={(event) => {
+                                      event.stopPropagation()
+                                      const blameRev =
+                                        file.status === 'D' && selectedCommit
+                                          ? `${selectedCommit.hash}^`
+                                          : null
+                                      onOpenFileHistory(file.path, 'blame', blameRev)
+                                    }}
+                                    className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] cursor-pointer"
+                                  >
+                                    <UserCheck className="h-3.5 w-3.5" strokeWidth={1.65} />
+                                  </button>
+                                </Tooltip>
+                              </div>
                             )}
-                          </button>
+                          </div>
                         </div>
                       )
                     })}
@@ -1448,6 +1947,176 @@ export function HistoryView({
           </>
         )}
       </aside>
+      {/* 检索维度下拉浮层（Portaled，MW-I3 / MW-T4） */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {modeMenuOpen && (
+              <motion.ul
+                ref={modePanelRef}
+                role="listbox"
+                aria-label={t('workspace.history.searchModeAria')}
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.98 }}
+                animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.98 }}
+                transition={
+                  reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy
+                }
+                style={{
+                  top: modePopoverPos?.top ?? 0,
+                  left: modePopoverPos?.left ?? 0,
+                  width: 168,
+                  transformOrigin: modePopoverPos?.transformOrigin ?? '0% 0%',
+                  visibility: modePopoverPos ? 'visible' : 'hidden',
+                }}
+                className="fixed z-[65] rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none"
+              >
+                {HISTORY_SEARCH_MODES.map((modeOpt, idx) => {
+                  const selected = activeFilters.mode === modeOpt
+                  return (
+                    <li
+                      key={modeOpt}
+                      role="option"
+                      aria-selected={selected}
+                      onMouseEnter={() => setModeActiveIndex(idx)}
+                      onClick={() => {
+                        setModeMenuOpen(false)
+                        commitFiltersImmediately({
+                          ...activeFilters,
+                          query: searchQuery,
+                          mode: modeOpt,
+                        })
+                        searchInputRef.current?.focus()
+                      }}
+                      className={cn(
+                        'flex h-8 cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 type-compact transition-[background-color,color] duration-150',
+                        selected ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-secondary)]',
+                        modeActiveIndex === idx && 'bg-[var(--surface-hover)] text-[var(--text-primary)]',
+                      )}
+                    >
+                      <span className="truncate">{modeLabel(modeOpt)}</span>
+                      {selected && (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]" strokeWidth={1.75} />
+                      )}
+                    </li>
+                  )
+                })}
+              </motion.ul>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
+
+      {/* 高级筛选 Popover（16px 浮层：时间范围 + 隐藏合并提交） */}
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {filterPopoverOpen && (
+              <motion.div
+                ref={filterPanelRef}
+                role="dialog"
+                aria-label={t('workspace.history.filterPopoverTitle')}
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.98 }}
+                animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.98 }}
+                transition={
+                  reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy
+                }
+                style={{
+                  top: filterPopoverPos?.top ?? 0,
+                  left: filterPopoverPos?.left ?? 0,
+                  width: 268,
+                  transformOrigin: filterPopoverPos?.transformOrigin ?? '0% 0%',
+                  visibility: filterPopoverPos ? 'visible' : 'hidden',
+                }}
+                className="fixed z-[65] space-y-3 rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)] p-3.5 shadow-[var(--shadow-elevated)] outline-none"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="type-compact-medium text-[var(--text-primary)]">
+                    {t('workspace.history.filterPopoverTitle')}
+                  </span>
+                  {advancedFilterCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        commitFiltersImmediately({
+                          ...activeFilters,
+                          query: searchQuery,
+                          timeRange: 'all',
+                          hideMerges: false,
+                        })
+                      }
+                      className="type-meta focus-ring rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      {t('workspace.history.filterReset')}
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="type-meta text-[var(--text-tertiary)]">
+                    {t('workspace.history.filterTimeRange')}
+                  </div>
+                  <div
+                    role="group"
+                    aria-label={t('workspace.history.filterTimeRange')}
+                    className="grid grid-cols-3 gap-1"
+                  >
+                    {HISTORY_TIME_RANGES.map((range: HistoryTimeRange) => {
+                      const active = activeFilters.timeRange === range
+                      const label =
+                        range === '7d'
+                          ? t('workspace.history.filterTime.7d')
+                          : range === '30d'
+                            ? t('workspace.history.filterTime.30d')
+                            : t('workspace.history.filterTime.all')
+                      return (
+                        <button
+                          key={range}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() =>
+                            commitFiltersImmediately({
+                              ...activeFilters,
+                              query: searchQuery,
+                              timeRange: range,
+                            })
+                          }
+                          className={cn(
+                            'type-meta focus-ring h-7 rounded-[var(--radius-xs)] border cursor-pointer transition-[color,background-color,border-color] duration-150',
+                            active
+                              ? 'border-transparent bg-[var(--accent)] font-medium text-[var(--on-accent)]'
+                              : 'border-[var(--border)] bg-[var(--surface-raised)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+                          )}
+                        >
+                          {label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-2.5">
+                  <span className="type-compact text-[var(--text-primary)]">
+                    {t('workspace.history.filterHideMerges')}
+                  </span>
+                  <Switch
+                    checked={activeFilters.hideMerges}
+                    aria-label={t('workspace.history.filterHideMerges')}
+                    onCheckedChange={(checked) =>
+                      commitFiltersImmediately({
+                        ...activeFilters,
+                        query: searchQuery,
+                        hideMerges: checked,
+                      })
+                    }
+                  />
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
     </div>
   )
 }

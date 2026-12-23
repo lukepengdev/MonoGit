@@ -5,6 +5,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
+use crate::git::blame::{FileBlameResult, FileHistoryPage, FileSnapshotResult};
 use crate::git::blob::BlobSource;
 use crate::git::branch::{
     BranchInfo, ConflictResolution, MergePreview, MergeResult, MergeStrategy, PushBranchesResult,
@@ -19,7 +20,7 @@ use crate::git::init_ignore::{
     GitignoreAppendResult, GitignorePreviewResult, GitignoreTarget, GitignoreTemplate,
     GitignoreUndoSnapshot, InitPathCheck,
 };
-use crate::git::log::{CommitFileChange, CommitLogPage, CommitSummary};
+use crate::git::log::{CommitFileChange, CommitLogPage, CommitSummary, LogSearchMode};
 use crate::git::remote::{
     ClonePathCheck, CloneProgressPayload, CloneRepoRequest, CloneStartResult, RemoteAuthInput,
     RemoteErrorKind, RemoteInfo, RemoteProbeResult, CLONE_PROGRESS_EVENT,
@@ -563,6 +564,95 @@ pub async fn repo_log_page(
             limit,
             current_only.unwrap_or(false),
         )
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn repo_log_search(
+    state: State<'_, AppState>,
+    path: String,
+    query: String,
+    mode: String,
+    since_days: Option<u32>,
+    hide_merges: Option<bool>,
+    current_only: Option<bool>,
+    skip: u32,
+    limit: u32,
+) -> Result<CommitLogPage, String> {
+    let parsed_mode = LogSearchMode::parse(&mode).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的历史检索维度",
+            "Unsupported history search mode",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .log_search(
+            Path::new(path.trim()),
+            &query,
+            parsed_mode,
+            since_days,
+            hide_merges.unwrap_or(false),
+            current_only.unwrap_or(false),
+            skip,
+            limit,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_file_history(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+    skip: u32,
+    limit: u32,
+) -> Result<FileHistoryPage, String> {
+    state
+        .git
+        .file_history(Path::new(path.trim()), &file_path, skip, limit)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_file_at_commit(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+    file_path: String,
+) -> Result<FileSnapshotResult, String> {
+    state
+        .git
+        .file_at_commit(Path::new(path.trim()), &hash, &file_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_restore_file_from_commit(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+    file_path: String,
+) -> Result<(), String> {
+    state
+        .git
+        .restore_file_from_commit(Path::new(path.trim()), &hash, &file_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_file_blame(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+    rev: Option<String>,
+) -> Result<FileBlameResult, String> {
+    state
+        .git
+        .file_blame(Path::new(path.trim()), &file_path, rev.as_deref())
         .await
 }
 

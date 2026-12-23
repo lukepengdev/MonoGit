@@ -237,6 +237,65 @@ export interface CommitLogPage {
   nextSkip: number
 }
 
+export type LogSearchMode = 'all' | 'subject' | 'author' | 'path' | 'pickaxe'
+
+export interface FileHistoryEntry {
+  hash: string
+  shortHash: string
+  parents: string[]
+  authorName: string
+  authorEmail: string
+  authoredAt: number
+  subject: string
+  body: string
+  refs: CommitRef[]
+  pathAtCommit: string
+  origPath: string | null
+  status: string
+  additions: number | null
+  deletions: number | null
+}
+
+export interface FileHistoryPage {
+  entries: FileHistoryEntry[]
+  hasMore: boolean
+  nextSkip: number
+}
+
+export interface FileSnapshotResult {
+  hash: string
+  filePath: string
+  content: string
+  lineCount: number
+  byteSize: number
+  isBinary: boolean
+  tooLarge: boolean
+  notFound: boolean
+}
+
+export interface BlameLine {
+  lineNumber: number
+  content: string
+  commitHash: string
+  shortHash: string
+  author: string
+  authorEmail: string
+  authoredAt: number
+  summary: string
+  isUncommitted: boolean
+  previousCommit: string | null
+  previousFilename: string | null
+}
+
+export interface FileBlameResult {
+  filePath: string
+  rev: string | null
+  lines: BlameLine[]
+  isBinary: boolean
+  tooLarge: boolean
+  byteSize: number
+}
+
 export interface CommitFileChange {
   path: string
   origPath: string | null
@@ -1078,6 +1137,113 @@ export async function repoLogPage(
     skip,
     limit,
     currentOnly,
+  })
+}
+
+export interface RepoLogSearchOptions {
+  query: string
+  mode: LogSearchMode
+  sinceDays?: number | null
+  hideMerges?: boolean
+  currentOnly?: boolean
+  skip?: number
+  limit?: number
+}
+
+export async function repoLogSearch(
+  path: string,
+  options: RepoLogSearchOptions,
+): Promise<CommitLogPage> {
+  const skip = options.skip ?? 0
+  const limit = options.limit ?? 100
+  if (!isTauriRuntime()) {
+    return { commits: [], hasMore: false, nextSkip: skip }
+  }
+  return invoke<CommitLogPage>('repo_log_search', {
+    path,
+    query: options.query,
+    mode: options.mode,
+    sinceDays: options.sinceDays ?? null,
+    hideMerges: options.hideMerges ?? false,
+    currentOnly: options.currentOnly ?? false,
+    skip,
+    limit,
+  })
+}
+
+export async function repoFileHistory(
+  path: string,
+  filePath: string,
+  skip = 0,
+  limit = 100,
+): Promise<FileHistoryPage> {
+  if (!isTauriRuntime()) {
+    return { entries: [], hasMore: false, nextSkip: skip }
+  }
+  return invoke<FileHistoryPage>('repo_file_history', {
+    path,
+    filePath,
+    skip,
+    limit,
+  })
+}
+
+export async function repoFileAtCommit(
+  path: string,
+  hash: string,
+  filePath: string,
+): Promise<FileSnapshotResult> {
+  if (!isTauriRuntime()) {
+    return {
+      hash,
+      filePath,
+      content: '',
+      lineCount: 0,
+      byteSize: 0,
+      isBinary: false,
+      tooLarge: false,
+      notFound: false,
+    }
+  }
+  return invoke<FileSnapshotResult>('repo_file_at_commit', {
+    path,
+    hash,
+    filePath,
+  })
+}
+
+export async function repoRestoreFileFromCommit(
+  path: string,
+  hash: string,
+  filePath: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_restore_file_from_commit', {
+    path,
+    hash,
+    filePath,
+  })
+}
+
+export async function repoFileBlame(
+  path: string,
+  filePath: string,
+  rev?: string | null,
+): Promise<FileBlameResult> {
+  if (!isTauriRuntime()) {
+    return {
+      filePath,
+      rev: rev ?? null,
+      lines: [],
+      isBinary: false,
+      tooLarge: false,
+      byteSize: 0,
+    }
+  }
+  return invoke<FileBlameResult>('repo_file_blame', {
+    path,
+    filePath,
+    rev: rev ?? null,
   })
 }
 

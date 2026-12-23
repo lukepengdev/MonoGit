@@ -73,6 +73,7 @@ import {
   repoInitCheckPath,
   repoList,
   repoLogPage,
+  repoLogSearch,
   repoMerge,
   repoMergeAbort,
   repoPull,
@@ -195,6 +196,14 @@ import {
   type CommitReviewDisplayMode,
 } from '@/modules/workspace/CommitDedicatedReviewView'
 import type { DiffViewMode } from '@/modules/workspace/DiffViewerPane'
+import { FileHistoryDedicatedView } from '@/modules/workspace/FileHistoryDedicatedView'
+import {
+  DEFAULT_HISTORY_SEARCH_FILTERS,
+  hasActiveHistoryFilters,
+  timeRangeToSinceDays,
+  type FileHistoryDisplayMode,
+  type HistorySearchFilters,
+} from '@/modules/workspace/file-history-helpers'
 import { GitContextMenu, type GitContextMenuState } from '@/modules/workspace/GitContextMenu'
 import { GitignoreDialog } from '@/modules/workspace/GitignoreDialog'
 import type { HistoryScrollRequest } from '@/modules/workspace/HistoryView'
@@ -409,6 +418,9 @@ function MonoGitWorkspace() {
   const [historyHasMore, setHistoryHasMore] = useState(false)
   const [historyNextSkip, setHistoryNextSkip] = useState(0)
   const [historyCurrentOnly, setHistoryCurrentOnly] = useState(false)
+  const [historySearchFilters, setHistorySearchFilters] = useState<HistorySearchFilters>(
+    DEFAULT_HISTORY_SEARCH_FILTERS,
+  )
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false)
   const [selectedCommit, setSelectedCommit] = useState<CommitSummary | null>(null)
@@ -419,6 +431,11 @@ function MonoGitWorkspace() {
   const [historyReview, setHistoryReview] = useState<{
     mode: CommitReviewDisplayMode
     fileIndex: number
+  } | null>(null)
+  const [fileHistoryView, setFileHistoryView] = useState<{
+    filePath: string
+    initialMode: FileHistoryDisplayMode
+    initialRev: string | null
   } | null>(null)
   const [changesReview, setChangesReview] = useState<{
     mode: ChangesReviewDisplayMode
@@ -465,6 +482,8 @@ function MonoGitWorkspace() {
   commitsCountRef.current = commits.length
   const historyCurrentOnlyRef = useRef(historyCurrentOnly)
   historyCurrentOnlyRef.current = historyCurrentOnly
+  const historySearchFiltersRef = useRef(historySearchFilters)
+  historySearchFiltersRef.current = historySearchFilters
 
   const activeRepo = useMemo(
     () => repos.find((item) => item.id === activeRepoId) ?? null,
@@ -966,6 +985,30 @@ function MonoGitWorkspace() {
     setHistoryScrollRequest((prev) => (prev?.seq === seq ? null : prev))
   }, [])
 
+  const fetchHistoryLogPage = useCallback(
+    (
+      repoPath: string,
+      skip: number,
+      limit: number,
+      currentOnly: boolean,
+      filters: HistorySearchFilters,
+    ): Promise<CommitLogPage> => {
+      if (hasActiveHistoryFilters(filters)) {
+        return repoLogSearch(repoPath, {
+          query: filters.query,
+          mode: filters.mode,
+          sinceDays: timeRangeToSinceDays(filters.timeRange),
+          hideMerges: filters.hideMerges,
+          currentOnly,
+          skip,
+          limit,
+        })
+      }
+      return repoLogPage(repoPath, skip, limit, currentOnly)
+    },
+    [],
+  )
+
   const refreshHistory = useCallback(
     async (
       repoPath: string | null,
@@ -976,6 +1019,7 @@ function MonoGitWorkspace() {
         scrollToTarget?: boolean
         skipFallbackOnMiss?: boolean
       },
+      filtersOverride?: HistorySearchFilters,
     ): Promise<CommitSummary | null> => {
       const seq = ++historyReqSeq.current
       if (!repoPath) {
@@ -994,15 +1038,22 @@ function MonoGitWorkspace() {
         setLoadingHistory(true)
       }
       const currentOnly = currentOnlyOverride ?? historyCurrentOnlyRef.current
+      const activeFilters = filtersOverride ?? historySearchFiltersRef.current
       const preservePages =
-        currentOnlyOverride !== undefined
+        currentOnlyOverride !== undefined || filtersOverride !== undefined
           ? 1
           : Math.min(
               MAX_BRANCH_LOCATE_PAGES,
               Math.max(1, Math.ceil(commitsCountRef.current / HISTORY_PAGE_SIZE)),
             )
       try {
-        const firstPage = await repoLogPage(repoPath, 0, HISTORY_PAGE_SIZE, currentOnly)
+        const firstPage = await fetchHistoryLogPage(
+          repoPath,
+          0,
+          HISTORY_PAGE_SIZE,
+          currentOnly,
+          activeFilters,
+        )
         if (historyReqSeq.current !== seq) return null
 
         const accumulated: CommitSummary[] = [...firstPage.commits]
@@ -1029,11 +1080,12 @@ function MonoGitWorkspace() {
 
         if (locateOpts?.target) {
           while (!located && hasMore && pagesLoaded < MAX_BRANCH_LOCATE_PAGES) {
-            const extraPage = await repoLogPage(
+            const extraPage = await fetchHistoryLogPage(
               repoPath,
               nextSkip,
               HISTORY_PAGE_SIZE,
               currentOnly,
+              activeFilters,
             )
             if (historyReqSeq.current !== seq) return null
             appendExtraPage(extraPage)
@@ -1042,11 +1094,12 @@ function MonoGitWorkspace() {
           }
         } else {
           while (hasMore && pagesLoaded < preservePages) {
-            const extraPage = await repoLogPage(
+            const extraPage = await fetchHistoryLogPage(
               repoPath,
               nextSkip,
               HISTORY_PAGE_SIZE,
               currentOnly,
+              activeFilters,
             )
             if (historyReqSeq.current !== seq) return null
             appendExtraPage(extraPage)
@@ -1110,7 +1163,7 @@ function MonoGitWorkspace() {
         }
       }
     },
-    [requestHistoryScroll, selectCommitAndInspect, t, toast],
+    [fetchHistoryLogPage, requestHistoryScroll, selectCommitAndInspect, t, toast],
   )
 
   const loadMoreHistory = useCallback(async () => {
@@ -1118,11 +1171,12 @@ function MonoGitWorkspace() {
     const seq = historyReqSeq.current
     setLoadingMoreHistory(true)
     try {
-      const page = await repoLogPage(
+      const page = await fetchHistoryLogPage(
         effectiveRepoPath,
         historyNextSkip,
         HISTORY_PAGE_SIZE,
         historyCurrentOnlyRef.current,
+        historySearchFiltersRef.current,
       )
       if (historyReqSeq.current !== seq) return
       setCommits((prev) => {
@@ -1143,7 +1197,15 @@ function MonoGitWorkspace() {
     } finally {
       setLoadingMoreHistory(false)
     }
-  }, [effectiveRepoPath, historyHasMore, historyNextSkip, loadingMoreHistory, t, toast])
+  }, [
+    effectiveRepoPath,
+    fetchHistoryLogPage,
+    historyHasMore,
+    historyNextSkip,
+    loadingMoreHistory,
+    t,
+    toast,
+  ])
 
   useEffect(() => {
     void loadRepos()
@@ -1221,6 +1283,9 @@ function MonoGitWorkspace() {
     setCommits([])
     setHistoryHasMore(false)
     setHistoryNextSkip(0)
+    setHistorySearchFilters(DEFAULT_HISTORY_SEARCH_FILTERS)
+    historySearchFiltersRef.current = DEFAULT_HISTORY_SEARCH_FILTERS
+    setFileHistoryView(null)
     setSelectedCommit(null)
     selectedCommitRef.current = null
     setHistoryScrollRequest(null)
@@ -1233,10 +1298,16 @@ function MonoGitWorkspace() {
       void loadRemotes(effectiveRepoPath)
       void loadStashes(effectiveRepoPath)
       void loadWorktrees(effectiveRepoPath)
-      void refreshHistory(effectiveRepoPath, false, undefined, {
-        target: {},
-        scrollToTarget: true,
-      })
+      void refreshHistory(
+        effectiveRepoPath,
+        false,
+        undefined,
+        {
+          target: {},
+          scrollToTarget: true,
+        },
+        DEFAULT_HISTORY_SEARCH_FILTERS,
+      )
     } else {
       historyReqSeq.current += 1
       commitFilesReqSeq.current += 1
@@ -1832,20 +1903,35 @@ function MonoGitWorkspace() {
       }
       setFocusedBranchKey(`${branch.isRemote ? 'r' : 'l'}:${branch.name}`)
       setHistoryReview(null)
+      setFileHistoryView(null)
       setActiveView('history')
+
+      const needsClearFilters = hasActiveHistoryFilters(historySearchFiltersRef.current)
+      if (needsClearFilters) {
+        setHistorySearchFilters(DEFAULT_HISTORY_SEARCH_FILTERS)
+        historySearchFiltersRef.current = DEFAULT_HISTORY_SEARCH_FILTERS
+      }
 
       const needsAllScope =
         historyCurrentOnlyRef.current &&
         (branch.isRemote || !branch.isCurrent || Boolean(status?.isDetached))
 
-      if (needsAllScope) {
-        setHistoryCurrentOnly(false)
-        historyCurrentOnlyRef.current = false
+      if (needsAllScope || needsClearFilters) {
+        if (needsAllScope) {
+          setHistoryCurrentOnly(false)
+          historyCurrentOnlyRef.current = false
+        }
         if (effectiveRepoPath) {
-          void refreshHistory(effectiveRepoPath, false, false, {
-            target,
-            scrollToTarget: true,
-          })
+          void refreshHistory(
+            effectiveRepoPath,
+            false,
+            needsAllScope ? false : undefined,
+            {
+              target,
+              scrollToTarget: true,
+            },
+            needsClearFilters ? DEFAULT_HISTORY_SEARCH_FILTERS : undefined,
+          )
         }
         return
       }
@@ -3119,6 +3205,7 @@ function MonoGitWorkspace() {
   const handleFocusTag = useCallback(
     async (tag: TagInfo) => {
       setHistoryReview(null)
+      setFileHistoryView(null)
       setActiveView('history')
       if (!effectiveRepoPath) return
       const repoPath = effectiveRepoPath
@@ -4217,7 +4304,7 @@ function MonoGitWorkspace() {
         clientX,
         clientY,
         248,
-        260,
+        320,
         window.innerWidth,
         window.innerHeight,
       )
@@ -4230,6 +4317,84 @@ function MonoGitWorkspace() {
       })
     },
     [],
+  )
+
+  const openCommitFileContextMenu = useCallback(
+    (
+      commit: CommitSummary,
+      file: CommitFileChange,
+      fileIndex: number,
+      clientX: number,
+      clientY: number,
+      triggerEl: HTMLElement | null,
+    ) => {
+      const pos = clampContextMenuPosition(
+        clientX,
+        clientY,
+        256,
+        280,
+        window.innerWidth,
+        window.innerHeight,
+      )
+      setGitContextMenu({
+        kind: 'commit-file',
+        commit,
+        file,
+        fileIndex,
+        left: pos.left,
+        top: pos.top,
+        triggerEl,
+      })
+    },
+    [],
+  )
+
+  const handleOpenFileHistory = useCallback(
+    (filePath: string, mode: FileHistoryDisplayMode, rev?: string | null) => {
+      if (!effectiveRepoPath) return
+      setStashReview(null)
+      changesReviewOpenRef.current = false
+      setChangesReview(null)
+      setHistoryReview(null)
+      setFileHistoryView({
+        filePath,
+        initialMode: mode,
+        initialRev: rev ?? null,
+      })
+    },
+    [effectiveRepoPath],
+  )
+
+  const handleInspectCommitFromFileHistory = useCallback(
+    async (hash: string) => {
+      if (!effectiveRepoPath) return
+      setFileHistoryView(null)
+      setActiveView('history')
+      let target = commitsRef.current.find((item) => item.hash === hash) ?? null
+      if (!target) {
+        try {
+          target = await repoCommitDetail(effectiveRepoPath, hash)
+        } catch {
+          target = null
+        }
+      }
+      if (!target) return
+      await selectCommitAndInspect(effectiveRepoPath, target)
+      setHistoryReview({ mode: 'single', fileIndex: 0 })
+    },
+    [effectiveRepoPath, selectCommitAndInspect],
+  )
+
+  const handleHistorySearchFiltersChange = useCallback(
+    (nextFilters: HistorySearchFilters) => {
+      setHistorySearchFilters(nextFilters)
+      historySearchFiltersRef.current = nextFilters
+      if (effectiveRepoPath) {
+        commitsCountRef.current = 0
+        void refreshHistory(effectiveRepoPath, false, undefined, undefined, nextFilters)
+      }
+    },
+    [effectiveRepoPath, refreshHistory],
   )
 
   const [pendingRemoveRemote, setPendingRemoveRemote] = useState<RemoteInfo | null>(null)
@@ -4877,6 +5042,7 @@ function MonoGitWorkspace() {
         setHistoryReview(null)
         setChangesReview(null)
         setStashReview(null)
+        setFileHistoryView(null)
         setActiveView(view)
         if (showOverview && activeRepoId) {
           setTabs((prev) => openRepoTab(prev, activeRepoId))
@@ -4896,7 +5062,8 @@ function MonoGitWorkspace() {
         effectiveRepoPath &&
         !stashReview &&
         !changesReview &&
-        !historyReview
+        !historyReview &&
+        !fileHistoryView
       ) {
         event.preventDefault()
         if (activeRepoChangeCount > 0) {
@@ -4949,6 +5116,7 @@ function MonoGitWorkspace() {
     allRepoPaths,
     changesReview,
     effectiveRepoPath,
+    fileHistoryView,
     handleInspectStash,
     handleNewTab,
     handleOpenCloneDialog,
@@ -5379,7 +5547,28 @@ function MonoGitWorkspace() {
         behind={status?.behind}
         headerActions={headerActions}
         dedicatedView={
-          activeReviewStash && effectiveRepoPath ? (
+          fileHistoryView && effectiveRepoPath ? (
+            <FileHistoryDedicatedView
+              repoPath={effectiveRepoPath}
+              filePath={fileHistoryView.filePath}
+              initialMode={fileHistoryView.initialMode}
+              initialRev={fileHistoryView.initialRev}
+              diffMode={diffMode}
+              isVisible={!showOverview && !switcherOpen}
+              mutating={mutating}
+              onDiffModeChange={setDiffMode}
+              onClose={() => setFileHistoryView(null)}
+              onInspectCommit={(hash) => void handleInspectCommitFromFileHistory(hash)}
+              onFileRestored={() => {
+                if (effectiveRepoPath) {
+                  void refreshRepoStatus(effectiveRepoPath)
+                }
+              }}
+              onCopyHash={(hash) => void handleCopyHash(hash)}
+              onCopyPath={(path) => void handleCopyPath(path)}
+              onRevealPath={(path) => void handleRevealPath(path)}
+            />
+          ) : activeReviewStash && effectiveRepoPath ? (
             <StashDedicatedReviewView
               repoPath={effectiveRepoPath}
               entry={activeReviewStash}
@@ -5553,10 +5742,17 @@ function MonoGitWorkspace() {
             activeView === 'changes'
           }
           historyShortcutsEnabled={
-            !showOverview && !switcherOpen && historyReview === null && activeView === 'history'
+            !showOverview &&
+            !switcherOpen &&
+            historyReview === null &&
+            fileHistoryView === null &&
+            activeView === 'history'
           }
           historyVisible={
-            !showOverview && historyReview === null && activeView === 'history'
+            !showOverview &&
+            historyReview === null &&
+            fileHistoryView === null &&
+            activeView === 'history'
           }
           onOpenRepo={() => void handleOpenRepo()}
           onCloneRepo={() => handleOpenCloneDialog(null)}
@@ -5619,6 +5815,10 @@ function MonoGitWorkspace() {
           onCopyEmail={(email) => void handleCopyEmail(email)}
           onCopyPath={(path) => void handleCopyPath(path)}
           onRevealPath={(path) => void handleRevealPath(path)}
+          historySearchFilters={historySearchFilters}
+          onHistorySearchFiltersChange={handleHistorySearchFiltersChange}
+          onOpenFileHistory={handleOpenFileHistory}
+          onOpenCommitFileMenu={openCommitFileContextMenu}
         />
       </AppShell>
 
@@ -5696,6 +5896,12 @@ function MonoGitWorkspace() {
         onRequestDiscardFile={(file) => setPendingDiscard({ type: 'file', file })}
         onCopyFilePath={(path) => void handleCopyPath(path)}
         onRevealFilePath={(path) => void handleRevealPath(path)}
+        onOpenFileHistory={handleOpenFileHistory}
+        onOpenCommitFileReview={(fileIndex) => {
+          setStashReview(null)
+          setFileHistoryView(null)
+          setHistoryReview({ mode: 'single', fileIndex })
+        }}
       />
 
       <CreateStashDialog

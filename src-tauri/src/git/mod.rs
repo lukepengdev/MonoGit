@@ -1,3 +1,4 @@
+pub mod blame;
 pub mod blob;
 pub mod branch;
 pub mod commit_ops;
@@ -66,8 +67,8 @@ use status::{
 use tag::{parse_tags_output, validate_tag_name, TagInfo};
 use worktree::{count_porcelain_v1_z_changes, parse_worktree_list_porcelain_z, WorktreeInfo};
 
-const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const GIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const GIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REFSPECS_PER_PUSH: usize = 50;
 const STATUS_SUMMARY_CONCURRENCY: usize = 4;
@@ -118,7 +119,7 @@ impl HunkAction {
 }
 
 pub struct GitService {
-    locale: Arc<LocaleState>,
+    pub(super) locale: Arc<LocaleState>,
 }
 
 impl GitService {
@@ -5711,7 +5712,7 @@ impl GitService {
         }
     }
 
-    fn ensure_repo_dir(&self, repo_path: &Path) -> Result<(), String> {
+    pub(super) fn ensure_repo_dir(&self, repo_path: &Path) -> Result<(), String> {
         let locale = self.locale.current();
         if !repo_path.exists() || !repo_path.is_dir() {
             return Err(pick(
@@ -5724,7 +5725,7 @@ impl GitService {
         Ok(())
     }
 
-    fn resolve_safe_repo_subpath(
+    pub(super) fn resolve_safe_repo_subpath(
         &self,
         repo_path: &Path,
         rel_path: &str,
@@ -5799,7 +5800,7 @@ impl GitService {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    async fn run_git_raw(
+    pub(super) async fn run_git_raw(
         &self,
         cwd: Option<&Path>,
         args: &[&str],
@@ -5810,7 +5811,7 @@ impl GitService {
             .await
     }
 
-    async fn run_git_raw_no_locks(
+    pub(super) async fn run_git_raw_no_locks(
         &self,
         cwd: Option<&Path>,
         args: &[&str],

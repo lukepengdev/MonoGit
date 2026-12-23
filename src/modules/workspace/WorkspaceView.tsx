@@ -28,6 +28,7 @@ import type { ChangesReviewDisplayMode } from './changes-review-helpers'
 import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
 import type { LinePatchPayload } from './diff-line-patch'
 import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
+import type { FileHistoryDisplayMode, HistorySearchFilters } from './file-history-helpers'
 import { HistoryView, type HistoryScrollRequest } from './HistoryView'
 import { isImagePath, resolveWorkingImageSources, stepIndex } from './image-helpers'
 import type { ImageNav } from './ImageCompareCanvas'
@@ -153,6 +154,21 @@ export interface WorkspaceViewProps {
   onCopyEmail?: (email: string) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
+  historySearchFilters?: HistorySearchFilters
+  onHistorySearchFiltersChange?: (filters: HistorySearchFilters) => void
+  onOpenFileHistory?: (
+    filePath: string,
+    mode: FileHistoryDisplayMode,
+    rev?: string | null,
+  ) => void
+  onOpenCommitFileMenu?: (
+    commit: CommitSummary,
+    file: CommitFileChange,
+    fileIndex: number,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
 }
 
 /**
@@ -250,6 +266,10 @@ export function WorkspaceView({
   onCopyEmail,
   onCopyPath,
   onRevealPath,
+  historySearchFilters,
+  onHistorySearchFiltersChange,
+  onOpenFileHistory,
+  onOpenCommitFileMenu,
 }: WorkspaceViewProps) {
   const { locale, t } = useI18n()
   const shortcuts = useShortcuts()
@@ -414,6 +434,10 @@ export function WorkspaceView({
           onOpenTagMenu={onOpenTagMenu}
           onCopyHash={onCopyHash}
           onCopyEmail={onCopyEmail}
+          searchFilters={historySearchFilters}
+          onSearchFiltersChange={onHistorySearchFiltersChange}
+          onOpenFileHistory={onOpenFileHistory}
+          onOpenCommitFileMenu={onOpenCommitFileMenu}
         />
       ) : activeView === 'worktrees' ? (
         <WorktreesView
@@ -553,6 +577,11 @@ export function WorkspaceView({
               onOpenDedicatedReview={
                 onOpenChangesReview && selectedFile
                   ? () => onOpenChangesReview('single', selectedFile)
+                  : undefined
+              }
+              onOpenFileHistory={
+                onOpenFileHistory
+                  ? (filePath, mode) => onOpenFileHistory(filePath, mode)
                   : undefined
               }
               imageSources={selectedImageSources}

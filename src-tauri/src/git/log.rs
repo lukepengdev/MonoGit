@@ -41,6 +41,53 @@ pub struct CommitFileChange {
     pub deletions: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogSearchMode {
+    All,
+    Subject,
+    Author,
+    Path,
+    Pickaxe,
+}
+
+impl LogSearchMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "" | "all" => Some(Self::All),
+            "subject" => Some(Self::Subject),
+            "author" => Some(Self::Author),
+            "path" => Some(Self::Path),
+            "pickaxe" => Some(Self::Pickaxe),
+            _ => None,
+        }
+    }
+}
+
+/// 将用户输入的路径检索词构造为安全的 Git 忽略大小写 pathspec，防止 pathspec magic 注入。
+pub fn build_path_search_spec(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    if trimmed.contains('*') || trimmed.contains('?') {
+        if trimmed.starts_with(':') {
+            return Some(format!(":(icase,literal){trimmed}"));
+        }
+        return Some(format!(":(icase){trimmed}"));
+    }
+    let mut escaped = String::with_capacity(trimmed.len() + 4);
+    for ch in trimmed.chars() {
+        match ch {
+            '\\' | '[' | ']' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    Some(format!(":(icase)*{escaped}*"))
+}
+
 /// 校验提交哈希仅包含合法十六进制字符，防止选项注入。
 pub fn validate_commit_hash(hash: &str) -> bool {
     let trimmed = hash.trim();
@@ -392,6 +439,35 @@ mod tests {
         assert_eq!(files[1].path, "src/new.rs");
         assert_eq!(files[2].status, "M");
         assert_eq!(files[2].path, "README.md");
+    }
+
+    #[test]
+    fn parses_log_search_modes_and_builds_safe_pathspecs() {
+        assert_eq!(LogSearchMode::parse("all"), Some(LogSearchMode::All));
+        assert_eq!(LogSearchMode::parse(""), Some(LogSearchMode::All));
+        assert_eq!(LogSearchMode::parse("subject"), Some(LogSearchMode::Subject));
+        assert_eq!(LogSearchMode::parse("author"), Some(LogSearchMode::Author));
+        assert_eq!(LogSearchMode::parse("path"), Some(LogSearchMode::Path));
+        assert_eq!(LogSearchMode::parse("pickaxe"), Some(LogSearchMode::Pickaxe));
+        assert_eq!(LogSearchMode::parse("unknown"), None);
+
+        assert_eq!(
+            build_path_search_spec("HistoryView.tsx").as_deref(),
+            Some(":(icase)*HistoryView.tsx*")
+        );
+        assert_eq!(
+            build_path_search_spec("*.rs").as_deref(),
+            Some(":(icase)*.rs")
+        );
+        assert_eq!(
+            build_path_search_spec("src/[id]/page.tsx").as_deref(),
+            Some(":(icase)*src/\\[id\\]/page.tsx*")
+        );
+        assert_eq!(
+            build_path_search_spec(":(exclude)*.rs").as_deref(),
+            Some(":(icase,literal):(exclude)*.rs")
+        );
+        assert_eq!(build_path_search_spec("   "), None);
     }
 
     #[test]

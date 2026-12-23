@@ -17,6 +17,7 @@ import {
   GitBranchPlus,
   GitCommitHorizontal,
   GitMerge,
+  History,
   Minus,
   Pencil,
   Play,
@@ -26,15 +27,25 @@ import {
   Search,
   Tag,
   Trash2,
+  UserCheck,
 } from 'lucide-react'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
-import type { BranchInfo, CommitSummary, RemoteInfo, StashEntry, StatusFile, TagInfo } from '@/lib/tauri'
+import type {
+  BranchInfo,
+  CommitFileChange,
+  CommitSummary,
+  RemoteInfo,
+  StashEntry,
+  StatusFile,
+  TagInfo,
+} from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { canDeleteLocalBranch } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import type { RebaseRequestTarget } from './rebase-helpers'
+import type { FileHistoryDisplayMode } from './file-history-helpers'
 import type { CreateTagDialogRequest } from './TagDialogs'
 import { buildTagStartPointRef } from './tag-helpers'
 
@@ -77,6 +88,15 @@ export type GitContextMenuState =
   | {
       kind: 'change-file'
       file: StatusFile
+      left: number
+      top: number
+      triggerEl: HTMLElement | null
+    }
+  | {
+      kind: 'commit-file'
+      commit: CommitSummary
+      file: CommitFileChange
+      fileIndex: number
       left: number
       top: number
       triggerEl: HTMLElement | null
@@ -137,6 +157,12 @@ export interface GitContextMenuProps {
   onRequestDiscardFile?: (file: StatusFile) => void
   onCopyFilePath?: (path: string) => void
   onRevealFilePath?: (path: string) => void
+  onOpenFileHistory?: (
+    filePath: string,
+    mode: FileHistoryDisplayMode,
+    rev?: string | null,
+  ) => void
+  onOpenCommitFileReview?: (fileIndex: number) => void
 }
 
 /**
@@ -200,6 +226,8 @@ export function GitContextMenu({
   onRequestDiscardFile,
   onCopyFilePath,
   onRevealFilePath,
+  onOpenFileHistory,
+  onOpenCommitFileReview,
 }: GitContextMenuProps) {
   const { t } = useI18n()
   const reducedMotion = useReducedMotion()
@@ -1766,6 +1794,186 @@ export function GitContextMenu({
                         <span className="truncate">{t('workspace.changes.menu.discard')}</span>
                       </span>
                     </button>
+                  )}
+
+                  {file.status !== '?' && onOpenFileHistory && (
+                    <>
+                      <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onClose(false)
+                          onOpenFileHistory(file.path, 'history')
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <History
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('workspace.changes.menu.fileHistory')}
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onClose(false)
+                          onOpenFileHistory(file.path, 'blame')
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <UserCheck
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('workspace.changes.menu.fileBlame')}
+                          </span>
+                        </span>
+                      </button>
+                    </>
+                  )}
+
+                  {(onCopyFilePath || onRevealFilePath) && (
+                    <>
+                      <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      {onCopyFilePath && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onClose(false)
+                            onCopyFilePath(absPath)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Copy
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">
+                              {t('workspace.changes.menu.copyPath')}
+                            </span>
+                          </span>
+                        </button>
+                      )}
+                      {onRevealFilePath && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onClose(false)
+                            onRevealFilePath(absPath)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <FolderOpen
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">
+                              {t('workspace.changes.menu.revealInFinder')}
+                            </span>
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </>
+              )
+            })()
+          ) : menu.kind === 'commit-file' ? (
+            (() => {
+              const file = menu.file
+              const absPath = activeWorktreePath ? `${activeWorktreePath}/${file.path}` : file.path
+              const blameRev = file.status === 'D' ? `${menu.commit.hash}^` : null
+              return (
+                <>
+                  <div className="type-meta-mono mb-1 truncate border-b border-[var(--border-subtle)] px-2.5 py-1.5 text-[var(--text-tertiary)]">
+                    {file.path}
+                  </div>
+
+                  {onOpenCommitFileReview && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onClose(false)
+                        onOpenCommitFileReview(menu.fileIndex)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Eye
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">
+                          {t('workspace.history.fileMenuReview')}
+                        </span>
+                      </span>
+                    </button>
+                  )}
+
+                  {onOpenFileHistory && (
+                    <>
+                      {onOpenCommitFileReview && (
+                        <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onClose(false)
+                          onOpenFileHistory(file.path, 'history')
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <History
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('workspace.history.fileMenuHistory')}
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onClose(false)
+                          onOpenFileHistory(file.path, 'blame', blameRev)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <UserCheck
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('workspace.history.fileMenuBlame')}
+                          </span>
+                        </span>
+                      </button>
+                    </>
                   )}
 
                   {(onCopyFilePath || onRevealFilePath) && (
