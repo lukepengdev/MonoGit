@@ -64,11 +64,13 @@ import {
   repoDiffFile,
   repoDiscard,
   repoFetch,
+  repoGitignoreUndo,
   repoGroupCreate,
   repoGroupDelete,
   repoGroupList,
   repoGroupRename,
   repoGroupToggleCollapse,
+  repoInitCheckPath,
   repoList,
   repoLogPage,
   repoMerge,
@@ -120,6 +122,8 @@ import {
   type DiffHunk,
   type FileDiff,
   type GitEnvironment,
+  type GitignoreAppendResult,
+  type GitignoreUndoSnapshot,
   type InProgressOpKind,
   type MergeStrategy,
   type RemoteAuthInput,
@@ -147,6 +151,7 @@ import {
   CredentialPromptDialog,
   type CredentialPromptRequest,
 } from '@/modules/remote/CredentialPromptDialog'
+import { InitRepoDialog } from '@/modules/remote/InitRepoDialog'
 import { RemoteConfigDialog } from '@/modules/remote/RemoteConfigDialog'
 import { extractRemoteHostForAuth } from '@/modules/remote/remote-helpers'
 import { SettingsDialog, type SettingsSectionId } from '@/modules/settings/SettingsDialog'
@@ -186,6 +191,7 @@ import {
 } from '@/modules/workspace/CommitDedicatedReviewView'
 import type { DiffViewMode } from '@/modules/workspace/DiffViewerPane'
 import { GitContextMenu, type GitContextMenuState } from '@/modules/workspace/GitContextMenu'
+import { GitignoreDialog } from '@/modules/workspace/GitignoreDialog'
 import type { HistoryScrollRequest } from '@/modules/workspace/HistoryView'
 import { SyncConfirmDialog } from '@/modules/workspace/SyncConfirmDialog'
 import {
@@ -294,6 +300,20 @@ function MonoGitWorkspace() {
     open: boolean
     groupId: string | null
   }>({ open: false, groupId: null })
+  const [initDialogState, setInitDialogState] = useState<{
+    open: boolean
+    groupId: string | null
+    initialPath: string | null
+    openTab: boolean
+    fromNonGitFallback: boolean
+  }>({
+    open: false,
+    groupId: null,
+    initialPath: null,
+    openTab: true,
+    fromNonGitFallback: false,
+  })
+  const [gitignoreTargetFile, setGitignoreTargetFile] = useState<StatusFile | null>(null)
   const [remoteConfigState, setRemoteConfigState] = useState<{
     open: boolean
     repoPath: string | null
@@ -3433,22 +3453,38 @@ function MonoGitWorkspace() {
       try {
         const selected = await openDirectoryDialog()
         if (!selected) return
-        const added = await repoAdd(selected, groupId ?? null)
-        setRepos((prev) => [added, ...prev.filter((item) => item.id !== added.id)])
-        if (shouldOpenTab) {
-          setTabs((prev) => openRepoTab(prev, added.id))
-        }
-        if (groupId) {
-          const targetGroup = groups.find((g) => g.id === groupId)
-          if (targetGroup?.collapsed) {
-            void handleToggleGroupCollapse(groupId, false)
+        try {
+          const added = await repoAdd(selected, groupId ?? null)
+          setRepos((prev) => [added, ...prev.filter((item) => item.id !== added.id)])
+          if (shouldOpenTab) {
+            setTabs((prev) => openRepoTab(prev, added.id))
           }
+          if (groupId) {
+            const targetGroup = groups.find((g) => g.id === groupId)
+            if (targetGroup?.collapsed) {
+              void handleToggleGroupCollapse(groupId, false)
+            }
+          }
+          toast({
+            title: t('workspace.toast.repoAdded', { name: added.name }),
+            variant: 'success',
+            duration: 2400,
+          })
+        } catch (addErr) {
+          // 所选目录尚未初始化 Git 时，平滑携路径唤起初始化弹窗引导就地初始化
+          const check = await repoInitCheckPath(selected).catch(() => null)
+          if (check && (check.status === 'empty' || check.status === 'existing-files')) {
+            setInitDialogState({
+              open: true,
+              groupId: groupId ?? null,
+              initialPath: check.path || selected,
+              openTab: shouldOpenTab,
+              fromNonGitFallback: true,
+            })
+            return
+          }
+          throw addErr
         }
-        toast({
-          title: t('workspace.toast.repoAdded', { name: added.name }),
-          variant: 'success',
-          duration: 2400,
-        })
       } catch (err) {
         toast({
           title: t('workspace.toast.repoAddFailed'),
@@ -4084,6 +4120,128 @@ function MonoGitWorkspace() {
       setCloneDialogState({ open: true, groupId: groupId ?? null })
     },
     [t, toast],
+  )
+
+  const handleOpenInitDialog = useCallback(
+    (groupId?: string | null) => {
+      if (!isTauriRuntime()) {
+        toast({
+          title: t('workspace.toast.browserDialogHint'),
+          variant: 'info',
+        })
+        return
+      }
+      setInitDialogState({
+        open: true,
+        groupId: groupId ?? null,
+        initialPath: null,
+        openTab: true,
+        fromNonGitFallback: false,
+      })
+    },
+    [t, toast],
+  )
+
+  const handleRepoInitialized = useCallback(
+    (repo: RepoRecord, openImmediately: boolean) => {
+      setRepos((prev) => [repo, ...prev.filter((item) => item.id !== repo.id)])
+      if (openImmediately) {
+        setTabs((prev) => openRepoTab(prev, repo.id))
+      }
+      if (repo.groupId) {
+        const targetGroup = groups.find((g) => g.id === repo.groupId)
+        if (targetGroup?.collapsed) {
+          void handleToggleGroupCollapse(repo.groupId, false)
+        }
+      }
+      toast({
+        title: t('initRepo.toast.success', { name: repo.name }),
+        variant: 'success',
+        duration: 2600,
+      })
+      void refreshSummaries([repo.path])
+    },
+    [groups, handleToggleGroupCollapse, refreshSummaries, t, toast],
+  )
+
+  const handleAddExistingRepoFromInit = useCallback(
+    async (dirPath: string, groupId: string | null, openTab: boolean) => {
+      const added = await repoAdd(dirPath, groupId)
+      setRepos((prev) => [added, ...prev.filter((item) => item.id !== added.id)])
+      if (openTab) {
+        setTabs((prev) => openRepoTab(prev, added.id))
+      }
+      if (groupId) {
+        const targetGroup = groups.find((g) => g.id === groupId)
+        if (targetGroup?.collapsed) {
+          void handleToggleGroupCollapse(groupId, false)
+        }
+      }
+      toast({
+        title: t('workspace.toast.repoAdded', { name: added.name }),
+        variant: 'success',
+        duration: 2400,
+      })
+      void refreshSummaries([added.path])
+    },
+    [groups, handleToggleGroupCollapse, refreshSummaries, t, toast],
+  )
+
+  const handleUndoGitignore = useCallback(
+    async (repoPath: string, snapshot: GitignoreUndoSnapshot) => {
+      try {
+        await repoGitignoreUndo(repoPath, snapshot)
+        if (effectiveRepoPathRef.current === repoPath) {
+          await refreshRepoStatus(repoPath, undefined, true)
+        }
+        void refreshSummaries([repoPath])
+        toast({
+          title: t('gitignore.toast.undone'),
+          variant: 'success',
+          duration: 2400,
+        })
+      } catch (err) {
+        toast({
+          title: t('gitignore.toast.undoFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [refreshRepoStatus, refreshSummaries, t, toast],
+  )
+
+  const handleGitignoreApplied = useCallback(
+    (repoPath: string, result: GitignoreAppendResult) => {
+      if (effectiveRepoPathRef.current === repoPath) {
+        void refreshRepoStatus(repoPath, undefined, true)
+      }
+      void refreshSummaries([repoPath])
+
+      if (result.alreadyPresent) {
+        toast({
+          title: t('gitignore.toast.alreadyPresent', { file: result.targetDisplayPath }),
+          description: t('gitignore.toast.appliedDesc', { pattern: result.pattern }),
+          variant: 'info',
+          duration: 3200,
+        })
+        return
+      }
+
+      toast({
+        title: t('gitignore.toast.applied', { file: result.targetDisplayPath }),
+        description: t('gitignore.toast.appliedDesc', { pattern: result.pattern }),
+        variant: 'success',
+        duration: 6000,
+        action: {
+          label: t('gitignore.toast.undoAction'),
+          onClick: () => {
+            void handleUndoGitignore(repoPath, result.snapshot)
+          },
+        },
+      })
+    },
+    [handleUndoGitignore, refreshRepoStatus, refreshSummaries, t, toast],
   )
 
   const handleRepoCloned = useCallback(
@@ -4892,6 +5050,7 @@ function MonoGitWorkspace() {
             onOpenRepo={handleOpenRepoTab}
             onAddRepo={(groupId) => void handleOpenRepo(groupId, { openTab: false })}
             onCloneRepo={handleOpenCloneDialog}
+            onInitRepo={handleOpenInitDialog}
             onConfigureRemotes={(repo) => void handleConfigureOverviewRemotes(repo)}
             onRemoveRepo={setPendingRemoveRepo}
             onTogglePinRepo={(repo) => void handleTogglePinRepo(repo)}
@@ -5239,6 +5398,7 @@ function MonoGitWorkspace() {
                 : [file.path],
           })
         }
+        onRequestIgnoreFile={(file) => setGitignoreTargetFile(file)}
         onRequestDiscardFile={(file) => setPendingDiscard({ type: 'file', file })}
         onCopyFilePath={(path) => void handleCopyPath(path)}
         onRevealFilePath={(path) => void handleRevealPath(path)}
@@ -5494,6 +5654,29 @@ function MonoGitWorkspace() {
         onCloned={handleRepoCloned}
         onOpenExistingRepo={handleOpenRepoTab}
         onRequestAuth={requestRemoteAuth}
+      />
+
+      <InitRepoDialog
+        open={initDialogState.open}
+        onOpenChange={(next) =>
+          setInitDialogState((prev) => ({ ...prev, open: next }))
+        }
+        groups={groups}
+        initialPath={initDialogState.initialPath}
+        initialGroupId={initDialogState.groupId}
+        openTabAfterInit={initDialogState.openTab}
+        fromNonGitFallback={initDialogState.fromNonGitFallback}
+        onInitialized={handleRepoInitialized}
+        onOpenExistingRepo={handleOpenRepoTab}
+        onAddExistingRepo={handleAddExistingRepoFromInit}
+      />
+
+      <GitignoreDialog
+        open={gitignoreTargetFile !== null}
+        repoPath={effectiveRepoPath}
+        file={gitignoreTargetFile}
+        onClose={() => setGitignoreTargetFile(null)}
+        onApplied={handleGitignoreApplied}
       />
 
       <RemoteConfigDialog

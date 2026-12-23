@@ -1750,6 +1750,144 @@ export async function repoCloneCancel(taskId: string): Promise<boolean> {
   return invoke<boolean>('repo_clone_cancel', { taskId })
 }
 
+export type InitPathStatus =
+  | 'empty'
+  | 'existing-files'
+  | 'already-git'
+  | 'not-found'
+  | 'not-a-dir'
+  | 'invalid'
+
+export interface InitPathCheck {
+  path: string
+  status: InitPathStatus
+  fileCount: number
+  hasGitignore: boolean
+  hasReadme: boolean
+  existingRepoId: string | null
+}
+
+export type GitignoreTemplateId = 'none' | 'node' | 'rust' | 'python' | 'swift' | 'macos'
+
+export interface RepoInitRequest {
+  path: string
+  defaultBranch?: string
+  gitignoreTemplate?: GitignoreTemplateId
+  createReadme?: boolean
+  initialCommit?: boolean
+  groupId?: string | null
+}
+
+export type GitignoreRuleKind = 'file' | 'ext' | 'dir' | 'custom'
+export type GitignoreTarget = 'gitignore' | 'exclude'
+
+export interface GitignoreRulePreview {
+  kind: GitignoreRuleKind
+  pattern: string
+  matchCount: number
+  matchedFiles: string[]
+}
+
+export interface GitignorePreviewResult {
+  filePath: string
+  isTracked: boolean
+  totalUntrackedCount: number
+  options: GitignoreRulePreview[]
+}
+
+export interface GitignoreUndoSnapshot {
+  target: GitignoreTarget
+  pattern: string
+  existedBefore: boolean
+  previousByteLen: number
+  appendedText: string
+}
+
+export interface GitignoreAppendResult {
+  target: GitignoreTarget
+  targetDisplayPath: string
+  pattern: string
+  alreadyPresent: boolean
+  snapshot: GitignoreUndoSnapshot
+}
+
+export async function repoInitCheckPath(path: string): Promise<InitPathCheck> {
+  const trimmed = path.trim()
+  if (!isTauriRuntime()) {
+    return {
+      path: trimmed,
+      status: trimmed ? 'empty' : 'invalid',
+      fileCount: 0,
+      hasGitignore: false,
+      hasReadme: false,
+      existingRepoId: null,
+    }
+  }
+  return invoke<InitPathCheck>('repo_init_check_path', { path: trimmed })
+}
+
+export async function repoInit(request: RepoInitRequest): Promise<RepoRecord> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('runtime.browserGitMessage'))
+  }
+  return invoke<RepoRecord>('repo_init', {
+    path: request.path,
+    defaultBranch: request.defaultBranch ?? 'main',
+    gitignoreTemplate: request.gitignoreTemplate ?? 'none',
+    createReadme: request.createReadme ?? false,
+    initialCommit: request.initialCommit ?? false,
+    groupId: request.groupId ?? null,
+  })
+}
+
+export async function repoGitignorePreview(
+  repoPath: string,
+  filePath: string,
+  customPattern?: string | null,
+): Promise<GitignorePreviewResult> {
+  if (!isTauriRuntime()) {
+    return {
+      filePath,
+      isTracked: false,
+      totalUntrackedCount: 0,
+      options: [],
+    }
+  }
+  return invoke<GitignorePreviewResult>('repo_gitignore_preview', {
+    repoPath,
+    filePath,
+    customPattern: customPattern ?? null,
+  })
+}
+
+export async function repoGitignoreAppend(
+  repoPath: string,
+  pattern: string,
+  target: GitignoreTarget,
+): Promise<GitignoreAppendResult> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('runtime.browserGitMessage'))
+  }
+  return invoke<GitignoreAppendResult>('repo_gitignore_append', {
+    repoPath,
+    pattern,
+    target,
+  })
+}
+
+export async function repoGitignoreUndo(
+  repoPath: string,
+  snapshot: GitignoreUndoSnapshot,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('runtime.browserGitMessage'))
+  }
+  await invoke<void>('repo_gitignore_undo', {
+    repoPath,
+    snapshot,
+  })
+}
+
 export async function onCloneProgress(
   handler: (payload: CloneProgressEvent) => void,
 ): Promise<UnlistenFn> {

@@ -14,6 +14,10 @@ use crate::git::commit_ops::{
     CommitOpResult, ResetMode, ResetPreview, UndoCommitResult,
 };
 use crate::git::diff::FileDiff;
+use crate::git::init_ignore::{
+    GitignoreAppendResult, GitignorePreviewResult, GitignoreTarget, GitignoreTemplate,
+    GitignoreUndoSnapshot, InitPathCheck,
+};
 use crate::git::log::{CommitFileChange, CommitLogPage, CommitSummary};
 use crate::git::remote::{
     ClonePathCheck, CloneProgressPayload, CloneRepoRequest, CloneStartResult, RemoteAuthInput,
@@ -1380,4 +1384,103 @@ pub fn repo_clone_start(
 #[tauri::command]
 pub fn repo_clone_cancel(state: State<'_, AppState>, task_id: String) -> bool {
     state.clone_manager.cancel(task_id.trim())
+}
+
+#[tauri::command]
+pub fn repo_init_check_path(state: State<'_, AppState>, path: String) -> InitPathCheck {
+    state.git.check_init_path(&path, |canonical| {
+        state.db.repo_find_id_by_path(canonical).ok().flatten()
+    })
+}
+
+#[tauri::command]
+pub async fn repo_init(
+    state: State<'_, AppState>,
+    path: String,
+    default_branch: Option<String>,
+    gitignore_template: Option<String>,
+    create_readme: Option<bool>,
+    initial_commit: Option<bool>,
+    group_id: Option<String>,
+) -> Result<RepoRecord, String> {
+    let template = GitignoreTemplate::parse(gitignore_template.as_deref().unwrap_or("none"))
+        .ok_or_else(|| {
+            pick(
+                state.locale.current(),
+                "不支持的 .gitignore 模板类型",
+                "Unsupported .gitignore template",
+            )
+            .to_string()
+        })?;
+
+    let inspection = state
+        .git
+        .init_repo(
+            &path,
+            default_branch.as_deref().unwrap_or("main"),
+            template,
+            create_readme.unwrap_or(false),
+            initial_commit.unwrap_or(false),
+        )
+        .await?;
+
+    state
+        .db
+        .repo_upsert_in_group(
+            &inspection.root_path,
+            &inspection.name,
+            &inspection.head_label,
+            group_id.as_deref(),
+        )
+        .map_err(|e| e.to_localized_string(state.locale.current()))
+}
+
+#[tauri::command]
+pub async fn repo_gitignore_preview(
+    state: State<'_, AppState>,
+    repo_path: String,
+    file_path: String,
+    custom_pattern: Option<String>,
+) -> Result<GitignorePreviewResult, String> {
+    state
+        .git
+        .gitignore_preview(
+            Path::new(repo_path.trim()),
+            &file_path,
+            custom_pattern.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_gitignore_append(
+    state: State<'_, AppState>,
+    repo_path: String,
+    pattern: String,
+    target: String,
+) -> Result<GitignoreAppendResult, String> {
+    let parsed_target = GitignoreTarget::parse(&target).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的忽略目标类型",
+            "Unsupported ignore target",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .gitignore_append(Path::new(repo_path.trim()), &pattern, parsed_target)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_gitignore_undo(
+    state: State<'_, AppState>,
+    repo_path: String,
+    snapshot: GitignoreUndoSnapshot,
+) -> Result<(), String> {
+    state
+        .git
+        .gitignore_undo(Path::new(repo_path.trim()), &snapshot)
+        .await
 }

@@ -2,6 +2,7 @@ pub mod blob;
 pub mod branch;
 pub mod commit_ops;
 pub mod diff;
+pub mod init_ignore;
 pub mod log;
 pub mod remote;
 pub mod stash;

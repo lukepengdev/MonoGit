@@ -11,6 +11,7 @@ import {
   Copy,
   ExternalLink,
   Eye,
+  EyeOff,
   FolderOpen,
   GitBranch,
   GitBranchPlus,
@@ -130,6 +131,7 @@ export interface GitContextMenuProps {
   onStageFile?: (path: string) => void
   onUnstageFile?: (path: string) => void
   onRequestStashFile?: (file: StatusFile) => void
+  onRequestIgnoreFile?: (file: StatusFile) => void
   onRequestDiscardFile?: (file: StatusFile) => void
   onCopyFilePath?: (path: string) => void
   onRevealFilePath?: (path: string) => void
@@ -191,6 +193,7 @@ export function GitContextMenu({
   onStageFile,
   onUnstageFile,
   onRequestStashFile,
+  onRequestIgnoreFile,
   onRequestDiscardFile,
   onCopyFilePath,
   onRevealFilePath,
@@ -1623,6 +1626,28 @@ export function GitContextMenu({
                           strokeWidth={1.65}
                         />
                         <span className="truncate">{t('workspace.changes.menu.stashFile')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {!file.staged && file.status === '?' && onRequestIgnoreFile && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestIgnoreFile(file)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <EyeOff
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('workspace.changes.menu.ignoreFile')}</span>
                       </span>
                     </button>
                   )}
