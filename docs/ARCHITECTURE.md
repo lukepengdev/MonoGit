@@ -15,8 +15,8 @@ flowchart LR
   end
 
   subgraph Backend["Backend (Tauri 2 + Rust)"]
-    Commands["commands/mod.rs\n109 个 IPC Commands"]
-    Git["git/{mod,status,diff,log,blame,branch,commit_ops,rebase,conflict,init_ignore,remote,stash,tag,worktree}.rs\nGitService (tokio::process)"]
+    Commands["commands/mod.rs\n112 个 IPC Commands"]
+    Git["git/{mod,status,diff,log,blame,branch,commit_ops,compare,rebase,conflict,init_ignore,remote,stash,tag,worktree}.rs\nGitService (tokio::process)"]
     ExtTools["external_tools.rs\nIDE 与终端安全探测/拉起"]
     Watcher["git/watcher.rs\nnotify-debouncer-mini (400ms)"]
     DB["db/mod.rs\nSQLite WAL + schema_migrations"]
@@ -101,8 +101,9 @@ flowchart LR
 | `repo_remove` | `id: String` | `()` | 移除本地仓库书签（不删除磁盘文件） |
 | `repo_status` | `path: String` | `RepoStatus` | 解析 `git status --porcelain=v2 --branch -z -uall` 并同步 HEAD |
 | `repo_status_summary` | `paths: Vec<String>` | `Vec<RepoStatusSummary>` | 总览台与仓库标签的批量轻量摘要（分支、变更文件数、领先 / 落后、最近提交时间、`hasRemote` 标记）；每批并发 4 个、单次最多 200 个，只读命令带 `--no-optional-locks`，单仓失败以 `error` 字段返回 |
-| `repo_diff_file` | `path, filePath, staged, isUntracked` | `FileDiff` | 结构化解析文件 Hunk 与行号，支持未跟踪文本文件预览及二进制/大文件保护 |
-| `repo_file_blob` | `path, filePath, source, hash?` | 原始字节（`ArrayBuffer`） | 读取工作区 / 暂存区 / HEAD / 指定提交及其第一父提交中的文件原始内容供图片预览，单文件上限 32 MB |
+| `repo_diff_file` | `path, filePath, staged, isUntracked, ignoreWhitespace?` | `FileDiff` | 结构化解析文件 Hunk、`oldMode/newMode` 与 `eolChange`，支持 `-w` 忽略空白、未跟踪文本预览及二进制/大文件保护 |
+| `repo_file_blob` | `path, filePath, source, hash?` | 原始字节（`ArrayBuffer`） | 读取工作区 / 暂存区 / HEAD / 提交 / `ref` 引用中的文件原始内容供图片预览，单文件上限 32 MB |
+| `repo_file_lines_range` | `path, filePath, source, startLine, endLine, hash?` | `FileLinesRangeResult` | 按 1-indexed 闭区间读取只读上下文行（单文件 1 MB 与单次 200 行安全护栏）供 Diff 上下文按需展开 |
 | `repo_stage` | `path, paths` | `()` | 暂存指定路径或全部变更 |
 | `repo_unstage` | `path, paths` | `()` | 取消暂存（兼容无初始提交的 unborn HEAD 仓库） |
 | `repo_discard` | `path, trackedPaths, untrackedPaths` | `()` | 还原工作区已跟踪文件或删除经安全校验的未跟踪路径 |
@@ -155,11 +156,13 @@ flowchart LR
 | `repo_file_blame` | `path, filePath, rev?` | `FileBlameResult` | 解析 `git blame --porcelain`（支持 `rev` 穿透追溯与大文件/二进制保护） |
 | `repo_read_conflict_blocks` | `path, filePath` | `ConflictFileData` | 安全校验路径并结构化解析两路/diff3 冲突块（含二进制与过大保护） |
 | `repo_write_resolved_file` | `path, filePath, content, stageAfter` | `()` | 拦截路径穿越、悬空符号链接与残留冲突标记，写回净文本并按需暂存 |
+| `repo_compare_summary` | `path, baseRef, headRef, mode?` | `CompareSummary` | 执行区间对比（默认 `base...head` 共同祖先语义，孤儿分支安全回退 `base..head`；最多返回 200 条提交与完整文件汇总） |
+| `repo_compare_diff_file` | `path, baseRef, headRef, filePath, mode?, origPath?, ignoreWhitespace?` | `FileDiff` | 按指定对比模式与 `-w` 选项加载区间单文件 Diff（支持重命名 `origPath` 与 1 MB/15,000 行保护） |
 | `detect_external_tools` | 无 | `DetectedExternalTools` | 探测本机已安装代码编辑器（Cursor/VS Code/Zed/Antigravity/Xcode/Sublime Text）与终端 |
 | `open_in_external_editor` | `filePath, line?, toolId?, customCommand?` | `()` | 参数数组安全拉起外部编辑器并按需定位行号（零 Shell 拼接注入） |
 | `open_in_terminal` | `dirPath, toolId?` | `()` | 参数数组安全在指定仓库或 Worktree 目录打开外部终端 |
 
-> 当前 `src-tauri/src/lib.rs` 共注册 **109 个 IPC Commands**（除上表外还涵盖仓库分组排序、提交补救 `amend/undo/reset/revert/cherry-pick`、完整分支/标签/储藏操作及多远端 `push_branches`/`push_tags` 鉴权与 `--force-with-lease` 扩展）。
+> 当前 `src-tauri/src/lib.rs` 共注册 **112 个 IPC Commands**（除上表外还涵盖仓库分组排序、提交补救 `amend/undo/reset/revert/cherry-pick`、完整分支/标签/储藏操作及多远端 `push_branches`/`push_tags` 鉴权与 `--force-with-lease` 扩展）。
 
 ### 5.2 M3 后续预留扩展接口（规划）
 - **M3 后续**：本地 AI 提交摘要与变更审阅命令

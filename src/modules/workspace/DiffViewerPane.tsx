@@ -10,6 +10,7 @@ import {
   GitCommitHorizontal,
   History,
   Maximize2,
+  Search,
   UserCheck,
 } from 'lucide-react'
 import {
@@ -22,6 +23,7 @@ import {
 } from '@/components/ui'
 import { resolvePreferredEditor, useExternalTools } from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
+import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import type { ConflictResolution, DiffHunk, FileDiff, StatusFile } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
@@ -29,6 +31,13 @@ import {
   ConflictResolverCanvas,
   useConflictFile,
 } from './ConflictResolverCanvas'
+import { resolveWorkingContextSource } from './diff-context-expand'
+import {
+  DiffDisplayOptionsPopover,
+  DiffFileMetaBadges,
+  IgnoreWhitespaceLockBanner,
+} from './DiffDisplayOptions'
+import { DiffFindBar } from './DiffFindBar'
 import {
   buildSplitRows,
   buildUnifiedRows,
@@ -48,11 +57,13 @@ import {
   type LineSelectionMap,
 } from './diff-line-patch'
 import {
+  ContextExpandRow,
   SplitLineRow,
   UnifiedLineRow,
   WorkingHunkHeaderRow,
   useSyncedCodeScroll,
 } from './diff-rows'
+import { useDiffContextExpand, useDiffFindController } from './useDiffEnhancements'
 import type { FileHistoryDisplayMode } from './file-history-helpers'
 import { detectLanguage } from './syntax'
 import { isVectorImage, type ImageSourcePair } from './image-helpers'
@@ -76,11 +87,15 @@ export interface DiffViewerPaneProps {
   loading: boolean
   mutating: boolean
   diffMode: DiffViewMode
+  ignoreWhitespace?: boolean
+  wordWrap?: boolean
   isCleanWorkspace?: boolean
   cleanBranchLabel?: string
   cleanHeadShortHash?: string | null
   cleanStashCount?: number
   onDiffModeChange: (mode: DiffViewMode) => void
+  onIgnoreWhitespaceChange?: (next: boolean) => void
+  onWordWrapChange?: (next: boolean) => void
   onOpenHistory?: () => void
   onOpenStashes?: () => void
   onStageFile?: (path: string) => void
@@ -139,11 +154,15 @@ export function DiffViewerPane({
   loading,
   mutating,
   diffMode,
+  ignoreWhitespace: controlledIgnoreWhitespace,
+  wordWrap: controlledWordWrap,
   isCleanWorkspace = false,
   cleanBranchLabel,
   cleanHeadShortHash,
   cleanStashCount = 0,
   onDiffModeChange,
+  onIgnoreWhitespaceChange,
+  onWordWrapChange,
   onOpenHistory,
   onOpenStashes,
   onStageFile,
@@ -167,8 +186,15 @@ export function DiffViewerPane({
   imageNav = null,
   onBackToGallery,
 }: DiffViewerPaneProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const shortcuts = useShortcuts()
   const { codeFontSize } = useTheme()
+  const [localIgnoreWhitespace, setLocalIgnoreWhitespace] = useState(false)
+  const [localWordWrap, setLocalWordWrap] = useState(false)
+  const ignoreWhitespace = controlledIgnoreWhitespace ?? localIgnoreWhitespace
+  const wordWrap = controlledWordWrap ?? localWordWrap
+  const handleIgnoreWhitespaceChange = onIgnoreWhitespaceChange ?? setLocalIgnoreWhitespace
+  const handleWordWrapChange = onWordWrapChange ?? setLocalWordWrap
   const { detected, editorPref } = useExternalTools()
   const preferredEditor = useMemo(
     () =>
@@ -208,8 +234,16 @@ export function DiffViewerPane({
   const canCompareImages = Boolean(imageSources?.before && imageSources?.after)
 
   const lineSelectionEnabled = useMemo(
-    () => canSelectLinesInDiff(diff, { readOnly, fileStatus: selectedFile?.status }),
-    [diff, readOnly, selectedFile?.status],
+    () =>
+      canSelectLinesInDiff(diff, {
+        readOnly,
+        fileStatus: selectedFile?.status,
+        ignoreWhitespace,
+      }),
+    [diff, ignoreWhitespace, readOnly, selectedFile?.status],
+  )
+  const patchLockedByWhitespace = Boolean(
+    !readOnly && ignoreWhitespace && diff && !diff.isUntracked && selectedFile?.status !== 'U',
   )
   const fileSelectionKey = useMemo(
     () =>
@@ -290,14 +324,35 @@ export function DiffViewerPane({
     [diff, selectedFile],
   )
 
+  const contextSource = useMemo(
+    () =>
+      !readOnly && selectedFile && diff ? resolveWorkingContextSource(selectedFile, diff) : null,
+    [diff, readOnly, selectedFile],
+  )
+  const contextResetKey = `${repoPath}\0${contextKey ?? ''}\0${fileSelectionKey}\0${ignoreWhitespace ? '1' : '0'}`
+  const { entries: expandedEntries, expandGap } = useDiffContextExpand(contextResetKey, repoPath)
+  const expandedContext = fileSelectionKey ? (expandedEntries.get(fileSelectionKey) ?? null) : null
+
   const unifiedRows = useMemo(
-    () => (diff && diffMode === 'unified' ? buildUnifiedRows(diff) : []),
-    [diff, diffMode],
+    () =>
+      diff && diffMode === 'unified'
+        ? buildUnifiedRows(diff, {
+            supportsContextExpand: Boolean(contextSource),
+            expandedContext,
+          })
+        : [],
+    [contextSource, diff, diffMode, expandedContext],
   )
 
   const splitRows = useMemo(
-    () => (diff && diffMode === 'split' ? buildSplitRows(diff) : []),
-    [diff, diffMode],
+    () =>
+      diff && diffMode === 'split'
+        ? buildSplitRows(diff, {
+            supportsContextExpand: Boolean(contextSource),
+            expandedContext,
+          })
+        : [],
+    [contextSource, diff, diffMode, expandedContext],
   )
 
   const rowCount = diffMode === 'unified' ? unifiedRows.length : splitRows.length
@@ -307,14 +362,43 @@ export function DiffViewerPane({
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => {
       const row = diffMode === 'unified' ? unifiedRows[index] : splitRows[index]
-      return row?.type === 'hunk-header' ? 34 : lineHeight
+      if (!row) return lineHeight
+      if (row.type === 'hunk-header') return 34
+      if (row.type === 'context-expand') return 28
+      return lineHeight
     },
     overscan: 20,
   })
 
   useEffect(() => {
     virtualizer.measure()
-  }, [virtualizer, lineHeight])
+  }, [virtualizer, lineHeight, wordWrap, diffMode, rowCount])
+
+  const canSearchDiff = Boolean(
+    selectedFile &&
+      diff &&
+      !diff.isBinary &&
+      !diff.tooLarge &&
+      !showImage &&
+      !showConflictBlockResolver &&
+      rowCount > 0,
+  )
+  const find = useDiffFindController({
+    diffMode,
+    unifiedRows,
+    splitRows,
+    resetKey: contextResetKey,
+    enabled: shortcutsEnabled && canSearchDiff,
+    scrollToRow: (rowIndex) => {
+      virtualizer.scrollToIndex(rowIndex, { align: 'center' })
+    },
+  })
+
+  const findTooltip = appendShortcutHint(
+    t('diff.find.openTooltip'),
+    shortcuts.format('diffFind'),
+    locale,
+  )
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -389,6 +473,7 @@ export function DiffViewerPane({
         hunk={hunk}
         file={selectedFile}
         readOnly={readOnly}
+        patchLocked={patchLockedByWhitespace}
         mutating={mutating}
         borderTop={borderTop}
         lineSelection={
@@ -454,10 +539,13 @@ export function DiffViewerPane({
             )}
 
             {diff && !diff.isBinary && !diff.tooLarge && !showImage && !showConflictBlockResolver && (
-              <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
-                <span className="text-[var(--success)]">+{diff.additions}</span>
-                <span className="text-[var(--danger)]">-{diff.deletions}</span>
-              </span>
+              <>
+                <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
+                  <span className="text-[var(--success)]">+{diff.additions}</span>
+                  <span className="text-[var(--danger)]">-{diff.deletions}</span>
+                </span>
+                <DiffFileMetaBadges diff={diff} />
+              </>
             )}
           </div>
         ) : (
@@ -529,34 +617,57 @@ export function DiffViewerPane({
 
           {/* Unified / Split 胶囊分段开关（仅选中非冲突块裁决的文本文件时展示） */}
           {selectedFile && !showImage && !showConflictBlockResolver && (
-            <div
-              role="group"
-              aria-label={t('workspace.diff.viewModeAria')}
-              className="inline-flex h-8 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
-            >
-              {(['unified', 'split'] as const).map((modeOption) => {
-                const active = diffMode === modeOption
-                return (
-                  <button
-                    key={modeOption}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => onDiffModeChange(modeOption)}
-                    className={cn(
-                      'type-meta focus-ring inline-flex h-6 items-center justify-center rounded-[var(--radius-pill)] px-2.5 cursor-pointer',
-                      'transition-[color,background-color,border-color] duration-150',
-                      active
-                        ? 'border border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                        : 'border border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
-                    )}
+            <>
+              <div
+                role="group"
+                aria-label={t('workspace.diff.viewModeAria')}
+                className="inline-flex h-8 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
+              >
+                {(['unified', 'split'] as const).map((modeOption) => {
+                  const active = diffMode === modeOption
+                  return (
+                    <button
+                      key={modeOption}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onDiffModeChange(modeOption)}
+                      className={cn(
+                        'type-meta focus-ring inline-flex h-6 items-center justify-center rounded-[var(--radius-pill)] px-2.5 cursor-pointer',
+                        'transition-[color,background-color,border-color] duration-150',
+                        active
+                          ? 'border border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                          : 'border border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
+                      )}
+                    >
+                      {modeOption === 'unified'
+                        ? t('workspace.diff.unified')
+                        : t('workspace.diff.split')}
+                    </button>
+                  )
+                })}
+              </div>
+
+              {canSearchDiff && (
+                <Tooltip content={findTooltip} side="bottom">
+                  <Button
+                    variant={find.open ? 'secondary' : 'ghost'}
+                    size="icon-sm"
+                    aria-pressed={find.open}
+                    aria-label={findTooltip}
+                    onClick={find.openFind}
                   >
-                    {modeOption === 'unified'
-                      ? t('workspace.diff.unified')
-                      : t('workspace.diff.split')}
-                  </button>
-                )
-              })}
-            </div>
+                    <Search className="h-3.5 w-3.5" strokeWidth={1.65} />
+                  </Button>
+                </Tooltip>
+              )}
+
+              <DiffDisplayOptionsPopover
+                ignoreWhitespace={ignoreWhitespace}
+                wordWrap={wordWrap}
+                onIgnoreWhitespaceChange={handleIgnoreWhitespaceChange}
+                onWordWrapChange={handleWordWrapChange}
+              />
+            </>
           )}
 
           {selectedFile && selectedFile.status !== '?' && onOpenFileHistory && (
@@ -638,7 +749,28 @@ export function DiffViewerPane({
       </div>
 
       {/* Diff 审阅主容器（16px 圆角 + surface-raised + 1px border） */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+        {patchLockedByWhitespace && !showConflictBlockResolver && !showImage && (
+          <IgnoreWhitespaceLockBanner
+            onDisable={() => handleIgnoreWhitespaceChange(false)}
+          />
+        )}
+        {find.open && canSearchDiff && (
+          <div className="absolute right-3 top-3 z-20">
+            <DiffFindBar
+              query={find.query}
+              caseSensitive={find.caseSensitive}
+              activeIndex={find.activeIndex}
+              totalMatches={find.totalMatches}
+              focusToken={find.focusToken}
+              onQueryChange={find.setQuery}
+              onCaseSensitiveChange={find.setCaseSensitive}
+              onNext={find.goNext}
+              onPrev={find.goPrev}
+              onClose={find.closeFind}
+            />
+          </div>
+        )}
         {isConflicted &&
           !showConflictBlockResolver &&
           !(loadingConflict && !conflictData) &&
@@ -803,11 +935,21 @@ export function DiffViewerPane({
             />
           </div>
         ) : (
-          <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto overscroll-contain">
+          <div
+            ref={scrollRef}
+            className={cn(
+              'min-h-0 flex-1 overscroll-contain',
+              wordWrap ? 'overflow-x-hidden overflow-y-auto' : 'overflow-auto',
+            )}
+          >
             <div
               className={cn(
                 'relative',
-                diffMode === 'split' ? 'w-full min-w-[640px]' : 'min-w-full w-max',
+                wordWrap
+                  ? 'w-full'
+                  : diffMode === 'split'
+                    ? 'w-full min-w-[640px]'
+                    : 'min-w-full w-max',
               )}
               style={{ height: `${virtualizer.getTotalSize()}px` }}
             >
@@ -815,6 +957,34 @@ export function DiffViewerPane({
                 if (diffMode === 'unified') {
                   const row = unifiedRows[vItem.index]
                   if (!row) return null
+
+                  if (row.type === 'context-expand') {
+                    return (
+                      <div
+                        key={row.key}
+                        style={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          minWidth: '100%',
+                          height: `${vItem.size}px`,
+                          transform: `translateY(${vItem.start}px)`,
+                        }}
+                      >
+                        <ContextExpandRow
+                          gap={row.gap}
+                          onExpand={(gap, direction) =>
+                            void expandGap({
+                              fileKey: fileSelectionKey,
+                              source: contextSource,
+                              gap,
+                              direction,
+                            })
+                          }
+                        />
+                      </div>
+                    )
+                  }
 
                   if (row.type === 'hunk-header') {
                     return (
@@ -844,18 +1014,24 @@ export function DiffViewerPane({
                   return (
                     <div
                       key={row.key}
+                      ref={wordWrap ? virtualizer.measureElement : undefined}
+                      data-index={wordWrap ? vItem.index : undefined}
                       style={{
                         position: 'absolute',
                         top: 0,
                         left: 0,
+                        width: wordWrap ? '100%' : undefined,
                         minWidth: '100%',
-                        height: `${vItem.size}px`,
+                        height: wordWrap ? undefined : `${vItem.size}px`,
+                        minHeight: wordWrap ? `${lineHeight}px` : undefined,
                         transform: `translateY(${vItem.start}px)`,
                       }}
                     >
                       <UnifiedLineRow
                         row={row}
                         language={language}
+                        wordWrap={wordWrap}
+                        findHighlight={find.getUnifiedHighlight(vItem.index)}
                         lineSelection={
                           lineSelectionEnabled && selectedIndices
                             ? {
@@ -875,6 +1051,34 @@ export function DiffViewerPane({
 
                 const row = splitRows[vItem.index]
                 if (!row) return null
+
+                if (row.type === 'context-expand') {
+                  return (
+                    <div
+                      key={row.key}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vItem.size}px`,
+                        transform: `translateY(${vItem.start}px)`,
+                      }}
+                    >
+                      <ContextExpandRow
+                        gap={row.gap}
+                        onExpand={(gap, direction) =>
+                          void expandGap({
+                            fileKey: fileSelectionKey,
+                            source: contextSource,
+                            gap,
+                            direction,
+                          })
+                        }
+                      />
+                    </div>
+                  )
+                }
 
                 if (row.type === 'hunk-header') {
                   return (
@@ -904,19 +1108,27 @@ export function DiffViewerPane({
                 return (
                   <div
                     key={row.key}
-                    onWheel={(event) => handleCodeWheel('diff-split', true, event)}
+                    ref={wordWrap ? virtualizer.measureElement : undefined}
+                    data-index={wordWrap ? vItem.index : undefined}
+                    onWheel={
+                      wordWrap ? undefined : (event) => handleCodeWheel('diff-split', true, event)
+                    }
                     style={{
                       position: 'absolute',
                       top: 0,
                       left: 0,
                       width: '100%',
-                      height: `${vItem.size}px`,
+                      height: wordWrap ? undefined : `${vItem.size}px`,
+                      minHeight: wordWrap ? `${lineHeight}px` : undefined,
                       transform: `translateY(${vItem.start}px)`,
                     }}
                   >
                     <SplitLineRow
                       row={row}
                       language={language}
+                      wordWrap={wordWrap}
+                      leftFindHighlight={find.getSplitHighlight(vItem.index, 'left')}
+                      rightFindHighlight={find.getSplitHighlight(vItem.index, 'right')}
                       leftSelection={
                         lineSelectionEnabled && splitSelected
                           ? {
@@ -957,7 +1169,7 @@ export function DiffViewerPane({
                             }
                           : undefined
                       }
-                      scrollInsideCell
+                      scrollInsideCell={!wordWrap}
                       codeScrollKey="diff-split"
                       initialScrollLeft={getInitialScrollLeft('diff-split:L')}
                       initialScrollLeftRight={getInitialScrollLeft('diff-split:R')}

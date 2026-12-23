@@ -9,6 +9,7 @@ import {
   Filter,
   GitBranch,
   GitCommitHorizontal,
+  GitCompareArrows,
   GitMerge,
   History,
   Maximize2,
@@ -64,6 +65,7 @@ import {
 } from './commit-review-helpers'
 import { CommitRefPill } from './CommitRefPill'
 import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
+import { orderCommitsForCompare } from './compare-helpers'
 import { STATUS_BADGE_CLASSES } from './diff-rows'
 import {
   DEFAULT_HISTORY_SEARCH_FILTERS,
@@ -144,6 +146,7 @@ export interface HistoryViewProps {
     clientY: number,
     triggerEl: HTMLElement | null,
   ) => void
+  onCompareCommits?: (baseCommit: CommitSummary, headCommit: CommitSummary) => void
 }
 
 const COMMIT_ROW_HEIGHT = 40
@@ -315,6 +318,7 @@ export function HistoryView({
   onSearchFiltersChange,
   onOpenFileHistory,
   onOpenCommitFileMenu,
+  onCompareCommits,
 }: HistoryViewProps) {
   const { locale, t } = useI18n()
   const reducedMotion = useReducedMotion()
@@ -344,6 +348,7 @@ export function HistoryView({
 
   const [copiedHash, setCopiedHash] = useState(false)
   const [copiedEmail, setCopiedEmail] = useState(false)
+  const [secondSelectedCommit, setSecondSelectedCommit] = useState<CommitSummary | null>(null)
   const copiedTimerRef = useRef<number | null>(null)
   const copiedEmailTimerRef = useRef<number | null>(null)
   const handledScrollSeqRef = useRef<number>(0)
@@ -822,6 +827,7 @@ export function HistoryView({
           : currentIdx - 1
       const nextCommit = visibleCommits[nextIdx]
       if (nextCommit && nextCommit.hash !== selectedCommit?.hash) {
+        setSecondSelectedCommit(null)
         onSelectCommit(nextCommit)
       }
       if (nextCommit) {
@@ -849,6 +855,38 @@ export function HistoryView({
   const selectedBodyBlocks = useMemo(
     () => (selectedCommit ? parseCommitBodyBlocks(selectedCommit.body) : []),
     [selectedCommit],
+  )
+
+  useEffect(() => {
+    if (!secondSelectedCommit) return
+    if (!selectedCommit || selectedCommit.hash === secondSelectedCommit.hash) {
+      setSecondSelectedCommit(null)
+      return
+    }
+    if (!commits.some((c) => c.hash === secondSelectedCommit.hash)) {
+      setSecondSelectedCommit(null)
+    }
+  }, [commits, secondSelectedCommit, selectedCommit])
+
+  useEffect(() => {
+    if (!shortcutsEnabled || !secondSelectedCommit) return
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || hasOpenDialog()) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setSecondSelectedCommit(null)
+      }
+    }
+    window.addEventListener('keydown', handleEsc)
+    return () => window.removeEventListener('keydown', handleEsc)
+  }, [secondSelectedCommit, shortcutsEnabled])
+
+  const comparePair = useMemo(
+    () =>
+      selectedCommit && secondSelectedCommit && onCompareCommits
+        ? orderCommitsForCompare(selectedCommit, secondSelectedCommit, commits)
+        : null,
+    [commits, onCompareCommits, secondSelectedCommit, selectedCommit],
   )
 
   const filesVirtualizer = useVirtualizer({
@@ -1267,6 +1305,7 @@ export function HistoryView({
 
                 const { commit, graphRow } = item
                 const isSelected = selectedCommit?.hash === commit.hash
+                const isSecondSelected = secondSelectedCommit?.hash === commit.hash
                 const { prefix, rest } = splitCommitSubject(commit.subject)
                 const hasHeadRef = commit.refs.some((r) => r.kind === 'head')
                 const orderedRefs = sortCommitRefsForDisplay(commit.refs)
@@ -1288,20 +1327,37 @@ export function HistoryView({
                     <button
                       type="button"
                       data-timeline-commit="true"
-                      onClick={() => onSelectCommit(commit)}
+                      onClick={(event) => {
+                        if (
+                          (event.metaKey || event.ctrlKey) &&
+                          onCompareCommits &&
+                          selectedCommit
+                        ) {
+                          if (commit.hash === selectedCommit.hash) return
+                          setSecondSelectedCommit((prev) =>
+                            prev?.hash === commit.hash ? null : commit,
+                          )
+                          return
+                        }
+                        setSecondSelectedCommit(null)
+                        onSelectCommit(commit)
+                      }}
                       onDoubleClick={() => {
+                        setSecondSelectedCommit(null)
                         onSelectCommit(commit)
                         onOpenReview('single', 0)
                       }}
                       onContextMenu={(event) => {
                         event.preventDefault()
                         event.stopPropagation()
+                        setSecondSelectedCommit(null)
                         onSelectCommit(commit)
                         onOpenCommitMenu(commit, event.clientX, event.clientY, event.currentTarget)
                       }}
                       onKeyDown={(event) => {
                         if (event.shiftKey && event.key === 'F10') {
                           event.preventDefault()
+                          setSecondSelectedCommit(null)
                           onSelectCommit(commit)
                           const rect = event.currentTarget.getBoundingClientRect()
                           onOpenCommitMenu(
@@ -1313,13 +1369,15 @@ export function HistoryView({
                         }
                       }}
                       aria-haspopup="menu"
-                      aria-current={isSelected ? 'true' : undefined}
+                      aria-current={isSelected || isSecondSelected ? 'true' : undefined}
                       className={cn(
                         'focus-ring group relative flex h-full w-full items-center gap-2.5 rounded-[var(--radius-sm)] pr-3 text-left cursor-pointer transition-[color,background-color] duration-150',
                         graphRow ? 'pl-1' : 'pl-2.5',
                         isSelected
                           ? 'bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0 before:top-[9px] before:bottom-[9px] before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
-                          : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                          : isSecondSelected
+                            ? 'bg-[var(--selected)] text-[var(--text-primary)] before:absolute before:left-0 before:top-[9px] before:bottom-[9px] before:w-0.5 before:rounded-full before:bg-[var(--text-tertiary)]'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                       )}
                     >
                       {graphRow ? (
@@ -1451,6 +1509,71 @@ export function HistoryView({
                 className="max-w-[300px]"
               />
             )}
+          </div>
+        ) : comparePair && onCompareCommits ? (
+          <div className="flex min-h-0 flex-1 flex-col gap-3 rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)] p-4">
+            <div className="space-y-1">
+              <div className="type-meta font-mono uppercase tracking-[0.14em] text-[var(--text-quaternary)]">
+                {t('workspace.history.compareEyebrow')}
+              </div>
+              <h3 className="type-compact-medium text-[var(--text-primary)]">
+                {t('workspace.history.compareTitle')}
+              </h3>
+              <p className="type-meta text-[var(--text-tertiary)]">
+                {t('workspace.history.compareHint')}
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface)] p-2.5">
+                <div className="type-meta font-mono text-[var(--text-quaternary)]">
+                  {t('workspace.history.compareBaseLabel')}
+                </div>
+                <div className="mt-1 flex items-center gap-2">
+                  <span className="type-meta-mono shrink-0 rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                    {comparePair.base.shortHash}
+                  </span>
+                  <span className="type-compact truncate text-[var(--text-primary)]">
+                    {comparePair.base.subject}
+                  </span>
+                </div>
+              </div>
+
+              <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface)] p-2.5">
+                <div className="type-meta font-mono text-[var(--text-quaternary)]">
+                  {t('workspace.history.compareHeadLabel')}
+                </div>
+                <div className="mt-1 flex items-center gap-2">
+                  <span className="type-meta-mono shrink-0 rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                    {comparePair.head.shortHash}
+                  </span>
+                  <span className="type-compact truncate text-[var(--text-primary)]">
+                    {comparePair.head.subject}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-auto flex flex-col gap-2 pt-2">
+              <Button
+                variant="primary"
+                size="sm"
+                leftIcon={<GitCompareArrows className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                onClick={() => onCompareCommits(comparePair.base, comparePair.head)}
+                className="w-full justify-center"
+              >
+                {t('workspace.history.compareOpenReview')}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                leftIcon={<X className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                onClick={() => setSecondSelectedCommit(null)}
+                className="w-full justify-center"
+              >
+                {t('workspace.history.compareClear')}
+              </Button>
+            </div>
           </div>
         ) : (
           <>

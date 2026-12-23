@@ -149,6 +149,35 @@ export function resolveStashImageSources(
   }
 }
 
+/** 区间对比（Compare Refs）的图片前后版本：baseRef（或 merge-base） → headRef */
+export function resolveCompareImageSources(
+  file: CommitFileChange,
+  baseObjectRef: string,
+  headObjectRef: string,
+): ImageSourcePair | null {
+  if (!isImagePath(file.path)) return null
+  return {
+    before:
+      file.status === 'A'
+        ? null
+        : {
+            kind: 'ref',
+            path: file.origPath ?? file.path,
+            hash: baseObjectRef,
+            contentKey: `ref:${baseObjectRef}`,
+          },
+    after:
+      file.status === 'D'
+        ? null
+        : {
+            kind: 'ref',
+            path: file.path,
+            hash: headObjectRef,
+            contentKey: `ref:${headObjectRef}`,
+          },
+  }
+}
+
 export function imageChangeBucket(status: string): ImageChangeBucket {
   if (status === 'A' || status === '?') return 'added'
   if (status === 'D') return 'deleted'

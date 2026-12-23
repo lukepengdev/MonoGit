@@ -12,7 +12,9 @@ import {
   PanelLeft,
   Play,
   RotateCcw,
+  Search,
   Trash2,
+  WrapText,
 } from 'lucide-react'
 import { Button, CapsuleBadge, EmptyState, Kbd, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
@@ -23,8 +25,12 @@ import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import { formatRelativeTime } from './commit-graph'
 import { formatCommitFileDisplay, isBinaryCommitFile, sumCommitStats } from './commit-review-helpers'
+import { resolveStashContextSource } from './diff-context-expand'
+import { DiffFileMetaBadges } from './DiffDisplayOptions'
+import { DiffFindBar } from './DiffFindBar'
 import { buildSplitRows, buildUnifiedRows } from './diff-helpers'
 import {
+  ContextExpandRow,
   HunkHeaderText,
   SplitLineRow,
   STATUS_BADGE_CLASSES,
@@ -32,6 +38,7 @@ import {
   useSyncedCodeScroll,
 } from './diff-rows'
 import type { DiffViewMode } from './DiffViewerPane'
+import { useDiffContextExpand, useDiffFindController } from './useDiffEnhancements'
 import {
   imageFormatLabel,
   isImagePath,
@@ -50,11 +57,15 @@ export interface StashDedicatedReviewViewProps {
   stashFiles: readonly StashFileChange[]
   loadingStashFiles: boolean
   diffMode: DiffViewMode
+  ignoreWhitespace?: boolean
+  wordWrap?: boolean
   fileIndex: number
   isVisible: boolean
   mutating: boolean
   onFileIndexChange: (index: number) => void
   onDiffModeChange: (mode: DiffViewMode) => void
+  onIgnoreWhitespaceChange?: (next: boolean) => void
+  onWordWrapChange?: (next: boolean) => void
   onSelectStash: (entry: StashEntry) => void
   onClose: () => void
   onApply: (reference: string, restoreIndex?: boolean) => Promise<boolean>
@@ -97,11 +108,15 @@ export function StashDedicatedReviewView({
   stashFiles,
   loadingStashFiles,
   diffMode,
+  ignoreWhitespace: controlledIgnoreWhitespace,
+  wordWrap: controlledWordWrap,
   fileIndex,
   isVisible,
   mutating,
   onFileIndexChange,
   onDiffModeChange,
+  onIgnoreWhitespaceChange,
+  onWordWrapChange,
   onSelectStash,
   onClose,
   onApply,
@@ -155,10 +170,18 @@ export function StashDedicatedReviewView({
       : null
   const canCompareImages = Boolean(imageSources?.before && imageSources?.after)
 
+  const [localIgnoreWhitespace, setLocalIgnoreWhitespace] = useState(false)
+  const [localWordWrap, setLocalWordWrap] = useState(false)
+  const ignoreWhitespace = controlledIgnoreWhitespace ?? localIgnoreWhitespace
+  const wordWrap = controlledWordWrap ?? localWordWrap
+  const handleIgnoreWhitespaceChange = onIgnoreWhitespaceChange ?? setLocalIgnoreWhitespace
+  const handleWordWrapChange = onWordWrapChange ?? setLocalWordWrap
+
   const { diffs, ensureLoaded, retryFile } = useStashFileDiffs(
     repoPath,
     stashKey,
     entry.reference,
+    ignoreWhitespace,
   )
 
   useEffect(() => {
@@ -185,13 +208,36 @@ export function StashDedicatedReviewView({
     [activeFile],
   )
 
+  const contextSource = useMemo(
+    () =>
+      activeFile && activeDiff && !activeFile.isUntracked
+        ? resolveStashContextSource(entry.reference, activeFile, activeDiff)
+        : null,
+    [activeDiff, activeFile, entry.reference],
+  )
+  const expandResetKey = `${repoPath}\0${stashKey}\0${ignoreWhitespace ? '1' : '0'}`
+  const { entries: expandedEntries, expandGap } = useDiffContextExpand(expandResetKey, repoPath)
+  const expandedContext = activeFileKey ? (expandedEntries.get(activeFileKey) ?? null) : null
+
   const unifiedRows = useMemo(
-    () => (activeDiff && diffMode === 'unified' ? buildUnifiedRows(activeDiff) : []),
-    [activeDiff, diffMode],
+    () =>
+      activeDiff && diffMode === 'unified'
+        ? buildUnifiedRows(activeDiff, {
+            supportsContextExpand: Boolean(contextSource),
+            expandedContext,
+          })
+        : [],
+    [activeDiff, contextSource, diffMode, expandedContext],
   )
   const splitRows = useMemo(
-    () => (activeDiff && diffMode === 'split' ? buildSplitRows(activeDiff) : []),
-    [activeDiff, diffMode],
+    () =>
+      activeDiff && diffMode === 'split'
+        ? buildSplitRows(activeDiff, {
+            supportsContextExpand: Boolean(contextSource),
+            expandedContext,
+          })
+        : [],
+    [activeDiff, contextSource, diffMode, expandedContext],
   )
   const rowCount = diffMode === 'unified' ? unifiedRows.length : splitRows.length
 
@@ -200,14 +246,42 @@ export function StashDedicatedReviewView({
     getScrollElement: () => singleScrollRef.current,
     estimateSize: (index) => {
       const row = diffMode === 'unified' ? unifiedRows[index] : splitRows[index]
-      return row?.type === 'hunk-header' ? 32 : lineHeight
+      if (!row) return lineHeight
+      if (row.type === 'hunk-header') return 32
+      if (row.type === 'context-expand') return 28
+      return lineHeight
     },
     overscan: 20,
   })
 
   useEffect(() => {
     singleVirtualizer.measure()
-  }, [singleVirtualizer, lineHeight])
+  }, [singleVirtualizer, lineHeight, wordWrap, diffMode, rowCount])
+
+  const canSearchDiff = Boolean(
+    activeFile &&
+      activeDiff &&
+      !activeDiff.isBinary &&
+      !activeDiff.tooLarge &&
+      !showImage &&
+      rowCount > 0,
+  )
+  const find = useDiffFindController({
+    diffMode,
+    unifiedRows,
+    splitRows,
+    resetKey: `${expandResetKey}\0${activeFileKey}`,
+    enabled: isVisible && canSearchDiff,
+    scrollToRow: (rowIndex) => {
+      singleVirtualizer.scrollToIndex(rowIndex, { align: 'center' })
+    },
+  })
+
+  const findTooltip = appendShortcutHint(
+    t('diff.find.openTooltip'),
+    shortcuts.format('diffFind'),
+    locale,
+  )
 
   useEffect(() => {
     if (singleScrollRef.current) {
@@ -246,6 +320,10 @@ export function StashDedicatedReviewView({
 
       if (event.key === 'Escape') {
         event.preventDefault()
+        if (find.open) {
+          find.closeFind()
+          return
+        }
         onClose()
         return
       }
@@ -296,6 +374,8 @@ export function StashDedicatedReviewView({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [
     entry.reference,
+    find.closeFind,
+    find.open,
     isVisible,
     onClose,
     onFileIndexChange,
@@ -417,6 +497,7 @@ export function StashDedicatedReviewView({
                 </span>
               )
             )}
+            <DiffFileMetaBadges diff={activeDiff} />
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
@@ -516,7 +597,23 @@ export function StashDedicatedReviewView({
 
         {/* 16px surface-raised Diff 审阅容器 */}
         <div className="flex min-h-0 flex-1 flex-col p-4">
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+            {find.open && canSearchDiff && (
+              <div className="absolute right-3 top-3 z-20">
+                <DiffFindBar
+                  query={find.query}
+                  caseSensitive={find.caseSensitive}
+                  activeIndex={find.activeIndex}
+                  totalMatches={find.totalMatches}
+                  focusToken={find.focusToken}
+                  onQueryChange={find.setQuery}
+                  onCaseSensitiveChange={find.setCaseSensitive}
+                  onNext={find.goNext}
+                  onPrev={find.goPrev}
+                  onClose={find.closeFind}
+                />
+              </div>
+            )}
             {showImage && imageSources ? (
               <ImageCompareCanvas
                 repoPath={repoPath}
@@ -584,12 +681,19 @@ export function StashDedicatedReviewView({
             ) : (
               <div
                 ref={singleScrollRef}
-                className="min-h-0 flex-1 overflow-auto overscroll-contain"
+                className={cn(
+                  'min-h-0 flex-1 overscroll-contain',
+                  wordWrap ? 'overflow-x-hidden overflow-y-auto' : 'overflow-auto',
+                )}
               >
                 <div
                   className={cn(
                     'relative',
-                    diffMode === 'split' ? 'w-full min-w-[640px]' : 'min-w-full w-max',
+                    wordWrap
+                      ? 'w-full'
+                      : diffMode === 'split'
+                        ? 'w-full min-w-[640px]'
+                        : 'min-w-full w-max',
                   )}
                   style={{ height: `${singleVirtualizer.getTotalSize()}px` }}
                 >
@@ -597,6 +701,33 @@ export function StashDedicatedReviewView({
                     if (diffMode === 'unified') {
                       const row = unifiedRows[vItem.index]
                       if (!row) return null
+                      if (row.type === 'context-expand') {
+                        return (
+                          <div
+                            key={row.key}
+                            style={{
+                              position: 'absolute',
+                              top: 0,
+                              left: 0,
+                              minWidth: '100%',
+                              height: `${vItem.size}px`,
+                              transform: `translateY(${vItem.start}px)`,
+                            }}
+                          >
+                            <ContextExpandRow
+                              gap={row.gap}
+                              onExpand={(gap, direction) =>
+                                void expandGap({
+                                  fileKey: activeFileKey,
+                                  source: contextSource,
+                                  gap,
+                                  direction,
+                                })
+                              }
+                            />
+                          </div>
+                        )
+                      }
                       if (row.type === 'hunk-header') {
                         return (
                           <div
@@ -620,22 +751,58 @@ export function StashDedicatedReviewView({
                       return (
                         <div
                           key={row.key}
+                          ref={wordWrap ? singleVirtualizer.measureElement : undefined}
+                          data-index={wordWrap ? vItem.index : undefined}
                           style={{
                             position: 'absolute',
                             top: 0,
                             left: 0,
+                            width: wordWrap ? '100%' : undefined,
                             minWidth: '100%',
-                            height: `${vItem.size}px`,
+                            height: wordWrap ? undefined : `${vItem.size}px`,
+                            minHeight: wordWrap ? `${lineHeight}px` : undefined,
                             transform: `translateY(${vItem.start}px)`,
                           }}
                         >
-                          <UnifiedLineRow row={row} language={language} />
+                          <UnifiedLineRow
+                            row={row}
+                            language={language}
+                            wordWrap={wordWrap}
+                            findHighlight={find.getUnifiedHighlight(vItem.index)}
+                          />
                         </div>
                       )
                     }
 
                     const row = splitRows[vItem.index]
                     if (!row) return null
+                    if (row.type === 'context-expand') {
+                      return (
+                        <div
+                          key={row.key}
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            left: 0,
+                            width: '100%',
+                            height: `${vItem.size}px`,
+                            transform: `translateY(${vItem.start}px)`,
+                          }}
+                        >
+                          <ContextExpandRow
+                            gap={row.gap}
+                            onExpand={(gap, direction) =>
+                              void expandGap({
+                                fileKey: activeFileKey,
+                                source: contextSource,
+                                gap,
+                                direction,
+                              })
+                            }
+                          />
+                        </div>
+                      )
+                    }
                     if (row.type === 'hunk-header') {
                       return (
                         <div
@@ -660,20 +827,30 @@ export function StashDedicatedReviewView({
                     return (
                       <div
                         key={row.key}
-                        onWheel={(event) => handleCodeWheel(splitScrollKey, true, event)}
+                        ref={wordWrap ? singleVirtualizer.measureElement : undefined}
+                        data-index={wordWrap ? vItem.index : undefined}
+                        onWheel={
+                          wordWrap
+                            ? undefined
+                            : (event) => handleCodeWheel(splitScrollKey, true, event)
+                        }
                         style={{
                           position: 'absolute',
                           top: 0,
                           left: 0,
                           width: '100%',
-                          height: `${vItem.size}px`,
+                          height: wordWrap ? undefined : `${vItem.size}px`,
+                          minHeight: wordWrap ? `${lineHeight}px` : undefined,
                           transform: `translateY(${vItem.start}px)`,
                         }}
                       >
                         <SplitLineRow
                           row={row}
                           language={language}
-                          scrollInsideCell
+                          wordWrap={wordWrap}
+                          leftFindHighlight={find.getSplitHighlight(vItem.index, 'left')}
+                          rightFindHighlight={find.getSplitHighlight(vItem.index, 'right')}
+                          scrollInsideCell={!wordWrap}
                           codeScrollKey={splitScrollKey}
                           initialScrollLeft={getInitialScrollLeft(`${splitScrollKey}:L`)}
                           initialScrollLeftRight={getInitialScrollLeft(`${splitScrollKey}:R`)}
@@ -798,6 +975,47 @@ export function StashDedicatedReviewView({
               )
             })}
           </div>
+
+          <Tooltip content={t('diff.displayOptions.ignoreWhitespace')} side="bottom">
+            <Button
+              variant={ignoreWhitespace ? 'secondary' : 'ghost'}
+              size="sm"
+              aria-pressed={ignoreWhitespace}
+              aria-label={t('diff.displayOptions.ignoreWhitespace')}
+              onClick={() => handleIgnoreWhitespaceChange(!ignoreWhitespace)}
+              className="type-meta-mono h-7 px-2"
+            >
+              -w
+            </Button>
+          </Tooltip>
+
+          <Tooltip content={t('diff.displayOptions.wordWrap')} side="bottom">
+            <Button
+              variant={wordWrap ? 'secondary' : 'ghost'}
+              size="icon-sm"
+              aria-pressed={wordWrap}
+              aria-label={t('diff.displayOptions.wordWrap')}
+              onClick={() => handleWordWrapChange(!wordWrap)}
+              className="h-7 w-7"
+            >
+              <WrapText className="h-3.5 w-3.5" strokeWidth={1.65} />
+            </Button>
+          </Tooltip>
+
+          {canSearchDiff && (
+            <Tooltip content={findTooltip} side="bottom">
+              <Button
+                variant={find.open ? 'secondary' : 'ghost'}
+                size="icon-sm"
+                aria-pressed={find.open}
+                aria-label={findTooltip}
+                onClick={find.openFind}
+                className="h-7 w-7"
+              >
+                <Search className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </Button>
+            </Tooltip>
+          )}
 
           <Tooltip content={toggleDrawerTooltip} side="bottom">
             <Button

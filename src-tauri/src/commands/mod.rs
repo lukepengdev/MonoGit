@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
 use crate::external_tools::{self, DetectedExternalTools};
 use crate::git::blame::{FileBlameResult, FileHistoryPage, FileSnapshotResult};
-use crate::git::blob::BlobSource;
+use crate::git::blob::{BlobSource, FileLinesRangeResult};
 use crate::git::branch::{
     BranchInfo, ConflictResolution, MergePreview, MergeResult, MergeStrategy, PushBranchesResult,
     SyncResult,
@@ -15,6 +15,7 @@ use crate::git::branch::{
 use crate::git::commit_ops::{
     CommitOpResult, ResetMode, ResetPreview, UndoCommitResult,
 };
+use crate::git::compare::{CompareMode, CompareSummary};
 use crate::git::conflict::ConflictFileData;
 use crate::git::rebase::{PullStrategy, RebasePreview};
 use crate::git::diff::FileDiff;
@@ -284,10 +285,48 @@ pub async fn repo_diff_file(
     file_path: String,
     staged: bool,
     is_untracked: bool,
+    ignore_whitespace: Option<bool>,
 ) -> Result<FileDiff, String> {
     state
         .git
-        .diff_file(Path::new(path.trim()), &file_path, staged, is_untracked)
+        .diff_file_with_options(
+            Path::new(path.trim()),
+            &file_path,
+            staged,
+            is_untracked,
+            ignore_whitespace.unwrap_or(false),
+        )
+        .await
+}
+
+/// 按 1-indexed 闭区间读取文本上下文行（单次上限 200 行、源文件上限 1 MB）。
+#[tauri::command]
+pub async fn repo_file_lines_range(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+    source: String,
+    hash: Option<String>,
+    start_line: u32,
+    end_line: u32,
+) -> Result<FileLinesRangeResult, String> {
+    let parsed = BlobSource::parse(&source, hash.as_deref()).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的文件来源",
+            "Unsupported file source",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .read_file_lines_range(
+            Path::new(path.trim()),
+            &file_path,
+            &parsed,
+            start_line,
+            end_line,
+        )
         .await
 }
 
@@ -676,10 +715,16 @@ pub async fn repo_commit_diff_file(
     path: String,
     hash: String,
     file_path: String,
+    ignore_whitespace: Option<bool>,
 ) -> Result<FileDiff, String> {
     state
         .git
-        .commit_diff_file(Path::new(path.trim()), &hash, &file_path)
+        .commit_diff_file_with_options(
+            Path::new(path.trim()),
+            &hash,
+            &file_path,
+            ignore_whitespace.unwrap_or(false),
+        )
         .await
 }
 
@@ -1182,15 +1227,17 @@ pub async fn repo_stash_diff_file(
     file_path: String,
     is_untracked: bool,
     orig_path: Option<String>,
+    ignore_whitespace: Option<bool>,
 ) -> Result<FileDiff, String> {
     state
         .git
-        .stash_diff_file(
+        .stash_diff_file_with_options(
             Path::new(path.trim()),
             &reference,
             &file_path,
             is_untracked,
             orig_path.as_deref(),
+            ignore_whitespace.unwrap_or(false),
         )
         .await
 }
@@ -1703,5 +1750,61 @@ pub async fn repo_gitignore_undo(
     state
         .git
         .gitignore_undo(Path::new(repo_path.trim()), &snapshot)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_compare_summary(
+    state: State<'_, AppState>,
+    path: String,
+    base_ref: String,
+    head_ref: String,
+    mode: Option<String>,
+) -> Result<CompareSummary, String> {
+    let parsed_mode = CompareMode::parse(mode.as_deref().unwrap_or("")).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的对比模式（仅支持 three-dot 或 two-dot）",
+            "Unsupported compare mode (expected three-dot or two-dot)",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .compare_summary(Path::new(path.trim()), &base_ref, &head_ref, parsed_mode)
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn repo_compare_diff_file(
+    state: State<'_, AppState>,
+    path: String,
+    base_ref: String,
+    head_ref: String,
+    file_path: String,
+    mode: Option<String>,
+    orig_path: Option<String>,
+    ignore_whitespace: Option<bool>,
+) -> Result<FileDiff, String> {
+    let parsed_mode = CompareMode::parse(mode.as_deref().unwrap_or("")).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的对比模式（仅支持 three-dot 或 two-dot）",
+            "Unsupported compare mode (expected three-dot or two-dot)",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .compare_diff_file(
+            Path::new(path.trim()),
+            &base_ref,
+            &head_ref,
+            parsed_mode,
+            &file_path,
+            orig_path.as_deref(),
+            ignore_whitespace.unwrap_or(false),
+        )
         .await
 }

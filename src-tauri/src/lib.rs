@@ -106,6 +106,7 @@ pub fn run() {
             commands::repo_status_summary,
             commands::repo_diff_file,
             commands::repo_file_blob,
+            commands::repo_file_lines_range,
             commands::repo_stage,
             commands::repo_unstage,
             commands::repo_discard,
@@ -193,6 +194,8 @@ pub fn run() {
             commands::repo_gitignore_preview,
             commands::repo_gitignore_append,
             commands::repo_gitignore_undo,
+            commands::repo_compare_summary,
+            commands::repo_compare_diff_file,
         ])
         .build(tauri::generate_context!())
         .expect("构建 MonoGit 桌面应用失败")

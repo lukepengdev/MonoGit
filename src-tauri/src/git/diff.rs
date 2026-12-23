@@ -48,6 +48,12 @@ pub struct FileDiff {
     pub deletions: u32,
     pub file_header: String,
     pub hunks: Vec<DiffHunk>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eol_change: Option<String>,
 }
 
 fn empty_diff(path: &str, staged: bool, is_untracked: bool, byte_size: usize) -> FileDiff {
@@ -63,6 +69,9 @@ fn empty_diff(path: &str, staged: bool, is_untracked: bool, byte_size: usize) ->
         deletions: 0,
         file_header: String::new(),
         hunks: Vec::new(),
+        old_mode: None,
+        new_mode: None,
+        eol_change: None,
     }
 }
 
@@ -126,6 +135,14 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
 
     let mut file_header = String::new();
     let mut orig_path: Option<String> = None;
+    let mut old_mode: Option<String> = None;
+    let mut new_mode: Option<String> = None;
+    let mut has_add = false;
+    let mut add_has_cr = false;
+    let mut add_has_no_cr = false;
+    let mut has_del = false;
+    let mut del_has_cr = false;
+    let mut del_has_no_cr = false;
     let mut hunks: Vec<DiffHunk> = Vec::new();
     let mut additions: u32 = 0;
     let mut deletions: u32 = 0;
@@ -227,6 +244,14 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
                     }
                 }
             } else if let Some(rest) = clean_line.strip_prefix('+') {
+                if raw_line.ends_with('\n') {
+                    has_add = true;
+                    if raw_line.ends_with("\r\n") {
+                        add_has_cr = true;
+                    } else {
+                        add_has_no_cr = true;
+                    }
+                }
                 let line_num = *new_cur;
                 *new_cur += 1;
                 additions += 1;
@@ -237,6 +262,14 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
                     content: rest.to_string(),
                 });
             } else if let Some(rest) = clean_line.strip_prefix('-') {
+                if raw_line.ends_with('\n') {
+                    has_del = true;
+                    if raw_line.ends_with("\r\n") {
+                        del_has_cr = true;
+                    } else {
+                        del_has_no_cr = true;
+                    }
+                }
                 let line_num = *old_cur;
                 *old_cur += 1;
                 deletions += 1;
@@ -269,6 +302,10 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
         } else {
             if let Some(renamed_from) = clean_line.strip_prefix("rename from ") {
                 orig_path = Some(renamed_from.to_string());
+            } else if let Some(mode) = clean_line.strip_prefix("old mode ") {
+                old_mode = Some(mode.trim().to_string());
+            } else if let Some(mode) = clean_line.strip_prefix("new mode ") {
+                new_mode = Some(mode.trim().to_string());
             }
             file_header.push_str(raw_line);
         }
@@ -277,6 +314,26 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
     if let Some((last, _, _, _)) = current_hunk.take() {
         hunks.push(last);
     }
+
+    let (resolved_old_mode, resolved_new_mode) = match (old_mode, new_mode) {
+        (Some(old_m), Some(new_m))
+            if !old_m.is_empty() && !new_m.is_empty() && old_m != new_m =>
+        {
+            (Some(old_m), Some(new_m))
+        }
+        _ => (None, None),
+    };
+    let eol_change = if has_del && has_add {
+        if del_has_no_cr && !del_has_cr && add_has_cr && !add_has_no_cr {
+            Some("lf-to-crlf".to_string())
+        } else if del_has_cr && !del_has_no_cr && add_has_no_cr && !add_has_cr {
+            Some("crlf-to-lf".to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     FileDiff {
         path: path.to_string(),
@@ -290,6 +347,9 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
         deletions,
         file_header,
         hunks,
+        old_mode: resolved_old_mode,
+        new_mode: resolved_new_mode,
+        eol_change,
     }
 }
 
@@ -361,6 +421,9 @@ pub fn build_untracked_file_diff(bytes: &[u8], path: &str) -> FileDiff {
         deletions: 0,
         file_header: String::new(),
         hunks: vec![hunk],
+        old_mode: None,
+        new_mode: None,
+        eol_change: None,
     }
 }
 
@@ -483,5 +546,51 @@ index 1111111,2222222..0000000
         assert_eq!(h0.lines[6].content, "dropped-both");
         assert_eq!(h0.lines[7].kind, DiffLineKind::Context);
         assert_eq!(h0.lines[7].content, "footer");
+    }
+
+    #[test]
+    fn parses_mode_changes_and_skips_regular_new_file_mode() {
+        let chmod_raw = "\
+diff --git a/script.sh b/script.sh
+old mode 100644
+new mode 100755
+index 1111111..1111111
+--- a/script.sh
++++ b/script.sh
+@@ -1 +1 @@
+ echo hi
+";
+        let chmod_diff = parse_unified_diff(chmod_raw, "script.sh", false);
+        assert_eq!(chmod_diff.old_mode.as_deref(), Some("100644"));
+        assert_eq!(chmod_diff.new_mode.as_deref(), Some("100755"));
+        assert_eq!(chmod_diff.eol_change, None);
+
+        let new_file_raw = "\
+diff --git a/fresh.sh b/fresh.sh
+new file mode 100755
+index 0000000..2222222
+--- /dev/null
++++ b/fresh.sh
+@@ -0,0 +1 @@
++echo hi
+";
+        let new_diff = parse_unified_diff(new_file_raw, "fresh.sh", true);
+        assert_eq!(new_diff.old_mode, None);
+        assert_eq!(new_diff.new_mode, None);
+    }
+
+    #[test]
+    fn detects_uniform_eol_changes() {
+        let to_crlf = "diff --git a/a.txt b/a.txt\nindex 111..222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-hello\n+hello\r\n";
+        let diff_crlf = parse_unified_diff(to_crlf, "a.txt", false);
+        assert_eq!(diff_crlf.eol_change.as_deref(), Some("lf-to-crlf"));
+
+        let to_lf = "diff --git a/a.txt b/a.txt\nindex 111..222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-hello\r\n+hello\n";
+        let diff_lf = parse_unified_diff(to_lf, "a.txt", false);
+        assert_eq!(diff_lf.eol_change.as_deref(), Some("crlf-to-lf"));
+
+        let mixed = "diff --git a/a.txt b/a.txt\nindex 111..222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n-a\r\n-b\n+a\n+b\n";
+        let diff_mixed = parse_unified_diff(mixed, "a.txt", false);
+        assert_eq!(diff_mixed.eol_change, None);
     }
 }

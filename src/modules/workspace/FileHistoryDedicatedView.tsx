@@ -1249,6 +1249,7 @@ export function FileHistoryDedicatedView({
                                   </div>
                                 )
                               }
+                              if (row.type !== 'line') return null
                               return (
                                 <div
                                   key={row.key}
@@ -1288,6 +1289,7 @@ export function FileHistoryDedicatedView({
                                 </div>
                               )
                             }
+                            if (row.type !== 'split-line') return null
                             return (
                               <div
                                 key={row.key}

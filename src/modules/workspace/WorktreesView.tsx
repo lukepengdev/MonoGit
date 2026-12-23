@@ -7,6 +7,7 @@ import {
   FolderPlus,
   FolderTree,
   GitBranch,
+  GitCompareArrows,
   Lock,
   Plus,
   RefreshCw,
@@ -72,6 +73,7 @@ export interface WorktreesViewProps {
   onRevealPath: (path: string) => void
   onOpenInEditor?: (path: string) => void
   onOpenInTerminal?: (path: string) => void
+  onCompareWorktree?: (wt: WorktreeInfo) => void
 }
 
 function agentBadgeKey(agent: WorktreeAgent) {
@@ -337,6 +339,7 @@ export function WorktreesView({
   onRevealPath,
   onOpenInEditor,
   onOpenInTerminal,
+  onCompareWorktree,
 }: WorktreesViewProps) {
   const { locale, t } = useI18n()
   const { detected, editorPref, terminalPref } = useExternalTools()
@@ -550,6 +553,21 @@ export function WorktreesView({
                       <div className="ml-auto flex shrink-0 items-center gap-3">
                         {/* 左侧悬停图标槽（空槽占位以保证纵向对齐） */}
                         <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+                          {!wt.isMain && !isMissing && !wt.isBare && onCompareWorktree ? (
+                            <Tooltip content={t('worktree.compareMainTooltip')} side="top">
+                              <button
+                                type="button"
+                                aria-label={t('worktree.compareMainTooltip')}
+                                onClick={() => onCompareWorktree(wt)}
+                                className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <GitCompareArrows className="h-3.5 w-3.5" strokeWidth={1.65} />
+                              </button>
+                            </Tooltip>
+                          ) : (
+                            <span aria-hidden="true" className="h-7 w-7 shrink-0" />
+                          )}
+
                           {!isMissing && onOpenInEditor ? (
                             <Tooltip
                               content={t('externalTools.openInEditor', {

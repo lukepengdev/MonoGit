@@ -20,24 +20,27 @@ interface QueuedDiffRequest {
 export interface WorkingTreeSeedDiff {
   file: StatusFile
   diff: FileDiff
+  ignoreWhitespace?: boolean
 }
 
 /**
  * 工作区审阅按文件懒加载 Diff（支持按文件签名增量失效缓存）：
  * - 并发上限 3，避免大仓库集中触发进程峰值
  * - status 刷新仅淘汰文件戳或 OID 发生变化的条目，未变文件保持稳定不闪烁
- * - 切换仓库时递增会话序号并清空缓存，丢弃过期返回
+ * - 切换仓库或 `-w` 状态时递增会话序号并清空缓存，丢弃过期返回
  */
 export function useWorkingTreeFileDiffs(
   repoPath: string,
   files: readonly StatusFile[],
   seedDiff?: WorkingTreeSeedDiff | null,
+  ignoreWhitespace = false,
 ) {
+  const sessionScope = `${repoPath}\0${ignoreWhitespace ? '1' : '0'}`
   const [store, setStore] = useState<{
     repoPath: string
     map: Map<string, CachedDiffEntry>
   }>(() => ({
-    repoPath,
+    repoPath: sessionScope,
     map: new Map(),
   }))
 
@@ -51,6 +54,7 @@ export function useWorkingTreeFileDiffs(
 
   const seedEntry = useMemo(() => {
     if (!seedDiff) return null
+    if (Boolean(seedDiff.ignoreWhitespace) !== ignoreWhitespace) return null
     if (
       seedDiff.diff.path !== seedDiff.file.path ||
       seedDiff.diff.staged !== seedDiff.file.staged
@@ -61,7 +65,7 @@ export function useWorkingTreeFileDiffs(
     const signature = currentSignatures.get(key)
     if (!signature || changeFileSignature(seedDiff.file) !== signature) return null
     return { key, signature, diff: seedDiff.diff }
-  }, [currentSignatures, seedDiff])
+  }, [currentSignatures, ignoreWhitespace, seedDiff])
 
   const sessionSeqRef = useRef(0)
   const cacheRef = useRef<Map<string, CachedDiffEntry>>(new Map())
@@ -72,10 +76,10 @@ export function useWorkingTreeFileDiffs(
   signaturesRef.current = currentSignatures
   const seedEntryRef = useRef(seedEntry)
   seedEntryRef.current = seedEntry
-  const prevRepoRef = useRef(repoPath)
+  const prevRepoRef = useRef(sessionScope)
 
-  if (prevRepoRef.current !== repoPath) {
-    prevRepoRef.current = repoPath
+  if (prevRepoRef.current !== sessionScope) {
+    prevRepoRef.current = sessionScope
     cacheRef.current = new Map()
     queueRef.current = []
     queuedSigRef.current = new Map()
@@ -90,9 +94,9 @@ export function useWorkingTreeFileDiffs(
     inFlightRef.current = 0
 
     setStore((prev) =>
-      prev.repoPath === repoPath && prev.map.size === 0
+      prev.repoPath === sessionScope && prev.map.size === 0
         ? prev
-        : { repoPath, map: new Map() },
+        : { repoPath: sessionScope, map: new Map() },
     )
 
     return () => {
@@ -102,7 +106,7 @@ export function useWorkingTreeFileDiffs(
       queuedSigRef.current = new Map()
       inFlightRef.current = 0
     }
-  }, [repoPath])
+  }, [sessionScope])
 
   useEffect(() => {
     let changed = false
@@ -137,11 +141,11 @@ export function useWorkingTreeFileDiffs(
 
     if (changed) {
       cacheRef.current = nextCache
-      setStore({ repoPath, map: nextCache })
+      setStore({ repoPath: sessionScope, map: nextCache })
     }
-  }, [currentSignatures, repoPath, seedEntry])
+  }, [currentSignatures, seedEntry, sessionScope])
 
-  const drainQueue = useCallback((seq: number, reqRepo: string) => {
+  const drainQueue = useCallback((seq: number, reqRepo: string, scopeKey: string, noWs: boolean) => {
     while (inFlightRef.current < MAX_CONCURRENT_DIFFS && queueRef.current.length > 0) {
       if (sessionSeqRef.current !== seq) return
       const req = queueRef.current.shift()
@@ -157,14 +161,14 @@ export function useWorkingTreeFileDiffs(
       const { file, key, signature } = req
       const isUntracked = !file.staged && file.status === '?'
 
-      void repoDiffFile(reqRepo, file.path, file.staged, isUntracked)
+      void repoDiffFile(reqRepo, file.path, file.staged, isUntracked, noWs)
         .then((diff) => {
           if (sessionSeqRef.current !== seq) return
           if (signaturesRef.current.get(key) !== signature) return
           const next = new Map(cacheRef.current)
           next.set(key, { signature, state: { status: 'ready', diff } })
           cacheRef.current = next
-          setStore({ repoPath: reqRepo, map: next })
+          setStore({ repoPath: scopeKey, map: next })
         })
         .catch((err) => {
           if (sessionSeqRef.current !== seq) return
@@ -175,12 +179,12 @@ export function useWorkingTreeFileDiffs(
             state: { status: 'error', message: formatInvokeError(err) },
           })
           cacheRef.current = next
-          setStore({ repoPath: reqRepo, map: next })
+          setStore({ repoPath: scopeKey, map: next })
         })
         .finally(() => {
           if (sessionSeqRef.current !== seq) return
           inFlightRef.current = Math.max(0, inFlightRef.current - 1)
-          drainQueue(seq, reqRepo)
+          drainQueue(seq, reqRepo, scopeKey, noWs)
         })
     }
   }, [])
@@ -222,14 +226,14 @@ export function useWorkingTreeFileDiffs(
 
       if (cacheChanged) {
         cacheRef.current = nextCache
-        setStore({ repoPath, map: nextCache })
+        setStore({ repoPath: sessionScope, map: nextCache })
       }
 
       if (enqueued) {
-        drainQueue(sessionSeqRef.current, repoPath)
+        drainQueue(sessionSeqRef.current, repoPath, sessionScope, ignoreWhitespace)
       }
     },
-    [drainQueue, repoPath],
+    [drainQueue, ignoreWhitespace, repoPath, sessionScope],
   )
 
   const retryFile = useCallback(
@@ -255,19 +259,19 @@ export function useWorkingTreeFileDiffs(
       const nextCache = new Map(cacheRef.current)
       nextCache.set(key, { signature, state: { status: 'loading' } })
       cacheRef.current = nextCache
-      setStore({ repoPath, map: nextCache })
+      setStore({ repoPath: sessionScope, map: nextCache })
 
-      drainQueue(sessionSeqRef.current, repoPath)
+      drainQueue(sessionSeqRef.current, repoPath, sessionScope, ignoreWhitespace)
     },
-    [drainQueue, repoPath],
+    [drainQueue, ignoreWhitespace, repoPath, sessionScope],
   )
 
   const diffs = useMemo<ReadonlyMap<string, FileDiffState>>(() => {
-    if (store.repoPath !== repoPath && !seedEntry) {
+    if (store.repoPath !== sessionScope && !seedEntry) {
       return EMPTY_DIFF_MAP
     }
     const visible = new Map<string, FileDiffState>()
-    if (store.repoPath === repoPath) {
+    if (store.repoPath === sessionScope) {
       for (const [key, entry] of store.map) {
         if (currentSignatures.get(key) === entry.signature) {
           visible.set(key, entry.state)

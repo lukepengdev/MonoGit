@@ -5,16 +5,23 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Code2,
   Copy,
+  Folder,
   FolderOpen,
+  FolderTree,
   GitBranch,
+  List,
   Minus,
   PanelLeft,
   Plus,
   RefreshCw,
+  Search,
+  WrapText,
+  X,
 } from 'lucide-react'
 import {
   Button,
@@ -48,6 +55,12 @@ import {
   type ChangesReviewDisplayMode,
   type ChangesReviewScope,
 } from './changes-review-helpers'
+import {
+  buildCompressedDirTree,
+  filterStatusFiles,
+  type ChangesDirNode,
+  type ChangesViewMode,
+} from './changes-tree-helpers'
 import { resolveInProgressOp } from './commit-ops-helpers'
 import { ChangesReviewPane, WorkingHunkHeaderRow } from './ChangesReviewPane'
 import {
@@ -55,6 +68,12 @@ import {
   useConflictFile,
 } from './ConflictResolverCanvas'
 import { formatCommitFileDisplay } from './commit-review-helpers'
+import { resolveWorkingContextSource } from './diff-context-expand'
+import {
+  DiffFileMetaBadges,
+  IgnoreWhitespaceLockBanner,
+} from './DiffDisplayOptions'
+import { DiffFindBar } from './DiffFindBar'
 import { buildSplitRows, buildUnifiedRows } from './diff-helpers'
 import {
   buildLinePatch,
@@ -71,11 +90,13 @@ import {
   type LineSelectionMap,
 } from './diff-line-patch'
 import {
+  ContextExpandRow,
   SplitLineRow,
   STATUS_BADGE_CLASSES,
   UnifiedLineRow,
   useSyncedCodeScroll,
 } from './diff-rows'
+import { useDiffContextExpand, useDiffFindController } from './useDiffEnhancements'
 import type { DiffViewMode } from './DiffViewerPane'
 import {
   imageFormatLabel,
@@ -98,10 +119,16 @@ export interface ChangesDedicatedReviewViewProps {
   loadingStatus: boolean
   mutating: boolean
   diffMode: DiffViewMode
+  ignoreWhitespace?: boolean
+  wordWrap?: boolean
   mode: ChangesReviewDisplayMode
   scope: ChangesReviewScope
   activeFileKey: string | null
   seedDiff?: WorkingTreeSeedDiff | null
+  viewMode?: ChangesViewMode
+  onViewModeChange?: (mode: ChangesViewMode) => void
+  onIgnoreWhitespaceChange?: (next: boolean) => void
+  onWordWrapChange?: (next: boolean) => void
   isVisible: boolean
   onModeChange: (mode: ChangesReviewDisplayMode) => void
   onScopeChange: (scope: ChangesReviewScope) => void
@@ -136,10 +163,24 @@ type RailRow =
       deletions: number
     }
   | {
+      type: 'dir'
+      key: string
+      group: 'staged' | 'unstaged'
+      dirPath: string
+      displayName: string
+      depth: number
+      fileCount: number
+      additions: number
+      deletions: number
+      collapsed: boolean
+    }
+  | {
       type: 'file'
       key: string
       fileKey: string
       file: StatusFile
+      depth: number
+      insideTree: boolean
     }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -171,10 +212,16 @@ export function ChangesDedicatedReviewView({
   loadingStatus,
   mutating,
   diffMode,
+  ignoreWhitespace: controlledIgnoreWhitespace,
+  wordWrap: controlledWordWrap,
   mode,
   scope,
   activeFileKey,
   seedDiff = null,
+  viewMode: controlledViewMode,
+  onViewModeChange,
+  onIgnoreWhitespaceChange,
+  onWordWrapChange,
   isVisible,
   onModeChange,
   onScopeChange,
@@ -216,6 +263,17 @@ export function ChangesDedicatedReviewView({
   const lineHeight = codeRowHeight(codeFontSize)
 
   const [drawerOpen, setDrawerOpen] = useState(true)
+  const [localViewMode, setLocalViewMode] = useState<ChangesViewMode>('flat')
+  const [localIgnoreWhitespace, setLocalIgnoreWhitespace] = useState(false)
+  const [localWordWrap, setLocalWordWrap] = useState(false)
+  const ignoreWhitespace = controlledIgnoreWhitespace ?? localIgnoreWhitespace
+  const wordWrap = controlledWordWrap ?? localWordWrap
+  const handleIgnoreWhitespaceChange = onIgnoreWhitespaceChange ?? setLocalIgnoreWhitespace
+  const handleWordWrapChange = onWordWrapChange ?? setLocalWordWrap
+  const [allFindRequest, setAllFindRequest] = useState<{ seq: number } | null>(null)
+  const findReqSeqRef = useRef(0)
+  const [drawerQuery, setDrawerQuery] = useState('')
+  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set())
   const [compareMode, setCompareMode] = useImageCompareMode()
   const [svgSourceState, setSvgSourceState] = useState<{
     repoPath: string
@@ -265,6 +323,7 @@ export function ChangesDedicatedReviewView({
     repoPath,
     allFiles,
     seedDiff,
+    ignoreWhitespace,
   )
 
   const prevActiveRef = useRef<{ index: number; wasConflict: boolean }>({
@@ -294,50 +353,140 @@ export function ChangesDedicatedReviewView({
   useEffect(() => {
     setAllModeActiveFileKey(null)
     setJumpFileRequest(null)
+    setDrawerQuery('')
+    setCollapsedDirs(new Set())
     if (drawerScrollRef.current) {
       drawerScrollRef.current.scrollTop = 0
     }
   }, [repoPath, scope])
 
+  const drawerViewMode = controlledViewMode ?? localViewMode
+  const handleToggleDrawerViewMode = () => {
+    const next: ChangesViewMode = drawerViewMode === 'tree' ? 'flat' : 'tree'
+    if (onViewModeChange) {
+      onViewModeChange(next)
+    } else {
+      setLocalViewMode(next)
+    }
+  }
+
   const railActiveKey = mode === 'all' ? allModeActiveFileKey : activeKey
 
   const railRows = useMemo<RailRow[]>(() => {
+    const appendTree = (
+      rows: RailRow[],
+      node: ChangesDirNode,
+      group: 'staged' | 'unstaged',
+      depth: number,
+    ) => {
+      for (const sub of node.subDirs) {
+        const dirKey = `${group}:${sub.dirPath}`
+        const collapsed = collapsedDirs.has(dirKey)
+        rows.push({
+          type: 'dir',
+          key: `dir:${dirKey}`,
+          group,
+          dirPath: sub.dirPath,
+          displayName: sub.displayName,
+          depth,
+          fileCount: sub.fileCount,
+          additions: sub.additions,
+          deletions: sub.deletions,
+          collapsed,
+        })
+        if (!collapsed) {
+          appendTree(rows, sub, group, depth + 1)
+        }
+      }
+      for (const file of node.files) {
+        const key = changeFileKey(file)
+        rows.push({
+          type: 'file',
+          key,
+          fileKey: key,
+          file,
+          depth,
+          insideTree: true,
+        })
+      }
+    }
+
+    const filtered = filterStatusFiles(
+      scopedFiles.filter((file) => file.staged),
+      scopedFiles.filter((file) => !file.staged),
+      drawerQuery,
+      'all',
+    )
+
     if (scope === 'all' && stagedCount > 0 && unstagedCount > 0) {
-      const stagedItems = scopedFiles.filter((file) => file.staged)
-      const unstagedItems = scopedFiles.filter((file) => !file.staged)
-      const rows: RailRow[] = [
-        {
+      const stagedItems = filtered.staged
+      const unstagedItems = filtered.unstaged
+      const sStats = sumStatusStats(stagedItems)
+      const uStats = sumStatusStats(unstagedItems)
+      const rows: RailRow[] = []
+
+      if (stagedItems.length > 0) {
+        rows.push({
           type: 'header',
           key: 'hdr:staged',
           group: 'staged',
           count: stagedItems.length,
-          additions: stagedStats.additions,
-          deletions: stagedStats.deletions,
-        },
-        ...stagedItems.map((file) => {
-          const key = changeFileKey(file)
-          return { type: 'file' as const, key, fileKey: key, file }
-        }),
-        {
+          additions: sStats.additions,
+          deletions: sStats.deletions,
+        })
+        if (drawerViewMode === 'tree') {
+          appendTree(rows, buildCompressedDirTree(stagedItems), 'staged', 0)
+        } else {
+          for (const file of stagedItems) {
+            const key = changeFileKey(file)
+            rows.push({ type: 'file', key, fileKey: key, file, depth: 0, insideTree: false })
+          }
+        }
+      }
+
+      if (unstagedItems.length > 0) {
+        rows.push({
           type: 'header',
           key: 'hdr:unstaged',
           group: 'unstaged',
           count: unstagedItems.length,
-          additions: unstagedStats.additions,
-          deletions: unstagedStats.deletions,
-        },
-        ...unstagedItems.map((file) => {
-          const key = changeFileKey(file)
-          return { type: 'file' as const, key, fileKey: key, file }
-        }),
-      ]
+          additions: uStats.additions,
+          deletions: uStats.deletions,
+        })
+        if (drawerViewMode === 'tree') {
+          appendTree(rows, buildCompressedDirTree(unstagedItems), 'unstaged', 0)
+        } else {
+          for (const file of unstagedItems) {
+            const key = changeFileKey(file)
+            rows.push({ type: 'file', key, fileKey: key, file, depth: 0, insideTree: false })
+          }
+        }
+      }
       return rows
     }
-    return scopedFiles.map((file) => {
-      const key = changeFileKey(file)
-      return { type: 'file', key, fileKey: key, file }
-    })
-  }, [scope, scopedFiles, stagedCount, unstagedCount, stagedStats, unstagedStats])
+
+    const singleList = [...filtered.staged, ...filtered.unstaged]
+    if (singleList.length === 0) return []
+    const rows: RailRow[] = []
+    const fallbackGroup: 'staged' | 'unstaged' = scope === 'staged' ? 'staged' : 'unstaged'
+    if (drawerViewMode === 'tree') {
+      appendTree(rows, buildCompressedDirTree(singleList), fallbackGroup, 0)
+    } else {
+      for (const file of singleList) {
+        const key = changeFileKey(file)
+        rows.push({ type: 'file', key, fileKey: key, file, depth: 0, insideTree: false })
+      }
+    }
+    return rows
+  }, [
+    collapsedDirs,
+    drawerQuery,
+    drawerViewMode,
+    scope,
+    scopedFiles,
+    stagedCount,
+    unstagedCount,
+  ])
 
   const svgSourceKeys = useMemo(
     () =>
@@ -385,8 +534,15 @@ export function ChangesDedicatedReviewView({
   const diffState = activeKey ? diffs.get(activeKey) : undefined
   const readyDiff = activeFile ? getReadyChangeDiff(diffs, activeFile) : null
   const singleLineSelectionEnabled = useMemo(
-    () => canSelectLinesInDiff(readyDiff, { fileStatus: activeFile?.status }),
-    [activeFile?.status, readyDiff],
+    () =>
+      canSelectLinesInDiff(readyDiff, {
+        fileStatus: activeFile?.status,
+        ignoreWhitespace,
+      }),
+    [activeFile?.status, ignoreWhitespace, readyDiff],
+  )
+  const singlePatchLockedByWhitespace = Boolean(
+    ignoreWhitespace && readyDiff && !readyDiff.isUntracked && activeFile?.status !== 'U',
   )
   const singleFileSelectionKey = activeKey ?? ''
   const singleHunksById = useMemo(
@@ -450,13 +606,37 @@ export function ChangesDedicatedReviewView({
     [activeFile],
   )
 
+  const singleContextSource = useMemo(
+    () =>
+      activeFile && readyDiff ? resolveWorkingContextSource(activeFile, readyDiff) : null,
+    [activeFile, readyDiff],
+  )
+  const singleExpandResetKey = `${repoPath}\0${activeKey ?? ''}\0${ignoreWhitespace ? '1' : '0'}`
+  const { entries: singleExpandedEntries, expandGap: expandSingleGap } = useDiffContextExpand(
+    singleExpandResetKey,
+    repoPath,
+  )
+  const singleExpandedContext = activeKey ? (singleExpandedEntries.get(activeKey) ?? null) : null
+
   const unifiedRows = useMemo(
-    () => (readyDiff && diffMode === 'unified' ? buildUnifiedRows(readyDiff) : []),
-    [readyDiff, diffMode],
+    () =>
+      readyDiff && diffMode === 'unified'
+        ? buildUnifiedRows(readyDiff, {
+            supportsContextExpand: Boolean(singleContextSource),
+            expandedContext: singleExpandedContext,
+          })
+        : [],
+    [readyDiff, diffMode, singleContextSource, singleExpandedContext],
   )
   const splitRows = useMemo(
-    () => (readyDiff && diffMode === 'split' ? buildSplitRows(readyDiff) : []),
-    [readyDiff, diffMode],
+    () =>
+      readyDiff && diffMode === 'split'
+        ? buildSplitRows(readyDiff, {
+            supportsContextExpand: Boolean(singleContextSource),
+            expandedContext: singleExpandedContext,
+          })
+        : [],
+    [readyDiff, diffMode, singleContextSource, singleExpandedContext],
   )
   const rowCount = diffMode === 'unified' ? unifiedRows.length : splitRows.length
 
@@ -465,14 +645,44 @@ export function ChangesDedicatedReviewView({
     getScrollElement: () => singleScrollRef.current,
     estimateSize: (index) => {
       const row = diffMode === 'unified' ? unifiedRows[index] : splitRows[index]
-      return row?.type === 'hunk-header' ? 34 : lineHeight
+      if (!row) return lineHeight
+      if (row.type === 'hunk-header') return 34
+      if (row.type === 'context-expand') return 28
+      return lineHeight
     },
     overscan: 20,
   })
 
   useEffect(() => {
     singleVirtualizer.measure()
-  }, [singleVirtualizer, lineHeight, diffMode, activeKey])
+  }, [singleVirtualizer, lineHeight, wordWrap, diffMode, activeKey, rowCount])
+
+  const canSearchSingleDiff = Boolean(
+    mode === 'single' &&
+      activeFile &&
+      readyDiff &&
+      !readyDiff.isBinary &&
+      !readyDiff.tooLarge &&
+      !showImage &&
+      !showConflictBlockResolver &&
+      rowCount > 0,
+  )
+  const singleFind = useDiffFindController({
+    diffMode,
+    unifiedRows,
+    splitRows,
+    resetKey: singleExpandResetKey,
+    enabled: isVisible && canSearchSingleDiff,
+    scrollToRow: (rowIndex) => {
+      singleVirtualizer.scrollToIndex(rowIndex, { align: 'center' })
+    },
+  })
+
+  const findTooltip = appendShortcutHint(
+    t('diff.find.openTooltip'),
+    shortcuts.format('diffFind'),
+    locale,
+  )
 
   useEffect(() => {
     if (singleScrollRef.current) {
@@ -492,11 +702,15 @@ export function ChangesDedicatedReviewView({
     estimateSize: (idx) => {
       const item = railRows[idx]
       if (!item) return 34
-      if (item.type === 'header') return 28
-      return formatCommitFileDisplay(item.file).dirPath ? 48 : 34
+      if (item.type === 'header' || item.type === 'dir') return 28
+      return !item.insideTree && formatCommitFileDisplay(item.file).dirPath ? 48 : 34
     },
     overscan: 12,
   })
+
+  useEffect(() => {
+    drawerVirtualizer.measure()
+  }, [collapsedDirs, drawerViewMode, drawerVirtualizer, railRows.length])
 
   useEffect(() => {
     if (!drawerOpen || !railActiveKey) return
@@ -516,6 +730,10 @@ export function ChangesDedicatedReviewView({
 
       if (event.key === 'Escape') {
         event.preventDefault()
+        if (mode === 'single' && singleFind.open) {
+          singleFind.closeFind()
+          return
+        }
         if (mode === 'single') {
           if (hasAnyActiveLineSelection(singleLineSelections, singleValidHunkSignatures)) {
             setSingleLineSelections(new Map())
@@ -567,6 +785,7 @@ export function ChangesDedicatedReviewView({
     safeSingleIndex,
     scopedFiles,
     shortcuts,
+    singleFind,
     singleLineSelections,
     singleValidHunkSignatures,
   ])
@@ -770,6 +989,7 @@ export function ChangesDedicatedReviewView({
                 </span>
               )
             )}
+            <DiffFileMetaBadges diff={readyDiff} />
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
@@ -919,7 +1139,28 @@ export function ChangesDedicatedReviewView({
 
         {/* 16px surface-raised Diff 审阅容器 */}
         <div className="flex min-h-0 flex-1 flex-col p-4">
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+            {singlePatchLockedByWhitespace && !showConflictBlockResolver && !showImage && (
+              <IgnoreWhitespaceLockBanner
+                onDisable={() => handleIgnoreWhitespaceChange(false)}
+              />
+            )}
+            {singleFind.open && canSearchSingleDiff && (
+              <div className="absolute right-3 top-3 z-20">
+                <DiffFindBar
+                  query={singleFind.query}
+                  caseSensitive={singleFind.caseSensitive}
+                  activeIndex={singleFind.activeIndex}
+                  totalMatches={singleFind.totalMatches}
+                  focusToken={singleFind.focusToken}
+                  onQueryChange={singleFind.setQuery}
+                  onCaseSensitiveChange={singleFind.setCaseSensitive}
+                  onNext={singleFind.goNext}
+                  onPrev={singleFind.goPrev}
+                  onClose={singleFind.closeFind}
+                />
+              </div>
+            )}
             {isConflicted &&
               !showConflictBlockResolver &&
               !(loadingConflict && !conflictData) &&
@@ -1056,12 +1297,19 @@ export function ChangesDedicatedReviewView({
             ) : (
               <div
                 ref={singleScrollRef}
-                className="min-h-0 flex-1 overflow-auto overscroll-contain"
+                className={cn(
+                  'min-h-0 flex-1 overscroll-contain',
+                  wordWrap ? 'overflow-x-hidden overflow-y-auto' : 'overflow-auto',
+                )}
               >
                 <div
                   className={cn(
                     'relative',
-                    diffMode === 'split' ? 'w-full min-w-[640px]' : 'min-w-full w-max',
+                    wordWrap
+                      ? 'w-full'
+                      : diffMode === 'split'
+                        ? 'w-full min-w-[640px]'
+                        : 'min-w-full w-max',
                   )}
                   style={{ height: `${singleVirtualizer.getTotalSize()}px` }}
                 >
@@ -1069,6 +1317,33 @@ export function ChangesDedicatedReviewView({
                     if (diffMode === 'unified') {
                       const row = unifiedRows[vItem.index]
                       if (!row) return null
+                      if (row.type === 'context-expand') {
+                        return (
+                          <div
+                            key={row.key}
+                            style={{
+                              position: 'absolute',
+                              top: 0,
+                              left: 0,
+                              minWidth: '100%',
+                              height: `${vItem.size}px`,
+                              transform: `translateY(${vItem.start}px)`,
+                            }}
+                          >
+                            <ContextExpandRow
+                              gap={row.gap}
+                              onExpand={(gap, direction) =>
+                                void expandSingleGap({
+                                  fileKey: singleFileSelectionKey,
+                                  source: singleContextSource,
+                                  gap,
+                                  direction,
+                                })
+                              }
+                            />
+                          </div>
+                        )
+                      }
                       if (row.type === 'hunk-header') {
                         const selectionKey = makeHunkSelectionKey(
                           singleFileSelectionKey,
@@ -1097,6 +1372,7 @@ export function ChangesDedicatedReviewView({
                               diff={readyDiff}
                               hunk={row.hunk}
                               file={activeFile}
+                              patchLocked={singlePatchLockedByWhitespace}
                               mutating={mutating}
                               borderTop={vItem.index > 0}
                               lineSelection={
@@ -1138,18 +1414,24 @@ export function ChangesDedicatedReviewView({
                       return (
                         <div
                           key={row.key}
+                          ref={wordWrap ? singleVirtualizer.measureElement : undefined}
+                          data-index={wordWrap ? vItem.index : undefined}
                           style={{
                             position: 'absolute',
                             top: 0,
                             left: 0,
+                            width: wordWrap ? '100%' : undefined,
                             minWidth: '100%',
-                            height: `${vItem.size}px`,
+                            height: wordWrap ? undefined : `${vItem.size}px`,
+                            minHeight: wordWrap ? `${lineHeight}px` : undefined,
                             transform: `translateY(${vItem.start}px)`,
                           }}
                         >
                           <UnifiedLineRow
                             row={row}
                             language={language}
+                            wordWrap={wordWrap}
+                            findHighlight={singleFind.getUnifiedHighlight(vItem.index)}
                             lineSelection={
                               singleLineSelectionEnabled && selectedIndices
                                 ? {
@@ -1169,6 +1451,33 @@ export function ChangesDedicatedReviewView({
 
                     const row = splitRows[vItem.index]
                     if (!row) return null
+                    if (row.type === 'context-expand') {
+                      return (
+                        <div
+                          key={row.key}
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            left: 0,
+                            width: '100%',
+                            height: `${vItem.size}px`,
+                            transform: `translateY(${vItem.start}px)`,
+                          }}
+                        >
+                          <ContextExpandRow
+                            gap={row.gap}
+                            onExpand={(gap, direction) =>
+                              void expandSingleGap({
+                                fileKey: singleFileSelectionKey,
+                                source: singleContextSource,
+                                gap,
+                                direction,
+                              })
+                            }
+                          />
+                        </div>
+                      )
+                    }
                     if (row.type === 'hunk-header') {
                       const selectionKey = makeHunkSelectionKey(
                         singleFileSelectionKey,
@@ -1197,6 +1506,7 @@ export function ChangesDedicatedReviewView({
                             diff={readyDiff}
                             hunk={row.hunk}
                             file={activeFile}
+                            patchLocked={singlePatchLockedByWhitespace}
                             mutating={mutating}
                             borderTop={vItem.index > 0}
                             lineSelection={
@@ -1243,19 +1553,29 @@ export function ChangesDedicatedReviewView({
                     return (
                       <div
                         key={row.key}
-                        onWheel={(event) => handleCodeWheel(splitScrollKey, true, event)}
+                        ref={wordWrap ? singleVirtualizer.measureElement : undefined}
+                        data-index={wordWrap ? vItem.index : undefined}
+                        onWheel={
+                          wordWrap
+                            ? undefined
+                            : (event) => handleCodeWheel(splitScrollKey, true, event)
+                        }
                         style={{
                           position: 'absolute',
                           top: 0,
                           left: 0,
                           width: '100%',
-                          height: `${vItem.size}px`,
+                          height: wordWrap ? undefined : `${vItem.size}px`,
+                          minHeight: wordWrap ? `${lineHeight}px` : undefined,
                           transform: `translateY(${vItem.start}px)`,
                         }}
                       >
                         <SplitLineRow
                           row={row}
                           language={language}
+                          wordWrap={wordWrap}
+                          leftFindHighlight={singleFind.getSplitHighlight(vItem.index, 'left')}
+                          rightFindHighlight={singleFind.getSplitHighlight(vItem.index, 'right')}
                           leftSelection={
                             singleLineSelectionEnabled && splitSelected
                               ? {
@@ -1296,7 +1616,7 @@ export function ChangesDedicatedReviewView({
                                 }
                               : undefined
                           }
-                          scrollInsideCell
+                          scrollInsideCell={!wordWrap}
                           codeScrollKey={splitScrollKey}
                           initialScrollLeft={getInitialScrollLeft(`${splitScrollKey}:L`)}
                           initialScrollLeftRight={getInitialScrollLeft(`${splitScrollKey}:R`)}
@@ -1477,6 +1797,51 @@ export function ChangesDedicatedReviewView({
             })}
           </div>
 
+          <Tooltip content={t('diff.displayOptions.ignoreWhitespace')} side="bottom">
+            <Button
+              variant={ignoreWhitespace ? 'secondary' : 'ghost'}
+              size="sm"
+              aria-pressed={ignoreWhitespace}
+              aria-label={t('diff.displayOptions.ignoreWhitespace')}
+              onClick={() => handleIgnoreWhitespaceChange(!ignoreWhitespace)}
+              className="type-meta-mono h-7 px-2"
+            >
+              -w
+            </Button>
+          </Tooltip>
+
+          <Tooltip content={t('diff.displayOptions.wordWrap')} side="bottom">
+            <Button
+              variant={wordWrap ? 'secondary' : 'ghost'}
+              size="icon-sm"
+              aria-pressed={wordWrap}
+              aria-label={t('diff.displayOptions.wordWrap')}
+              onClick={() => handleWordWrapChange(!wordWrap)}
+              className="h-7 w-7"
+            >
+              <WrapText className="h-3.5 w-3.5" strokeWidth={1.65} />
+            </Button>
+          </Tooltip>
+
+          <Tooltip content={findTooltip} side="bottom">
+            <Button
+              variant={mode === 'single' && singleFind.open ? 'secondary' : 'ghost'}
+              size="icon-sm"
+              aria-label={findTooltip}
+              onClick={() => {
+                if (mode === 'single') {
+                  singleFind.openFind()
+                } else {
+                  findReqSeqRef.current += 1
+                  setAllFindRequest({ seq: findReqSeqRef.current })
+                }
+              }}
+              className="h-7 w-7"
+            >
+              <Search className="h-3.5 w-3.5" strokeWidth={1.65} />
+            </Button>
+          </Tooltip>
+
           <Tooltip content={toggleDrawerTooltip} side="bottom">
             <Button
               variant="secondary"
@@ -1542,6 +1907,75 @@ export function ChangesDedicatedReviewView({
               )}
             </div>
 
+            {scopedFiles.length > 0 && (
+              <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-[var(--border-subtle)] px-2.5">
+                <div className="relative flex min-w-0 flex-1 items-center">
+                  <Search
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-[var(--text-tertiary)]"
+                    strokeWidth={1.65}
+                  />
+                  <input
+                    type="text"
+                    value={drawerQuery}
+                    onChange={(event) => setDrawerQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Escape' && drawerQuery.length > 0) {
+                        event.preventDefault()
+                        event.stopPropagation()
+                        setDrawerQuery('')
+                      }
+                    }}
+                    placeholder={t('workspace.changes.searchPlaceholder')}
+                    aria-label={t('workspace.changes.searchAria')}
+                    className={cn(
+                      'type-compact focus-ring h-7 w-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] pl-7 text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)]',
+                      drawerQuery.length > 0 ? 'pr-6' : 'pr-2',
+                    )}
+                  />
+                  {drawerQuery.length > 0 && (
+                    <Tooltip content={t('workspace.changes.clearSearch')} side="bottom">
+                      <button
+                        type="button"
+                        onClick={() => setDrawerQuery('')}
+                        aria-label={t('workspace.changes.clearSearch')}
+                        className="focus-ring absolute right-1 inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-3 w-3" strokeWidth={1.75} />
+                      </button>
+                    </Tooltip>
+                  )}
+                </div>
+                <Tooltip
+                  content={
+                    drawerViewMode === 'tree'
+                      ? t('workspace.changes.viewModeFlatTooltip')
+                      : t('workspace.changes.viewModeTreeTooltip')
+                  }
+                  side="bottom"
+                >
+                  <Button
+                    variant={drawerViewMode === 'tree' ? 'secondary' : 'ghost'}
+                    size="icon-sm"
+                    aria-pressed={drawerViewMode === 'tree'}
+                    aria-label={
+                      drawerViewMode === 'tree'
+                        ? t('workspace.changes.viewModeFlatTooltip')
+                        : t('workspace.changes.viewModeTreeTooltip')
+                    }
+                    onClick={handleToggleDrawerViewMode}
+                    className="h-7 w-7 shrink-0"
+                  >
+                    {drawerViewMode === 'tree' ? (
+                      <List className="h-3.5 w-3.5" strokeWidth={1.65} />
+                    ) : (
+                      <FolderTree className="h-3.5 w-3.5" strokeWidth={1.65} />
+                    )}
+                  </Button>
+                </Tooltip>
+              </div>
+            )}
+
             <div
               ref={drawerScrollRef}
               className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5"
@@ -1557,6 +1991,19 @@ export function ChangesDedicatedReviewView({
                   <span className="type-meta text-[var(--text-tertiary)]">
                     {t('workspace.changes.cleanListHint')}
                   </span>
+                </div>
+              ) : railRows.length === 0 ? (
+                <div className="space-y-2 py-8 text-center">
+                  <span className="type-meta block text-[var(--text-tertiary)]">
+                    {t('workspace.changes.filterEmptyHint')}
+                  </span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setDrawerQuery('')}
+                  >
+                    {t('workspace.changes.filter.all')}
+                  </Button>
                 </div>
               ) : (
                 <div
@@ -1602,6 +2049,63 @@ export function ChangesDedicatedReviewView({
                       )
                     }
 
+                    if (row.type === 'dir') {
+                      const dirKey = `${row.group}:${row.dirPath}`
+                      return (
+                        <div
+                          key={row.key}
+                          ref={drawerVirtualizer.measureElement}
+                          data-index={vItem.index}
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            left: 0,
+                            width: '100%',
+                            transform: `translateY(${vItem.start}px)`,
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCollapsedDirs((prev) => {
+                                const next = new Set(prev)
+                                if (next.has(dirKey)) {
+                                  next.delete(dirKey)
+                                } else {
+                                  next.add(dirKey)
+                                }
+                                return next
+                              })
+                            }
+                            style={{ paddingLeft: `${10 + row.depth * 14}px` }}
+                            className="focus-ring flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] pr-2.5 text-left text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                          >
+                            {row.collapsed ? (
+                              <ChevronRight
+                                className="h-3.5 w-3.5 shrink-0 text-[var(--text-quaternary)]"
+                                strokeWidth={1.75}
+                              />
+                            ) : (
+                              <ChevronDown
+                                className="h-3.5 w-3.5 shrink-0 text-[var(--text-quaternary)]"
+                                strokeWidth={1.75}
+                              />
+                            )}
+                            <Folder
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="type-meta-mono min-w-0 flex-1 truncate text-[var(--text-secondary)]">
+                              {row.displayName}
+                            </span>
+                            <span className="type-meta-mono shrink-0 tabular-nums text-[var(--text-quaternary)]">
+                              {row.fileCount}
+                            </span>
+                          </button>
+                        </div>
+                      )
+                    }
+
                     const { file, fileKey } = row
                     const { fileName, dirPath, fullPath } = formatCommitFileDisplay(file)
                     const active = fileKey === railActiveKey
@@ -1640,6 +2144,9 @@ export function ChangesDedicatedReviewView({
                               })
                             }
                           }}
+                          style={{
+                            paddingLeft: row.insideTree ? `${10 + row.depth * 14}px` : undefined,
+                          }}
                           className={cn(
                             'focus-ring relative flex min-h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1 text-left cursor-pointer transition-[color,background-color] duration-150 group-hover:pr-9 group-focus-within:pr-9',
                             active
@@ -1666,7 +2173,7 @@ export function ChangesDedicatedReviewView({
                             >
                               {fileName}
                             </span>
-                            {dirPath && (
+                            {dirPath && !row.insideTree && (
                               <span className="type-meta block truncate text-[var(--text-quaternary)]">
                                 {dirPath}
                               </span>
@@ -1766,6 +2273,10 @@ export function ChangesDedicatedReviewView({
             loadingStatus={loadingStatus}
             mutating={mutating}
             diffMode={diffMode}
+            ignoreWhitespace={ignoreWhitespace}
+            wordWrap={wordWrap}
+            findRequest={allFindRequest}
+            onIgnoreWhitespaceChange={handleIgnoreWhitespaceChange}
             diffs={diffs}
             ensureLoaded={ensureLoaded}
             retryFile={retryFile}

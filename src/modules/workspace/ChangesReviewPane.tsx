@@ -60,7 +60,14 @@ import {
   type LinePatchPayload,
   type LineSelectionMap,
 } from './diff-line-patch'
+import { resolveWorkingContextSource } from './diff-context-expand'
 import {
+  DiffFileMetaBadges,
+  IgnoreWhitespaceLockBanner,
+} from './DiffDisplayOptions'
+import { DiffFindBar } from './DiffFindBar'
+import {
+  ContextExpandRow,
   SplitLineRow,
   STATUS_BADGE_CLASSES,
   UnifiedLineRow,
@@ -68,6 +75,7 @@ import {
   useSyncedCodeScroll,
 } from './diff-rows'
 import type { DiffViewMode } from './DiffViewerPane'
+import { useDiffContextExpand, useDiffFindController } from './useDiffEnhancements'
 import {
   imageFormatLabel,
   isImagePath,
@@ -82,6 +90,7 @@ import { detectLanguage } from './syntax'
 const FILE_HEADER_HEIGHT = 44
 const CONFLICT_BANNER_HEIGHT = 56
 const HUNK_HEADER_HEIGHT = 34
+const CONTEXT_EXPAND_HEIGHT = 28
 const NOTICE_HEIGHT = 44
 const IMAGE_PREVIEW_HEIGHT = 360
 const FILE_GAP_HEIGHT = 20
@@ -100,6 +109,10 @@ export interface ChangesReviewPaneProps {
   loadingStatus: boolean
   mutating: boolean
   diffMode: DiffViewMode
+  ignoreWhitespace?: boolean
+  wordWrap?: boolean
+  findRequest?: { seq: number } | null
+  onIgnoreWhitespaceChange?: (next: boolean) => void
   diffs: ReadonlyMap<string, FileDiffState>
   ensureLoaded: (files: readonly StatusFile[]) => void
   retryFile: (file: StatusFile) => void
@@ -192,6 +205,10 @@ export function ChangesReviewPane({
   loadingStatus,
   mutating,
   diffMode,
+  ignoreWhitespace = false,
+  wordWrap = false,
+  findRequest = null,
+  onIgnoreWhitespaceChange,
   diffs,
   ensureLoaded,
   retryFile,
@@ -253,7 +270,15 @@ export function ChangesReviewPane({
     const lookup = new Map<string, { diff: FileDiff; hunk: DiffHunk }>()
     for (const file of files) {
       const readyDiff = getReadyChangeDiff(diffs, file)
-      if (!canSelectLinesInDiff(readyDiff, { fileStatus: file.status }) || !readyDiff) continue
+      if (
+        !canSelectLinesInDiff(readyDiff, {
+          fileStatus: file.status,
+          ignoreWhitespace,
+        }) ||
+        !readyDiff
+      ) {
+        continue
+      }
       const fKey = changeFileKey(file)
       for (const hunk of readyDiff.hunks) {
         const sKey = makeHunkSelectionKey(fKey, hunk.id)
@@ -262,7 +287,7 @@ export function ChangesReviewPane({
       }
     }
     return { validHunkSignatures: sigs, selectableHunksByKey: lookup }
-  }, [diffs, files])
+  }, [diffs, files, ignoreWhitespace])
 
   useEffect(() => {
     setLineSelections((prev) => pruneStaleLineSelections(prev, validHunkSignatures))
@@ -391,6 +416,9 @@ export function ChangesReviewPane({
     files.length > 0 &&
     files.every((file) => isChangeFileExpanded(file, files.length, expandedOverrides))
 
+  const expandResetKey = `${scopeKey}\0${ignoreWhitespace ? '1' : '0'}`
+  const { entries: expandedByFile, expandGap } = useDiffContextExpand(expandResetKey, repoPath)
+
   const { rows, fileHeaderIndexes, fileEndIndexes } = useMemo(
     () =>
       buildChangesReviewRows({
@@ -400,8 +428,9 @@ export function ChangesReviewPane({
         svgSourceKeys,
         diffs,
         mode: diffMode,
+        expandedByFile,
       }),
-    [scopeKey, files, expandedOverrides, svgSourceKeys, diffs, diffMode],
+    [scopeKey, files, expandedOverrides, svgSourceKeys, diffs, diffMode, expandedByFile],
   )
 
   const fileLanguages = useMemo(
@@ -424,6 +453,8 @@ export function ChangesReviewPane({
           return CONFLICT_BANNER_HEIGHT
         case 'hunk-header':
           return HUNK_HEADER_HEIGHT
+        case 'context-expand':
+          return CONTEXT_EXPAND_HEIGHT
         case 'image-preview':
           return IMAGE_PREVIEW_HEIGHT
         case 'notice':
@@ -440,13 +471,32 @@ export function ChangesReviewPane({
     overscan: 16,
   })
 
+  const allFind = useDiffFindController({
+    diffMode,
+    unifiedRows: diffMode === 'unified' ? rows : [],
+    splitRows: diffMode === 'split' ? rows : [],
+    resetKey: expandResetKey,
+    enabled: isVisible && rows.length > 0,
+    scrollToRow: (rowIndex) => {
+      lockedActiveRef.current = null
+      virtualizer.scrollToIndex(rowIndex, { align: 'center' })
+    },
+  })
+
+  const handledFindSeqRef = useRef(0)
+  useEffect(() => {
+    if (!findRequest || findRequest.seq === handledFindSeqRef.current) return
+    handledFindSeqRef.current = findRequest.seq
+    allFind.openFind()
+  }, [allFind, findRequest])
+
   const virtualItems = virtualizer.getVirtualItems()
   const totalListSize = virtualizer.getTotalSize()
 
   useLayoutEffect(() => {
     virtualizer.measure()
     virtualizer.getTotalSize()
-  }, [virtualizer, codeFontSize, diffMode])
+  }, [virtualizer, codeFontSize, diffMode, wordWrap, rows.length])
 
   useLayoutEffect(() => {
     pendingJumpFileKeyRef.current = null
@@ -992,7 +1042,9 @@ export function ChangesReviewPane({
     const svgShowSource = isSvg && svgSourceKeys.has(fileKey)
     const showImageControls = isExpanded && isImage
     const isConflicted = !file.staged && file.status === 'U'
-    const fileStats = resolveChangeFileStats(file, diffs.get(fileKey))
+    const fileDiffState = diffs.get(fileKey)
+    const readyFileDiff = getReadyChangeDiff(diffs, file)
+    const fileStats = resolveChangeFileStats(file, fileDiffState)
     const collapseLabel = !isExpanded ? formatCollapseLabel(collapseReason) : null
 
     return (
@@ -1084,6 +1136,7 @@ export function ChangesReviewPane({
               </span>
             )
           )}
+          <DiffFileMetaBadges diff={readyFileDiff} />
 
           {collapseLabel && (
             <CapsuleBadge variant="muted" className="shrink-0">
@@ -1326,6 +1379,31 @@ export function ChangesReviewPane({
     <div ref={paneRootRef} className="flex min-h-0 min-w-0 flex-1 bg-[var(--bg)]">
       {/* 主审阅滚动区 + 吸顶文件头覆盖层 */}
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        {ignoreWhitespace && (
+          <IgnoreWhitespaceLockBanner
+            onDisable={
+              onIgnoreWhitespaceChange
+                ? () => onIgnoreWhitespaceChange(false)
+                : undefined
+            }
+          />
+        )}
+        {allFind.open && rows.length > 0 && (
+          <div className="absolute right-4 top-3 z-30">
+            <DiffFindBar
+              query={allFind.query}
+              caseSensitive={allFind.caseSensitive}
+              activeIndex={allFind.activeIndex}
+              totalMatches={allFind.totalMatches}
+              focusToken={allFind.focusToken}
+              onQueryChange={allFind.setQuery}
+              onCaseSensitiveChange={allFind.setCaseSensitive}
+              onNext={allFind.goNext}
+              onPrev={allFind.goPrev}
+              onClose={allFind.closeFind}
+            />
+          </div>
+        )}
         <div
           style={{ right: `${scrollbarWidth}px` }}
           className="pointer-events-none absolute left-0 top-0 z-20"
@@ -1442,7 +1520,8 @@ export function ChangesReviewPane({
                 }
 
                 const bodyCardClass = cn(
-                  'h-full overflow-hidden border-x border-[var(--border)] bg-[var(--surface-raised)]',
+                  wordWrap ? 'min-h-full' : 'h-full',
+                  'overflow-hidden border-x border-[var(--border)] bg-[var(--surface-raised)]',
                   row.isLastInFile && 'rounded-b-[var(--radius-subpanel)] border-b',
                 )
 
@@ -1578,9 +1657,48 @@ export function ChangesReviewPane({
                   )
                 }
 
+                if (row.type === 'context-expand') {
+                  const readyDiff = getReadyChangeDiff(diffs, file)
+                  const contextSource = readyDiff
+                    ? resolveWorkingContextSource(file, readyDiff)
+                    : null
+                  return (
+                    <div
+                      key={row.key}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vItem.size}px`,
+                        transform: `translateY(${translateY}px)`,
+                      }}
+                    >
+                      <div className={cardWrapClass}>
+                        <div className={bodyCardClass}>
+                          <ContextExpandRow
+                            gap={row.gap}
+                            onExpand={(gap, direction) =>
+                              void expandGap({
+                                fileKey,
+                                source: contextSource,
+                                gap,
+                                direction,
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )
+                }
+
                 if (row.type === 'hunk-header') {
                   const isFirstContentRow = rows[vItem.index - 1]?.type === 'file-header'
                   const readyDiff = getReadyChangeDiff(diffs, file)
+                  const patchLocked = Boolean(
+                    ignoreWhitespace && readyDiff && !readyDiff.isUntracked && file.status !== 'U',
+                  )
                   const selectionKey = makeHunkSelectionKey(fileKey, row.hunk.id)
                   const canSelect = selectableHunksByKey.has(selectionKey)
                   const selectedIndices = canSelect
@@ -1613,6 +1731,7 @@ export function ChangesReviewPane({
                             diff={readyDiff}
                             hunk={row.hunk}
                             file={file}
+                            patchLocked={patchLocked}
                             mutating={mutating}
                             borderTop={!isFirstContentRow}
                             borderBottom={!row.isLastInFile}
@@ -1668,24 +1787,31 @@ export function ChangesReviewPane({
                 return (
                   <div
                     key={row.key}
+                    ref={wordWrap ? virtualizer.measureElement : undefined}
+                    data-index={wordWrap ? vItem.index : undefined}
                     style={{
                       position: 'absolute',
                       top: 0,
                       left: 0,
                       width: '100%',
-                      height: `${vItem.size}px`,
+                      height: wordWrap ? undefined : `${vItem.size}px`,
+                      minHeight: wordWrap ? `${lineHeight}px` : undefined,
                       transform: `translateY(${translateY}px)`,
                     }}
                   >
                     <div className={cardWrapClass}>
                       <div
                         className={bodyCardClass}
-                        onWheel={(event) => handleCodeWheel(scrollKey, isSplit, event)}
+                        onWheel={
+                          wordWrap ? undefined : (event) => handleCodeWheel(scrollKey, isSplit, event)
+                        }
                       >
                         {row.type === 'line' ? (
                           <UnifiedLineRow
                             row={row.row}
                             language={language}
+                            wordWrap={wordWrap}
+                            findHighlight={allFind.getUnifiedHighlight(vItem.index)}
                             lineSelection={
                               rowSelected
                                 ? {
@@ -1703,7 +1829,7 @@ export function ChangesReviewPane({
                                   }
                                 : undefined
                             }
-                            scrollInsideCell
+                            scrollInsideCell={!wordWrap}
                             codeScrollKey={scrollKey}
                             initialScrollLeft={initialScrollLeft}
                             onCodeScroll={handleCodeScroll}
@@ -1712,6 +1838,9 @@ export function ChangesReviewPane({
                           <SplitLineRow
                             row={row.row}
                             language={language}
+                            wordWrap={wordWrap}
+                            leftFindHighlight={allFind.getSplitHighlight(vItem.index, 'left')}
+                            rightFindHighlight={allFind.getSplitHighlight(vItem.index, 'right')}
                             leftSelection={
                               rowSelected
                                 ? {
@@ -1754,7 +1883,7 @@ export function ChangesReviewPane({
                                   }
                                 : undefined
                             }
-                            scrollInsideCell
+                            scrollInsideCell={!wordWrap}
                             codeScrollKey={scrollKey}
                             initialScrollLeft={initialScrollLeft}
                             initialScrollLeftRight={initialScrollLeftRight}

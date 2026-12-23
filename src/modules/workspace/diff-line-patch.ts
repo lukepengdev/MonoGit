@@ -45,9 +45,9 @@ export function isSelectableDiffLine(line: Pick<DiffLine, 'kind'>): boolean {
  */
 export function canSelectLinesInDiff(
   diff: FileDiff | null,
-  options?: { readOnly?: boolean; fileStatus?: string | null },
+  options?: { readOnly?: boolean; fileStatus?: string | null; ignoreWhitespace?: boolean },
 ): boolean {
-  if (!diff || options?.readOnly) return false
+  if (!diff || options?.readOnly || options?.ignoreWhitespace) return false
   if (diff.isUntracked || diff.isBinary || diff.tooLarge) return false
   if (options?.fileStatus === '?' || options?.fileStatus === 'U') return false
   const trimmedHeader = diff.fileHeader.trim()

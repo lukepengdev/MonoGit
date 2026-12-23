@@ -195,6 +195,16 @@ export interface FileDiff {
   deletions: number
   fileHeader: string
   hunks: DiffHunk[]
+  oldMode?: string
+  newMode?: string
+  eolChange?: 'lf-to-crlf' | 'crlf-to-lf'
+}
+
+export interface FileLinesRangeResult {
+  lines: string[]
+  totalLines: number
+  startLine: number
+  endLine: number
 }
 
 export interface CommitResult {
@@ -229,6 +239,21 @@ export interface CommitSummary {
   subject: string
   body: string
   refs: CommitRef[]
+}
+
+export type CompareMode = 'three-dot' | 'two-dot'
+
+export interface CompareSummary {
+  baseRef: string
+  headRef: string
+  mode: CompareMode
+  baseShortHash: string
+  headShortHash: string
+  mergeBaseHash: string | null
+  mergeBaseShortHash: string | null
+  commits: CommitSummary[]
+  commitsTruncated: boolean
+  files: CommitFileChange[]
 }
 
 export interface CommitLogPage {
@@ -973,6 +998,7 @@ export async function repoDiffFile(
   filePath: string,
   staged: boolean,
   isUntracked: boolean,
+  ignoreWhitespace = false,
 ): Promise<FileDiff> {
   if (!isTauriRuntime()) {
     return {
@@ -994,6 +1020,7 @@ export async function repoDiffFile(
     filePath,
     staged,
     isUntracked,
+    ignoreWhitespace,
   })
 }
 
@@ -1008,9 +1035,37 @@ export type FileBlobSource =
   | 'head'
   | 'commit'
   | 'parent'
+  | 'ref'
   | 'stash'
   | 'stash-parent'
   | 'stash-untracked'
+
+/** 读取指定来源的文本文件区间行（1-indexed 闭区间，单次最多 200 行） */
+export async function repoFileLinesRange(
+  path: string,
+  filePath: string,
+  source: FileBlobSource,
+  startLine: number,
+  endLine: number,
+  hash?: string | null,
+): Promise<FileLinesRangeResult> {
+  if (!isTauriRuntime()) {
+    return {
+      lines: [],
+      totalLines: 0,
+      startLine: 1,
+      endLine: 0,
+    }
+  }
+  return invoke<FileLinesRangeResult>('repo_file_lines_range', {
+    path,
+    filePath,
+    source,
+    hash: hash ?? null,
+    startLine,
+    endLine,
+  })
+}
 
 /** 读取指定来源的文件原始字节（图片预览）；commit / parent 来源需携带提交哈希 */
 export async function repoFileBlob(
@@ -1314,6 +1369,7 @@ export async function repoCommitDiffFile(
   path: string,
   hash: string,
   filePath: string,
+  ignoreWhitespace = false,
 ): Promise<FileDiff> {
   if (!isTauriRuntime()) {
     return {
@@ -1330,7 +1386,75 @@ export async function repoCommitDiffFile(
       hunks: [],
     }
   }
-  return invoke<FileDiff>('repo_commit_diff_file', { path, hash, filePath })
+  return invoke<FileDiff>('repo_commit_diff_file', {
+    path,
+    hash,
+    filePath,
+    ignoreWhitespace,
+  })
+}
+
+export async function repoCompareSummary(
+  path: string,
+  baseRef: string,
+  headRef: string,
+  mode: CompareMode = 'three-dot',
+): Promise<CompareSummary> {
+  if (!isTauriRuntime()) {
+    return {
+      baseRef,
+      headRef,
+      mode,
+      baseShortHash: '0000000',
+      headShortHash: '0000000',
+      mergeBaseHash: null,
+      mergeBaseShortHash: null,
+      commits: [],
+      commitsTruncated: false,
+      files: [],
+    }
+  }
+  return invoke<CompareSummary>('repo_compare_summary', {
+    path,
+    baseRef,
+    headRef,
+    mode,
+  })
+}
+
+export async function repoCompareDiffFile(
+  path: string,
+  baseRef: string,
+  headRef: string,
+  filePath: string,
+  mode: CompareMode = 'three-dot',
+  origPath?: string | null,
+  ignoreWhitespace = false,
+): Promise<FileDiff> {
+  if (!isTauriRuntime()) {
+    return {
+      path: filePath,
+      origPath: origPath ?? null,
+      staged: false,
+      isUntracked: false,
+      isBinary: false,
+      tooLarge: false,
+      byteSize: 0,
+      additions: 0,
+      deletions: 0,
+      fileHeader: '',
+      hunks: [],
+    }
+  }
+  return invoke<FileDiff>('repo_compare_diff_file', {
+    path,
+    baseRef,
+    headRef,
+    filePath,
+    mode,
+    origPath: origPath ?? null,
+    ignoreWhitespace,
+  })
 }
 
 export async function repoBranches(path: string): Promise<BranchInfo[]> {
@@ -1861,6 +1985,7 @@ export async function repoStashDiffFile(
   filePath: string,
   isUntracked: boolean,
   origPath?: string | null,
+  ignoreWhitespace = false,
 ): Promise<FileDiff> {
   if (!isTauriRuntime()) {
     return {
@@ -1883,6 +2008,7 @@ export async function repoStashDiffFile(
     filePath,
     isUntracked,
     origPath: origPath ?? null,
+    ignoreWhitespace,
   })
 }
 
@@ -2368,6 +2494,15 @@ export async function onOpenSettings(handler: () => void): Promise<UnlistenFn> {
     return () => {}
   }
   return listen('monogit://open-settings', () => {
+    handler()
+  })
+}
+
+export async function onFlushDrafts(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {}
+  }
+  return listen('monogit://flush-drafts', () => {
     handler()
   })
 }
