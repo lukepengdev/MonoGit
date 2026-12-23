@@ -19,7 +19,7 @@ function recordIfLocalBranchItem(element: unknown) {
     isValidElement<{ children?: unknown }>(element) &&
     element.type === 'li' &&
     typeof element.key === 'string' &&
-    element.key.startsWith('sb-l:')
+    (element.key.startsWith('sb-l:') || element.key.startsWith('sb-r:'))
   ) {
     capturedListItems.push(element)
   }
@@ -110,29 +110,32 @@ function makeBaseAppShellProps(
 }
 
 interface BranchButtonProps {
-  onClick?: () => void
+  onClick?: (event: { detail: number }) => void
+  onDoubleClick?: (event: { preventDefault: () => void }) => void
   'aria-current'?: string
+  className?: string
+  title?: string
 }
 
-function getLocalBranchButtons(branchName: string): ReactElement<BranchButtonProps>[] {
-  const targetKey = `sb-l:${branchName}`
+function getBranchButtons(prefix: 'sb-l:' | 'sb-r:', branchName: string): ReactElement<BranchButtonProps>[] {
+  const targetKey = `${prefix}${branchName}`
   return capturedListItems
     .filter((item) => item.key === targetKey)
     .map((item) => {
       const firstChild = Children.toArray(item.props.children as ReactElement)[0]
       if (!isValidElement<BranchButtonProps>(firstChild) || firstChild.type !== 'button') {
-        throw new Error(`Expected local branch <button> inside <li key="${targetKey}">`)
+        throw new Error(`Expected branch <button> inside <li key="${targetKey}">`)
       }
       return firstChild
     })
 }
 
-describe('Sidebar & AppShell local branch click handling', () => {
+describe('Sidebar & AppShell branch click & double-click handling', () => {
   beforeEach(() => {
     capturedListItems.length = 0
   })
 
-  it('invokes onFocusBranch with BranchInfo and does not invoke onSwitchBranch when clicking the active local branch via AppShell', () => {
+  it('invokes onFocusBranch with BranchInfo and does not request switch when clicking the active local branch via AppShell', () => {
     const activeBranch = makeBranch({
       name: 'main',
       isCurrent: true,
@@ -142,8 +145,7 @@ describe('Sidebar & AppShell local branch click handling', () => {
     const otherBranch = makeBranch({ name: 'feat/timeline', isCurrent: false })
 
     const onFocusBranch = vi.fn()
-    const onSwitchBranch = vi.fn()
-    const onSwitchWorktree = vi.fn()
+    const onRequestSwitchBranch = vi.fn()
 
     renderToStaticMarkup(
       createElement(
@@ -155,29 +157,31 @@ describe('Sidebar & AppShell local branch click handling', () => {
             branches: [activeBranch, otherBranch],
             isDetached: false,
             onFocusBranch,
-            onSwitchBranch,
-            onSwitchWorktree,
+            onRequestSwitchBranch,
           }),
         ),
       ),
     )
 
-    const [desktopActiveBtn] = getLocalBranchButtons('main')
+    const [desktopActiveBtn] = getBranchButtons('sb-l:', 'main')
     expect(desktopActiveBtn).toBeDefined()
     expect(desktopActiveBtn.props['aria-current']).toBe('true')
 
-    desktopActiveBtn.props.onClick?.()
+    desktopActiveBtn.props.onClick?.({ detail: 1 })
 
     expect(onFocusBranch).toHaveBeenCalledTimes(1)
     expect(onFocusBranch).toHaveBeenCalledWith(activeBranch)
-    expect(onSwitchBranch).not.toHaveBeenCalled()
-    expect(onSwitchWorktree).not.toHaveBeenCalled()
+    expect(onRequestSwitchBranch).not.toHaveBeenCalled()
+
+    // Double-clicking the already-current branch is a no-op
+    desktopActiveBtn.props.onDoubleClick?.({ preventDefault: vi.fn() })
+    expect(onRequestSwitchBranch).not.toHaveBeenCalled()
   })
 
   it('forwards onFocusBranch to both desktop and mobile SidebarContent instances and closes mobile drawer', () => {
     const activeBranch = makeBranch({ name: 'main', isCurrent: true })
     const onFocusBranch = vi.fn()
-    const onSwitchBranch = vi.fn()
+    const onRequestSwitchBranch = vi.fn()
     const onMobileClose = vi.fn()
 
     renderToStaticMarkup(
@@ -192,34 +196,42 @@ describe('Sidebar & AppShell local branch click handling', () => {
             mobileOpen: true,
             onMobileClose,
             onFocusBranch,
-            onSwitchBranch,
+            onRequestSwitchBranch,
           }),
         ),
       ),
     )
 
-    const buttons = getLocalBranchButtons('main')
+    const buttons = getBranchButtons('sb-l:', 'main')
     expect(buttons).toHaveLength(2)
 
-    buttons[0].props.onClick?.()
+    buttons[0].props.onClick?.({ detail: 1 })
     expect(onFocusBranch).toHaveBeenCalledTimes(1)
     expect(onFocusBranch).toHaveBeenNthCalledWith(1, activeBranch)
     expect(onMobileClose).not.toHaveBeenCalled()
 
-    buttons[1].props.onClick?.()
+    buttons[1].props.onClick?.({ detail: 1 })
     expect(onFocusBranch).toHaveBeenCalledTimes(2)
     expect(onFocusBranch).toHaveBeenNthCalledWith(2, activeBranch)
     expect(onMobileClose).toHaveBeenCalledTimes(1)
-    expect(onSwitchBranch).not.toHaveBeenCalled()
+    expect(onRequestSwitchBranch).not.toHaveBeenCalled()
   })
 
-  it('still invokes onSwitchBranch(branch.name) when clicking a non-current local branch (or when HEAD is detached)', () => {
-    const activeBranch = makeBranch({ name: 'main', isCurrent: true })
+  it('single-click inspects non-current/WT/detached branches read-only, while double-click requests branch switch confirmation', () => {
+    const activeBranch = makeBranch({
+      name: 'main',
+      isCurrent: true,
+      worktreePath: '/repos/MonoGit',
+    })
     const featureBranch = makeBranch({ name: 'feat/scroll', isCurrent: false })
+    const worktreeBranch = makeBranch({
+      name: 'agent/sidebar',
+      isCurrent: false,
+      worktreePath: '/repos/MonoGit-wt-sidebar',
+    })
 
     const onFocusBranch = vi.fn()
-    const onSwitchBranch = vi.fn()
-    const onSwitchWorktree = vi.fn()
+    const onRequestSwitchBranch = vi.fn()
 
     renderToStaticMarkup(
       createElement(
@@ -228,25 +240,47 @@ describe('Sidebar & AppShell local branch click handling', () => {
         createElement(
           AppShell,
           makeBaseAppShellProps({
-            branches: [activeBranch, featureBranch],
+            activeWorktreePath: '/repos/MonoGit',
+            branches: [activeBranch, featureBranch, worktreeBranch],
             isDetached: false,
+            focusedBranchKey: 'l:feat/scroll',
             onFocusBranch,
-            onSwitchBranch,
-            onSwitchWorktree,
+            onRequestSwitchBranch,
           }),
         ),
       ),
     )
 
-    const [featureBtn] = getLocalBranchButtons('feat/scroll')
-    featureBtn.props.onClick?.()
+    const [featureBtn] = getBranchButtons('sb-l:', 'feat/scroll')
+    expect(featureBtn.props.className).toContain('bg-[var(--selected)]')
 
-    expect(onSwitchBranch).toHaveBeenCalledTimes(1)
-    expect(onSwitchBranch).toHaveBeenCalledWith('feat/scroll')
-    expect(onFocusBranch).not.toHaveBeenCalled()
-    expect(onSwitchWorktree).not.toHaveBeenCalled()
+    // Single-click is read-only focus
+    featureBtn.props.onClick?.({ detail: 1 })
+    expect(onFocusBranch).toHaveBeenCalledTimes(1)
+    expect(onFocusBranch).toHaveBeenCalledWith(featureBranch)
+    expect(onRequestSwitchBranch).not.toHaveBeenCalled()
 
-    // Detached HEAD: branch marked isCurrent in git metadata is not active (`isCur === false`)
+    // Second click of a double-click (detail === 2) does not re-run onFocusBranch
+    featureBtn.props.onClick?.({ detail: 2 })
+    expect(onFocusBranch).toHaveBeenCalledTimes(1)
+
+    // Double-click triggers switch confirmation request
+    featureBtn.props.onDoubleClick?.({ preventDefault: vi.fn() })
+    expect(onRequestSwitchBranch).toHaveBeenCalledTimes(1)
+    expect(onRequestSwitchBranch).toHaveBeenCalledWith(featureBranch)
+
+    // WT-occupied branch also focuses on single-click and requests switch confirmation on double-click
+    const [wtBtn] = getBranchButtons('sb-l:', 'agent/sidebar')
+    wtBtn.props.onClick?.({ detail: 1 })
+    expect(onFocusBranch).toHaveBeenCalledTimes(2)
+    expect(onFocusBranch).toHaveBeenLastCalledWith(worktreeBranch)
+    expect(onRequestSwitchBranch).toHaveBeenCalledTimes(1)
+
+    wtBtn.props.onDoubleClick?.({ preventDefault: vi.fn() })
+    expect(onRequestSwitchBranch).toHaveBeenCalledTimes(2)
+    expect(onRequestSwitchBranch).toHaveBeenLastCalledWith(worktreeBranch)
+
+    // Detached HEAD: branch marked isCurrent in git metadata is not active (`isCur === false`), so double-click requests switch
     capturedListItems.length = 0
     renderToStaticMarkup(
       createElement(
@@ -258,59 +292,65 @@ describe('Sidebar & AppShell local branch click handling', () => {
             branches: [activeBranch],
             isDetached: true,
             onFocusBranch,
-            onSwitchBranch,
+            onRequestSwitchBranch,
           }),
         ),
       ),
     )
 
-    const [detachedMainBtn] = getLocalBranchButtons('main')
+    const [detachedMainBtn] = getBranchButtons('sb-l:', 'main')
     expect(detachedMainBtn.props['aria-current']).toBeUndefined()
-    detachedMainBtn.props.onClick?.()
-    expect(onSwitchBranch).toHaveBeenCalledTimes(2)
-    expect(onSwitchBranch).toHaveBeenLastCalledWith('main')
-    expect(onFocusBranch).not.toHaveBeenCalled()
+    detachedMainBtn.props.onClick?.({ detail: 1 })
+    expect(onFocusBranch).toHaveBeenCalledTimes(3)
+    expect(onRequestSwitchBranch).toHaveBeenCalledTimes(2)
+
+    detachedMainBtn.props.onDoubleClick?.({ preventDefault: vi.fn() })
+    expect(onRequestSwitchBranch).toHaveBeenCalledTimes(3)
+    expect(onRequestSwitchBranch).toHaveBeenLastCalledWith(activeBranch)
   })
 
-  it('still invokes onSwitchWorktree(branch.worktreePath) when clicking a local branch occupied by another worktree', () => {
-    const activeBranch = makeBranch({
-      name: 'main',
-      isCurrent: true,
-      worktreePath: '/repos/MonoGit',
+  it('single-click inspects remote branches read-only and double-click requests remote checkout dialog', () => {
+    const remoteBranch = makeBranch({
+      name: 'origin/feat/remote',
+      isRemote: true,
+      remoteName: 'origin',
     })
-    const worktreeBranch = makeBranch({
-      name: 'agent/sidebar',
-      isCurrent: false,
-      worktreePath: '/repos/MonoGit-wt-sidebar',
-    })
-
     const onFocusBranch = vi.fn()
-    const onSwitchBranch = vi.fn()
-    const onSwitchWorktree = vi.fn()
+    const onRequestCheckoutRemote = vi.fn()
+    const onRequestSwitchBranch = vi.fn()
 
     renderToStaticMarkup(
       createElement(
         I18nProvider,
         null,
         createElement(
-          AppShell,
-          makeBaseAppShellProps({
-            activeWorktreePath: '/repos/MonoGit',
-            branches: [activeBranch, worktreeBranch],
+          Sidebar,
+          makeBaseSidebarProps({
+            branches: [remoteBranch],
+            focusedBranchKey: 'r:origin/feat/remote',
             onFocusBranch,
-            onSwitchBranch,
-            onSwitchWorktree,
+            onRequestCheckoutRemote,
+            onRequestSwitchBranch,
           }),
         ),
       ),
     )
 
-    const [wtBtn] = getLocalBranchButtons('agent/sidebar')
-    wtBtn.props.onClick?.()
+    const [remoteBtn] = getBranchButtons('sb-r:', 'origin/feat/remote')
+    expect(remoteBtn).toBeDefined()
+    expect(remoteBtn.props.className).toContain('bg-[var(--selected)]')
 
-    expect(onSwitchWorktree).toHaveBeenCalledTimes(1)
-    expect(onSwitchWorktree).toHaveBeenCalledWith('/repos/MonoGit-wt-sidebar')
-    expect(onSwitchBranch).not.toHaveBeenCalled()
-    expect(onFocusBranch).not.toHaveBeenCalled()
+    remoteBtn.props.onClick?.({ detail: 1 })
+    expect(onFocusBranch).toHaveBeenCalledTimes(1)
+    expect(onFocusBranch).toHaveBeenCalledWith(remoteBranch)
+    expect(onRequestCheckoutRemote).not.toHaveBeenCalled()
+    expect(onRequestSwitchBranch).not.toHaveBeenCalled()
+
+    remoteBtn.props.onClick?.({ detail: 2 })
+    expect(onFocusBranch).toHaveBeenCalledTimes(1)
+
+    remoteBtn.props.onDoubleClick?.({ preventDefault: vi.fn() })
+    expect(onRequestCheckoutRemote).toHaveBeenCalledTimes(1)
+    expect(onRequestCheckoutRemote).toHaveBeenCalledWith(remoteBranch)
   })
 })

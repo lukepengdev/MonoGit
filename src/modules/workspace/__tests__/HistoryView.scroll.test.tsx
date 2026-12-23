@@ -11,6 +11,7 @@ import {
 
 const scrollToIndexMock = vi.fn()
 const measureMock = vi.fn()
+let lastTimelineCount = 0
 
 vi.mock('@tanstack/react-virtual', () => ({
   useVirtualizer: (opts: {
@@ -18,6 +19,7 @@ vi.mock('@tanstack/react-virtual', () => ({
     getItemKey?: (index: number) => unknown
   }) => {
     if (opts.getItemKey) {
+      lastTimelineCount = opts.count
       return {
         getVirtualItems: () => [],
         getTotalSize: () => opts.count * 40,
@@ -283,6 +285,8 @@ function installMinimalDom(): MinimalDomHandle {
       windowListeners.get(type)?.delete(cb)
     },
     dispatchEvent: () => true,
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
     requestAnimationFrame: (cb: FrameRequestCallback): number => {
       const id = nextRafId++
       rafQueue.set(id, cb)
@@ -379,6 +383,7 @@ function makeCommit(
   hash: string,
   subject: string,
   refs: CommitSummary['refs'] = [],
+  overrides: Partial<CommitSummary> = {},
 ): CommitSummary {
   return {
     hash,
@@ -390,6 +395,7 @@ function makeCommit(
     subject,
     body: '',
     refs,
+    ...overrides,
   }
 }
 
@@ -398,9 +404,12 @@ const COMMITS: CommitSummary[] = [
     { name: 'main', kind: 'head' },
   ]),
   makeCommit('2222222222222222222222222222222222222222', 'feat: second commit'),
-  makeCommit('3333333333333333333333333333333333333333', 'fix: target branch commit', [
-    { name: 'feat/target', kind: 'local' },
-  ]),
+  makeCommit(
+    '3333333333333333333333333333333333333333',
+    'fix: target branch commit',
+    [{ name: 'feat/target', kind: 'local' }],
+    { authorName: 'Alice', authorEmail: 'alice@example.org' },
+  ),
   makeCommit('4444444444444444444444444444444444444444', 'docs: fourth commit'),
 ]
 
@@ -459,6 +468,7 @@ function buildProps(overrides: Partial<HistoryViewProps> = {}): HistoryViewProps
     onOpenCommitMenu: () => {},
     onOpenBranchMenu: () => {},
     onCopyHash: () => {},
+    onCopyEmail: () => {},
     ...overrides,
   }
 }
@@ -486,6 +496,7 @@ describe('HistoryView virtualizer scroll behavior', () => {
   beforeEach(() => {
     scrollToIndexMock.mockReset()
     measureMock.mockReset()
+    lastTimelineCount = 0
     dom = installMinimalDom()
     container = document.createElement('div')
     document.body.appendChild(container)
@@ -789,5 +800,45 @@ describe('HistoryView virtualizer scroll behavior', () => {
 
     expect(onOpenReview).toHaveBeenCalledTimes(1)
     expect(onOpenReview).toHaveBeenCalledWith('single', 0)
+  })
+
+  it('displays author email in the inspector, supports copying it, and filters commits by authorEmail', () => {
+    const onCopyEmail = vi.fn()
+
+    renderView(
+      buildProps({
+        selectedCommit: COMMITS[2],
+        onCopyEmail,
+      }),
+    )
+
+    // Unfiltered: 1 day-header + 4 commits
+    expect(lastTimelineCount).toBe(5)
+
+    const buttons = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]
+    const emailBtn = buttons.find((btn) =>
+      (btn.textContent ?? '').includes('alice@example.org'),
+    )
+    expect(emailBtn).toBeDefined()
+
+    act(() => {
+      const propsKey = Object.keys(emailBtn!).find((k) => k.startsWith('__reactProps$'))
+      const props = propsKey ? (Reflect.get(emailBtn!, propsKey) as { onClick?: () => void }) : {}
+      props.onClick?.()
+    })
+    expect(onCopyEmail).toHaveBeenCalledTimes(1)
+    expect(onCopyEmail).toHaveBeenCalledWith('alice@example.org')
+
+    const input = container.querySelector('input') as HTMLInputElement | null
+    expect(input).not.toBeNull()
+
+    act(() => {
+      getReactInputProps(input!).onChange?.({
+        target: { value: 'alice@example.org' },
+      } as ChangeEvent<HTMLInputElement>)
+    })
+
+    // Filtered mode removes day headers -> only 1 matching commit row remains
+    expect(lastTimelineCount).toBe(1)
   })
 })

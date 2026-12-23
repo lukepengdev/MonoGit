@@ -27,8 +27,7 @@ export interface BranchPopoverProps {
   loading: boolean
   mutating: boolean
   onOpenPopover?: () => void
-  onSwitchBranch: (name: string) => Promise<boolean>
-  onSwitchWorktree?: (worktreePath: string) => void
+  onRequestSwitchBranch: (branch: BranchInfo) => void
   onCreateBranch: (name: string) => Promise<boolean>
   onRequestCreateBranch: (req?: CreateBranchDialogRequest) => void
   onRequestCheckoutRemote: (branch: BranchInfo) => void
@@ -52,8 +51,7 @@ export function BranchPopover({
   loading,
   mutating,
   onOpenPopover,
-  onSwitchBranch,
-  onSwitchWorktree,
+  onRequestSwitchBranch,
   onCreateBranch,
   onRequestCreateBranch,
   onRequestCheckoutRemote,
@@ -129,7 +127,7 @@ export function BranchPopover({
     onOpenPopover?.()
   }
 
-  const handleSelectBranch = async (branch: BranchInfo) => {
+  const handleSelectBranch = (branch: BranchInfo) => {
     if (mutating) return
     if (branch.isRemote) {
       setOpen(false)
@@ -142,24 +140,9 @@ export function BranchPopover({
       triggerRef.current?.focus()
       return
     }
-    if (
-      branch.worktreePath &&
-      activeWorktreePath &&
-      branch.worktreePath !== activeWorktreePath &&
-      onSwitchWorktree
-    ) {
-      onSwitchWorktree(branch.worktreePath)
-      setOpen(false)
-      setQuery('')
-      triggerRef.current?.focus()
-      return
-    }
-    const ok = await onSwitchBranch(branch.name)
-    if (ok) {
-      setOpen(false)
-      setQuery('')
-      triggerRef.current?.focus()
-    }
+    setOpen(false)
+    setQuery('')
+    onRequestSwitchBranch(branch)
   }
 
   const handleQuickCreate = async () => {
@@ -177,8 +160,8 @@ export function BranchPopover({
       event.preventDefault()
       if (canQuickCreateBranch) {
         void handleQuickCreate()
-      } else if (filteredBranches.length === 1 && !filteredBranches[0].isCurrent) {
-        void handleSelectBranch(filteredBranches[0])
+      } else if (filteredBranches.length === 1 && !(filteredBranches[0].isCurrent && !isDetached)) {
+        handleSelectBranch(filteredBranches[0])
       }
     }
   }
@@ -317,7 +300,7 @@ export function BranchPopover({
                       <button
                         type="button"
                         disabled={mutating}
-                        onClick={() => void handleSelectBranch(branch)}
+                        onClick={() => handleSelectBranch(branch)}
                         onContextMenu={(event) => {
                           event.preventDefault()
                           event.stopPropagation()

@@ -28,10 +28,10 @@ export interface SidebarProps {
   branches?: readonly BranchInfo[]
   isDetached?: boolean
   activeWorktreePath?: string | null
+  focusedBranchKey?: string | null
   onSelectView: (view: WorkspaceViewId) => void
-  onSwitchBranch?: (branchName: string) => void
-  onSwitchWorktree?: (worktreePath: string) => void
   onFocusBranch?: (branch: BranchInfo) => void
+  onRequestSwitchBranch?: (branch: BranchInfo) => void
   onRequestCreateBranch?: () => void
   onRequestCheckoutRemote?: (branch: BranchInfo) => void
   onOpenBranchMenu?: (
@@ -52,10 +52,10 @@ function SidebarContent({
   branches = [],
   isDetached = false,
   activeWorktreePath = null,
+  focusedBranchKey = null,
   onSelectView,
-  onSwitchBranch,
-  onSwitchWorktree,
   onFocusBranch,
+  onRequestSwitchBranch,
   onRequestCreateBranch,
   onRequestCheckoutRemote,
   onOpenBranchMenu,
@@ -265,6 +265,15 @@ function SidebarContent({
                             activeWorktreePath &&
                             branch.worktreePath !== activeWorktreePath,
                         )
+                        const isFocused = focusedBranchKey === `l:${branch.name}`
+                        const branchTitle = isCur
+                          ? t('shell.sidebar.currentBranchHint', { name: branch.name })
+                          : occupiedElsewhere && branch.worktreePath
+                            ? t('shell.sidebar.branchWtClickHint', {
+                                name: branch.name,
+                                path: branch.worktreePath,
+                              })
+                            : t('shell.sidebar.branchClickHint', { name: branch.name })
 
                         return (
                           <li key={`sb-l:${branch.name}`} className="group relative flex items-center">
@@ -272,17 +281,16 @@ function SidebarContent({
                               type="button"
                               aria-haspopup="menu"
                               aria-current={isCur ? 'true' : undefined}
-                              onClick={() => {
-                                if (isCur) {
-                                  onFocusBranch?.(branch)
-                                  onClose?.()
-                                  return
-                                }
-                                if (occupiedElsewhere && branch.worktreePath) {
-                                  onSwitchWorktree?.(branch.worktreePath)
-                                } else {
-                                  onSwitchBranch?.(branch.name)
-                                }
+                              title={branchTitle}
+                              onClick={(event) => {
+                                if (event.detail > 1) return
+                                onFocusBranch?.(branch)
+                                onClose?.()
+                              }}
+                              onDoubleClick={(event) => {
+                                event.preventDefault()
+                                if (isCur) return
+                                onRequestSwitchBranch?.(branch)
                                 onClose?.()
                               }}
                               onKeyDown={(event) => {
@@ -308,11 +316,13 @@ function SidebarContent({
                                 )
                               }}
                               className={cn(
-                                'focus-ring flex min-h-7 w-full items-start justify-between gap-1.5 rounded-[var(--radius-xs)] border px-2 py-1 pr-7 text-left cursor-pointer',
+                                'focus-ring flex min-h-7 w-full items-start justify-between gap-1.5 rounded-[var(--radius-xs)] border border-transparent px-2 py-1 pr-7 text-left cursor-pointer',
                                 'transition-[color,background-color,border-color] duration-150',
-                                isCur
-                                  ? 'border-transparent bg-transparent text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-                                  : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                                isFocused
+                                  ? 'bg-[var(--selected)] text-[var(--text-primary)]'
+                                  : isCur
+                                    ? 'bg-transparent text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                                    : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                               )}
                             >
                               <span className="flex min-w-0 flex-1 items-start gap-1.5">
@@ -410,78 +420,95 @@ function SidebarContent({
 
                     {!remoteBranchesCollapsed && (
                       <ul className="mt-0.5 space-y-0.5" role="list">
-                        {remoteBranches.map((branch) => (
-                          <li key={`sb-r:${branch.name}`} className="group relative flex items-center">
-                            <button
-                              type="button"
-                              aria-haspopup="menu"
-                              onClick={() => {
-                                onRequestCheckoutRemote?.(branch)
-                                onClose?.()
-                              }}
-                              onKeyDown={(event) => {
-                                if (event.shiftKey && event.key === 'F10') {
-                                  event.preventDefault()
-                                  const rect = event.currentTarget.getBoundingClientRect()
-                                  onOpenBranchMenu?.(
-                                    branch,
-                                    rect.right + 4,
-                                    rect.bottom + 4,
-                                    event.currentTarget,
-                                  )
-                                }
-                              }}
-                              onContextMenu={(event) => {
-                                event.preventDefault()
-                                event.stopPropagation()
-                                onOpenBranchMenu?.(
-                                  branch,
-                                  event.clientX,
-                                  event.clientY,
-                                  event.currentTarget,
-                                )
-                              }}
-                              className="focus-ring flex min-h-7 w-full items-start gap-1.5 rounded-[var(--radius-xs)] border border-transparent px-2 py-1 pr-7 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                            >
-                              <Cloud
-                                aria-hidden="true"
-                                className="mt-[3px] h-3.5 w-3.5 shrink-0"
-                                strokeWidth={1.65}
-                              />
-                              <span className="type-compact min-w-0 flex-1 font-mono [overflow-wrap:anywhere]">
-                                {branch.name}
-                              </span>
-                            </button>
-
-                            <Tooltip
-                              content={t('shell.sidebar.branchActionsAria', {
-                                name: branch.name,
-                              })}
-                              side="right"
-                            >
+                        {remoteBranches.map((branch) => {
+                          const isFocused = focusedBranchKey === `r:${branch.name}`
+                          return (
+                            <li key={`sb-r:${branch.name}`} className="group relative flex items-center">
                               <button
                                 type="button"
                                 aria-haspopup="menu"
-                                aria-label={t('shell.sidebar.branchActionsAria', {
+                                title={t('shell.sidebar.remoteBranchClickHint', {
                                   name: branch.name,
                                 })}
                                 onClick={(event) => {
+                                  if (event.detail > 1) return
+                                  onFocusBranch?.(branch)
+                                  onClose?.()
+                                }}
+                                onDoubleClick={(event) => {
+                                  event.preventDefault()
+                                  onRequestCheckoutRemote?.(branch)
+                                  onClose?.()
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.shiftKey && event.key === 'F10') {
+                                    event.preventDefault()
+                                    const rect = event.currentTarget.getBoundingClientRect()
+                                    onOpenBranchMenu?.(
+                                      branch,
+                                      rect.right + 4,
+                                      rect.bottom + 4,
+                                      event.currentTarget,
+                                    )
+                                  }
+                                }}
+                                onContextMenu={(event) => {
+                                  event.preventDefault()
                                   event.stopPropagation()
-                                  const rect = event.currentTarget.getBoundingClientRect()
                                   onOpenBranchMenu?.(
                                     branch,
-                                    rect.right + 4,
-                                    rect.bottom + 4,
+                                    event.clientX,
+                                    event.clientY,
                                     event.currentTarget,
                                   )
                                 }}
-                                className="focus-ring absolute right-1 top-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                                className={cn(
+                                  'focus-ring flex min-h-7 w-full items-start gap-1.5 rounded-[var(--radius-xs)] border border-transparent px-2 py-1 pr-7 text-left transition-[color,background-color] duration-150 cursor-pointer',
+                                  isFocused
+                                    ? 'bg-[var(--selected)] text-[var(--text-primary)]'
+                                    : 'text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                                )}
                               >
-                                <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
+                                <Cloud
+                                  aria-hidden="true"
+                                  className="mt-[3px] h-3.5 w-3.5 shrink-0"
+                                  strokeWidth={1.65}
+                                />
+                                <span className="type-compact min-w-0 flex-1 font-mono [overflow-wrap:anywhere]">
+                                  {branch.name}
+                                </span>
                               </button>
-                            </Tooltip>
-                          </li>
-                        ))}
+
+                              <Tooltip
+                                content={t('shell.sidebar.branchActionsAria', {
+                                  name: branch.name,
+                                })}
+                                side="right"
+                              >
+                                <button
+                                  type="button"
+                                  aria-haspopup="menu"
+                                  aria-label={t('shell.sidebar.branchActionsAria', {
+                                    name: branch.name,
+                                  })}
+                                  onClick={(event) => {
+                                    event.stopPropagation()
+                                    const rect = event.currentTarget.getBoundingClientRect()
+                                    onOpenBranchMenu?.(
+                                      branch,
+                                      rect.right + 4,
+                                      rect.bottom + 4,
+                                      event.currentTarget,
+                                    )
+                                  }}
+                                  className="focus-ring absolute right-1 top-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                                >
+                                  <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
+                                </button>
+                              </Tooltip>
+                            </li>
+                          )
+                        })}
                       </ul>
                     )}
                   </div>

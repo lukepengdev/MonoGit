@@ -8,6 +8,7 @@ import {
 } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -71,6 +72,7 @@ export interface CommitReviewPaneProps {
   onFocusSingleFile?: (fileIndex: number) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
+  onCopyEmail?: (email: string) => void
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -140,6 +142,7 @@ export function CommitReviewPane({
   onFocusSingleFile,
   onCopyPath,
   onRevealPath,
+  onCopyEmail,
 }: CommitReviewPaneProps) {
   const { locale, t } = useI18n()
   const { uiFontSize, codeFontSize } = useTheme()
@@ -168,6 +171,26 @@ export function CommitReviewPane({
 
   const [headerHeight, setHeaderHeight] = useState(0)
   const [scrollbarWidth, setScrollbarWidth] = useState(0)
+  const [copiedEmail, setCopiedEmail] = useState(false)
+  const copiedEmailTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    setCopiedEmail(false)
+    if (copiedEmailTimerRef.current !== null) {
+      window.clearTimeout(copiedEmailTimerRef.current)
+      copiedEmailTimerRef.current = null
+    }
+  }, [commit.hash])
+
+  useEffect(
+    () => () => {
+      if (copiedEmailTimerRef.current !== null) {
+        window.clearTimeout(copiedEmailTimerRef.current)
+        copiedEmailTimerRef.current = null
+      }
+    },
+    [],
+  )
 
   const { diffs, ensureLoaded, retryFile } = useCommitFileDiffs(repoPath, commit.hash)
   const [compareMode, setCompareMode] = useImageCompareMode()
@@ -925,9 +948,44 @@ export function CommitReviewPane({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          <span className="type-meta tabular-nums text-[var(--text-tertiary)]">
-            {commit.authorName} · {formatCommitDate(commit.authoredAt, locale)}
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <span className="type-meta flex flex-wrap items-center gap-1.5 tabular-nums text-[var(--text-tertiary)]">
+            <span className="font-medium text-[var(--text-secondary)]">{commit.authorName}</span>
+            {commit.authorEmail &&
+              (onCopyEmail ? (
+                <Tooltip content={t('workspace.history.copyEmail')} side="bottom">
+                  <button
+                    type="button"
+                    aria-label={t('workspace.history.copyEmail')}
+                    onClick={() => {
+                      onCopyEmail(commit.authorEmail)
+                      setCopiedEmail(true)
+                      if (copiedEmailTimerRef.current !== null) {
+                        window.clearTimeout(copiedEmailTimerRef.current)
+                      }
+                      copiedEmailTimerRef.current = window.setTimeout(() => {
+                        copiedEmailTimerRef.current = null
+                        setCopiedEmail(false)
+                      }, 1400)
+                    }}
+                    className="focus-ring inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-1 py-0.5 font-mono text-[var(--text-quaternary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <span>&lt;{commit.authorEmail}&gt;</span>
+                    {copiedEmail && (
+                      <Check
+                        className="h-3 w-3 shrink-0 text-[var(--success)]"
+                        strokeWidth={1.75}
+                      />
+                    )}
+                  </button>
+                </Tooltip>
+              ) : (
+                <span className="font-mono text-[var(--text-quaternary)]">
+                  &lt;{commit.authorEmail}&gt;
+                </span>
+              ))}
+            <span aria-hidden="true">·</span>
+            <span>{formatCommitDate(commit.authoredAt, locale)}</span>
           </span>
           {commitFiles.length > 0 && (
             <Button

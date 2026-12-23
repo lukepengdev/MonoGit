@@ -87,6 +87,7 @@ export interface HistoryViewProps {
     triggerEl: HTMLElement | null,
   ) => void
   onCopyHash: (hash: string) => void
+  onCopyEmail?: (email: string) => void
 }
 
 const COMMIT_ROW_HEIGHT = 40
@@ -250,6 +251,7 @@ export function HistoryView({
   onOpenCommitMenu,
   onOpenBranchMenu,
   onCopyHash,
+  onCopyEmail,
 }: HistoryViewProps) {
   const { locale, t } = useI18n()
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -257,7 +259,9 @@ export function HistoryView({
   const searchInputRef = useRef<HTMLInputElement>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [copiedHash, setCopiedHash] = useState(false)
+  const [copiedEmail, setCopiedEmail] = useState(false)
   const copiedTimerRef = useRef<number | null>(null)
+  const copiedEmailTimerRef = useRef<number | null>(null)
   const handledScrollSeqRef = useRef<number>(0)
   const pendingScrollRafRef = useRef<number | null>(null)
   const visibilityRestoreRafRef = useRef<number | null>(null)
@@ -273,12 +277,17 @@ export function HistoryView({
 
   useEffect(() => {
     setCopiedHash(false)
+    setCopiedEmail(false)
     if (filesScrollRef.current) {
       filesScrollRef.current.scrollTop = 0
     }
     if (copiedTimerRef.current !== null) {
       window.clearTimeout(copiedTimerRef.current)
       copiedTimerRef.current = null
+    }
+    if (copiedEmailTimerRef.current !== null) {
+      window.clearTimeout(copiedEmailTimerRef.current)
+      copiedEmailTimerRef.current = null
     }
   }, [selectedCommit?.hash])
 
@@ -287,6 +296,10 @@ export function HistoryView({
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current)
         copiedTimerRef.current = null
+      }
+      if (copiedEmailTimerRef.current !== null) {
+        window.clearTimeout(copiedEmailTimerRef.current)
+        copiedEmailTimerRef.current = null
       }
     },
     [],
@@ -321,6 +334,7 @@ export function HistoryView({
         c.shortHash.toLowerCase().includes(trimmedQuery) ||
         c.hash.toLowerCase().startsWith(trimmedQuery) ||
         c.authorName.toLowerCase().includes(trimmedQuery) ||
+        c.authorEmail.toLowerCase().includes(trimmedQuery) ||
         c.refs.some((r) => r.name.toLowerCase().includes(trimmedQuery)),
     )
   }, [commits, isFiltered, trimmedQuery])
@@ -878,7 +892,14 @@ export function HistoryView({
                         )}
                       </span>
 
-                      <span className="hidden w-[104px] shrink-0 truncate type-meta text-[var(--text-tertiary)] lg:inline-block">
+                      <span
+                        title={
+                          commit.authorEmail
+                            ? `${commit.authorName} <${commit.authorEmail}>`
+                            : commit.authorName
+                        }
+                        className="hidden w-[104px] shrink-0 truncate type-meta text-[var(--text-tertiary)] lg:inline-block"
+                      >
                         {commit.authorName}
                       </span>
                       <span className="w-[66px] shrink-0 font-mono type-meta text-[var(--text-quaternary)]">
@@ -1012,26 +1033,60 @@ export function HistoryView({
                 </div>
               )}
 
-              <div className="type-meta mt-3 flex flex-wrap items-center gap-2 text-[var(--text-tertiary)]">
+              <div className="mt-3 flex items-start gap-2.5">
                 <span
                   aria-hidden="true"
-                  className="type-badge inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-pill)] bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
+                  className="type-badge mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-pill)] bg-[var(--accent)] font-semibold text-[var(--on-accent)]"
                 >
                   {(selectedCommit.authorName.trim()[0] || '?').toUpperCase()}
                 </span>
-                <span className="font-medium text-[var(--text-secondary)]">
-                  {selectedCommit.authorName}
-                </span>
-                <span aria-hidden="true" className="text-[var(--text-quaternary)]">
-                  ·
-                </span>
-                <span className="font-mono tabular-nums">
-                  {formatCompactCommitDate(selectedCommit.authoredAt)}
-                </span>
-                <span aria-hidden="true" className="text-[var(--text-quaternary)]">
-                  ·
-                </span>
-                <span>{formatRelativeTime(selectedCommit.authoredAt, locale)}</span>
+                <div className="min-w-0 flex-1">
+                  <div className="type-meta flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[var(--text-tertiary)]">
+                    <span className="font-medium text-[var(--text-secondary)]">
+                      {selectedCommit.authorName}
+                    </span>
+                    <span aria-hidden="true" className="text-[var(--text-quaternary)]">
+                      ·
+                    </span>
+                    <span className="font-mono tabular-nums">
+                      {formatCompactCommitDate(selectedCommit.authoredAt)}
+                    </span>
+                    <span aria-hidden="true" className="text-[var(--text-quaternary)]">
+                      ·
+                    </span>
+                    <span>{formatRelativeTime(selectedCommit.authoredAt, locale)}</span>
+                  </div>
+
+                  {selectedCommit.authorEmail && (
+                    <Tooltip content={t('workspace.history.copyEmail')} side="bottom">
+                      <button
+                        type="button"
+                        title={selectedCommit.authorEmail}
+                        aria-label={t('workspace.history.copyEmail')}
+                        onClick={() => {
+                          onCopyEmail?.(selectedCommit.authorEmail)
+                          setCopiedEmail(true)
+                          if (copiedEmailTimerRef.current !== null) {
+                            window.clearTimeout(copiedEmailTimerRef.current)
+                          }
+                          copiedEmailTimerRef.current = window.setTimeout(() => {
+                            copiedEmailTimerRef.current = null
+                            setCopiedEmail(false)
+                          }, 1400)
+                        }}
+                        className="focus-ring type-meta-mono mt-0.5 -ml-1 inline-flex max-w-full items-center gap-1 rounded-[var(--radius-xs)] px-1 py-0.5 text-[var(--text-quaternary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <span className="truncate">{selectedCommit.authorEmail}</span>
+                        {copiedEmail && (
+                          <Check
+                            className="h-3 w-3 shrink-0 text-[var(--success)]"
+                            strokeWidth={1.75}
+                          />
+                        )}
+                      </button>
+                    </Tooltip>
+                  )}
+                </div>
               </div>
 
               <div className="mt-3 flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-3">

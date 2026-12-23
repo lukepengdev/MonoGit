@@ -120,6 +120,7 @@ export interface WorkspaceViewProps {
     triggerEl: HTMLElement | null,
   ) => void
   onCopyHash: (hash: string) => void
+  onCopyEmail?: (email: string) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
 }
@@ -203,6 +204,7 @@ export function WorkspaceView({
   onOpenCommitMenu,
   onOpenBranchMenu,
   onCopyHash,
+  onCopyEmail,
   onCopyPath,
   onRevealPath,
 }: WorkspaceViewProps) {
@@ -340,6 +342,7 @@ export function WorkspaceView({
           onOpenCommitMenu={onOpenCommitMenu}
           onOpenBranchMenu={onOpenBranchMenu}
           onCopyHash={onCopyHash}
+          onCopyEmail={onCopyEmail}
         />
       ) : activeView === 'worktrees' ? (
         <WorktreesView

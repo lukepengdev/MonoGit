@@ -722,3 +722,197 @@ export function MergeDialog({
     </Dialog>
   )
 }
+
+export type SwitchBranchDialogRequest =
+  | { kind: 'checkout'; branch: BranchInfo }
+  | { kind: 'worktree'; branch: BranchInfo; worktreePath: string }
+
+export interface SwitchBranchDialogProps {
+  request: SwitchBranchDialogRequest | null
+  currentBranchLabel: string
+  isDetached: boolean
+  dirtyCount: number
+  isMerging: boolean
+  mutating: boolean
+  onClose: () => void
+  onConfirm: (request: SwitchBranchDialogRequest) => Promise<boolean>
+}
+
+/**
+ * 切换本地分支或跳转对应 Worktree 的二次确认弹窗（MW-L3）：
+ * 默认焦点落在取消按钮，明确告知本地磁盘文件或工作树上下文的切换影响。
+ */
+export function SwitchBranchDialog({
+  request,
+  currentBranchLabel,
+  isDetached,
+  dirtyCount,
+  isMerging,
+  mutating,
+  onClose,
+  onConfirm,
+}: SwitchBranchDialogProps) {
+  const { t } = useI18n()
+  const cancelRef = useRef<HTMLButtonElement>(null)
+  const lastRequestRef = useRef<SwitchBranchDialogRequest | null>(null)
+  if (request) {
+    lastRequestRef.current = request
+  }
+  const displayRequest = request ?? lastRequestRef.current
+  const isWorktree = displayRequest?.kind === 'worktree'
+  const targetBranch = displayRequest?.branch
+
+  const currentDisplay = isDetached
+    ? `${currentBranchLabel || 'HEAD'} (${t('branch.detachedLabel')})`
+    : currentBranchLabel || 'HEAD'
+
+  const targetDisplay = targetBranch
+    ? targetBranch.commitHash
+      ? `${targetBranch.name} (${targetBranch.commitHash})`
+      : targetBranch.name
+    : ''
+
+  const warningText = isMerging
+    ? t('branch.switch.mergingWarning')
+    : dirtyCount > 0
+      ? t('branch.switch.dirtyWarning', { count: dirtyCount })
+      : null
+
+  return (
+    <Dialog
+      open={request !== null}
+      onOpenChange={(next) => {
+        if (!next && !mutating) onClose()
+      }}
+      title={
+        displayRequest
+          ? isWorktree
+            ? t('branch.switch.worktreeTitle', { name: displayRequest.branch.name })
+            : t('branch.switch.title', { name: displayRequest.branch.name })
+          : ''
+      }
+      size="sm"
+      initialFocusRef={cancelRef}
+      footer={
+        <>
+          <Button
+            ref={cancelRef}
+            variant="secondary"
+            size="md"
+            disabled={mutating}
+            onClick={onClose}
+          >
+            {t('ui.cancel')}
+          </Button>
+          <Button
+            variant="primary"
+            size="md"
+            isLoading={mutating}
+            disabled={!request}
+            onClick={() => {
+              if (!request) return
+              void onConfirm(request).then((ok) => {
+                if (ok) onClose()
+              })
+            }}
+          >
+            {isWorktree
+              ? t('branch.switch.confirmWorktreeAction')
+              : t('branch.switch.confirmAction')}
+          </Button>
+        </>
+      }
+    >
+      {displayRequest && targetBranch && (
+        <div className="space-y-3.5">
+          {displayRequest.kind === 'worktree' ? (
+            <>
+              <dl className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
+                <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
+                  <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
+                    {t('branch.switch.targetLabel')}
+                  </dt>
+                  <dd className="type-meta-mono min-w-0 break-words text-right text-[var(--text-primary)]">
+                    {targetDisplay}
+                  </dd>
+                </div>
+                <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
+                  <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
+                    {t('branch.switch.worktreePathLabel')}
+                  </dt>
+                  <dd className="type-meta-mono min-w-0 break-all text-right text-[var(--text-primary)]">
+                    {displayRequest.worktreePath}
+                  </dd>
+                </div>
+              </dl>
+
+              <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--info-border)] bg-[var(--info-soft)] px-3.5 py-2.5">
+                <Eyebrow className="text-[var(--info)]">WORKTREE</Eyebrow>
+                <p className="type-compact text-[var(--text-primary)]">
+                  {t('branch.switch.worktreeNote')}
+                </p>
+              </div>
+            </>
+          ) : (
+            <>
+              <dl className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
+                <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
+                  <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
+                    {t('branch.switch.currentLabel')}
+                  </dt>
+                  <dd className="type-meta-mono min-w-0 break-words text-right text-[var(--text-primary)]">
+                    {currentDisplay}
+                  </dd>
+                </div>
+                <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
+                  <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
+                    {t('branch.switch.targetLabel')}
+                  </dt>
+                  <dd className="type-meta-mono min-w-0 break-words text-right text-[var(--text-primary)]">
+                    {targetDisplay}
+                  </dd>
+                </div>
+                {targetBranch.commitSubject && (
+                  <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
+                    <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
+                      {t('branch.switch.latestCommitLabel')}
+                    </dt>
+                    <dd className="type-compact min-w-0 break-words text-right text-[var(--text-secondary)]">
+                      {targetBranch.commitSubject}
+                    </dd>
+                  </div>
+                )}
+                <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
+                  <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
+                    {t('branch.merge.workspaceLabel')}
+                  </dt>
+                  <dd
+                    className={cn(
+                      'type-compact-medium min-w-0 text-right',
+                      dirtyCount > 0 ? 'text-[var(--warning)]' : 'text-[var(--success)]',
+                    )}
+                  >
+                    {dirtyCount > 0
+                      ? t('branch.merge.workspaceDirty', { count: dirtyCount })
+                      : t('branch.merge.workspaceClean')}
+                  </dd>
+                </div>
+              </dl>
+
+              <p className="type-compact text-[var(--text-secondary)]">
+                {t('branch.switch.diskNote')}
+              </p>
+
+              {warningText && (
+                <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+                  <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
+                  <p className="type-compact text-[var(--text-primary)]">{warningText}</p>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </Dialog>
+  )
+}
