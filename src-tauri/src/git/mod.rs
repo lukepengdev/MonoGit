@@ -34,13 +34,19 @@ use log::{
     CommitFileChange, CommitLogPage,
 };
 use stash::{parse_stash_list, validate_stash_ref, StashEntry};
-use status::{parse_porcelain_v2_z, RepoStatus};
+use status::{
+    count_changed_paths, parse_last_commit_line, parse_porcelain_v2_z, RepoStatus,
+    RepoStatusSummary,
+};
 use worktree::{count_porcelain_v1_z_changes, parse_worktree_list_porcelain_z, WorktreeInfo};
 
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REFSPECS_PER_PUSH: usize = 50;
+const STATUS_SUMMARY_CONCURRENCY: usize = 4;
+/// 单次批量状态摘要最多处理的仓库数
+pub const MAX_STATUS_SUMMARY_PATHS: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -224,6 +230,81 @@ impl GitService {
             status.merge_message = merge_message;
         }
         Ok(status)
+    }
+
+    /// 批量读取仓库状态摘要：每批最多并发 4 个仓库，单仓失败不影响其他仓库。
+    pub async fn status_summaries(&self, paths: &[String]) -> Vec<RepoStatusSummary> {
+        let mut summaries = Vec::with_capacity(paths.len());
+        for chunk in paths.chunks(STATUS_SUMMARY_CONCURRENCY) {
+            let (first, second, third, fourth) = tokio::join!(
+                self.status_summary_slot(chunk.first()),
+                self.status_summary_slot(chunk.get(1)),
+                self.status_summary_slot(chunk.get(2)),
+                self.status_summary_slot(chunk.get(3)),
+            );
+            summaries.extend([first, second, third, fourth].into_iter().flatten());
+        }
+        summaries
+    }
+
+    async fn status_summary_slot(&self, path: Option<&String>) -> Option<RepoStatusSummary> {
+        match path {
+            Some(path) => Some(self.status_summary(path).await),
+            None => None,
+        }
+    }
+
+    async fn status_summary(&self, raw_path: &str) -> RepoStatusSummary {
+        let trimmed = raw_path.trim();
+        let repo_path = Path::new(trimmed);
+        if let Err(err) = self.ensure_repo_dir(repo_path) {
+            return RepoStatusSummary::failed(trimmed, err);
+        }
+
+        let status_bytes = match self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => return RepoStatusSummary::failed(trimmed, err),
+        };
+        let status = parse_porcelain_v2_z(&status_bytes);
+
+        // 空仓库没有提交时 log 会失败，按无提交时间处理
+        let (last_commit_at, short_hash) = match self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["log", "-1", "--format=%ct%x1f%h"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(bytes) => parse_last_commit_line(&String::from_utf8_lossy(&bytes)),
+            Err(_) => (None, None),
+        };
+
+        let branch = if status.is_detached {
+            short_hash
+        } else if status.branch.is_empty() {
+            None
+        } else {
+            Some(status.branch.clone())
+        };
+
+        RepoStatusSummary {
+            path: trimmed.to_string(),
+            branch,
+            is_detached: status.is_detached,
+            ahead: status.ahead,
+            behind: status.behind,
+            change_count: count_changed_paths(&status),
+            last_commit_at,
+            error: None,
+        }
     }
 
     pub async fn diff_file(
@@ -2574,6 +2655,44 @@ mod tests {
             .unwrap();
         assert_eq!(root_diff.additions, 1);
         assert_eq!(root_diff.hunks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn status_summaries_report_changes_commit_time_and_per_repo_errors() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        let empty = git
+            .status_summaries(&[dir.path().to_string_lossy().into_owned()])
+            .await;
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].error.is_none());
+        assert_eq!(empty[0].last_commit_at, None);
+
+        std::fs::write(dir.path().join("a.txt"), b"one").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: init").await.unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"two").unwrap();
+        std::fs::write(dir.path().join("新文件.txt"), b"new").unwrap();
+
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        let repo = dir.path().to_string_lossy().into_owned();
+        let paths = vec![repo.clone(), missing.clone(), repo.clone(), repo.clone(), repo.clone()];
+        let summaries = git.status_summaries(&paths).await;
+        assert_eq!(summaries.len(), paths.len());
+
+        let ok = &summaries[0];
+        assert_eq!(ok.path, repo);
+        assert!(ok.error.is_none());
+        assert!(!ok.is_detached);
+        assert!(ok.branch.is_some());
+        assert_eq!(ok.change_count, 2);
+        assert!(ok.last_commit_at.unwrap_or(0) > 0);
+
+        assert_eq!(summaries[1].path, missing);
+        assert!(summaries[1].error.is_some());
+        assert_eq!(summaries[4], summaries[0]);
     }
 
     #[tokio::test]

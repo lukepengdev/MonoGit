@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -60,6 +61,60 @@ pub struct RepoStatus {
     pub behind: u32,
     pub staged: Vec<StatusFile>,
     pub unstaged: Vec<StatusFile>,
+}
+
+/// 总览台与仓库标签使用的轻量仓库状态摘要；单仓失败时以 error 字段返回，不影响同批其他仓库。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoStatusSummary {
+    pub path: String,
+    pub branch: Option<String>,
+    pub is_detached: bool,
+    pub ahead: u32,
+    pub behind: u32,
+    pub change_count: u32,
+    pub last_commit_at: Option<i64>,
+    pub error: Option<String>,
+}
+
+impl RepoStatusSummary {
+    pub fn failed(path: &str, error: String) -> Self {
+        Self {
+            path: path.to_string(),
+            branch: None,
+            is_detached: false,
+            ahead: 0,
+            behind: 0,
+            change_count: 0,
+            last_commit_at: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// 统计变更文件数：同一路径同时存在暂存与未暂存改动时只计一次。
+pub fn count_changed_paths(status: &RepoStatus) -> u32 {
+    let unique: HashSet<&str> = status
+        .staged
+        .iter()
+        .chain(status.unstaged.iter())
+        .map(|file| file.path.as_str())
+        .collect();
+    unique.len() as u32
+}
+
+/// 解析 `git log -1 --format=%ct%x1f%h` 输出为（提交时间戳, 短哈希）。
+pub fn parse_last_commit_line(raw: &str) -> (Option<i64>, Option<String>) {
+    let mut parts = raw.trim().splitn(2, '\u{1f}');
+    let timestamp = parts
+        .next()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value > 0);
+    let short_hash = parts
+        .next()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    (timestamp, short_hash)
 }
 
 fn normalize_status_char(ch: char) -> String {
@@ -294,6 +349,35 @@ mod tests {
         assert_ne!(first, second);
         assert!(second.ends_with("-5"));
         assert_eq!(worktree_stamp(dir.path()), None);
+    }
+
+    #[test]
+    fn counts_each_changed_path_once() {
+        let records = [
+            "# branch.head main",
+            "1 MM N... 100644 100644 100644 abcdef0 1234567 src/a.ts",
+            "1 .M N... 100644 100644 100644 abcdef0 1234567 src/b.ts",
+            "? notes/草稿.txt",
+        ];
+        let mut raw = Vec::new();
+        for rec in records {
+            raw.extend_from_slice(rec.as_bytes());
+            raw.push(0);
+        }
+        let status = parse_porcelain_v2_z(&raw);
+        assert_eq!(status.staged.len() + status.unstaged.len(), 4);
+        assert_eq!(count_changed_paths(&status), 3);
+        assert_eq!(count_changed_paths(&parse_porcelain_v2_z(b"")), 0);
+    }
+
+    #[test]
+    fn parses_last_commit_line_and_rejects_empty_output() {
+        assert_eq!(
+            parse_last_commit_line("1766448000\u{1f}a8c1651\n"),
+            (Some(1_766_448_000), Some("a8c1651".to_string()))
+        );
+        assert_eq!(parse_last_commit_line(""), (None, None));
+        assert_eq!(parse_last_commit_line("oops"), (None, None));
     }
 
     #[test]

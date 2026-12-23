@@ -228,6 +228,17 @@ export interface RepoChangedEvent {
   kind: string
 }
 
+export interface RepoStatusSummary {
+  path: string
+  branch: string | null
+  isDetached: boolean
+  ahead: number
+  behind: number
+  changeCount: number
+  lastCommitAt: number | null
+  error: string | null
+}
+
 const BROWSER_KV_PREFIX = 'monogit.kv.'
 const BROWSER_REPOS_KEY = 'monogit.repos'
 const BROWSER_REPO_GROUPS_KEY = 'monogit.repoGroups'
@@ -610,6 +621,23 @@ export async function repoStatus(path: string): Promise<RepoStatus> {
     }
   }
   return invoke<RepoStatus>('repo_status', { path })
+}
+
+/** 批量读取总览台与仓库标签使用的轻量状态摘要（单仓失败以 error 字段返回） */
+export async function repoStatusSummary(paths: string[]): Promise<RepoStatusSummary[]> {
+  if (!isTauriRuntime()) {
+    return paths.map((path) => ({
+      path,
+      branch: null,
+      isDetached: false,
+      ahead: 0,
+      behind: 0,
+      changeCount: 0,
+      lastCommitAt: null,
+      error: null,
+    }))
+  }
+  return invoke<RepoStatusSummary[]>('repo_status_summary', { paths })
 }
 
 export async function repoDiffFile(

@@ -36,6 +36,15 @@ export interface GroupReorderResult {
   orderedGroupIds: string[]
 }
 
+/** 仓库与分组排序变更的一次性提交载荷（乐观更新 + 持久化 + 可选提示） */
+export interface SidebarReorderCommit {
+  groupIds?: string[]
+  repoOrders?: RepoOrderItem[]
+  nextGroups?: RepoGroupRecord[]
+  nextRepos?: RepoRecord[]
+  toastMessage?: string
+}
+
 function compareReposInBucket(a: RepoRecord, b: RepoRecord): number {
   if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder
   if (a.pinnedAt !== null && b.pinnedAt !== null && a.pinnedAt !== b.pinnedAt) {

@@ -7,7 +7,7 @@ MonoGit 采用前后端职责清晰分离的 Tauri 2 桌面架构：前端专注
 ```mermaid
 flowchart LR
   subgraph Frontend["Frontend (React 18 + Tailwind 4 + Vite :1421)"]
-    Shell["AppShell 三栏壳层\nSidebar / TopBar / Workspace"]
+    Shell["AppShell 标签式壳层\nRepoTabStrip / Overview / Sidebar / TopBar / Workspace"]
     Settings["SettingsDialog (⌘,)"]
     I18n["I18nProvider\nzh-CN / en"]
     Theme["ThemeProvider\nsystem / light / dark"]
@@ -64,6 +64,7 @@ flowchart LR
    - 使用 `notify` + `notify-debouncer-mini` 对当前激活仓库建立监听；
    - 默认屏蔽 `.git/objects/`、`.git/logs/`、`COMMIT_EDITMSG`、`*.lock` 与编辑器临时文件，设置 **400ms 防抖窗口**；
    - 主窗口失去焦点或隐藏到后台时自动降频为低开销脏标记，仅在窗口重新聚焦时合并发送一次 `monogit://repo-changed` 事件，根治 AI 编码高频写入文件导致的 CPU 飙升。
+   - 多标签下仍只监听当前仓库；其他标签与总览台卡片的状态只在总览可见、标签变化与窗口重新聚焦时（`400ms` 防抖、最小间隔 `3s`）通过 `repo_status_summary` 批量刷新。
 
 ---
 
@@ -96,6 +97,7 @@ flowchart LR
 | `repo_add` | `path: String` | `RepoRecord` | 校验并解析 Git 仓库根路径与分支后入库 |
 | `repo_remove` | `id: String` | `()` | 移除本地仓库书签（不删除磁盘文件） |
 | `repo_status` | `path: String` | `RepoStatus` | 解析 `git status --porcelain=v2 --branch -z -uall` 并同步 HEAD |
+| `repo_status_summary` | `paths: Vec<String>` | `Vec<RepoStatusSummary>` | 总览台与仓库标签的批量轻量摘要（分支、变更文件数、领先 / 落后、最近提交时间）；每批并发 4 个、单次最多 200 个，只读命令带 `--no-optional-locks`，单仓失败以 `error` 字段返回 |
 | `repo_diff_file` | `path, filePath, staged, isUntracked` | `FileDiff` | 结构化解析文件 Hunk 与行号，支持未跟踪文本文件预览及二进制/大文件保护 |
 | `repo_file_blob` | `path, filePath, source, hash?` | 原始字节（`ArrayBuffer`） | 读取工作区 / 暂存区 / HEAD / 指定提交及其第一父提交中的文件原始内容供图片预览，单文件上限 32 MB |
 | `repo_stage` | `path, paths` | `()` | 暂存指定路径或全部变更 |

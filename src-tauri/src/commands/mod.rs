@@ -12,9 +12,9 @@ use crate::git::branch::{
 use crate::git::diff::FileDiff;
 use crate::git::log::{CommitFileChange, CommitLogPage};
 use crate::git::stash::StashEntry;
-use crate::git::status::RepoStatus;
+use crate::git::status::{RepoStatus, RepoStatusSummary};
 use crate::git::worktree::WorktreeInfo;
-use crate::git::{CommitResult, GitEnvironment, HunkAction};
+use crate::git::{CommitResult, GitEnvironment, HunkAction, MAX_STATUS_SUMMARY_PATHS};
 use crate::i18n::{pick, LocaleState, KEY_LOCALE};
 use crate::tray;
 use crate::AppState;
@@ -233,6 +233,21 @@ pub async fn repo_status(state: State<'_, AppState>, path: String) -> Result<Rep
         let _ = state.db.repo_update_head(trimmed, &status.branch);
     }
     Ok(status)
+}
+
+#[tauri::command]
+pub async fn repo_status_summary(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<Vec<RepoStatusSummary>, String> {
+    let limited: Vec<String> = paths.into_iter().take(MAX_STATUS_SUMMARY_PATHS).collect();
+    let summaries = state.git.status_summaries(&limited).await;
+    for summary in summaries.iter().filter(|s| s.error.is_none()) {
+        if let Some(branch) = summary.branch.as_deref() {
+            let _ = state.db.repo_update_head(&summary.path, branch);
+        }
+    }
+    Ok(summaries)
 }
 
 #[tauri::command]

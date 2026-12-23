@@ -57,6 +57,8 @@ function isPointInRect(x: number, y: number, rect: DOMRect): boolean {
 export interface UseSidebarRepoDndOptions {
   groups: readonly RepoGroupRecord[]
   treeRef: RefObject<HTMLDivElement | null>
+  /** 边缘自动滚动的滚动容器 */
+  scrollViewportRef: RefObject<HTMLElement | null>
   disabled?: boolean
   onBeforeDragStart?: () => void
   onAutoExpandGroup: (groupId: string) => void
@@ -70,7 +72,7 @@ export interface UseSidebarRepoDndOptions {
 }
 
 /**
- * 零依赖侧栏仓库与分组 Pointer 拖拽引擎：
+ * 零依赖仓库卡片与分组 Pointer 拖拽引擎（总览台网格，仓库按卡片左右半区判定前后落位）：
  * - 5px 起拖阈值，不干扰点击切换、展开折叠与双击重命名；
  * - 拖拽仓库悬停折叠分组 450ms 自动展开；
  * - 接近滚动区上下 32px 边缘自动滚动；
@@ -79,6 +81,7 @@ export interface UseSidebarRepoDndOptions {
 export function useSidebarRepoDnd({
   groups,
   treeRef,
+  scrollViewportRef,
   disabled = false,
   onBeforeDragStart,
   onAutoExpandGroup,
@@ -133,7 +136,7 @@ export function useSidebarRepoDnd({
             return {
               type: 'repo',
               repoId: rid,
-              position: clientY < rect.top + rect.height / 2 ? 'before' : 'after',
+              position: clientX < rect.left + rect.width / 2 ? 'before' : 'after',
             }
           }
         }
@@ -212,7 +215,7 @@ export function useSidebarRepoDnd({
     const session = sessionRef.current
     if (!session || !session.active) return
 
-    const viewport = treeRef.current?.closest('nav')
+    const viewport = scrollViewportRef.current
     if (viewport) {
       const rect = viewport.getBoundingClientRect()
       if (session.clientX >= rect.left && session.clientX <= rect.right) {
@@ -233,7 +236,7 @@ export function useSidebarRepoDnd({
     }
 
     session.rafId = window.requestAnimationFrame(scheduleEdgeScroll)
-  }, [treeRef])
+  }, [scrollViewportRef])
 
   useEffect(() => {
     const handlePointerMove = (event: PointerEvent) => {

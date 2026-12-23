@@ -2,7 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MotionConfig } from 'framer-motion'
 import { ArrowDown, ArrowUp, Download, FolderOpen } from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
-import type { SidebarReorderCommit, WorkspaceViewId } from '@/components/layout/Sidebar'
+import type { WorkspaceViewId } from '@/components/layout/Sidebar'
+import type { SidebarReorderCommit } from '@/components/layout/repo-sidebar-core'
+import {
+  EMPTY_REPO_TABS,
+  REPO_TABS_KV_KEY,
+  activateOverviewTab,
+  closeOtherRepoTabs,
+  closeRepoTab,
+  cycleRepoTab,
+  moveRepoTab,
+  openRepoTab,
+  parseRepoTabsState,
+  reconcileRepoTabs,
+  serializeRepoTabsState,
+  type RepoTabsState,
+} from '@/components/layout/repo-tabs-core'
 import {
   Button,
   CapsuleBadge,
@@ -19,6 +34,8 @@ import {
   formatInvokeError,
   gitEnvironment,
   isTauriRuntime,
+  kvGet,
+  kvSet,
   onRepoChanged,
   openDirectoryDialog,
   repoAdd,
@@ -83,6 +100,9 @@ import {
   type WorktreeInfo,
 } from '@/lib/tauri'
 import { ThemeProvider } from '@/lib/theme'
+import { OverviewView } from '@/modules/overview/OverviewView'
+import { mergeLiveStatus } from '@/modules/overview/overview-helpers'
+import { useRepoSummaries } from '@/modules/overview/useRepoSummaries'
 import { SettingsDialog, type SettingsSectionId } from '@/modules/settings/SettingsDialog'
 import {
   CreateBranchDialog,
@@ -141,6 +161,10 @@ function MonoGitWorkspace() {
   const [groups, setGroups] = useState<RepoGroupRecord[]>([])
   const [repos, setRepos] = useState<RepoRecord[]>([])
   const [activeRepoId, setActiveRepoId] = useState<string | null>(null)
+  const [tabs, setTabs] = useState<RepoTabsState>(EMPTY_REPO_TABS)
+  const [tabsHydrated, setTabsHydrated] = useState(false)
+  const [focusSearchToken, setFocusSearchToken] = useState(0)
+  const [fetchingAll, setFetchingAll] = useState(false)
   const [pendingRemoveRepo, setPendingRemoveRepo] = useState<RepoRecord | null>(null)
   const [removingRepo, setRemovingRepo] = useState(false)
   const [pendingDeleteGroup, setPendingDeleteGroup] = useState<RepoGroupRecord | null>(null)
@@ -256,13 +280,22 @@ function MonoGitWorkspace() {
 
   const loadRepos = useCallback(async () => {
     try {
-      const [groupItems, list] = await Promise.all([repoGroupList(), repoList()])
+      const [groupItems, list, storedTabs] = await Promise.all([
+        repoGroupList(),
+        repoList(),
+        kvGet(REPO_TABS_KV_KEY).catch(() => null),
+      ])
       setGroups(groupItems)
       setRepos(list)
-      setActiveRepoId((current) => {
-        if (current && list.some((item) => item.id === current)) return current
-        return list[0]?.id ?? null
-      })
+      // 首次启动无标签存档时沿用旧版行为：自动打开列表中的第一个仓库
+      setTabs(
+        reconcileRepoTabs(
+          parseRepoTabsState(storedTabs?.value),
+          list.map((item) => item.id),
+          list[0]?.id ?? null,
+        ),
+      )
+      setTabsHydrated(true)
     } catch {
       // ignore startup error
     }
@@ -566,6 +599,29 @@ function MonoGitWorkspace() {
     void loadRepos()
     void refreshGitEnv()
   }, [loadRepos, refreshGitEnv])
+
+  // 仓库被移除（含删除分组后重载）时同步剔除失效标签
+  useEffect(() => {
+    if (!tabsHydrated) return
+    setTabs((prev) => reconcileRepoTabs(prev, repos.map((item) => item.id), null))
+  }, [repos, tabsHydrated])
+
+  // 当前仓库跟随激活标签；停留总览时保留上一个仓库的工作区，关闭其标签后释放
+  useEffect(() => {
+    if (tabs.activeId) {
+      setActiveRepoId(tabs.activeId)
+    } else {
+      setActiveRepoId((current) => (current && tabs.openIds.includes(current) ? current : null))
+    }
+  }, [tabs])
+
+  useEffect(() => {
+    if (!tabsHydrated) return
+    const timer = window.setTimeout(() => {
+      void kvSet(REPO_TABS_KV_KEY, serializeRepoTabsState(tabs), true).catch(() => {})
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [tabs, tabsHydrated])
 
   useEffect(() => {
     setSelectedFile(null)
@@ -1500,7 +1556,7 @@ function MonoGitWorkspace() {
         if (!selected) return
         const added = await repoAdd(selected, groupId ?? null)
         setRepos((prev) => [added, ...prev.filter((item) => item.id !== added.id)])
-        setActiveRepoId(added.id)
+        setTabs((prev) => openRepoTab(prev, added.id))
         if (groupId) {
           const targetGroup = groups.find((g) => g.id === groupId)
           if (targetGroup?.collapsed) {
@@ -1707,13 +1763,8 @@ function MonoGitWorkspace() {
     try {
       await repoRemove(target.id)
       setPendingRemoveRepo(null)
-      setRepos((prev) => {
-        const next = prev.filter((item) => item.id !== target.id)
-        if (activeRepoId === target.id) {
-          setActiveRepoId(next[0]?.id ?? null)
-        }
-        return next
-      })
+      setRepos((prev) => prev.filter((item) => item.id !== target.id))
+      setTabs((prev) => closeRepoTab(prev, target.id))
       toast({
         title: t('workspace.toast.repoRemoved', { name: target.name }),
         variant: 'neutral',
@@ -1728,7 +1779,7 @@ function MonoGitWorkspace() {
     } finally {
       setRemovingRepo(false)
     }
-  }, [activeRepoId, pendingRemoveRepo, removingRepo, t, toast])
+  }, [pendingRemoveRepo, removingRepo, t, toast])
 
   const handleCopyPath = useCallback(
     async (path: string) => {
@@ -1888,9 +1939,113 @@ function MonoGitWorkspace() {
     [t, toast],
   )
 
-  // 全局快捷键：⌘1/⌘2/⌘3 切换视图，⌘O 打开本地仓库，⌘R 刷新，⌘, 开关设置弹窗
+  const showOverview = tabs.activeId === null
+
+  const handleOpenRepoTab = useCallback((id: string) => {
+    setTabs((prev) => openRepoTab(prev, id))
+  }, [])
+
+  const handleShowOverview = useCallback(() => {
+    setTabs((prev) => activateOverviewTab(prev))
+  }, [])
+
+  const handleNewTab = useCallback(() => {
+    setTabs((prev) => activateOverviewTab(prev))
+    setFocusSearchToken((prev) => prev + 1)
+  }, [])
+
+  const allRepoPaths = useMemo(() => repos.map((item) => item.path), [repos])
+  const trackedRepoPaths = useMemo(() => {
+    const pathById = new Map(repos.map((item) => [item.id, item.path]))
+    return tabs.openIds
+      .map((id) => pathById.get(id))
+      .filter((path): path is string => path !== undefined)
+  }, [repos, tabs.openIds])
+
+  const { summaries, refresh: refreshSummaries } = useRepoSummaries({
+    allPaths: allRepoPaths,
+    trackedPaths: trackedRepoPaths,
+    overviewVisible: showOverview,
+  })
+
+  // 当前仓库主工作树使用实时状态覆盖摘要，保证标签角标与变更列表一致
+  const liveSummaries = useMemo(() => {
+    if (!activeRepo || !status || effectiveRepoPath !== activeRepo.path) return summaries
+    const merged = mergeLiveStatus(summaries[activeRepo.path], activeRepo.path, status)
+    return merged ? { ...summaries, [activeRepo.path]: merged } : summaries
+  }, [activeRepo, effectiveRepoPath, status, summaries])
+
+  const tabChangeCounts = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const repo of repos) {
+      counts[repo.id] = liveSummaries[repo.path]?.changeCount ?? 0
+    }
+    return counts
+  }, [liveSummaries, repos])
+
+  const handleFetchAll = useCallback(async () => {
+    if (fetchingAll || repos.length === 0) return
+    setFetchingAll(true)
+    const paths = repos.map((item) => item.path)
+    const queue = [...paths]
+    let failed = 0
+    const worker = async () => {
+      for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+        try {
+          await repoFetch(next)
+        } catch {
+          failed += 1
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(3, paths.length) }, worker))
+    setFetchingAll(false)
+    toast(
+      failed > 0
+        ? { title: t('overview.fetchAllPartial', { failed }), variant: 'warning', duration: 3600 }
+        : {
+            title: t('overview.fetchAllDone', { count: paths.length }),
+            variant: 'success',
+            duration: 2400,
+          },
+    )
+    await refreshSummaries(paths)
+    if (effectiveRepoPath) {
+      void refreshRepoStatus(effectiveRepoPath, undefined, true)
+      void loadBranches(effectiveRepoPath, true)
+    }
+  }, [
+    effectiveRepoPath,
+    fetchingAll,
+    loadBranches,
+    refreshRepoStatus,
+    refreshSummaries,
+    repos,
+    t,
+    toast,
+  ])
+
+  // 全局快捷键：⌘1/⌘2/⌘3 切换视图，⌘O 打开本地仓库，⌘R 刷新，⌘, 开关设置弹窗，
+  // ⌘T 打开总览并聚焦搜索，⌃Tab / ⌃⇧Tab 与 ⌘⇧] / ⌘⇧[ 循环切换标签
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      const cycleDelta =
+        event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Tab'
+          ? event.shiftKey
+            ? -1
+            : 1
+          : event.metaKey && event.shiftKey && !event.altKey && event.code === 'BracketRight'
+            ? 1
+            : event.metaKey && event.shiftKey && !event.altKey && event.code === 'BracketLeft'
+              ? -1
+              : 0
+      if (cycleDelta !== 0) {
+        if (hasOpenDialog()) return
+        event.preventDefault()
+        setTabs((prev) => cycleRepoTab(prev, cycleDelta))
+        return
+      }
+
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {
         return
       }
@@ -1904,18 +2059,29 @@ function MonoGitWorkspace() {
 
       if (hasOpenDialog()) return
 
+      const selectView = (view: WorkspaceViewId) => {
+        event.preventDefault()
+        setActiveView(view)
+        if (showOverview && activeRepoId) {
+          setTabs((prev) => openRepoTab(prev, activeRepoId))
+        }
+      }
+
       if (key === '1') {
-        event.preventDefault()
-        setActiveView('changes')
+        selectView('changes')
       } else if (key === '2') {
-        event.preventDefault()
-        setActiveView('history')
+        selectView('history')
       } else if (key === '3') {
+        selectView('worktrees')
+      } else if (key === 't') {
         event.preventDefault()
-        setActiveView('worktrees')
+        handleNewTab()
       } else if (key === 'o') {
         event.preventDefault()
         void handleOpenRepo()
+      } else if (key === 'r' && showOverview) {
+        event.preventDefault()
+        void refreshSummaries(allRepoPaths)
       } else if (key === 'r' && effectiveRepoPath) {
         event.preventDefault()
         void loadBranches(effectiveRepoPath)
@@ -1932,13 +2098,18 @@ function MonoGitWorkspace() {
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [
+    activeRepoId,
+    allRepoPaths,
     effectiveRepoPath,
+    handleNewTab,
     handleOpenRepo,
     loadBranches,
     loadStashes,
     loadWorktrees,
     refreshHistory,
     refreshRepoStatus,
+    refreshSummaries,
+    showOverview,
   ])
 
   const lastPendingRemoveRepoRef = useRef<RepoRecord | null>(null)
@@ -1956,9 +2127,8 @@ function MonoGitWorkspace() {
     ? repos.filter((r) => r.groupId === displayDeleteGroup.id).length
     : 0
 
-  const pageTitle = activeRepo
-    ? activeRepo.name
-    : activeView === 'changes'
+  const pageTitle =
+    activeView === 'changes'
       ? t('shell.nav.changes')
       : activeView === 'history'
         ? t('shell.nav.history')
@@ -2128,42 +2298,66 @@ function MonoGitWorkspace() {
   return (
     <>
       <AppShell
-        groups={groups}
-        repos={repos}
-        activeRepoId={activeRepoId}
-        activeView={activeView}
-        worktreeCount={activeRepo ? worktrees.length : 0}
-        branches={activeRepo ? branches : []}
-        isDetached={Boolean(status?.isDetached)}
-        activeWorktreePath={effectiveRepoPath}
+        tabStrip={{
+          repos,
+          openRepoIds: tabs.openIds,
+          activeRepoTabId: tabs.activeId,
+          changeCounts: tabChangeCounts,
+          settingsOpen,
+          onSelectOverview: handleShowOverview,
+          onSelectRepo: handleOpenRepoTab,
+          onCloseRepo: (id) => setTabs((prev) => closeRepoTab(prev, id)),
+          onCloseOtherRepos: (id) => setTabs((prev) => closeOtherRepoTabs(prev, id)),
+          onMoveRepo: (id, index) => setTabs((prev) => moveRepoTab(prev, id, index)),
+          onNewTab: handleNewTab,
+          onOpenSettings: () => setSettingsOpen(true),
+          onRevealRepoPath: (path) => void handleRevealPath(path),
+          onCopyRepoPath: (path) => void handleCopyPath(path),
+        }}
+        showOverview={showOverview}
+        overview={
+          <OverviewView
+            groups={groups}
+            repos={repos}
+            summaries={liveSummaries}
+            openRepoIds={tabs.openIds}
+            focusSearchToken={focusSearchToken}
+            fetchingAll={fetchingAll}
+            onOpenRepo={handleOpenRepoTab}
+            onAddRepo={(groupId) => void handleOpenRepo(groupId)}
+            onRemoveRepo={setPendingRemoveRepo}
+            onTogglePinRepo={(repo) => void handleTogglePinRepo(repo)}
+            onCopyRepoPath={(path) => void handleCopyPath(path)}
+            onRevealRepoPath={(path) => void handleRevealPath(path)}
+            onCreateGroup={handleCreateGroup}
+            onRenameGroup={handleRenameGroup}
+            onToggleGroupCollapse={(id, collapsed) => void handleToggleGroupCollapse(id, collapsed)}
+            onRequestDeleteGroup={(group) => void handleRequestDeleteGroup(group)}
+            onReorderCommit={(commit) => void handleReorderCommit(commit)}
+            onFetchAll={() => void handleFetchAll()}
+          />
+        }
+        sidebar={{
+          hasActiveRepo: activeRepo !== null,
+          activeView,
+          worktreeCount: activeRepo ? worktrees.length : 0,
+          branches: activeRepo ? branches : [],
+          isDetached: Boolean(status?.isDetached),
+          activeWorktreePath: effectiveRepoPath,
+          onSelectView: setActiveView,
+          onSwitchBranch: (name) => void handleSwitchBranch(name),
+          onSwitchWorktree: (wtPath) => handleSwitchWorktree(wtPath),
+          onRequestCreateBranch: () => setCreateBranchRequest({}),
+          onRequestCheckoutRemote: (branch) =>
+            setCreateBranchRequest({ trackingRemoteBranch: branch.name }),
+          onOpenBranchMenu: openBranchContextMenu,
+        }}
         pageTitle={pageTitle}
         branchLabel={branchLabel}
         branchSlot={branchSlot}
         ahead={status?.ahead}
         behind={status?.behind}
         headerActions={headerActions}
-        onSelectRepo={setActiveRepoId}
-        onAddRepo={(groupId) => void handleOpenRepo(groupId)}
-        onRemoveRepo={setPendingRemoveRepo}
-        onTogglePinRepo={(repo) => void handleTogglePinRepo(repo)}
-        onCopyRepoPath={(path) => void handleCopyPath(path)}
-        onRevealRepoPath={(path) => void handleRevealPath(path)}
-        onCreateGroup={handleCreateGroup}
-        onRenameGroup={handleRenameGroup}
-        onToggleGroupCollapse={(id, collapsed) => void handleToggleGroupCollapse(id, collapsed)}
-        onRequestDeleteGroup={(group) => void handleRequestDeleteGroup(group)}
-        onReorderCommit={(commit) => void handleReorderCommit(commit)}
-        onSelectView={setActiveView}
-        onSwitchBranch={(name) => void handleSwitchBranch(name)}
-        onSwitchWorktree={(wtPath) => handleSwitchWorktree(wtPath)}
-        onRequestCreateBranch={() => setCreateBranchRequest({})}
-        onRequestCheckoutRemote={(branch) =>
-          setCreateBranchRequest({ trackingRemoteBranch: branch.name })
-        }
-        onOpenBranchMenu={openBranchContextMenu}
-        onCloseExternalMenus={() => setGitContextMenu(null)}
-        settingsOpen={settingsOpen}
-        onOpenSettings={() => setSettingsOpen(true)}
       >
         <WorkspaceView
           activeRepo={activeRepo}

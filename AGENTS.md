@@ -34,10 +34,11 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
 - **低内存与低 CPU 红线（目标稳态 `< 200 MB`）**：
   - 严禁将万级提交历史或大文件 Diff 全量渲染进 DOM；M1/M2 起历史列表与 Diff 行必须采用前端虚拟滚动（`@tanstack/react-virtual`）配合后端分页/按文件懒加载。
   - 工作区文件监听（`notify` + `notify-debouncer-mini`）采用 `400ms` 防抖、高频元数据过滤与窗口失焦降频策略，避免 AI 高频修改工作区时后台空转飙升 CPU。
+  - 多仓库标签只监听当前仓库；其余标签与总览台状态仅在总览可见、标签变化与窗口重新聚焦时经 `repo_status_summary` 批量刷新，禁止为后台仓库开启常驻监听或轮询。
 - **Rust / Tauri 后端（38 个 Commands）**：
   - 应用与键值配置：`app_info`、`set_app_locale`、`kv_get`、`kv_set`、`kv_get_all`、`kv_delete`。
   - Git 环境与仓库书签：`git_environment`、`repo_list`、`repo_add`、`repo_remove`。
-  - 工作区变更与提交（M1）：`repo_status`、`repo_diff_file`、`repo_file_blob`、`repo_stage`、`repo_unstage`、`repo_discard`、`repo_apply_hunk`、`repo_commit`。
+  - 工作区变更与提交（M1）：`repo_status`、`repo_status_summary`、`repo_diff_file`、`repo_file_blob`、`repo_stage`、`repo_unstage`、`repo_discard`、`repo_apply_hunk`、`repo_commit`。
   - 历史图谱、分支与远端同步、储藏与文件监听（M2）：`repo_log_page`、`repo_commit_files`、`repo_commit_diff_file`、`repo_branches`、`repo_checkout`、`repo_create_branch`、`repo_merge_branch`、`repo_fetch`、`repo_pull`、`repo_push`、`repo_stash_list`、`repo_stash_push`、`repo_stash_apply`、`repo_stash_pop`、`repo_stash_drop`、`repo_watch_start`、`repo_watch_stop`。
   - 多 Agent Worktree 管理（M3.1）：`repo_worktrees`、`repo_worktree_add`、`repo_worktree_remove`、`repo_worktree_prune`。
 - **无外网 CDN 与无 Node 桥接**：字体（`src/assets/fonts/JetBrainsMono-*.woff2`）与前端库均通过本地依赖打包，禁止在 `index.html` 或源码中引入外网 CDN；Vite 开发服务器固定端口 **`1421`**。
@@ -50,8 +51,9 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
 | `LICENSE`、`CHANGELOG.md`、`README.md`、`docs/` | MIT 协议、更新日志、项目说明、产品设计文档（`PRODUCT_DESIGN.md`）与架构文档（`ARCHITECTURE.md`） |
 | `DevelopDocument` | 相对软链接至 `../SharedDevelopDocument`，提供共享设计指南与版本号管理规范 |
 | `src/styles/tokens.css`、`src/index.css` | Mono 2.0 桌面端设计令牌（含 Git 例外登记表）与 14 档桌面字阶样式 |
-| `src/components/layout/`、`src/components/ui/` | 三栏壳层（`AppShell`/`Sidebar`/`TopBar`/`BrandMark`）与精简 Mono 2.0 共享组件库 |
+| `src/components/layout/`、`src/components/ui/` | 标签式壳层（`AppShell`/`RepoTabStrip`/`Sidebar`/`TopBar`/`BrandMark`/`repo-tabs-core`/`repo-sidebar-core`/`useSidebarRepoDnd`）与精简 Mono 2.0 共享组件库 |
 | `src/lib/`、`src/lib/i18n/` | Tauri IPC 封装、主题、动效曲线与前后端同步双语 i18n |
+| `src/modules/overview/` | 仓库总览台（`OverviewView`/`OverviewContextMenu`/`overview-helpers`/`useRepoSummaries`）：搜索、状态筛选、全部获取、分组管理与拖拽排序 |
 | `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台（`WorkspaceView`/`ChangesListPane`/`DiffViewerPane`/`HistoryView`/`WorktreesView`/`ImageCompareCanvas`/`ImageGalleryPane`/`BranchPopover`/`StashPopover`/`WorktreePopover`/`commit-graph`/`diff-helpers`/`image-helpers`/`image-preview`/`worktree-helpers`/`syntax`）与居中双栏设置弹窗 |
 | `src-tauri/src/lib.rs`、`commands/mod.rs`、`tray.rs` | Tauri 2 应用启动、原生插件注册、38 个 IPC Commands 与状态栏/窗口驻留生命周期 |
 | `src-tauri/src/db/mod.rs`、`git/{mod,blob,status,diff,log,branch,stash,watcher,worktree}.rs`、`i18n.rs` | SQLite WAL 持久化与迁移、异步 Git CLI（状态/Diff/历史/分支/同步/储藏/多 Agent Worktree）、防抖文件监听与 Rust 双语本地化 |

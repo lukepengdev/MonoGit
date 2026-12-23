@@ -33,6 +33,25 @@
   background-color: var(--accent);
 }
 
+/* 总览台网格卡片拖拽插入指示线（纵向 2px 实线 + 顶部 6px 圆形锚点） */
+.mono-drop-line-vertical {
+  width: 2px;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent);
+  pointer-events: none;
+}
+
+.mono-drop-line-vertical::before {
+  content: '';
+  position: absolute;
+  top: -2px;
+  left: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent);
+}
+
 @keyframes mono-expand-progress {
   from {
     width: 0%;
