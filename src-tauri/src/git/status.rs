@@ -74,6 +74,7 @@ pub struct RepoStatusSummary {
     pub behind: u32,
     pub change_count: u32,
     pub last_commit_at: Option<i64>,
+    pub has_remote: bool,
     pub error: Option<String>,
 }
 
@@ -87,6 +88,7 @@ impl RepoStatusSummary {
             behind: 0,
             change_count: 0,
             last_commit_at: None,
+            has_remote: false,
             error: Some(error),
         }
     }

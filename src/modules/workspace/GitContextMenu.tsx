@@ -6,11 +6,13 @@ import {
   ArrowUp,
   CloudDownload,
   Copy,
+  ExternalLink,
   GitBranch,
   GitCommitHorizontal,
   GitMerge,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Tag,
   Trash2,
@@ -18,7 +20,7 @@ import {
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
-import type { BranchInfo, CommitSummary, TagInfo } from '@/lib/tauri'
+import type { BranchInfo, CommitSummary, RemoteInfo, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { canDeleteLocalBranch } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
@@ -47,11 +49,19 @@ export type GitContextMenuState =
       top: number
       triggerEl: HTMLElement | null
     }
+  | {
+      kind: 'remote'
+      remote: RemoteInfo
+      left: number
+      top: number
+      triggerEl: HTMLElement | null
+    }
 
 export interface GitContextMenuProps {
   menu: GitContextMenuState | null
   branches: readonly BranchInfo[]
   tags?: readonly TagInfo[]
+  remotes?: readonly RemoteInfo[]
   currentBranch: string
   isDetached: boolean
   activeWorktreePath: string | null
@@ -75,6 +85,12 @@ export interface GitContextMenuProps {
   onCheckoutTag?: (tag: TagInfo) => void
   onCopyTagName?: (tagName: string) => void
   onRequestCreateTag?: (req: CreateTagDialogRequest) => void
+  onFetchRemote?: (remoteName: string) => void
+  onProbeRemote?: (remote: RemoteInfo) => void
+  onEditRemote?: (remote: RemoteInfo) => void
+  onCopyRemoteUrl?: (url: string) => void
+  onOpenRemoteInBrowser?: (url: string) => void
+  onRemoveRemote?: (remote: RemoteInfo) => void
 }
 
 /**
@@ -87,6 +103,7 @@ export function GitContextMenu({
   menu,
   branches,
   tags = [],
+  remotes = [],
   currentBranch,
   isDetached,
   activeWorktreePath,
@@ -110,6 +127,12 @@ export function GitContextMenu({
   onCheckoutTag,
   onCopyTagName,
   onRequestCreateTag,
+  onFetchRemote,
+  onProbeRemote,
+  onEditRemote,
+  onCopyRemoteUrl,
+  onOpenRemoteInBrowser,
+  onRemoveRemote,
 }: GitContextMenuProps) {
   const { t } = useI18n()
   const reducedMotion = useReducedMotion()
@@ -227,6 +250,11 @@ export function GitContextMenu({
     return tags.find((tag) => tag.name === menu.tag.name) ?? menu.tag
   }, [menu, tags])
 
+  const liveRemote = useMemo(() => {
+    if (!menu || menu.kind !== 'remote') return null
+    return remotes.find((r) => r.name === menu.remote.name) ?? menu.remote
+  }, [menu, remotes])
+
   const primaryCommitBranch = useMemo(() => {
     if (!menu || menu.kind !== 'commit') return null
     for (const ref of menu.commit.refs) {
@@ -250,7 +278,9 @@ export function GitContextMenu({
       ? t('branch.menu.ariaLabel', { name: menu.branch.name })
       : menu.kind === 'tag'
         ? t('tag.menu.ariaLabel', { name: menu.tag.name })
-        : t('history.menu.ariaLabel', { hash: menu.commit.shortHash })
+        : menu.kind === 'remote'
+          ? t('remote.menu.ariaLabel', { name: menu.remote.name })
+          : t('history.menu.ariaLabel', { hash: menu.commit.shortHash })
     : ''
 
   const menuTree = (
@@ -996,6 +1026,147 @@ export function GitContextMenu({
                 </>
               )
             })()
+          ) : menu.kind === 'remote' && liveRemote ? (
+            <>
+              <div className="type-meta truncate px-2.5 py-1 font-mono text-[var(--text-tertiary)]">
+                {t('remote.menu.header', { name: liveRemote.name })}
+              </div>
+
+              {onFetchRemote && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={mutating}
+                  onClick={() => {
+                    onClose(false)
+                    onFetchRemote(liveRemote.name)
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <CloudDownload
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('remote.menu.fetch')}</span>
+                  </span>
+                </button>
+              )}
+
+              {onProbeRemote && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={mutating}
+                  onClick={() => {
+                    onClose(false)
+                    onProbeRemote(liveRemote)
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <RefreshCw
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('remote.menu.probe')}</span>
+                  </span>
+                </button>
+              )}
+
+              {onEditRemote && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={mutating}
+                  onClick={() => {
+                    onClose(false)
+                    onEditRemote(liveRemote)
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Pencil
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('remote.menu.edit')}</span>
+                  </span>
+                </button>
+              )}
+
+              {onCopyRemoteUrl && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onClose(false)
+                    onCopyRemoteUrl(liveRemote.fetchUrl)
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Copy
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('remote.menu.copyUrl')}</span>
+                  </span>
+                </button>
+              )}
+
+              {liveRemote.webUrl && onOpenRemoteInBrowser && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onClose(false)
+                    if (liveRemote.webUrl) {
+                      onOpenRemoteInBrowser(liveRemote.webUrl)
+                    }
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ExternalLink
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('remote.menu.openInBrowser')}</span>
+                  </span>
+                </button>
+              )}
+
+              {onRemoveRemote && (
+                <>
+                  <div className="my-1 border-t border-[var(--border-subtle)]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating}
+                    onClick={() => {
+                      onClose(false)
+                      onRemoveRemote(liveRemote)
+                    }}
+                    className={dangerItemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Trash2
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('remote.menu.remove')}</span>
+                    </span>
+                  </button>
+                </>
+              )}
+            </>
           ) : null}
         </motion.div>
       )}

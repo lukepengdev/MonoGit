@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::db::Database;
+use crate::git::remote::CloneManager;
 use crate::git::watcher::RepoWatcher;
 use crate::git::GitService;
 use crate::i18n::LocaleState;
@@ -18,6 +19,7 @@ pub struct AppState {
     pub db: Database,
     pub git: GitService,
     pub watcher: RepoWatcher,
+    pub clone_manager: CloneManager,
     pub desktop_behavior: DesktopBehavior,
     pub locale: Arc<LocaleState>,
     pub app_name: String,
@@ -51,6 +53,7 @@ pub fn run() {
                 db,
                 git: GitService::with_locale(locale.clone()),
                 watcher: RepoWatcher::new(),
+                clone_manager: CloneManager::new(),
                 desktop_behavior,
                 locale,
                 app_name,
@@ -147,6 +150,15 @@ pub fn run() {
             commands::repo_push_tags,
             commands::repo_delete_remote_tag,
             commands::repo_commit_detail,
+            commands::repo_remotes,
+            commands::repo_remote_add,
+            commands::repo_remote_update,
+            commands::repo_remote_remove,
+            commands::repo_remote_probe,
+            commands::repo_clone_check_path,
+            commands::repo_clone_start,
+            commands::repo_clone_cancel,
+            commands::default_clone_dir,
         ])
         .build(tauri::generate_context!())
         .expect("构建 MonoGit 桌面应用失败")

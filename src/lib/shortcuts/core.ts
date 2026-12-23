@@ -19,6 +19,7 @@ export type ShortcutId =
   | 'quickSwitchRepo'
   | 'openOverview'
   | 'openRepo'
+  | 'cloneRepo'
   | 'refresh'
   | 'viewChanges'
   | 'viewHistory'
@@ -112,6 +113,14 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     requireModifier: true,
     defaultBinding: { mod: true, key: 'O' },
     labelKey: 'shortcuts.action.openRepo',
+  },
+  {
+    id: 'cloneRepo',
+    group: 'navigation',
+    scope: 'global',
+    requireModifier: true,
+    defaultBinding: { mod: true, shift: true, key: 'O' },
+    labelKey: 'shortcuts.action.cloneRepo',
   },
   {
     id: 'refresh',

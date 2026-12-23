@@ -31,6 +31,7 @@ function summary(path: string, patch: Partial<RepoStatusSummary> = {}): RepoStat
     behind: 0,
     changeCount: 0,
     lastCommitAt: null,
+    hasRemote: false,
     error: null,
     ...patch,
   }
@@ -68,7 +69,17 @@ describe('overview-helpers', () => {
       unstaged: [],
     } as unknown as RepoStatus
     expect(mergeLiveStatus(summary('/r', { lastCommitAt: 42 }), '/r', status)).toEqual(
-      summary('/r', { branch: 'feat', ahead: 2, behind: 1, changeCount: 1, lastCommitAt: 42 }),
+      summary('/r', {
+        branch: 'feat',
+        ahead: 2,
+        behind: 1,
+        changeCount: 1,
+        lastCommitAt: 42,
+        hasRemote: false,
+      }),
+    )
+    expect(mergeLiveStatus(summary('/r', { hasRemote: false }), '/r', status, true)?.hasRemote).toBe(
+      true,
     )
     const cached = summary('/r')
     expect(mergeLiveStatus(cached, '/r', null)).toBe(cached)

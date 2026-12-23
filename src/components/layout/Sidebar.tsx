@@ -17,8 +17,9 @@ import {
 import { Kbd, OverlayScrollArea, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { useShortcuts, type ShortcutId } from '@/lib/shortcuts'
-import type { BranchInfo, TagInfo } from '@/lib/tauri'
+import type { BranchInfo, RemoteInfo, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import { formatCompactRemoteTarget } from '@/modules/remote/remote-helpers'
 import { partitionBranches } from '@/modules/workspace/branch-helpers'
 import { filterTags, formatTagTooltip } from '@/modules/workspace/tag-helpers'
 
@@ -31,6 +32,7 @@ export interface SidebarProps {
   worktreeCount?: number
   branches?: readonly BranchInfo[]
   tags?: readonly TagInfo[]
+  remotes?: readonly RemoteInfo[]
   isDetached?: boolean
   activeWorktreePath?: string | null
   focusedBranchKey?: string | null
@@ -53,6 +55,13 @@ export interface SidebarProps {
     clientY: number,
     triggerEl: HTMLElement | null,
   ) => void
+  onOpenRemoteConfig?: (opts?: { mode?: 'list' | 'add' | 'edit'; remoteName?: string | null }) => void
+  onOpenRemoteMenu?: (
+    remote: RemoteInfo,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
   mobileOpen?: boolean
   onMobileClose?: () => void
 }
@@ -64,6 +73,7 @@ function SidebarContent({
   worktreeCount = 0,
   branches = [],
   tags = [],
+  remotes = [],
   isDetached = false,
   activeWorktreePath = null,
   focusedBranchKey = null,
@@ -76,6 +86,8 @@ function SidebarContent({
   onFocusTag,
   onRequestCreateTag,
   onOpenTagMenu,
+  onOpenRemoteConfig,
+  onOpenRemoteMenu,
   showCloseButton = false,
   onClose,
 }: Omit<SidebarProps, 'mobileOpen' | 'onMobileClose'> & {
@@ -88,6 +100,7 @@ function SidebarContent({
   const [localBranchesCollapsed, setLocalBranchesCollapsed] = useState(false)
   const [remoteBranchesCollapsed, setRemoteBranchesCollapsed] = useState(false)
   const [tagsCollapsed, setTagsCollapsed] = useState(false)
+  const [remotesCollapsed, setRemotesCollapsed] = useState(false)
   const [tagQuery, setTagQuery] = useState('')
   const [showAllTags, setShowAllTags] = useState(false)
 
@@ -742,6 +755,161 @@ function SidebarContent({
                   </button>
                 )}
               </div>
+            )
+          )}
+        </div>
+      )}
+
+      {/* 远端折叠树 */}
+      {hasActiveRepo && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between px-2">
+            <button
+              type="button"
+              onClick={() => setRemotesCollapsed((prev) => !prev)}
+              aria-expanded={!remotesCollapsed}
+              className="focus-ring inline-flex min-w-0 items-center gap-1 rounded-[var(--radius-xs)] px-1 py-0.5 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              {remotesCollapsed ? (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+              )}
+              <span className="type-meta truncate font-medium">
+                {t('shell.sidebar.remotesTitle')}
+              </span>
+              <span className="type-meta-mono text-[var(--text-quaternary)]">
+                {remotes.length}
+              </span>
+            </button>
+
+            {onOpenRemoteConfig && (
+              <Tooltip content={t('shell.sidebar.addRemoteTooltip')} side="right">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenRemoteConfig({ mode: 'add' })
+                    onClose?.()
+                  }}
+                  aria-label={t('shell.sidebar.addRemoteTooltip')}
+                  className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.65} />
+                </button>
+              </Tooltip>
+            )}
+          </div>
+
+          {!remotesCollapsed && (
+            remotes.length === 0 ? (
+              onOpenRemoteConfig ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenRemoteConfig({ mode: 'add' })
+                    onClose?.()
+                  }}
+                  className="focus-ring type-meta mx-1 flex w-[calc(100%-0.5rem)] cursor-pointer items-center gap-1.5 rounded-[var(--radius-xs)] px-2 py-1.5 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Cloud className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                  <span className="truncate">{t('shell.sidebar.emptyRemotesAction')}</span>
+                </button>
+              ) : (
+                <div className="px-3 py-1.5">
+                  <span className="type-meta text-[var(--text-quaternary)]">
+                    {t('shell.sidebar.emptyRemotesAction')}
+                  </span>
+                </div>
+              )
+            ) : (
+              <ul className="space-y-0.5 pl-1" role="list">
+                {remotes.map((remote) => {
+                  const targetDisplay = formatCompactRemoteTarget(remote)
+                  return (
+                    <li key={`sb-r:${remote.name}`} className="group relative flex items-center">
+                      <button
+                        type="button"
+                        title={`${remote.name} (${remote.fetchUrl})`}
+                        aria-haspopup="menu"
+                        onClick={() => {
+                          onOpenRemoteConfig?.({ mode: 'edit', remoteName: remote.name })
+                          onClose?.()
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.shiftKey && event.key === 'F10') {
+                            event.preventDefault()
+                            const rect = event.currentTarget.getBoundingClientRect()
+                            onOpenRemoteMenu?.(
+                              remote,
+                              rect.right + 4,
+                              rect.bottom + 4,
+                              event.currentTarget,
+                            )
+                          }
+                        }}
+                        onContextMenu={(event) => {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          onOpenRemoteMenu?.(
+                            remote,
+                            event.clientX,
+                            event.clientY,
+                            event.currentTarget,
+                          )
+                        }}
+                        className="focus-ring flex min-h-7 w-full items-start justify-between gap-1.5 rounded-[var(--radius-xs)] border border-transparent bg-transparent px-2 py-1 pr-7 text-left text-[var(--text-secondary)] transition-[color,background-color,border-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <Cloud
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="type-compact min-w-0 truncate font-mono text-[var(--text-primary)]">
+                              {remote.name}
+                            </span>
+                            {remote.isDefault && (
+                              <span className="type-badge shrink-0 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--surface)] px-1 text-[var(--text-tertiary)]">
+                                {t('shell.sidebar.remoteDefaultBadge')}
+                              </span>
+                            )}
+                          </span>
+                          <span className="type-meta-mono truncate pl-5 text-[var(--text-quaternary)]">
+                            {targetDisplay}
+                          </span>
+                        </span>
+                      </button>
+
+                      <Tooltip
+                        content={t('shell.sidebar.remoteActionsAria', { name: remote.name })}
+                        side="right"
+                      >
+                        <button
+                          type="button"
+                          aria-haspopup="menu"
+                          aria-label={t('shell.sidebar.remoteActionsAria', {
+                            name: remote.name,
+                          })}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            const rect = event.currentTarget.getBoundingClientRect()
+                            onOpenRemoteMenu?.(
+                              remote,
+                              rect.right + 4,
+                              rect.bottom + 4,
+                              event.currentTarget,
+                            )
+                          }}
+                          className="focus-ring absolute right-1 top-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                        >
+                          <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
+                        </button>
+                      </Tooltip>
+                    </li>
+                  )
+                })}
+              </ul>
             )
           )}
         </div>

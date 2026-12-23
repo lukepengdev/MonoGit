@@ -5,6 +5,7 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  Cloud,
   Copy,
   FolderOpen,
   FolderPlus,
@@ -49,6 +50,8 @@ export interface OverviewContextMenuProps {
   repos: readonly RepoRecord[]
   onClose: (restoreFocus: boolean) => void
   onAddRepo: (groupId?: string | null) => void
+  onCloneRepo: (groupId?: string | null) => void
+  onConfigureRemotes: (repo: RepoRecord) => void
   onRemoveRepo: (repo: RepoRecord) => void
   onTogglePinRepo: (repo: RepoRecord) => void
   onCopyRepoPath: (path: string) => void
@@ -82,6 +85,8 @@ export function OverviewContextMenu({
   repos,
   onClose,
   onAddRepo,
+  onCloneRepo,
+  onConfigureRemotes,
   onRemoveRepo,
   onTogglePinRepo,
   onCopyRepoPath,
@@ -217,6 +222,18 @@ export function OverviewContextMenu({
         >
           <Copy aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
           <span className="truncate">{t('topbar.copyPath')}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className={ITEM_CLASS}
+          onClick={() => {
+            onClose(false)
+            onConfigureRemotes(target)
+          }}
+        >
+          <Cloud aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+          <span className="truncate">{t('shell.sidebar.configureRemotes')}</span>
         </button>
 
         <Divider />
@@ -386,6 +403,18 @@ export function OverviewContextMenu({
         >
           <FolderPlus aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
           <span className="truncate">{t('shell.sidebar.addRepoToGroup')}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className={ITEM_CLASS}
+          onClick={() => {
+            onClose(false)
+            onCloneRepo(target.id)
+          }}
+        >
+          <Cloud aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+          <span className="truncate">{t('shell.sidebar.cloneRepoToGroup')}</span>
         </button>
         <button
           type="button"

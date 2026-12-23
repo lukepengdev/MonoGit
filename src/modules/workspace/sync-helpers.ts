@@ -1,5 +1,5 @@
 import type { MessageKey, TranslationParams } from '@/lib/i18n'
-import type { BranchInfo } from '@/lib/tauri'
+import type { BranchInfo, RemoteInfo } from '@/lib/tauri'
 
 export type SyncAction = 'fetch' | 'pull' | 'push'
 
@@ -12,6 +12,14 @@ export interface SyncContext {
   ahead: number
   behind: number
   dirtyCount: number
+  remoteNames?: readonly string[]
+}
+
+export function isNoRemoteBlockedSync(
+  action: SyncAction | null,
+  remotes: readonly Pick<RemoteInfo, 'name'>[] | undefined,
+): boolean {
+  return action !== null && remotes !== undefined && remotes.length === 0
 }
 
 export interface SyncSummaryRow {
@@ -104,7 +112,12 @@ export function buildSyncConfirmContent(
     }
     rows.push({
       label: t('sync.confirm.scopeLabel'),
-      value: t('sync.confirm.fetchScope'),
+      value:
+        ctx.remoteNames && ctx.remoteNames.length > 0
+          ? t('sync.confirm.fetchScopeRemotes', {
+              remotes: ctx.remoteNames.join(' · '),
+            })
+          : t('sync.confirm.fetchScope'),
     })
 
     return {

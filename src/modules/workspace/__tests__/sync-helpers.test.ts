@@ -10,6 +10,7 @@ import {
   filterPushableBranches,
   getDefaultSelectedPushBranches,
   hasNonDefaultUpstreamDisplay,
+  isNoRemoteBlockedSync,
   sortPushableBranches,
   toggleRangeBranchSelection,
   toggleSelectAllVisible,
@@ -90,6 +91,25 @@ describe('buildSyncConfirmContent', () => {
     expect(enNoUpstream.title).toBe('Fetch from remotes?')
     expect(enNoUpstream.confirmLabel).toBe('Fetch')
     expect(enNoUpstream.rows).toHaveLength(2)
+
+    const withRemoteNames = buildSyncConfirmContent(
+      'fetch',
+      makeContext({ remoteNames: ['origin', 'upstream'] }),
+      zhT,
+    )
+    expect(withRemoteNames.rows[2]).toEqual({
+      label: '范围',
+      value: '将从 origin · upstream 下载全部远程引用并清理已删除的远程分支，不修改本地分支与工作区',
+    })
+  })
+
+  it('intercepts sync actions when repository has no configured remotes', () => {
+    expect(isNoRemoteBlockedSync('fetch', [])).toBe(true)
+    expect(isNoRemoteBlockedSync('pull', [])).toBe(true)
+    expect(isNoRemoteBlockedSync('push', [])).toBe(true)
+    expect(isNoRemoteBlockedSync('push', [{ name: 'origin' }])).toBe(false)
+    expect(isNoRemoteBlockedSync('push', undefined)).toBe(false)
+    expect(isNoRemoteBlockedSync(null, [])).toBe(false)
   })
 
   it('builds pull confirmation with behind count and dirty workspace warning', () => {

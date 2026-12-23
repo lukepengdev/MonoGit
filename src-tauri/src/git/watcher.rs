@@ -197,7 +197,8 @@ pub fn is_relevant_repo_event(repo_root: &Path, event_path: &Path) -> bool {
         }
         return matches!(
             second_name.as_ref(),
-            "index"
+            "config"
+                | "index"
                 | "HEAD"
                 | "packed-refs"
                 | "MERGE_HEAD"
@@ -256,6 +257,7 @@ mod tests {
 
         // 应放行的变更路径
         assert!(is_relevant_repo_event(root, &root.join("src/App.tsx")));
+        assert!(is_relevant_repo_event(root, &root.join(".git/config")));
         assert!(is_relevant_repo_event(root, &root.join(".git/index")));
         assert!(is_relevant_repo_event(root, &root.join(".git/HEAD")));
         assert!(is_relevant_repo_event(root, &root.join(".git/refs/heads/main")));

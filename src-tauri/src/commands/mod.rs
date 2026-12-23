@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
 use crate::git::blob::BlobSource;
@@ -12,11 +12,16 @@ use crate::git::branch::{
 };
 use crate::git::diff::FileDiff;
 use crate::git::log::{CommitFileChange, CommitLogPage, CommitSummary};
+use crate::git::remote::{
+    ClonePathCheck, CloneProgressPayload, CloneRepoRequest, CloneStartResult, RemoteAuthInput,
+    RemoteErrorKind, RemoteInfo, RemoteProbeResult, CLONE_PROGRESS_EVENT,
+    DEFAULT_CLONE_DIR_KV_KEY,
+};
 use crate::git::stash::StashEntry;
 use crate::git::status::{RepoStatus, RepoStatusSummary};
 use crate::git::tag::TagInfo;
 use crate::git::worktree::WorktreeInfo;
-use crate::git::{CommitResult, GitEnvironment, HunkAction, MAX_STATUS_SUMMARY_PATHS};
+use crate::git::{CommitResult, GitEnvironment, GitService, HunkAction, MAX_STATUS_SUMMARY_PATHS};
 use crate::i18n::{pick, LocaleState, KEY_LOCALE};
 use crate::tray;
 use crate::AppState;
@@ -527,10 +532,11 @@ pub async fn repo_delete_remote_branch(
     state: State<'_, AppState>,
     path: String,
     remote_branch: String,
+    auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
     state
         .git
-        .delete_remote_branch(Path::new(path.trim()), &remote_branch)
+        .delete_remote_branch_with_auth(Path::new(path.trim()), &remote_branch, auth.as_ref())
         .await
 }
 
@@ -539,10 +545,11 @@ pub async fn repo_push_branch(
     state: State<'_, AppState>,
     path: String,
     branch: String,
+    auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
     state
         .git
-        .push_branch(Path::new(path.trim()), &branch)
+        .push_branch_with_auth(Path::new(path.trim()), &branch, auth.as_ref())
         .await
 }
 
@@ -551,10 +558,11 @@ pub async fn repo_push_branches(
     state: State<'_, AppState>,
     path: String,
     branches: Vec<String>,
+    auth: Option<RemoteAuthInput>,
 ) -> Result<PushBranchesResult, String> {
     state
         .git
-        .push_branches(Path::new(path.trim()), &branches)
+        .push_branches_with_auth(Path::new(path.trim()), &branches, auth.as_ref())
         .await
 }
 
@@ -668,24 +676,37 @@ pub async fn repo_merge_branch(
 pub async fn repo_fetch(
     state: State<'_, AppState>,
     path: String,
+    remote: Option<String>,
+    auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
-    state.git.fetch(Path::new(path.trim())).await
+    state
+        .git
+        .fetch_with_options(Path::new(path.trim()), remote.as_deref(), auth.as_ref())
+        .await
 }
 
 #[tauri::command]
 pub async fn repo_pull(
     state: State<'_, AppState>,
     path: String,
+    auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
-    state.git.pull(Path::new(path.trim())).await
+    state
+        .git
+        .pull_with_auth(Path::new(path.trim()), auth.as_ref())
+        .await
 }
 
 #[tauri::command]
 pub async fn repo_push(
     state: State<'_, AppState>,
     path: String,
+    auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
-    state.git.push(Path::new(path.trim())).await
+    state
+        .git
+        .push_with_auth(Path::new(path.trim()), auth.as_ref())
+        .await
 }
 
 #[tauri::command]
@@ -854,16 +875,24 @@ pub async fn repo_push_tag(
     state: State<'_, AppState>,
     path: String,
     name: String,
+    auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
-    state.git.push_tag(Path::new(path.trim()), &name).await
+    state
+        .git
+        .push_tag_with_auth(Path::new(path.trim()), &name, auth.as_ref())
+        .await
 }
 
 #[tauri::command]
 pub async fn repo_push_tags(
     state: State<'_, AppState>,
     path: String,
+    auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
-    state.git.push_tags(Path::new(path.trim())).await
+    state
+        .git
+        .push_tags_with_auth(Path::new(path.trim()), auth.as_ref())
+        .await
 }
 
 #[tauri::command]
@@ -871,10 +900,11 @@ pub async fn repo_delete_remote_tag(
     state: State<'_, AppState>,
     path: String,
     name: String,
+    auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
     state
         .git
-        .delete_remote_tag(Path::new(path.trim()), &name)
+        .delete_remote_tag_with_auth(Path::new(path.trim()), &name, auth.as_ref())
         .await
 }
 
@@ -888,4 +918,247 @@ pub async fn repo_commit_detail(
         .git
         .commit_detail(Path::new(path.trim()), &hash)
         .await
+}
+
+#[tauri::command]
+pub async fn repo_remotes(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<RemoteInfo>, String> {
+    state.git.list_remote_infos(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_remote_add(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+    url: String,
+    push_url: Option<String>,
+    fetch_after: Option<bool>,
+    auth: Option<RemoteAuthInput>,
+) -> Result<RemoteInfo, String> {
+    state
+        .git
+        .add_remote(
+            Path::new(path.trim()),
+            &name,
+            &url,
+            push_url.as_deref(),
+            fetch_after.unwrap_or(false),
+            auth.as_ref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_remote_update(
+    state: State<'_, AppState>,
+    path: String,
+    old_name: String,
+    new_name: String,
+    fetch_url: String,
+    push_url: Option<String>,
+) -> Result<RemoteInfo, String> {
+    state
+        .git
+        .update_remote(
+            Path::new(path.trim()),
+            &old_name,
+            &new_name,
+            &fetch_url,
+            push_url.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_remote_remove(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+) -> Result<(), String> {
+    state.git.remove_remote(Path::new(path.trim()), &name).await
+}
+
+#[tauri::command]
+pub async fn repo_remote_probe(
+    state: State<'_, AppState>,
+    url: String,
+    repo_path: Option<String>,
+    auth: Option<RemoteAuthInput>,
+) -> Result<RemoteProbeResult, String> {
+    let dir = repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    state.git.probe_remote(&url, dir, auth.as_ref()).await
+}
+
+#[tauri::command]
+pub fn repo_clone_check_path(
+    state: State<'_, AppState>,
+    parent_dir: String,
+    folder_name: String,
+) -> ClonePathCheck {
+    let existing_id = state
+        .git
+        .resolve_clone_candidate(&parent_dir, &folder_name)
+        .and_then(|cand| {
+            let s = cand.to_string_lossy().into_owned();
+            state.db.repo_find_id_by_path(&s).ok().flatten()
+        });
+    state
+        .git
+        .check_clone_path(&parent_dir, &folder_name, existing_id)
+}
+
+#[tauri::command]
+pub fn default_clone_dir(state: State<'_, AppState>) -> Option<String> {
+    let stored = state
+        .db
+        .kv_get(DEFAULT_CLONE_DIR_KV_KEY)
+        .ok()
+        .flatten()
+        .map(|entry| entry.value);
+    state.git.resolve_default_clone_dir(stored)
+}
+
+#[tauri::command]
+pub fn repo_clone_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: CloneRepoRequest,
+    auth: Option<RemoteAuthInput>,
+) -> Result<CloneStartResult, String> {
+    let prepared = state.git.prepare_clone(request)?;
+    let task_id = prepared.task_id.clone();
+    let target_path = prepared.target_path_str.clone();
+    let cancel_rx = state.clone_manager.register(task_id.clone());
+    let locale = state.locale.clone();
+    let app_handle = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let git = GitService::with_locale(locale.clone());
+        let run_res = git
+            .run_clone_process(&prepared, auth.as_ref(), cancel_rx, |payload| {
+                let _ = app_handle.emit_to(
+                    tray::MAIN_WINDOW_LABEL,
+                    CLONE_PROGRESS_EVENT,
+                    payload,
+                );
+            })
+            .await;
+
+        match run_res {
+            Ok(()) => match git.inspect_repo(&prepared.target_path).await {
+                Ok(inspection) => {
+                    let upsert_res = {
+                        let st = app_handle.state::<AppState>();
+                        let res = st.db.repo_upsert_in_group(
+                            &inspection.root_path,
+                            &inspection.name,
+                            &inspection.head_label,
+                            prepared.group_id.as_deref(),
+                        );
+                        let _ = st.db.kv_set(
+                            DEFAULT_CLONE_DIR_KV_KEY,
+                            &prepared.parent_dir_canon,
+                            true,
+                        );
+                        st.clone_manager.finish(&prepared.task_id);
+                        res
+                    };
+
+                    match upsert_res {
+                        Ok(record) => {
+                            let msg = pick(
+                                locale.current(),
+                                "克隆完成",
+                                "Clone completed",
+                            )
+                            .to_string();
+                            let _ = app_handle.emit_to(
+                                tray::MAIN_WINDOW_LABEL,
+                                CLONE_PROGRESS_EVENT,
+                                CloneProgressPayload {
+                                    task_id: prepared.task_id.clone(),
+                                    phase: "done".to_string(),
+                                    percent: Some(100),
+                                    message: msg,
+                                    error_kind: None,
+                                    repo: Some(record),
+                                },
+                            );
+                        }
+                        Err(db_err) => {
+                            let msg = db_err.to_localized_string(locale.current());
+                            let _ = app_handle.emit_to(
+                                tray::MAIN_WINDOW_LABEL,
+                                CLONE_PROGRESS_EVENT,
+                                CloneProgressPayload {
+                                    task_id: prepared.task_id.clone(),
+                                    phase: "failed".to_string(),
+                                    percent: None,
+                                    message: msg,
+                                    error_kind: Some(RemoteErrorKind::Unknown),
+                                    repo: None,
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(inspect_err) => {
+                    {
+                        app_handle.state::<AppState>().clone_manager.finish(&prepared.task_id);
+                    }
+                    let _ = app_handle.emit_to(
+                        tray::MAIN_WINDOW_LABEL,
+                        CLONE_PROGRESS_EVENT,
+                        CloneProgressPayload {
+                            task_id: prepared.task_id.clone(),
+                            phase: "failed".to_string(),
+                            percent: None,
+                            message: inspect_err,
+                            error_kind: Some(RemoteErrorKind::Unknown),
+                            repo: None,
+                        },
+                    );
+                }
+            },
+            Err((kind, msg)) => {
+                {
+                    app_handle.state::<AppState>().clone_manager.finish(&prepared.task_id);
+                }
+                let phase = if kind == RemoteErrorKind::Cancelled {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                let _ = app_handle.emit_to(
+                    tray::MAIN_WINDOW_LABEL,
+                    CLONE_PROGRESS_EVENT,
+                    CloneProgressPayload {
+                        task_id: prepared.task_id.clone(),
+                        phase: phase.to_string(),
+                        percent: None,
+                        message: msg,
+                        error_kind: Some(kind),
+                        repo: None,
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(CloneStartResult {
+        task_id,
+        target_path,
+    })
+}
+
+#[tauri::command]
+pub fn repo_clone_cancel(state: State<'_, AppState>, task_id: String) -> bool {
+    state.clone_manager.cancel(task_id.trim())
 }

@@ -41,6 +41,8 @@ import {
   onOpenSettings,
   onRepoChanged,
   openDirectoryDialog,
+  openExternalUrl,
+  parseRemoteInvokeError,
   repoAdd,
   repoApplyHunk,
   repoBranches,
@@ -74,6 +76,9 @@ import {
   repoPushBranches,
   repoPushTag,
   repoPushTags,
+  repoRemoteProbe,
+  repoRemoteRemove,
+  repoRemotes,
   repoRemove,
   repoRenameBranch,
   repoReorder,
@@ -104,6 +109,9 @@ import {
   type FileDiff,
   type GitEnvironment,
   type MergeStrategy,
+  type RemoteAuthInput,
+  type RemoteInfo,
+  type RemoteProbeResult,
   type RepoGroupRecord,
   type RepoRecord,
   type RepoStatus,
@@ -118,6 +126,13 @@ import { ShortcutsProvider, isRecordingShortcut, useShortcuts } from '@/lib/shor
 import { OverviewView } from '@/modules/overview/OverviewView'
 import { countChangedPaths, mergeLiveStatus } from '@/modules/overview/overview-helpers'
 import { useRepoSummaries } from '@/modules/overview/useRepoSummaries'
+import { CloneRepoDialog } from '@/modules/remote/CloneRepoDialog'
+import {
+  CredentialPromptDialog,
+  type CredentialPromptRequest,
+} from '@/modules/remote/CredentialPromptDialog'
+import { RemoteConfigDialog } from '@/modules/remote/RemoteConfigDialog'
+import { extractRemoteHostForAuth } from '@/modules/remote/remote-helpers'
 import { SettingsDialog, type SettingsSectionId } from '@/modules/settings/SettingsDialog'
 import {
   CreateBranchDialog,
@@ -233,6 +248,30 @@ function MonoGitWorkspace() {
   const [branches, setBranches] = useState<BranchInfo[]>([])
   const [loadingBranches, setLoadingBranches] = useState(false)
   const [tags, setTags] = useState<TagInfo[]>([])
+  const [remotes, setRemotes] = useState<RemoteInfo[]>([])
+  const [remotesLoadedPath, setRemotesLoadedPath] = useState<string | null>(null)
+  const [cloneDialogState, setCloneDialogState] = useState<{
+    open: boolean
+    groupId: string | null
+  }>({ open: false, groupId: null })
+  const [remoteConfigState, setRemoteConfigState] = useState<{
+    open: boolean
+    repoPath: string | null
+    repoName: string
+    remotes: RemoteInfo[] | null
+    initialMode: 'list' | 'add' | 'edit'
+    initialRemoteName: string | null
+  }>({
+    open: false,
+    repoPath: null,
+    repoName: '',
+    remotes: null,
+    initialMode: 'list',
+    initialRemoteName: null,
+  })
+  const [credentialPrompt, setCredentialPrompt] = useState<CredentialPromptRequest | null>(
+    null,
+  )
   const [createTagRequest, setCreateTagRequest] = useState<CreateTagDialogRequest | null>(null)
   const [pendingDeleteTag, setPendingDeleteTag] = useState<TagInfo | null>(null)
   const [syncingAction, setSyncingAction] = useState<SyncAction | null>(null)
@@ -278,6 +317,9 @@ function MonoGitWorkspace() {
   const diffReqSeq = useRef(0)
   const branchesReqSeq = useRef(0)
   const tagsReqSeq = useRef(0)
+  const remotesReqSeq = useRef(0)
+  const authResolverRef = useRef<((auth: RemoteAuthInput | null) => void) | null>(null)
+  const authPromiseRef = useRef<Promise<RemoteAuthInput | null> | null>(null)
   const stashesReqSeq = useRef(0)
   const worktreesReqSeq = useRef(0)
   const historyReqSeq = useRef(0)
@@ -514,6 +556,121 @@ function MonoGitWorkspace() {
       }
     }
   }, [])
+
+  const loadRemotes = useCallback(async (repoPath: string | null, silent = false) => {
+    const seq = ++remotesReqSeq.current
+    if (!repoPath) {
+      setRemotes([])
+      setRemotesLoadedPath(null)
+      return [] as RemoteInfo[]
+    }
+    try {
+      const list = await repoRemotes(repoPath)
+      if (remotesReqSeq.current === seq) {
+        setRemotes(list)
+        setRemotesLoadedPath(repoPath)
+      }
+      return list
+    } catch {
+      if (remotesReqSeq.current === seq && !silent) {
+        setRemotes([])
+        setRemotesLoadedPath(null)
+      }
+      return [] as RemoteInfo[]
+    }
+  }, [])
+
+  const requestRemoteAuth = useCallback(
+    (host: string, reason?: string | null): Promise<RemoteAuthInput | null> => {
+      if (authPromiseRef.current) {
+        return authPromiseRef.current
+      }
+      const promise = new Promise<RemoteAuthInput | null>((resolve) => {
+        authResolverRef.current = (value) => {
+          authResolverRef.current = null
+          authPromiseRef.current = null
+          resolve(value)
+        }
+        setCredentialPrompt({ host, reason })
+      })
+      authPromiseRef.current = promise
+      return promise
+    },
+    [],
+  )
+
+  const settleRemoteAuthPrompt = useCallback((auth: RemoteAuthInput | null) => {
+    setCredentialPrompt(null)
+    authResolverRef.current?.(auth)
+  }, [])
+
+  const formatRemoteErrorDescription = useCallback(
+    (err: unknown): string => {
+      const parsed = parseRemoteInvokeError(err)
+      if (parsed.kind === 'host-key-unverified') {
+        return `${parsed.message}\n${t('remote.error.hostKeyHint')}`
+      }
+      if (parsed.kind === 'ssh-key-rejected') {
+        return `${parsed.message}\n${t('remote.error.sshKeyHint')}`
+      }
+      return parsed.message
+    },
+    [t],
+  )
+
+  const resolveAuthHostHint = useCallback(
+    (remoteNameOrUrl?: string | null, repoRemotesList?: readonly RemoteInfo[]) => {
+      const sourceRemotes = repoRemotesList ?? remotes
+      if (remoteNameOrUrl) {
+        const directRemote = sourceRemotes.find((r) => r.name === remoteNameOrUrl)
+        if (directRemote) {
+          return extractRemoteHostForAuth(directRemote.fetchUrl)
+        }
+        if (remoteNameOrUrl.includes('://') || remoteNameOrUrl.includes(':')) {
+          return extractRemoteHostForAuth(remoteNameOrUrl)
+        }
+        const upstreamPrefix = remoteNameOrUrl.split('/')[0]
+        const upstreamRemote = sourceRemotes.find((r) => r.name === upstreamPrefix)
+        if (upstreamRemote) {
+          return extractRemoteHostForAuth(upstreamRemote.fetchUrl)
+        }
+      }
+      const preferred =
+        sourceRemotes.find((r) => r.isDefault) ??
+        sourceRemotes.find((r) => r.name === 'origin') ??
+        sourceRemotes[0]
+      if (preferred) {
+        return extractRemoteHostForAuth(preferred.fetchUrl)
+      }
+      return activeRepo?.name ?? 'https'
+    },
+    [activeRepo?.name, remotes],
+  )
+
+  const runWithRemoteAuth = useCallback(
+    async <T,>(
+      hostHint: string,
+      runner: (auth: RemoteAuthInput | null) => Promise<T>,
+    ): Promise<T> => {
+      let auth: RemoteAuthInput | null = null
+      for (;;) {
+        try {
+          return await runner(auth)
+        } catch (err) {
+          const parsed = parseRemoteInvokeError(err)
+          if (parsed.kind !== 'auth-required') {
+            throw err
+          }
+          const nextAuth = await requestRemoteAuth(hostHint, parsed.message)
+          if (!nextAuth) {
+            throw err
+          }
+          auth = nextAuth
+        }
+      }
+    },
+    [requestRemoteAuth],
+  )
 
   const loadStashes = useCallback(
     async (repoPath: string | null, silent = false) => {
@@ -842,6 +999,8 @@ function MonoGitWorkspace() {
     setStatus(null)
     setBranches([])
     setTags([])
+    setRemotes([])
+    setRemotesLoadedPath(null)
     setStashes([])
     setPendingSyncAction(null)
     setGitContextMenu(null)
@@ -867,6 +1026,7 @@ function MonoGitWorkspace() {
       void refreshRepoStatus(effectiveRepoPath, null)
       void loadBranches(effectiveRepoPath)
       void loadTags(effectiveRepoPath)
+      void loadRemotes(effectiveRepoPath)
       void loadStashes(effectiveRepoPath)
       void loadWorktrees(effectiveRepoPath)
       void refreshHistory(effectiveRepoPath, false, undefined, {
@@ -883,6 +1043,7 @@ function MonoGitWorkspace() {
   }, [
     effectiveRepoPath,
     loadBranches,
+    loadRemotes,
     loadStashes,
     loadTags,
     loadWorktrees,
@@ -913,6 +1074,7 @@ function MonoGitWorkspace() {
         void refreshRepoStatus(effectiveRepoPath, undefined, true)
         void loadBranches(effectiveRepoPath, true)
         void loadTags(effectiveRepoPath, true)
+        void loadRemotes(effectiveRepoPath, true)
         void loadStashes(effectiveRepoPath, true)
         void loadWorktrees(effectiveRepoPath, true)
         if (activeViewRef.current === 'history') {
@@ -942,6 +1104,7 @@ function MonoGitWorkspace() {
         timer = null
         void refreshRepoStatus(effectiveRepoPath, undefined, true)
         void loadTags(effectiveRepoPath, true)
+        void loadRemotes(effectiveRepoPath, true)
       }, 400)
     }
     window.addEventListener('focus', handleFocus)
@@ -954,6 +1117,7 @@ function MonoGitWorkspace() {
   }, [
     effectiveRepoPath,
     loadBranches,
+    loadRemotes,
     loadStashes,
     loadTags,
     loadWorktrees,
@@ -1548,7 +1712,10 @@ function MonoGitWorkspace() {
       setMutating(true)
       try {
         if (branch.isRemote) {
-          await repoDeleteRemoteBranch(effectiveRepoPath, branch.name)
+          const hostHint = resolveAuthHostHint(branch.remoteName ?? branch.name)
+          await runWithRemoteAuth(hostHint, (auth) =>
+            repoDeleteRemoteBranch(effectiveRepoPath, branch.name, auth),
+          )
           toast({
             title: t('branch.deletedRemoteToast', { name: branch.name }),
             variant: 'neutral',
@@ -1572,7 +1739,7 @@ function MonoGitWorkspace() {
       } catch (err) {
         toast({
           title: t('workspace.toast.operationFailed'),
-          description: formatInvokeError(err),
+          description: formatRemoteErrorDescription(err),
           variant: 'danger',
         })
         return false
@@ -1580,7 +1747,18 @@ function MonoGitWorkspace() {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
+    [
+      effectiveRepoPath,
+      formatRemoteErrorDescription,
+      loadBranches,
+      loadWorktrees,
+      refreshHistory,
+      refreshRepoStatus,
+      resolveAuthHostHint,
+      runWithRemoteAuth,
+      t,
+      toast,
+    ],
   )
 
   const handlePushBranch = useCallback(
@@ -1588,7 +1766,11 @@ function MonoGitWorkspace() {
       if (!effectiveRepoPath) return
       setMutating(true)
       try {
-        const res = await repoPushBranch(effectiveRepoPath, branchName)
+        const branchObj = branches.find((b) => !b.isRemote && b.name === branchName)
+        const hostHint = resolveAuthHostHint(branchObj?.upstream)
+        const res = await runWithRemoteAuth(hostHint, (auth) =>
+          repoPushBranch(effectiveRepoPath, branchName, auth),
+        )
         toast({
           title: t('branch.pushedToast', { name: branchName }),
           description: res.summary || undefined,
@@ -1602,14 +1784,24 @@ function MonoGitWorkspace() {
       } catch (err) {
         toast({
           title: t('workspace.toast.operationFailed'),
-          description: formatInvokeError(err),
+          description: formatRemoteErrorDescription(err),
           variant: 'danger',
         })
       } finally {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadBranches, refreshRepoStatus, t, toast],
+    [
+      branches,
+      effectiveRepoPath,
+      formatRemoteErrorDescription,
+      loadBranches,
+      refreshRepoStatus,
+      resolveAuthHostHint,
+      runWithRemoteAuth,
+      t,
+      toast,
+    ],
   )
 
   const handleCheckoutCommit = useCallback(
@@ -1792,12 +1984,17 @@ function MonoGitWorkspace() {
           : action === 'pull'
             ? t('topbar.pull')
             : t('topbar.push')
+      const hostHint = resolveAuthHostHint(status?.upstream)
       try {
         if (action === 'push' && selectedBranches && selectedBranches.length > 0) {
-          const res = await repoPushBranches(effectiveRepoPath, selectedBranches)
+          const res = await runWithRemoteAuth(hostHint, (auth) =>
+            repoPushBranches(effectiveRepoPath, selectedBranches, auth),
+          )
           if (pushTags) {
             try {
-              const tagsRes = await repoPushTags(effectiveRepoPath)
+              const tagsRes = await runWithRemoteAuth(hostHint, (auth) =>
+                repoPushTags(effectiveRepoPath, auth),
+              )
               if (res.failed.length > 0) {
                 toast({
                   title: t('topbar.pushPartialDone'),
@@ -1820,7 +2017,7 @@ function MonoGitWorkspace() {
               toast({
                 title: t('topbar.pushPartialDone'),
                 description:
-                  [res.summary, formatInvokeError(tagErr)].filter(Boolean).join(' · ') ||
+                  [res.summary, formatRemoteErrorDescription(tagErr)].filter(Boolean).join(' · ') ||
                   undefined,
                 variant: 'warning',
                 duration: 4800,
@@ -1842,7 +2039,9 @@ function MonoGitWorkspace() {
             })
           }
         } else if (action === 'push' && pushTags) {
-          const res = await repoPushTags(effectiveRepoPath)
+          const res = await runWithRemoteAuth(hostHint, (auth) =>
+            repoPushTags(effectiveRepoPath, auth),
+          )
           toast({
             title: t('tag.toast.pushedAll'),
             description: res.summary || undefined,
@@ -1852,10 +2051,16 @@ function MonoGitWorkspace() {
         } else {
           const res =
             action === 'fetch'
-              ? await repoFetch(effectiveRepoPath)
+              ? await runWithRemoteAuth(hostHint, (auth) =>
+                  repoFetch(effectiveRepoPath, { auth }),
+                )
               : action === 'pull'
-                ? await repoPull(effectiveRepoPath)
-                : await repoPush(effectiveRepoPath)
+                ? await runWithRemoteAuth(hostHint, (auth) =>
+                    repoPull(effectiveRepoPath, auth),
+                  )
+                : await runWithRemoteAuth(hostHint, (auth) =>
+                    repoPush(effectiveRepoPath, auth),
+                  )
           toast({
             title: t('topbar.syncDone', { action: actionLabel }),
             description: res.summary || undefined,
@@ -1873,7 +2078,7 @@ function MonoGitWorkspace() {
       } catch (err) {
         toast({
           title: t('topbar.syncFailed', { action: actionLabel }),
-          description: formatInvokeError(err),
+          description: formatRemoteErrorDescription(err),
           variant: 'danger',
         })
       } finally {
@@ -1882,11 +2087,15 @@ function MonoGitWorkspace() {
     },
     [
       effectiveRepoPath,
+      formatRemoteErrorDescription,
       loadBranches,
       loadTags,
       loadWorktrees,
       refreshHistory,
       refreshRepoStatus,
+      resolveAuthHostHint,
+      runWithRemoteAuth,
+      status?.upstream,
       syncingAction,
       t,
       toast,
@@ -1990,7 +2199,10 @@ function MonoGitWorkspace() {
         )
         if (params.pushAfter) {
           try {
-            const res = await repoPushTag(effectiveRepoPath, params.name)
+            const hostHint = resolveAuthHostHint(status?.upstream)
+            const res = await runWithRemoteAuth(hostHint, (auth) =>
+              repoPushTag(effectiveRepoPath, params.name, auth),
+            )
             toast({
               title: t('tag.toast.createdAndPushed', { name: params.name }),
               description: res.summary || undefined,
@@ -2000,7 +2212,7 @@ function MonoGitWorkspace() {
           } catch (pushErr) {
             toast({
               title: t('tag.toast.createdPushFailed', { name: params.name }),
-              description: formatInvokeError(pushErr),
+              description: formatRemoteErrorDescription(pushErr),
               variant: 'warning',
               duration: 3600,
             })
@@ -2028,7 +2240,17 @@ function MonoGitWorkspace() {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadTags, refreshHistory, t, toast],
+    [
+      effectiveRepoPath,
+      formatRemoteErrorDescription,
+      loadTags,
+      refreshHistory,
+      resolveAuthHostHint,
+      runWithRemoteAuth,
+      status?.upstream,
+      t,
+      toast,
+    ],
   )
 
   const handleDeleteTag = useCallback(
@@ -2039,7 +2261,10 @@ function MonoGitWorkspace() {
         await repoDeleteTag(effectiveRepoPath, tag.name)
         if (deleteRemote) {
           try {
-            const res = await repoDeleteRemoteTag(effectiveRepoPath, tag.name)
+            const hostHint = resolveAuthHostHint(status?.upstream)
+            const res = await runWithRemoteAuth(hostHint, (auth) =>
+              repoDeleteRemoteTag(effectiveRepoPath, tag.name, auth),
+            )
             toast({
               title: t('tag.toast.deletedWithRemote', { name: tag.name }),
               description: res.summary || undefined,
@@ -2049,7 +2274,7 @@ function MonoGitWorkspace() {
           } catch (remoteErr) {
             toast({
               title: t('tag.toast.deletedRemoteFailed', { name: tag.name }),
-              description: formatInvokeError(remoteErr),
+              description: formatRemoteErrorDescription(remoteErr),
               variant: 'warning',
               duration: 3600,
             })
@@ -2077,7 +2302,17 @@ function MonoGitWorkspace() {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, loadTags, refreshHistory, t, toast],
+    [
+      effectiveRepoPath,
+      formatRemoteErrorDescription,
+      loadTags,
+      refreshHistory,
+      resolveAuthHostHint,
+      runWithRemoteAuth,
+      status?.upstream,
+      t,
+      toast,
+    ],
   )
 
   const handlePushTag = useCallback(
@@ -2085,7 +2320,10 @@ function MonoGitWorkspace() {
       if (!effectiveRepoPath) return
       setMutating(true)
       try {
-        const res = await repoPushTag(effectiveRepoPath, tagName)
+        const hostHint = resolveAuthHostHint(status?.upstream)
+        const res = await runWithRemoteAuth(hostHint, (auth) =>
+          repoPushTag(effectiveRepoPath, tagName, auth),
+        )
         toast({
           title: t('tag.toast.pushed', { name: tagName }),
           description: res.summary || undefined,
@@ -2095,14 +2333,22 @@ function MonoGitWorkspace() {
       } catch (err) {
         toast({
           title: t('workspace.toast.operationFailed'),
-          description: formatInvokeError(err),
+          description: formatRemoteErrorDescription(err),
           variant: 'danger',
         })
       } finally {
         setMutating(false)
       }
     },
-    [effectiveRepoPath, t, toast],
+    [
+      effectiveRepoPath,
+      formatRemoteErrorDescription,
+      resolveAuthHostHint,
+      runWithRemoteAuth,
+      status?.upstream,
+      t,
+      toast,
+    ],
   )
 
   const handleCheckoutTag = useCallback(
@@ -2716,6 +2962,35 @@ function MonoGitWorkspace() {
     [],
   )
 
+  const openRemoteContextMenu = useCallback(
+    (
+      remote: RemoteInfo,
+      clientX: number,
+      clientY: number,
+      triggerEl: HTMLElement | null,
+    ) => {
+      const pos = clampContextMenuPosition(
+        clientX,
+        clientY,
+        252,
+        260,
+        window.innerWidth,
+        window.innerHeight,
+      )
+      setGitContextMenu({
+        kind: 'remote',
+        remote,
+        left: pos.left,
+        top: pos.top,
+        triggerEl,
+      })
+    },
+    [],
+  )
+
+  const [pendingRemoveRemote, setPendingRemoveRemote] = useState<RemoteInfo | null>(null)
+  const [removingQuickRemote, setRemovingQuickRemote] = useState(false)
+
   const handleHistoryScopeChange = useCallback(
     (nextCurrentOnly: boolean) => {
       setHistoryCurrentOnly(nextCurrentOnly)
@@ -2786,9 +3061,29 @@ function MonoGitWorkspace() {
 
   const handleFetchAll = useCallback(async () => {
     if (fetchingAll || repos.length === 0) return
+    const allPaths = repos.map((item) => item.path)
+    const targetPaths: string[] = []
+    let skipped = 0
+    for (const repo of repos) {
+      const summary = liveSummaries[repo.path]
+      if (summary && !summary.hasRemote) {
+        skipped += 1
+      } else {
+        targetPaths.push(repo.path)
+      }
+    }
+
+    if (targetPaths.length === 0) {
+      toast({
+        title: t('overview.fetchAllNoRemotes'),
+        variant: 'info',
+        duration: 2400,
+      })
+      return
+    }
+
     setFetchingAll(true)
-    const paths = repos.map((item) => item.path)
-    const queue = [...paths]
+    const queue = [...targetPaths]
     let failed = 0
     const worker = async () => {
       for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
@@ -2799,31 +3094,354 @@ function MonoGitWorkspace() {
         }
       }
     }
-    await Promise.all(Array.from({ length: Math.min(3, paths.length) }, worker))
+    await Promise.all(Array.from({ length: Math.min(3, targetPaths.length) }, worker))
     setFetchingAll(false)
     toast(
       failed > 0
         ? { title: t('overview.fetchAllPartial', { failed }), variant: 'warning', duration: 3600 }
-        : {
-            title: t('overview.fetchAllDone', { count: paths.length }),
-            variant: 'success',
-            duration: 2400,
-          },
+        : skipped > 0
+          ? {
+              title: t('overview.fetchAllDoneSkipped', {
+                count: targetPaths.length,
+                skipped,
+              }),
+              variant: 'success',
+              duration: 2800,
+            }
+          : {
+              title: t('overview.fetchAllDone', { count: targetPaths.length }),
+              variant: 'success',
+              duration: 2400,
+            },
     )
-    await refreshSummaries(paths)
+    await refreshSummaries(allPaths)
     if (effectiveRepoPath) {
       void refreshRepoStatus(effectiveRepoPath, undefined, true)
       void loadBranches(effectiveRepoPath, true)
       void loadTags(effectiveRepoPath, true)
+      void loadRemotes(effectiveRepoPath, true)
     }
   }, [
     effectiveRepoPath,
     fetchingAll,
+    liveSummaries,
     loadBranches,
+    loadRemotes,
     loadTags,
     refreshRepoStatus,
     refreshSummaries,
     repos,
+    t,
+    toast,
+  ])
+
+  const handleOpenCloneDialog = useCallback(
+    (groupId?: string | null) => {
+      if (!isTauriRuntime()) {
+        toast({
+          title: t('workspace.toast.browserDialogHint'),
+          variant: 'info',
+        })
+        return
+      }
+      setCloneDialogState({ open: true, groupId: groupId ?? null })
+    },
+    [t, toast],
+  )
+
+  const handleRepoCloned = useCallback(
+    (repo: RepoRecord, openImmediately: boolean) => {
+      setRepos((prev) => [repo, ...prev.filter((item) => item.id !== repo.id)])
+      if (openImmediately) {
+        setTabs((prev) => openRepoTab(prev, repo.id))
+      }
+      if (repo.groupId) {
+        const targetGroup = groups.find((g) => g.id === repo.groupId)
+        if (targetGroup?.collapsed) {
+          void handleToggleGroupCollapse(repo.groupId, false)
+        }
+      }
+      toast({
+        title: t('remote.toast.cloned', { name: repo.name }),
+        variant: 'success',
+        duration: 2600,
+      })
+      void refreshSummaries([repo.path])
+    },
+    [groups, handleToggleGroupCollapse, refreshSummaries, t, toast],
+  )
+
+  const handleOpenActiveRemoteConfig = useCallback(
+    (opts?: { mode?: 'list' | 'add' | 'edit'; remoteName?: string | null }) => {
+      if (!activeRepo || !effectiveRepoPath) return
+      setRemoteConfigState({
+        open: true,
+        repoPath: effectiveRepoPath,
+        repoName: activeRepo.name,
+        remotes: null,
+        initialMode: opts?.mode ?? 'list',
+        initialRemoteName: opts?.remoteName ?? null,
+      })
+    },
+    [activeRepo, effectiveRepoPath],
+  )
+
+  const handleConfigureOverviewRemotes = useCallback(
+    async (repo: RepoRecord) => {
+      try {
+        const list = await repoRemotes(repo.path)
+        if (repo.path === effectiveRepoPath) {
+          setRemotes(list)
+          setRemotesLoadedPath(repo.path)
+        }
+        setRemoteConfigState({
+          open: true,
+          repoPath: repo.path,
+          repoName: repo.name,
+          remotes: list,
+          initialMode: 'list',
+          initialRemoteName: null,
+        })
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [effectiveRepoPath, t, toast],
+  )
+
+  const handleRefreshDialogRemotes = useCallback(async () => {
+    const targetPath = remoteConfigState.repoPath ?? effectiveRepoPath
+    if (!targetPath) return
+    const list = await repoRemotes(targetPath)
+    setRemoteConfigState((prev) =>
+      prev.repoPath === targetPath ? { ...prev, remotes: list } : prev,
+    )
+    if (targetPath === effectiveRepoPath) {
+      setRemotes(list)
+      setRemotesLoadedPath(targetPath)
+      void refreshRepoStatus(targetPath, undefined, true)
+      void loadBranches(targetPath, true)
+    }
+    void refreshSummaries([targetPath])
+  }, [
+    effectiveRepoPath,
+    loadBranches,
+    refreshRepoStatus,
+    refreshSummaries,
+    remoteConfigState.repoPath,
+  ])
+
+  const handleFetchRemote = useCallback(
+    async (remoteName: string, overrideRepoPath?: string | null): Promise<boolean> => {
+      const targetPath = overrideRepoPath ?? effectiveRepoPath
+      if (!targetPath) return false
+      const dialogRemotes =
+        remoteConfigState.open && remoteConfigState.repoPath === targetPath
+          ? remoteConfigState.remotes ?? remotes
+          : remotes
+      const hostHint = resolveAuthHostHint(remoteName, dialogRemotes)
+      setMutating(true)
+      try {
+        const res = await runWithRemoteAuth(hostHint, (auth) =>
+          repoFetch(targetPath, { remote: remoteName, auth }),
+        )
+        toast({
+          title: t('remote.toast.fetched', { name: remoteName }),
+          description: res.summary || undefined,
+          variant: 'success',
+          duration: 2400,
+        })
+        await refreshSummaries([targetPath])
+        if (targetPath === effectiveRepoPath) {
+          await Promise.all([
+            refreshRepoStatus(targetPath),
+            loadBranches(targetPath),
+            loadTags(targetPath, true),
+            loadRemotes(targetPath, true),
+          ])
+        }
+        return true
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatRemoteErrorDescription(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [
+      effectiveRepoPath,
+      formatRemoteErrorDescription,
+      loadBranches,
+      loadRemotes,
+      loadTags,
+      refreshRepoStatus,
+      refreshSummaries,
+      remoteConfigState.open,
+      remoteConfigState.remotes,
+      remoteConfigState.repoPath,
+      remotes,
+      resolveAuthHostHint,
+      runWithRemoteAuth,
+      t,
+      toast,
+    ],
+  )
+
+  const handleProbeRemote = useCallback(
+    async (
+      urlOrName: string,
+      repoPathArg?: string | null,
+      showToast = false,
+      label?: string,
+    ): Promise<RemoteProbeResult | null> => {
+      const targetPath = repoPathArg ?? null
+      const dialogRemotes =
+        remoteConfigState.open && remoteConfigState.repoPath === targetPath
+          ? remoteConfigState.remotes ?? remotes
+          : remotes
+      const hostHint = resolveAuthHostHint(urlOrName, dialogRemotes)
+
+      try {
+        let auth: RemoteAuthInput | null = null
+        for (;;) {
+          const result = await repoRemoteProbe(urlOrName, targetPath, auth)
+          if (result.reachable) {
+            if (showToast) {
+              toast({
+                title: t('remote.toast.probeSuccess', {
+                  name: label ?? urlOrName,
+                  ms: result.latencyMs,
+                }),
+                variant: 'success',
+                duration: 2400,
+              })
+            }
+            return result
+          }
+          if (result.errorKind === 'auth-required') {
+            const nextAuth = await requestRemoteAuth(hostHint, result.errorMessage)
+            if (nextAuth) {
+              auth = nextAuth
+              continue
+            }
+          }
+          if (showToast) {
+            const desc =
+              result.errorKind === 'host-key-unverified'
+                ? `${result.errorMessage ?? ''}\n${t('remote.error.hostKeyHint')}`.trim()
+                : result.errorKind === 'ssh-key-rejected'
+                  ? `${result.errorMessage ?? ''}\n${t('remote.error.sshKeyHint')}`.trim()
+                  : result.errorMessage ?? undefined
+            toast({
+              title: t('remote.toast.probeFailed', { name: label ?? urlOrName }),
+              description: desc,
+              variant: 'danger',
+            })
+          }
+          return result
+        }
+      } catch (err) {
+        if (showToast) {
+          toast({
+            title: t('remote.toast.probeFailed', { name: label ?? urlOrName }),
+            description: formatRemoteErrorDescription(err),
+            variant: 'danger',
+          })
+        }
+        return null
+      }
+    },
+    [
+      formatRemoteErrorDescription,
+      remoteConfigState.open,
+      remoteConfigState.remotes,
+      remoteConfigState.repoPath,
+      remotes,
+      requestRemoteAuth,
+      resolveAuthHostHint,
+      t,
+      toast,
+    ],
+  )
+
+  const handleCopyRemoteUrl = useCallback(
+    async (url: string) => {
+      try {
+        await copyText(url)
+        toast({
+          title: t('remote.toast.urlCopied'),
+          variant: 'success',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
+  )
+
+  const handleOpenRemoteInBrowser = useCallback(
+    async (url: string) => {
+      try {
+        await openExternalUrl(url)
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
+  )
+
+  const handleConfirmQuickRemoveRemote = useCallback(async () => {
+    if (!effectiveRepoPath || !pendingRemoveRemote || removingQuickRemote) return
+    const name = pendingRemoveRemote.name
+    setRemovingQuickRemote(true)
+    try {
+      await repoRemoteRemove(effectiveRepoPath, name)
+      setPendingRemoveRemote(null)
+      toast({
+        title: t('remote.toast.removed', { name }),
+        variant: 'neutral',
+        duration: 2200,
+      })
+      await Promise.all([
+        loadRemotes(effectiveRepoPath),
+        loadBranches(effectiveRepoPath, true),
+        refreshRepoStatus(effectiveRepoPath, undefined, true),
+        refreshSummaries([effectiveRepoPath]),
+      ])
+    } catch (err) {
+      toast({
+        title: t('workspace.toast.operationFailed'),
+        description: formatInvokeError(err),
+        variant: 'danger',
+      })
+    } finally {
+      setRemovingQuickRemote(false)
+    }
+  }, [
+    effectiveRepoPath,
+    loadBranches,
+    loadRemotes,
+    pendingRemoveRemote,
+    refreshRepoStatus,
+    refreshSummaries,
+    removingQuickRemote,
     t,
     toast,
   ])
@@ -2909,6 +3527,9 @@ function MonoGitWorkspace() {
       } else if (shortcuts.matches('openRepo', event)) {
         event.preventDefault()
         void handleOpenRepo(undefined, { openTab: !showOverview })
+      } else if (shortcuts.matches('cloneRepo', event)) {
+        event.preventDefault()
+        handleOpenCloneDialog(null)
       } else if (shortcuts.matches('refresh', event) && showOverview) {
         event.preventDefault()
         void refreshSummaries(allRepoPaths)
@@ -2916,6 +3537,7 @@ function MonoGitWorkspace() {
         event.preventDefault()
         void loadBranches(effectiveRepoPath)
         void loadTags(effectiveRepoPath)
+        void loadRemotes(effectiveRepoPath)
         void loadStashes(effectiveRepoPath)
         void loadWorktrees(effectiveRepoPath)
         if (activeViewRef.current === 'history') {
@@ -2933,8 +3555,10 @@ function MonoGitWorkspace() {
     allRepoPaths,
     effectiveRepoPath,
     handleNewTab,
+    handleOpenCloneDialog,
     handleOpenRepo,
     loadBranches,
+    loadRemotes,
     loadStashes,
     loadTags,
     loadWorktrees,
@@ -3004,8 +3628,9 @@ function MonoGitWorkspace() {
       ahead: status?.ahead ?? 0,
       behind: status?.behind ?? 0,
       dirtyCount,
+      remoteNames: remotes.map((r) => r.name),
     }
-  }, [activeRepo, activeWorktree, status])
+  }, [activeRepo, activeWorktree, remotes, status])
 
   const showWorktreePopover = Boolean(
     activeWorktree && (worktrees.length > 1 || !activeWorktree.isMain),
@@ -3196,6 +3821,8 @@ function MonoGitWorkspace() {
             fetchingAll={fetchingAll}
             onOpenRepo={handleOpenRepoTab}
             onAddRepo={(groupId) => void handleOpenRepo(groupId, { openTab: false })}
+            onCloneRepo={handleOpenCloneDialog}
+            onConfigureRemotes={(repo) => void handleConfigureOverviewRemotes(repo)}
             onRemoveRepo={setPendingRemoveRepo}
             onTogglePinRepo={(repo) => void handleTogglePinRepo(repo)}
             onCopyRepoPath={(path) => void handleCopyPath(path)}
@@ -3215,6 +3842,7 @@ function MonoGitWorkspace() {
           worktreeCount: activeRepo ? worktrees.length : 0,
           branches: activeRepo ? branches : [],
           tags: activeRepo ? tags : [],
+          remotes: activeRepo ? remotes : [],
           isDetached: Boolean(status?.isDetached),
           activeWorktreePath: effectiveRepoPath,
           focusedBranchKey: activeView === 'history' ? focusedBranchKey : null,
@@ -3228,6 +3856,8 @@ function MonoGitWorkspace() {
           onFocusTag: (tag) => void handleFocusTag(tag),
           onRequestCreateTag: () => setCreateTagRequest({}),
           onOpenTagMenu: openTagContextMenu,
+          onOpenRemoteConfig: handleOpenActiveRemoteConfig,
+          onOpenRemoteMenu: openRemoteContextMenu,
         }}
         pageTitle={pageTitle}
         branchLabel={branchLabel}
@@ -3314,6 +3944,7 @@ function MonoGitWorkspace() {
             !showOverview && historyReview === null && activeView === 'history'
           }
           onOpenRepo={() => void handleOpenRepo()}
+          onCloneRepo={() => handleOpenCloneDialog(null)}
           onOpenHistory={() => setActiveView('history')}
           onRefreshStatus={() => effectiveRepoPath && void refreshRepoStatus(effectiveRepoPath)}
           onSelectFile={handleSelectFile}
@@ -3369,11 +4000,12 @@ function MonoGitWorkspace() {
         menu={gitContextMenu}
         branches={branches}
         tags={tags}
+        remotes={remotes}
         currentBranch={branchLabel ?? 'HEAD'}
         isDetached={Boolean(status?.isDetached)}
         activeWorktreePath={effectiveRepoPath}
         headAncestors={headAncestors}
-        mutating={mutating}
+        mutating={mutating || syncingAction !== null}
         onClose={(restoreFocus) => {
           const trigger = gitContextMenu?.triggerEl
           setGitContextMenu(null)
@@ -3400,6 +4032,16 @@ function MonoGitWorkspace() {
         onCheckoutTag={(tag) => void handleCheckoutTag(tag)}
         onCopyTagName={(tagName) => void handleCopyTagName(tagName)}
         onRequestCreateTag={setCreateTagRequest}
+        onFetchRemote={(remoteName) => void handleFetchRemote(remoteName)}
+        onProbeRemote={(remote) =>
+          void handleProbeRemote(remote.name, effectiveRepoPath, true, remote.name)
+        }
+        onEditRemote={(remote) =>
+          handleOpenActiveRemoteConfig({ mode: 'edit', remoteName: remote.name })
+        }
+        onCopyRemoteUrl={(url) => void handleCopyRemoteUrl(url)}
+        onOpenRemoteInBrowser={(url) => void handleOpenRemoteInBrowser(url)}
+        onRemoveRemote={setPendingRemoveRemote}
       />
 
       <CreateBranchDialog
@@ -3494,6 +4136,7 @@ function MonoGitWorkspace() {
         activeRepoId={tabs.activeId}
         onSelectRepo={handleOpenRepoTab}
         onAddRepo={() => void handleOpenRepo()}
+        onCloneRepo={() => handleOpenCloneDialog(null)}
       />
 
       <SettingsDialog
@@ -3510,8 +4153,79 @@ function MonoGitWorkspace() {
         context={syncContext}
         branches={branches}
         tags={tags}
+        remotes={remotesLoadedPath === effectiveRepoPath ? remotes : undefined}
         onCancel={() => setPendingSyncAction(null)}
         onConfirm={handleConfirmSync}
+        onConfigureRemotes={() => handleOpenActiveRemoteConfig({ mode: 'add' })}
+      />
+
+      <CloneRepoDialog
+        open={cloneDialogState.open}
+        onOpenChange={(next) =>
+          setCloneDialogState((prev) => ({ ...prev, open: next }))
+        }
+        groups={groups}
+        initialGroupId={cloneDialogState.groupId}
+        onCloned={handleRepoCloned}
+        onOpenExistingRepo={handleOpenRepoTab}
+        onRequestAuth={requestRemoteAuth}
+      />
+
+      <RemoteConfigDialog
+        open={remoteConfigState.open}
+        onOpenChange={(next) =>
+          setRemoteConfigState((prev) => ({ ...prev, open: next }))
+        }
+        repoPath={remoteConfigState.repoPath ?? effectiveRepoPath}
+        repoName={remoteConfigState.repoName || activeRepo?.name || ''}
+        remotes={
+          remoteConfigState.remotes !== null
+            ? remoteConfigState.remotes
+            : remotes
+        }
+        initialMode={remoteConfigState.initialMode}
+        initialRemoteName={remoteConfigState.initialRemoteName}
+        onRefreshRemotes={handleRefreshDialogRemotes}
+        onFetchRemote={(remoteName) =>
+          handleFetchRemote(
+            remoteName,
+            remoteConfigState.repoPath ?? effectiveRepoPath,
+          )
+        }
+        onProbeRemote={(urlOrName, repoPathArg) =>
+          handleProbeRemote(urlOrName, repoPathArg, false)
+        }
+        onOpenExternalUrl={(url) => void handleOpenRemoteInBrowser(url)}
+      />
+
+      <CredentialPromptDialog
+        request={credentialPrompt}
+        onCancel={() => settleRemoteAuthPrompt(null)}
+        onSubmit={(auth) => settleRemoteAuthPrompt(auth)}
+      />
+
+      <ConfirmDialog
+        open={pendingRemoveRemote !== null}
+        onOpenChange={(open) => {
+          if (!open && !removingQuickRemote) setPendingRemoveRemote(null)
+        }}
+        title={t('remote.config.removeTitle', {
+          name: pendingRemoveRemote?.name ?? '',
+        })}
+        description={
+          pendingRemoveRemote
+            ? pendingRemoveRemote.trackedBranchCount > 0
+              ? `${t('remote.config.removeDesc')} ${t('remote.config.removeTrackedHint', {
+                  count: pendingRemoveRemote.trackedBranchCount,
+                  name: pendingRemoveRemote.name,
+                })}`
+              : t('remote.config.removeDesc')
+            : ''
+        }
+        confirmText={t('remote.config.removeConfirm')}
+        destructive
+        isLoading={removingQuickRemote}
+        onConfirm={() => void handleConfirmQuickRemoveRemote()}
       />
 
       <ConfirmDialog

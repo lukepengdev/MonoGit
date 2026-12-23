@@ -10,7 +10,7 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
-import { Check, FolderGit2, Plus, Search, X } from 'lucide-react'
+import { Check, Download, FolderGit2, Plus, Search, X } from 'lucide-react'
 import { Kbd, isTopMostDialog, registerOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
@@ -28,6 +28,7 @@ export interface RepoSwitcherProps {
   activeRepoId: string | null
   onSelectRepo: (id: string) => void
   onAddRepo: () => void
+  onCloneRepo?: () => void
 }
 
 function HighlightedRepoName({ name, indices }: { name: string; indices: readonly number[] }) {
@@ -65,6 +66,7 @@ export function RepoSwitcher({
   activeRepoId,
   onSelectRepo,
   onAddRepo,
+  onCloneRepo,
 }: RepoSwitcherProps) {
   const { t } = useI18n()
   const reducedMotion = useReducedMotion()
@@ -386,17 +388,32 @@ export function RepoSwitcher({
                 <Kbd>Esc</Kbd>
                 <span>{t('switcher.hintClose')}</span>
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  close()
-                  onAddRepo()
-                }}
-                className="focus-ring type-meta ml-auto inline-flex cursor-pointer items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-              >
-                <Plus aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>{t('switcher.addRepo')}</span>
-              </button>
+              <div className="ml-auto flex items-center gap-1">
+                {onCloneRepo && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      close()
+                      onCloneRepo()
+                    }}
+                    className="focus-ring type-meta inline-flex cursor-pointer items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Download aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>{t('switcher.cloneRepo')}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    close()
+                    onAddRepo()
+                  }}
+                  className="focus-ring type-meta inline-flex cursor-pointer items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Plus aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{t('switcher.addRepo')}</span>
+                </button>
+              </div>
             </div>
           </motion.div>
         </div>

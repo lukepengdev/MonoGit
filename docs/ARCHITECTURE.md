@@ -50,6 +50,7 @@ flowchart LR
 - **强制执行超时与并发保护**：所有命令包裹 `tokio::time::timeout`（M0 探测默认 `10s`），避免坏网络或异常锁文件导致后台任务无限挂起；
 - **多 Agent Worktree 与 Detached HEAD 兼容**：对只读历史/分支/工作树探测命令统一注入 `--no-optional-locks` 避免与外部 AI Agent（Codex / Antigravity / Claude / Cursor）并发争抢 `.git/index.lock`；`repo_log_page` 使用 `git log --all HEAD` 让 Codex detached HEAD 上的提交在历史视图可见；当分支已被其他工作树占用时直接切换 MonoGit 活跃工作区上下文而非执行必败的 `git switch`。
 - **未出生分支（Unborn HEAD）安全处理**：对于刚 `git init` 且尚无任何 commit 的仓库，`git rev-parse --abbrev-ref HEAD` 会报错；`inspect_repo` 采用「先 `git symbolic-ref --short HEAD`，再 `git rev-parse --short HEAD`，最终兜底 `"HEAD"`」的三级策略。
+- **远程仓库输入防护、凭据隔离与可取消克隆**：前后端双重校验远端名称（同分支安全命名）、URL（拦截 `-` 开头参数注入、控制字符及 `ext::` / `fd::` 危险传输协议）与目标文件夹名，所有命令参数经 `--` 隔离；错误返回前强制脱敏 `https://user:pass@` 并通过结构化前缀区分 `auth-required` / `host-key-unverified` / `ssh-key-rejected` 等错因；HTTPS 临时鉴权采用 `0o700` RAII `AskpassGuard` 通过子进程环境变量注入并在任务结束后立即销毁（可选调用 `git credential approve` 存入系统钥匙串，SQLite 零明文存密）；`CloneManager` 为 `git clone --progress` 提供 `120s` 无输出停滞超时、按 `100ms` 节流推送 `monogit://clone-progress` 事件以及基于预创建标记的安全目录回滚清理。
 
 ---
 
@@ -62,7 +63,7 @@ flowchart LR
 3. **非阻塞异步调度**：所有仓库探测与 Git 命令均在 `async` 命令中异步执行，避免卡死主线程或 WebView 渲染帧。
 4. **受控的文件监听（M2 已接入）**：
    - 使用 `notify` + `notify-debouncer-mini` 对当前激活仓库建立监听；
-   - 默认屏蔽 `.git/objects/`、`.git/logs/`、`COMMIT_EDITMSG`、`*.lock` 与编辑器临时文件，设置 **400ms 防抖窗口**；
+   - 默认屏蔽 `.git/objects/`、`.git/logs/`、`COMMIT_EDITMSG`、`*.lock` 与编辑器临时文件，同时放行 `.git/config` 远端配置变更事件，设置 **400ms 防抖窗口**；
    - 主窗口失去焦点或隐藏到后台时自动降频为低开销脏标记，仅在窗口重新聚焦时合并发送一次 `monogit://repo-changed` 事件，根治 AI 编码高频写入文件导致的 CPU 飙升。
    - 多标签下仍只监听当前仓库；其他标签与总览台卡片的状态只在总览可见、标签变化与窗口重新聚焦时（`400ms` 防抖、最小间隔 `3s`）通过 `repo_status_summary` 批量刷新。
 
@@ -75,14 +76,14 @@ flowchart LR
 | 表名 | 用途 | 核心字段 |
 | :--- | :--- | :--- |
 | `schema_migrations` | 版本化迁移记录 | `version` (PK), `name`, `applied_at` |
-| `app_kv` | 主题、语言、后台驻留等键值配置 | `key` (PK), `value`, `is_raw`, `updated_at` |
+| `app_kv` | 主题、语言、后台驻留与 `workspace.defaultCloneDir` 等键值配置 | `key` (PK), `value`, `is_raw`, `updated_at` |
 | `repositories` | 本地 Git 仓库书签与最近访问排序 | `id` (PK), `path` (UNIQUE), `name`, `head_label`, `pinned_at`, `last_opened_at`, `created_at` |
 
 ---
 
 ## 5. IPC 契约清单
 
-### 5.1 已落地 Commands（M0 + M1 + M2 + Worktree，共 38 个）
+### 5.1 已落地 Commands（M0–M2 + Worktree + 远端与克隆）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -97,7 +98,7 @@ flowchart LR
 | `repo_add` | `path: String` | `RepoRecord` | 校验并解析 Git 仓库根路径与分支后入库 |
 | `repo_remove` | `id: String` | `()` | 移除本地仓库书签（不删除磁盘文件） |
 | `repo_status` | `path: String` | `RepoStatus` | 解析 `git status --porcelain=v2 --branch -z -uall` 并同步 HEAD |
-| `repo_status_summary` | `paths: Vec<String>` | `Vec<RepoStatusSummary>` | 总览台与仓库标签的批量轻量摘要（分支、变更文件数、领先 / 落后、最近提交时间）；每批并发 4 个、单次最多 200 个，只读命令带 `--no-optional-locks`，单仓失败以 `error` 字段返回 |
+| `repo_status_summary` | `paths: Vec<String>` | `Vec<RepoStatusSummary>` | 总览台与仓库标签的批量轻量摘要（分支、变更文件数、领先 / 落后、最近提交时间、`hasRemote` 标记）；每批并发 4 个、单次最多 200 个，只读命令带 `--no-optional-locks`，单仓失败以 `error` 字段返回 |
 | `repo_diff_file` | `path, filePath, staged, isUntracked` | `FileDiff` | 结构化解析文件 Hunk 与行号，支持未跟踪文本文件预览及二进制/大文件保护 |
 | `repo_file_blob` | `path, filePath, source, hash?` | 原始字节（`ArrayBuffer`） | 读取工作区 / 暂存区 / HEAD / 指定提交及其第一父提交中的文件原始内容供图片预览，单文件上限 32 MB |
 | `repo_stage` | `path, paths` | `()` | 暂存指定路径或全部变更 |
@@ -112,9 +113,9 @@ flowchart LR
 | `repo_checkout` | `path, branch` | `()` | 校验分支名后执行 `git switch` 并同步 HEAD 缓存 |
 | `repo_create_branch` | `path, name, startPoint` | `()` | 新建并切换本地分支（兼容 unborn HEAD） |
 | `repo_merge_branch` | `path, branch` | `SyncResult` | 执行 `git merge --no-edit <branch>` 合并本地分支 |
-| `repo_fetch` | `path: String` | `SyncResult` | 执行 `git fetch --all --prune` 同步远端引用 |
-| `repo_pull` | `path: String` | `SyncResult` | 拉取当前分支远端更新 |
-| `repo_push` | `path: String` | `SyncResult` | 推送本地提交至远端（无上游时自动关联 `-u <remote> HEAD`） |
+| `repo_fetch` | `path, remote?, auth?` | `SyncResult` | 支持全远端 `--all --prune` 或指定 `remote` 获取，兼容 `AskpassGuard` 临时 HTTPS 鉴权 |
+| `repo_pull` | `path, auth?` | `SyncResult` | 拉取当前分支远端更新（支持 `AskpassGuard` 临时 HTTPS 鉴权） |
+| `repo_push` | `path, auth?` | `SyncResult` | 推送本地提交至远端（无上游时自动关联 `-u <remote> HEAD`，支持 `AskpassGuard`） |
 | `repo_stash_list` | `path: String` | `Vec<StashEntry>` | 读取当前仓库储藏条目列表 |
 | `repo_stash_push` | `path, message, includeUntracked` | `()` | 储藏工作区本地变更（可选包含未跟踪文件） |
 | `repo_stash_apply` | `path, reference` | `()` | 校验 `stash@{N}` 后应用储藏 |
@@ -126,6 +127,17 @@ flowchart LR
 | `repo_worktree_add` | `path, targetPath, mode, branchName, startPoint` | `WorktreeInfo` | 支持新建分支、检出未占用分支与 Detached HEAD 创建工作树 |
 | `repo_worktree_remove` | `path, worktreePath, force` | `()` | 安全移除工作树（禁止主工作树，拒绝锁定工作树，脏目录支持确认后 `--force`） |
 | `repo_worktree_prune` | `path: String` | `()` | 清理已丢失磁盘目录的失效 Worktree 元数据 |
+| `repo_remotes` | `path: String` | `Vec<RemoteInfo>` | 聚合 `git remote -v` 与跟踪分支数，解析协议、主机、网页地址与默认标记 |
+| `repo_remote_add` | `path, name, url, pushUrl?, fetchAfter?, auth?` | `RemoteInfo` | 安全新增远端（可配置独立 Push URL 与新增后立即 Fetch） |
+| `repo_remote_update` | `path, oldName, newName, fetchUrl, pushUrl?` | `RemoteInfo` | 重命名远端并更新拉取 / 推送 URL |
+| `repo_remote_remove` | `path, name` | `()` | 从 `.git/config` 安全移除远端配置 |
+| `repo_remote_probe` | `url, repoPath?, auth?` | `RemoteProbeResult` | 执行 `git ls-remote --symref -- <target> HEAD refs/heads/*` 探测连通性、延迟与默认分支 |
+| `repo_clone_check_path` | `parentDir, folderName` | `ClonePathCheck` | 校验克隆目标路径可用性（空闲/空目录/非空/已纳管/无效） |
+| `repo_clone_start` | `request, auth?` | `CloneStartResult` | 后台启动 `git clone --progress` 任务并通过 `monogit://clone-progress` 推送流式进度与纳管结果 |
+| `repo_clone_cancel` | `taskId: String` | `bool` | 向指定克隆任务发送即时取消信号并在新建目录下执行安全回滚清理 |
+| `default_clone_dir` | 无 | `Option<String>` | 读取最近记忆的克隆父目录或回退至系统用户文档目录 |
+
+> 同步分支/标签类命令（`repo_push_branch`、`repo_push_branches`、`repo_delete_remote_branch`、`repo_push_tag`、`repo_push_tags`、`repo_delete_remote_tag`）同样接收可选 `auth?: RemoteAuthInput` 以支持 HTTPS 401 重试闭环。
 
 ### 5.2 M3 后续预留扩展接口（规划）
 - **M3 后续**：三方冲突块解析、本地 AI 提交摘要与变更审阅命令
@@ -140,4 +152,4 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **M0** | `tauri`、`tauri-plugin-{dialog,clipboard-manager,opener}`、`rusqlite`、`tokio`、`serde`、`serde_json`、`uuid` | `react`、`react-dom`、`framer-motion`、`lucide-react`、`clsx`、`tailwind-merge`、`tailwindcss` | 基础壳层、持久化与仓库管理 |
 | **M1** | 启用 `tokio` `io-util`（标准输入管道，零新增 crate） | `@tanstack/react-virtual`、`highlight.js`（按需子集注册） | 变更文件列表、Unified/Split 虚拟化 Diff 与 Hunk 级操作 |
-| **M2（当前）** | `notify`、`notify-debouncer-mini` | 复用 `@tanstack/react-virtual` | 工作区自动刷新（400ms 防抖 + 失焦降频）与万级提交历史图落地 |
+| **M2（当前）** | `notify`、`notify-debouncer-mini`（`tokio` 启用内置 `sync` 特性支持克隆即时取消） | 复用 `@tanstack/react-virtual` | 工作区自动刷新（400ms 防抖 + 失焦降频）、万级提交历史图与远程仓库克隆/配置闭环 |

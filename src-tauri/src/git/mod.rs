@@ -2,21 +2,24 @@ pub mod blob;
 pub mod branch;
 pub mod diff;
 pub mod log;
+pub mod remote;
 pub mod stash;
 pub mod status;
 pub mod tag;
 pub mod watcher;
 pub mod worktree;
 
+use std::collections::HashMap;
 use std::env;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::i18n::{pick, AppLocale, LocaleState};
@@ -33,6 +36,14 @@ use diff::{
 use log::{
     merge_numstat, parse_commit_files_z, parse_log_output, parse_numstat_z, validate_commit_hash,
     CommitFileChange, CommitLogPage, CommitSummary,
+};
+use remote::{
+    classify_remote_error, encode_tagged_error, extract_http_credential_target,
+    parse_clone_progress_line, parse_ls_remote_output, parse_remotes_verbose,
+    redact_url_credentials, validate_folder_name, validate_remote_name, validate_remote_url,
+    AskpassGuard, ClonePathCheck, CloneProgressPayload, CloneRepoRequest, RemoteAuthInput,
+    RemoteErrorKind, RemoteInfo, RemoteProbeResult, GIT_CLONE_STALL_TIMEOUT,
+    GIT_REMOTE_PROBE_TIMEOUT, PROGRESS_EMIT_INTERVAL,
 };
 use stash::{parse_stash_list, validate_stash_ref, StashEntry};
 use status::{
@@ -276,18 +287,23 @@ impl GitService {
         };
         let status = parse_porcelain_v2_z(&status_bytes);
 
-        // 空仓库没有提交时 log 会失败，按无提交时间处理
-        let (last_commit_at, short_hash) = match self
-            .run_git_raw_no_locks(
+        let (log_res, remote_res) = tokio::join!(
+            self.run_git_raw_no_locks(
                 Some(repo_path),
                 &["log", "-1", "--format=%ct%x1f%h"],
                 GIT_PROBE_TIMEOUT,
-            )
-            .await
-        {
+            ),
+            self.run_git_raw_no_locks(Some(repo_path), &["remote"], GIT_PROBE_TIMEOUT),
+        );
+
+        // 空仓库没有提交时 log 会失败，按无提交时间处理
+        let (last_commit_at, short_hash) = match log_res {
             Ok(bytes) => parse_last_commit_line(&String::from_utf8_lossy(&bytes)),
             Err(_) => (None, None),
         };
+        let has_remote = remote_res
+            .map(|bytes| !String::from_utf8_lossy(&bytes).trim().is_empty())
+            .unwrap_or(false);
 
         let branch = if status.is_detached {
             short_hash
@@ -305,6 +321,7 @@ impl GitService {
             behind: status.behind,
             change_count: count_changed_paths(&status),
             last_commit_at,
+            has_remote,
             error: None,
         }
     }
@@ -1059,6 +1076,16 @@ impl GitService {
         repo_path: &Path,
         remote_branch: &str,
     ) -> Result<SyncResult, String> {
+        self.delete_remote_branch_with_auth(repo_path, remote_branch, None)
+            .await
+    }
+
+    pub async fn delete_remote_branch_with_auth(
+        &self,
+        repo_path: &Path,
+        remote_branch: &str,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let remotes = self.list_remotes(repo_path).await?;
@@ -1079,12 +1106,16 @@ impl GitService {
             })?;
 
         let output = self
-            .run_git(
+            .run_git_remote_text(
                 Some(repo_path),
                 &["push", &remote, "--delete", &branch_only],
+                auth,
                 GIT_NETWORK_TIMEOUT,
             )
             .await?;
+
+        self.maybe_approve_remote_auth(repo_path, &remote, auth)
+            .await;
 
         let summary = summarize_sync_output(&output, || match locale {
             AppLocale::ZhCn => format!("已删除远程分支 {trimmed}"),
@@ -1100,6 +1131,15 @@ impl GitService {
         &self,
         repo_path: &Path,
         branch: &str,
+    ) -> Result<SyncResult, String> {
+        self.push_branch_with_auth(repo_path, branch, None).await
+    }
+
+    pub async fn push_branch_with_auth(
+        &self,
+        repo_path: &Path,
+        branch: &str,
+        auth: Option<&RemoteAuthInput>,
     ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
@@ -1136,27 +1176,36 @@ impl GitService {
             .and_then(|upstream| split_remote_branch_name(upstream.trim(), &remotes))
             .filter(|(remote, _)| remotes.iter().any(|r| r == remote));
 
-        let output = if let Some((remote, remote_branch)) = target_remote_branch {
+        let (used_remote, output) = if let Some((remote, remote_branch)) = target_remote_branch {
             let refspec = format!("{trimmed}:{remote_branch}");
-            self.run_git(
-                Some(repo_path),
-                &["push", &remote, &refspec],
-                GIT_NETWORK_TIMEOUT,
-            )
-            .await?
+            let out = self
+                .run_git_remote_text(
+                    Some(repo_path),
+                    &["push", &remote, &refspec],
+                    auth,
+                    GIT_NETWORK_TIMEOUT,
+                )
+                .await?;
+            (remote, out)
         } else {
             let target_remote = if remotes.iter().any(|r| r == "origin") {
                 "origin".to_string()
             } else {
                 remotes[0].clone()
             };
-            self.run_git(
-                Some(repo_path),
-                &["push", "-u", &target_remote, trimmed],
-                GIT_NETWORK_TIMEOUT,
-            )
-            .await?
+            let out = self
+                .run_git_remote_text(
+                    Some(repo_path),
+                    &["push", "-u", &target_remote, trimmed],
+                    auth,
+                    GIT_NETWORK_TIMEOUT,
+                )
+                .await?;
+            (target_remote, out)
         };
+
+        self.maybe_approve_remote_auth(repo_path, &used_remote, auth)
+            .await;
 
         let summary = summarize_sync_output(&output, || match locale {
             AppLocale::ZhCn => format!("已推送分支 {trimmed}"),
@@ -1612,18 +1661,63 @@ impl GitService {
     }
 
     pub async fn fetch(&self, repo_path: &Path) -> Result<SyncResult, String> {
+        self.fetch_with_options(repo_path, None, None).await
+    }
+
+    pub async fn fetch_with_options(
+        &self,
+        repo_path: &Path,
+        remote: Option<&str>,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
-        self.ensure_has_remote(repo_path).await?;
-        let output = self
-            .run_git(
-                Some(repo_path),
-                &["fetch", "--all", "--prune"],
-                GIT_NETWORK_TIMEOUT,
-            )
-            .await?;
-        let summary = summarize_sync_output(&output, || {
-            pick(locale, "已同步远端引用", "Fetched remote refs").to_string()
+        let cleaned_remote = remote.map(str::trim).filter(|s| !s.is_empty());
+
+        let (used_remote, output) = if let Some(remote_name) = cleaned_remote {
+            if !validate_remote_name(remote_name) {
+                return Err(pick(locale, "非法的远端名称", "Invalid remote name").to_string());
+            }
+            let remotes = self.list_remotes(repo_path).await?;
+            if !remotes.iter().any(|r| r == remote_name) {
+                return Err(match locale {
+                    AppLocale::ZhCn => format!("远程仓库 “{remote_name}” 不存在"),
+                    AppLocale::En => format!("Remote repository '{remote_name}' does not exist"),
+                });
+            }
+            let out = self
+                .run_git_remote_text(
+                    Some(repo_path),
+                    &["fetch", "--prune", "--", remote_name],
+                    auth,
+                    GIT_NETWORK_TIMEOUT,
+                )
+                .await?;
+            (Some(remote_name.to_string()), out)
+        } else {
+            self.ensure_has_remote(repo_path).await?;
+            let out = self
+                .run_git_remote_text(
+                    Some(repo_path),
+                    &["fetch", "--all", "--prune"],
+                    auth,
+                    GIT_NETWORK_TIMEOUT,
+                )
+                .await?;
+            let default_remote = self.resolve_default_remote(repo_path).await.ok();
+            (default_remote, out)
+        };
+
+        if let Some(ref r) = used_remote {
+            self.maybe_approve_remote_auth(repo_path, r, auth).await;
+        }
+
+        let summary = summarize_sync_output(&output, || match cleaned_remote {
+            Some(name) => match locale {
+                AppLocale::ZhCn => format!("已获取远端 {name}"),
+                AppLocale::En => format!("Fetched remote {name}"),
+            },
+            None => pick(locale, "已同步远端引用", "Fetched remote refs").to_string(),
         });
         Ok(SyncResult {
             action: "fetch".to_string(),
@@ -1632,12 +1726,44 @@ impl GitService {
     }
 
     pub async fn pull(&self, repo_path: &Path) -> Result<SyncResult, String> {
+        self.pull_with_auth(repo_path, None).await
+    }
+
+    pub async fn pull_with_auth(
+        &self,
+        repo_path: &Path,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         self.ensure_has_remote(repo_path).await?;
+        let remotes = self.list_remotes(repo_path).await.unwrap_or_default();
+        let upstream_remote = self
+            .run_git(
+                Some(repo_path),
+                &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .ok()
+            .and_then(|u| split_remote_branch_name(u.trim(), &remotes))
+            .map(|(r, _)| r)
+            .or_else(|| {
+                if remotes.iter().any(|r| r == "origin") {
+                    Some("origin".to_string())
+                } else {
+                    remotes.first().cloned()
+                }
+            });
+
         let output = self
-            .run_git(Some(repo_path), &["pull"], GIT_NETWORK_TIMEOUT)
+            .run_git_remote_text(Some(repo_path), &["pull"], auth, GIT_NETWORK_TIMEOUT)
             .await?;
+
+        if let Some(ref r) = upstream_remote {
+            self.maybe_approve_remote_auth(repo_path, r, auth).await;
+        }
+
         let summary = summarize_sync_output(&output, || {
             pick(locale, "已拉取远端更新", "Pulled remote updates").to_string()
         });
@@ -1648,6 +1774,14 @@ impl GitService {
     }
 
     pub async fn push(&self, repo_path: &Path) -> Result<SyncResult, String> {
+        self.push_with_auth(repo_path, None).await
+    }
+
+    pub async fn push_with_auth(
+        &self,
+        repo_path: &Path,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let remotes = self.list_remotes(repo_path).await?;
@@ -1660,31 +1794,42 @@ impl GitService {
             .to_string());
         }
 
-        let has_upstream = self
+        let upstream = self
             .run_git(
                 Some(repo_path),
                 &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
                 GIT_PROBE_TIMEOUT,
             )
             .await
-            .is_ok();
+            .ok();
 
-        let output = if has_upstream {
-            self.run_git(Some(repo_path), &["push"], GIT_NETWORK_TIMEOUT)
-                .await?
+        let (used_remote, output) = if let Some(up) = upstream.as_deref() {
+            let out = self
+                .run_git_remote_text(Some(repo_path), &["push"], auth, GIT_NETWORK_TIMEOUT)
+                .await?;
+            let remote = split_remote_branch_name(up.trim(), &remotes)
+                .map(|(r, _)| r)
+                .unwrap_or_else(|| remotes[0].clone());
+            (remote, out)
         } else {
             let target_remote = if remotes.iter().any(|r| r == "origin") {
                 "origin".to_string()
             } else {
                 remotes[0].clone()
             };
-            self.run_git(
-                Some(repo_path),
-                &["push", "-u", &target_remote, "HEAD"],
-                GIT_NETWORK_TIMEOUT,
-            )
-            .await?
+            let out = self
+                .run_git_remote_text(
+                    Some(repo_path),
+                    &["push", "-u", &target_remote, "HEAD"],
+                    auth,
+                    GIT_NETWORK_TIMEOUT,
+                )
+                .await?;
+            (target_remote, out)
         };
+
+        self.maybe_approve_remote_auth(repo_path, &used_remote, auth)
+            .await;
 
         let summary = summarize_sync_output(&output, || {
             pick(locale, "已推送提交至远端", "Pushed commits to remote").to_string()
@@ -1699,6 +1844,16 @@ impl GitService {
         &self,
         repo_path: &Path,
         branches: &[String],
+    ) -> Result<PushBranchesResult, String> {
+        self.push_branches_with_auth(repo_path, branches, None)
+            .await
+    }
+
+    pub async fn push_branches_with_auth(
+        &self,
+        repo_path: &Path,
+        branches: &[String],
+        auth: Option<&RemoteAuthInput>,
     ) -> Result<PushBranchesResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
@@ -1834,7 +1989,18 @@ impl GitService {
             });
         }
 
+        let askpass_guard = match auth {
+            Some(a) => Some(AskpassGuard::create(a)?),
+            None => None,
+        };
+        let extra_env = askpass_guard
+            .as_ref()
+            .map(AskpassGuard::env_vars)
+            .unwrap_or_default();
+        let mut pushed_remotes = Vec::new();
+
         for batch in batches {
+            let batch_remote = batch.remote.clone();
             for chunk in batch.items.chunks(MAX_REFSPECS_PER_PUSH) {
                 let refspecs: Vec<String> = chunk
                     .iter()
@@ -1849,15 +2015,28 @@ impl GitService {
                     args.push(refspec);
                 }
 
+                let mut exec_envs = extra_env.clone();
+                exec_envs.push(("LC_MESSAGES".to_string(), "C".to_string()));
+
                 match self
-                    .run_git_output_inner(Some(repo_path), false, &args, None, GIT_NETWORK_TIMEOUT)
+                    .run_git_output_with_options(
+                        &args,
+                        GitExecOptions {
+                            cwd: Some(repo_path),
+                            bypass_credential_helper: askpass_guard.is_some(),
+                            extra_env: &exec_envs,
+                            limit: GIT_NETWORK_TIMEOUT,
+                            ..Default::default()
+                        },
+                    )
                     .await
                 {
                     Err(exec_err) => {
+                        let cleaned = redact_url_credentials(&exec_err);
                         for item in chunk {
                             outcomes.insert(
                                 item.local_branch.clone(),
-                                PushRefOutcome::Failed(exec_err.clone()),
+                                PushRefOutcome::Failed(cleaned.clone()),
                             );
                         }
                     }
@@ -1867,15 +2046,19 @@ impl GitService {
                             outcomes.insert(status.local_branch, status.outcome);
                         }
 
+                        if output.status.success() && !pushed_remotes.contains(&batch_remote) {
+                            pushed_remotes.push(batch_remote.clone());
+                        }
+
                         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                         let stdout_trimmed = stdout_text.trim().to_string();
-                        let fallback_err = if !stderr.is_empty() {
-                            stderr
+                        let fallback_err = redact_url_credentials(if !stderr.is_empty() {
+                            &stderr
                         } else if !stdout_trimmed.is_empty() {
-                            stdout_trimmed
+                            &stdout_trimmed
                         } else {
-                            pick(locale, "Git 命令执行失败", "Git command failed").to_string()
-                        };
+                            pick(locale, "Git 命令执行失败", "Git command failed")
+                        });
 
                         for item in chunk {
                             if !outcomes.contains_key(&item.local_branch) {
@@ -1891,6 +2074,8 @@ impl GitService {
                 }
             }
         }
+
+        drop(askpass_guard);
 
         let mut pushed = Vec::new();
         let mut up_to_date = Vec::new();
@@ -1915,35 +2100,47 @@ impl GitService {
             }
         }
 
+        if !pushed.is_empty() || !up_to_date.is_empty() {
+            for r in &pushed_remotes {
+                self.maybe_approve_remote_auth(repo_path, r, auth).await;
+            }
+        }
+
         if !failed.is_empty() && pushed.is_empty() && up_to_date.is_empty() {
             let first_reason = failed[0].reason.trim();
-            if failed.len() > 1
+            let err_msg = if failed.len() > 1
                 && !first_reason.is_empty()
                 && failed.iter().all(|item| item.reason.trim() == first_reason)
             {
-                return Err(first_reason.to_string());
-            }
-            if failed.len() == 1 {
+                first_reason.to_string()
+            } else if failed.len() == 1 {
                 let item = &failed[0];
                 if item.reason.contains(&item.branch) {
-                    return Err(item.reason.clone());
-                }
-                return Err(format!("{}: {}", item.branch, item.reason));
-            }
-            let preview: Vec<String> = failed
-                .iter()
-                .take(3)
-                .map(|item| format!("{}: {}", item.branch, item.reason))
-                .collect();
-            let suffix = if failed.len() > 3 {
-                match locale {
-                    AppLocale::ZhCn => " 等",
-                    AppLocale::En => ", ...",
+                    item.reason.clone()
+                } else {
+                    format!("{}: {}", item.branch, item.reason)
                 }
             } else {
-                ""
+                let preview: Vec<String> = failed
+                    .iter()
+                    .take(3)
+                    .map(|item| format!("{}: {}", item.branch, item.reason))
+                    .collect();
+                let suffix = if failed.len() > 3 {
+                    match locale {
+                        AppLocale::ZhCn => " 等",
+                        AppLocale::En => ", ...",
+                    }
+                } else {
+                    ""
+                };
+                format!("{}{}", preview.join("; "), suffix)
             };
-            return Err(format!("{}{}", preview.join("; "), suffix));
+            let kind = classify_remote_error(&err_msg);
+            if kind != RemoteErrorKind::Unknown {
+                return Err(encode_tagged_error(kind, &err_msg));
+            }
+            return Err(err_msg);
         }
 
         let summary = format_push_branches_summary(locale, &pushed, &up_to_date, &failed);
@@ -2427,6 +2624,15 @@ impl GitService {
     }
 
     pub async fn push_tag(&self, repo_path: &Path, name: &str) -> Result<SyncResult, String> {
+        self.push_tag_with_auth(repo_path, name, None).await
+    }
+
+    pub async fn push_tag_with_auth(
+        &self,
+        repo_path: &Path,
+        name: &str,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let trimmed = name.trim();
@@ -2436,8 +2642,15 @@ impl GitService {
         let remote = self.resolve_default_remote(repo_path).await?;
         let refspec = format!("refs/tags/{trimmed}:refs/tags/{trimmed}");
         let output = self
-            .run_git(Some(repo_path), &["push", &remote, &refspec], GIT_NETWORK_TIMEOUT)
+            .run_git_remote_text(
+                Some(repo_path),
+                &["push", &remote, &refspec],
+                auth,
+                GIT_NETWORK_TIMEOUT,
+            )
             .await?;
+        self.maybe_approve_remote_auth(repo_path, &remote, auth)
+            .await;
         let summary = summarize_sync_output(&output, || match locale {
             AppLocale::ZhCn => format!("已推送标签 {trimmed}"),
             AppLocale::En => format!("Pushed tag {trimmed}"),
@@ -2449,12 +2662,27 @@ impl GitService {
     }
 
     pub async fn push_tags(&self, repo_path: &Path) -> Result<SyncResult, String> {
+        self.push_tags_with_auth(repo_path, None).await
+    }
+
+    pub async fn push_tags_with_auth(
+        &self,
+        repo_path: &Path,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let remote = self.resolve_default_remote(repo_path).await?;
         let output = self
-            .run_git(Some(repo_path), &["push", &remote, "--tags"], GIT_NETWORK_TIMEOUT)
+            .run_git_remote_text(
+                Some(repo_path),
+                &["push", &remote, "--tags"],
+                auth,
+                GIT_NETWORK_TIMEOUT,
+            )
             .await?;
+        self.maybe_approve_remote_auth(repo_path, &remote, auth)
+            .await;
         let summary = summarize_sync_output(&output, || {
             pick(locale, "已推送全部本地标签", "Pushed all local tags").to_string()
         });
@@ -2469,6 +2697,15 @@ impl GitService {
         repo_path: &Path,
         name: &str,
     ) -> Result<SyncResult, String> {
+        self.delete_remote_tag_with_auth(repo_path, name, None).await
+    }
+
+    pub async fn delete_remote_tag_with_auth(
+        &self,
+        repo_path: &Path,
+        name: &str,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let trimmed = name.trim();
@@ -2478,8 +2715,15 @@ impl GitService {
         let remote = self.resolve_default_remote(repo_path).await?;
         let refspec = format!(":refs/tags/{trimmed}");
         let output = self
-            .run_git(Some(repo_path), &["push", &remote, &refspec], GIT_NETWORK_TIMEOUT)
+            .run_git_remote_text(
+                Some(repo_path),
+                &["push", &remote, &refspec],
+                auth,
+                GIT_NETWORK_TIMEOUT,
+            )
             .await?;
+        self.maybe_approve_remote_auth(repo_path, &remote, auth)
+            .await;
         let summary = summarize_sync_output(&output, || match locale {
             AppLocale::ZhCn => format!("已删除远端标签 {trimmed}"),
             AppLocale::En => format!("Deleted remote tag {trimmed}"),
@@ -2488,6 +2732,827 @@ impl GitService {
             action: "delete-remote-tag".to_string(),
             summary,
         })
+    }
+
+    pub async fn list_remote_infos(&self, repo_path: &Path) -> Result<Vec<RemoteInfo>, String> {
+        self.ensure_repo_dir(repo_path)?;
+        let (verbose_bytes, upstream_bytes) = tokio::try_join!(
+            self.run_git_raw_no_locks(Some(repo_path), &["remote", "-v"], GIT_PROBE_TIMEOUT),
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &[
+                    "for-each-ref",
+                    "--format=%(refname:short)%1f%(upstream)%1e",
+                    "refs/heads",
+                ],
+                GIT_PROBE_TIMEOUT,
+            ),
+        )?;
+
+        let verbose_raw = String::from_utf8_lossy(&verbose_bytes);
+        let preliminary = parse_remotes_verbose(&verbose_raw, &HashMap::new());
+        let remote_names: Vec<String> = preliminary.iter().map(|r| r.name.clone()).collect();
+        let upstreams = parse_local_upstreams_output(&String::from_utf8_lossy(&upstream_bytes));
+
+        let mut tracked_counts: HashMap<String, u32> = HashMap::new();
+        for raw_up in upstreams.values() {
+            if let Some(rel) = raw_up.strip_prefix("refs/remotes/") {
+                if let Some((remote_name, _)) = split_remote_branch_name(rel, &remote_names) {
+                    *tracked_counts.entry(remote_name).or_insert(0) += 1;
+                }
+            }
+        }
+
+        Ok(parse_remotes_verbose(&verbose_raw, &tracked_counts))
+    }
+
+    pub async fn add_remote(
+        &self,
+        repo_path: &Path,
+        name: &str,
+        url: &str,
+        push_url: Option<&str>,
+        fetch_after: bool,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<RemoteInfo, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+
+        let trimmed_name = name.trim();
+        if !validate_remote_name(trimmed_name) {
+            return Err(pick(locale, "非法的远端名称", "Invalid remote name").to_string());
+        }
+        let trimmed_url = url.trim();
+        if !validate_remote_url(trimmed_url) {
+            return Err(pick(locale, "非法的远程仓库地址", "Invalid remote URL").to_string());
+        }
+        let cleaned_push = push_url.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(p) = cleaned_push {
+            if !validate_remote_url(p) {
+                return Err(pick(locale, "非法的推送地址", "Invalid push URL").to_string());
+            }
+        }
+
+        let existing = self.list_remotes(repo_path).await?;
+        if existing.iter().any(|r| r == trimmed_name) {
+            return Err(match locale {
+                AppLocale::ZhCn => format!("远程仓库 “{trimmed_name}” 已存在"),
+                AppLocale::En => format!("Remote '{trimmed_name}' already exists"),
+            });
+        }
+
+        self.run_git(
+            Some(repo_path),
+            &["remote", "add", "--", trimmed_name, trimmed_url],
+            GIT_IO_TIMEOUT,
+        )
+        .await?;
+
+        if let Some(p) = cleaned_push {
+            if p != trimmed_url {
+                self.run_git(
+                    Some(repo_path),
+                    &["remote", "set-url", "--push", "--", trimmed_name, p],
+                    GIT_IO_TIMEOUT,
+                )
+                .await?;
+            }
+        }
+
+        if fetch_after {
+            self.fetch_with_options(repo_path, Some(trimmed_name), auth)
+                .await?;
+        }
+
+        let all = self.list_remote_infos(repo_path).await?;
+        all.into_iter()
+            .find(|r| r.name == trimmed_name)
+            .ok_or_else(|| {
+                pick(
+                    locale,
+                    "已添加远端但未能读取其配置",
+                    "Added remote but failed to reload its configuration",
+                )
+                .to_string()
+            })
+    }
+
+    pub async fn update_remote(
+        &self,
+        repo_path: &Path,
+        old_name: &str,
+        new_name: &str,
+        fetch_url: &str,
+        push_url: Option<&str>,
+    ) -> Result<RemoteInfo, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+
+        let old_trimmed = old_name.trim();
+        let new_trimmed = new_name.trim();
+        let url_trimmed = fetch_url.trim();
+        if !validate_remote_name(old_trimmed) || !validate_remote_name(new_trimmed) {
+            return Err(pick(locale, "非法的远端名称", "Invalid remote name").to_string());
+        }
+        if !validate_remote_url(url_trimmed) {
+            return Err(pick(locale, "非法的远程仓库地址", "Invalid remote URL").to_string());
+        }
+        let cleaned_push = push_url.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(p) = cleaned_push {
+            if !validate_remote_url(p) {
+                return Err(pick(locale, "非法的推送地址", "Invalid push URL").to_string());
+            }
+        }
+
+        let existing = self.list_remotes(repo_path).await?;
+        if !existing.iter().any(|r| r == old_trimmed) {
+            return Err(match locale {
+                AppLocale::ZhCn => format!("远程仓库 “{old_trimmed}” 不存在"),
+                AppLocale::En => format!("Remote '{old_trimmed}' does not exist"),
+            });
+        }
+        if old_trimmed != new_trimmed && existing.iter().any(|r| r == new_trimmed) {
+            return Err(match locale {
+                AppLocale::ZhCn => format!("远程仓库 “{new_trimmed}” 已存在"),
+                AppLocale::En => format!("Remote '{new_trimmed}' already exists"),
+            });
+        }
+
+        if old_trimmed != new_trimmed {
+            self.run_git(
+                Some(repo_path),
+                &["remote", "rename", "--", old_trimmed, new_trimmed],
+                GIT_IO_TIMEOUT,
+            )
+            .await?;
+        }
+
+        self.run_git(
+            Some(repo_path),
+            &["remote", "set-url", "--", new_trimmed, url_trimmed],
+            GIT_IO_TIMEOUT,
+        )
+        .await?;
+
+        let push_cfg_key = format!("remote.{new_trimmed}.pushurl");
+        if let Some(p) = cleaned_push.filter(|p| *p != url_trimmed) {
+            self.run_git(
+                Some(repo_path),
+                &["remote", "set-url", "--push", "--", new_trimmed, p],
+                GIT_IO_TIMEOUT,
+            )
+            .await?;
+        } else {
+            let _ = self
+                .run_git(
+                    Some(repo_path),
+                    &["config", "--unset-all", &push_cfg_key],
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await;
+        }
+
+        let all = self.list_remote_infos(repo_path).await?;
+        all.into_iter()
+            .find(|r| r.name == new_trimmed)
+            .ok_or_else(|| {
+                pick(
+                    locale,
+                    "已更新远端但未能读取其配置",
+                    "Updated remote but failed to reload its configuration",
+                )
+                .to_string()
+            })
+    }
+
+    pub async fn remove_remote(&self, repo_path: &Path, name: &str) -> Result<(), String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = name.trim();
+        if !validate_remote_name(trimmed) {
+            return Err(pick(locale, "非法的远端名称", "Invalid remote name").to_string());
+        }
+        self.run_git(
+            Some(repo_path),
+            &["remote", "remove", "--", trimmed],
+            GIT_IO_TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn probe_remote(
+        &self,
+        url: &str,
+        repo_path: Option<&Path>,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<RemoteProbeResult, String> {
+        let locale = self.locale.current();
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Err(pick(locale, "远程仓库地址不能为空", "Remote URL cannot be empty").to_string());
+        }
+
+        let target = if let Some(dir) = repo_path {
+            if self
+                .list_remotes(dir)
+                .await
+                .is_ok_and(|list| list.iter().any(|r| r == trimmed))
+            {
+                self.resolve_remote_url(dir, trimmed)
+                    .await
+                    .unwrap_or_else(|| trimmed.to_string())
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+
+        if !validate_remote_url(&target) {
+            return Err(encode_tagged_error(
+                RemoteErrorKind::InvalidInput,
+                pick(locale, "非法的远程仓库地址", "Invalid remote URL"),
+            ));
+        }
+
+        let started = Instant::now();
+        match self
+            .run_git_remote_text(
+                repo_path,
+                &["ls-remote", "--symref", "--", &target, "HEAD", "refs/heads/*"],
+                auth,
+                GIT_REMOTE_PROBE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(stdout) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                if let Some(a) = auth.filter(|a| a.save_to_keychain) {
+                    self.approve_git_credential(&target, a).await;
+                }
+                let (default_branch, branches) = parse_ls_remote_output(&stdout);
+                Ok(RemoteProbeResult {
+                    reachable: true,
+                    default_branch,
+                    branches,
+                    latency_ms,
+                    error_kind: None,
+                    error_message: None,
+                })
+            }
+            Err(tagged_err) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let (kind, clean_msg) = decode_tagged_error(&tagged_err);
+                Ok(RemoteProbeResult {
+                    reachable: false,
+                    default_branch: None,
+                    branches: Vec::new(),
+                    latency_ms,
+                    error_kind: Some(kind.unwrap_or_else(|| classify_remote_error(&clean_msg))),
+                    error_message: Some(clean_msg),
+                })
+            }
+        }
+    }
+
+    pub fn resolve_clone_candidate(&self, parent_dir: &str, folder_name: &str) -> Option<PathBuf> {
+        let parent_trimmed = parent_dir.trim();
+        let folder_trimmed = folder_name.trim();
+        if parent_trimmed.is_empty() || !validate_folder_name(folder_trimmed) {
+            return None;
+        }
+        let parent = Path::new(parent_trimmed);
+        let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        Some(base.join(folder_trimmed))
+    }
+
+    pub fn check_clone_path(
+        &self,
+        parent_dir: &str,
+        folder_name: &str,
+        existing_repo_id: Option<String>,
+    ) -> ClonePathCheck {
+        let parent_trimmed = parent_dir.trim();
+        let folder_trimmed = folder_name.trim();
+        if parent_trimmed.is_empty()
+            || parent_trimmed.starts_with('-')
+            || !validate_folder_name(folder_trimmed)
+        {
+            return ClonePathCheck {
+                target_path: String::new(),
+                status: "invalid".to_string(),
+                existing_repo_id: None,
+            };
+        }
+
+        let parent = Path::new(parent_trimmed);
+        if !parent.exists() || !parent.is_dir() {
+            return ClonePathCheck {
+                target_path: parent.join(folder_trimmed).to_string_lossy().into_owned(),
+                status: "parent-missing".to_string(),
+                existing_repo_id: None,
+            };
+        }
+
+        let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let target = canon_parent.join(folder_trimmed);
+        let target_str = target.to_string_lossy().into_owned();
+
+        if !target.exists() {
+            return ClonePathCheck {
+                target_path: target_str,
+                status: "available".to_string(),
+                existing_repo_id: None,
+            };
+        }
+
+        if !target.is_dir() {
+            return ClonePathCheck {
+                target_path: target_str,
+                status: "not-a-dir".to_string(),
+                existing_repo_id: None,
+            };
+        }
+
+        let is_non_empty = std::fs::read_dir(&target)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(true);
+
+        ClonePathCheck {
+            target_path: target_str,
+            status: if is_non_empty {
+                "non-empty".to_string()
+            } else {
+                "empty-dir".to_string()
+            },
+            existing_repo_id,
+        }
+    }
+
+    pub fn resolve_default_clone_dir(&self, stored: Option<String>) -> Option<String> {
+        if let Some(dir) = stored {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+                return Some(trimmed.to_string());
+            }
+        }
+
+        let home = env::var_os("HOME")
+            .or_else(|| env::var_os("USERPROFILE"))
+            .map(PathBuf::from)?;
+        let docs = home.join("Documents");
+        if docs.is_dir() {
+            return Some(docs.to_string_lossy().into_owned());
+        }
+        if home.is_dir() {
+            return Some(home.to_string_lossy().into_owned());
+        }
+        None
+    }
+
+    pub fn prepare_clone(&self, request: CloneRepoRequest) -> Result<PreparedClone, String> {
+        let locale = self.locale.current();
+        let url = request.url.trim().to_string();
+        if !validate_remote_url(&url) {
+            return Err(encode_tagged_error(
+                RemoteErrorKind::InvalidInput,
+                pick(locale, "非法的远程仓库地址", "Invalid remote URL"),
+            ));
+        }
+
+        let parent_trimmed = request.parent_dir.trim();
+        let folder_trimmed = request.folder_name.trim();
+        if parent_trimmed.is_empty() || !validate_folder_name(folder_trimmed) {
+            return Err(pick(
+                locale,
+                "请填写合法的保存位置与文件夹名称",
+                "Please provide a valid save directory and folder name",
+            )
+            .to_string());
+        }
+
+        let parent = Path::new(parent_trimmed);
+        if !parent.exists() || !parent.is_dir() {
+            return Err(pick(
+                locale,
+                "本地保存位置不存在，请重新选择目录",
+                "Local save directory does not exist",
+            )
+            .to_string());
+        }
+
+        let branch = request
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(ref b) = branch {
+            if !validate_branch_name(b) {
+                return Err(pick(locale, "非法的目标分支名称", "Invalid target branch name").to_string());
+            }
+        }
+
+        let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let target_path = canon_parent.join(folder_trimmed);
+        let dir_existed_before = target_path.exists();
+
+        if dir_existed_before {
+            if !target_path.is_dir() {
+                return Err(pick(
+                    locale,
+                    "目标路径已存在且不是目录",
+                    "Target path exists and is not a directory",
+                )
+                .to_string());
+            }
+            let non_empty = std::fs::read_dir(&target_path)
+                .map_err(|err| match locale {
+                    AppLocale::ZhCn => format!("检查目标目录失败: {err}"),
+                    AppLocale::En => format!("Failed to inspect target directory: {err}"),
+                })?
+                .next()
+                .is_some();
+            if non_empty {
+                return Err(pick(
+                    locale,
+                    "目标文件夹非空，请换用新的文件夹名称",
+                    "Target folder is not empty; choose a different folder name",
+                )
+                .to_string());
+            }
+        }
+
+        Ok(PreparedClone {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            url,
+            parent_dir_canon: canon_parent.to_string_lossy().into_owned(),
+            target_path_str: target_path.to_string_lossy().into_owned(),
+            target_path,
+            dir_existed_before,
+            branch,
+            depth: request.depth.filter(|&d| d > 0),
+            recurse_submodules: request.recurse_submodules,
+            group_id: request
+                .group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        })
+    }
+
+    pub async fn run_clone_process<F>(
+        &self,
+        prepared: &PreparedClone,
+        auth: Option<&RemoteAuthInput>,
+        mut cancel_rx: oneshot::Receiver<()>,
+        mut emit: F,
+    ) -> Result<(), (RemoteErrorKind, String)>
+    where
+        F: FnMut(CloneProgressPayload),
+    {
+        let locale = self.locale.current();
+        let askpass_guard = match auth {
+            Some(a) => Some(AskpassGuard::create(a).map_err(|e| (RemoteErrorKind::InvalidInput, e))?),
+            None => None,
+        };
+
+        let mut cmd = Command::new("git");
+        cmd.arg("-c").arg("core.quotepath=false");
+        if askpass_guard.is_some() {
+            cmd.arg("-c").arg("credential.helper=");
+        }
+        cmd.arg("clone").arg("--progress");
+        if let Some(ref b) = prepared.branch {
+            cmd.arg("--branch").arg(b);
+        }
+        if let Some(d) = prepared.depth {
+            cmd.arg("--depth").arg(d.to_string());
+        }
+        if prepared.recurse_submodules {
+            cmd.arg("--recurse-submodules");
+        }
+        cmd.arg("--")
+            .arg(&prepared.url)
+            .arg(&prepared.target_path_str);
+
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        cmd.env("LC_MESSAGES", "C");
+        if let Some(ref guard) = askpass_guard {
+            for (k, v) in guard.env_vars() {
+                cmd.env(k, v);
+            }
+        }
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::null());
+        cmd.stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|err| {
+            let msg = if err.kind() == std::io::ErrorKind::NotFound {
+                pick(
+                    locale,
+                    "未在本机 PATH 中找到 git 可执行文件",
+                    "git executable not found in PATH",
+                )
+                .to_string()
+            } else {
+                match locale {
+                    AppLocale::ZhCn => format!("启动 git clone 失败: {err}"),
+                    AppLocale::En => format!("Failed to spawn git clone: {err}"),
+                }
+            };
+            (RemoteErrorKind::Unknown, msg)
+        })?;
+
+        emit(CloneProgressPayload {
+            task_id: prepared.task_id.clone(),
+            phase: "starting".to_string(),
+            percent: None,
+            message: pick(locale, "正在连接远程仓库…", "Connecting to remote repository…")
+                .to_string(),
+            error_kind: None,
+            repo: None,
+        });
+
+        let mut stderr = child.stderr.take().ok_or_else(|| {
+            (
+                RemoteErrorKind::Unknown,
+                pick(locale, "无法读取克隆进程输出", "Failed to capture clone output").to_string(),
+            )
+        })?;
+
+        let mut buf = [0u8; 4096];
+        let mut pending: Vec<u8> = Vec::new();
+        let mut recent_lines: std::collections::VecDeque<String> =
+            std::collections::VecDeque::with_capacity(32);
+        let mut last_phase = "starting".to_string();
+        let mut last_percent: Option<u8> = None;
+        let mut last_emit = Instant::now();
+        let mut pending_emit: Option<(String, Option<u8>, String)> = None;
+
+        let cleanup_new_dir = |prepared: &PreparedClone| {
+            if !prepared.dir_existed_before && prepared.target_path.exists() {
+                let _ = std::fs::remove_dir_all(&prepared.target_path);
+            }
+        };
+
+        let mut process_segment = |segment: &[u8]| {
+            let text = String::from_utf8_lossy(segment).trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            if recent_lines.len() >= 32 {
+                recent_lines.pop_front();
+            }
+            recent_lines.push_back(text.clone());
+
+            if let Some((phase, pct, clean_msg)) = parse_clone_progress_line(&text) {
+                let phase_changed = phase != last_phase;
+                last_phase = phase.clone();
+                if phase_changed || pct.is_some() {
+                    last_percent = pct;
+                }
+                pending_emit = Some((phase, last_percent, clean_msg));
+                if phase_changed || last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    if let Some((p, pc, msg)) = pending_emit.take() {
+                        emit(CloneProgressPayload {
+                            task_id: prepared.task_id.clone(),
+                            phase: p,
+                            percent: pc,
+                            message: msg,
+                            error_kind: None,
+                            repo: None,
+                        });
+                        last_emit = Instant::now();
+                    }
+                }
+            }
+        };
+
+        loop {
+            let stall_sleep = tokio::time::sleep(GIT_CLONE_STALL_TIMEOUT);
+            tokio::pin!(stall_sleep);
+
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    cleanup_new_dir(prepared);
+                    return Err((
+                        RemoteErrorKind::Cancelled,
+                        pick(locale, "已取消克隆", "Clone cancelled").to_string(),
+                    ));
+                }
+                () = &mut stall_sleep => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    cleanup_new_dir(prepared);
+                    return Err((
+                        RemoteErrorKind::NetworkError,
+                        pick(
+                            locale,
+                            "克隆长时间无响应已超时，请检查网络连接",
+                            "Clone timed out with no progress; check network connection",
+                        )
+                        .to_string(),
+                    ));
+                }
+                read_res = stderr.read(&mut buf) => {
+                    match read_res {
+                        Ok(0) => {
+                            if !pending.is_empty() {
+                                process_segment(&pending);
+                                pending.clear();
+                            }
+                            if let Some((p, pc, msg)) = pending_emit.take() {
+                                emit(CloneProgressPayload {
+                                    task_id: prepared.task_id.clone(),
+                                    phase: p,
+                                    percent: pc,
+                                    message: msg,
+                                    error_kind: None,
+                                    repo: None,
+                                });
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            pending.extend_from_slice(&buf[..n]);
+                            let mut start = 0;
+                            for idx in 0..pending.len() {
+                                if pending[idx] == b'\r' || pending[idx] == b'\n' {
+                                    process_segment(&pending[start..idx]);
+                                    start = idx + 1;
+                                }
+                            }
+                            if start > 0 {
+                                pending.drain(..start);
+                            }
+                        }
+                        Err(err) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            cleanup_new_dir(prepared);
+                            return Err((
+                                RemoteErrorKind::Unknown,
+                                redact_url_credentials(&err.to_string()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let wait_sleep = tokio::time::sleep(GIT_CLONE_STALL_TIMEOUT);
+        tokio::pin!(wait_sleep);
+
+        let status = tokio::select! {
+            _ = &mut cancel_rx => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                cleanup_new_dir(prepared);
+                return Err((
+                    RemoteErrorKind::Cancelled,
+                    pick(locale, "已取消克隆", "Clone cancelled").to_string(),
+                ));
+            }
+            () = &mut wait_sleep => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                cleanup_new_dir(prepared);
+                return Err((
+                    RemoteErrorKind::NetworkError,
+                    pick(locale, "等待克隆完成超时", "Timed out waiting for clone to finish").to_string(),
+                ));
+            }
+            res = child.wait() => {
+                res.map_err(|err| {
+                    cleanup_new_dir(prepared);
+                    (RemoteErrorKind::Unknown, redact_url_credentials(&err.to_string()))
+                })?
+            }
+        };
+
+        drop(askpass_guard);
+
+        if !status.success() {
+            cleanup_new_dir(prepared);
+            let combined = recent_lines.into_iter().collect::<Vec<_>>().join("\n");
+            let redacted = redact_url_credentials(&combined);
+            let kind = classify_remote_error(&redacted);
+            let msg = if redacted.trim().is_empty() {
+                pick(locale, "克隆远程仓库失败", "Failed to clone remote repository").to_string()
+            } else {
+                redacted
+            };
+            return Err((kind, msg));
+        }
+
+        if let Some(a) = auth.filter(|a| a.save_to_keychain) {
+            self.approve_git_credential(&prepared.url, a).await;
+        }
+
+        Ok(())
+    }
+
+    pub async fn approve_git_credential(&self, url: &str, auth: &RemoteAuthInput) {
+        if !auth.save_to_keychain || auth.secret.is_empty() {
+            return;
+        }
+        if auth.username.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+            || auth.secret.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+        {
+            return;
+        }
+        let Some((protocol, host)) = extract_http_credential_target(url) else {
+            return;
+        };
+        let payload = format!(
+            "protocol={protocol}\nhost={host}\nusername={}\npassword={}\n\n",
+            auth.username, auth.secret
+        );
+        let _ = self
+            .run_git_output_with_options(
+                &["credential", "approve"],
+                GitExecOptions {
+                    stdin_bytes: Some(payload.as_bytes()),
+                    limit: GIT_PROBE_TIMEOUT,
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    async fn resolve_remote_url(&self, repo_path: &Path, remote_name: &str) -> Option<String> {
+        self.run_git(
+            Some(repo_path),
+            &["remote", "get-url", "--", remote_name],
+            GIT_PROBE_TIMEOUT,
+        )
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    }
+
+    async fn maybe_approve_remote_auth(
+        &self,
+        repo_path: &Path,
+        remote_name: &str,
+        auth: Option<&RemoteAuthInput>,
+    ) {
+        if let Some(a) = auth.filter(|a| a.save_to_keychain) {
+            if let Some(url) = self.resolve_remote_url(repo_path, remote_name).await {
+                self.approve_git_credential(&url, a).await;
+            }
+        }
+    }
+
+    async fn run_git_remote_text(
+        &self,
+        cwd: Option<&Path>,
+        args: &[&str],
+        auth: Option<&RemoteAuthInput>,
+        limit: Duration,
+    ) -> Result<String, String> {
+        let locale = self.locale.current();
+        let guard = match auth {
+            Some(a) => Some(AskpassGuard::create(a)?),
+            None => None,
+        };
+        let mut envs = guard.as_ref().map(AskpassGuard::env_vars).unwrap_or_default();
+        envs.push(("LC_MESSAGES".to_string(), "C".to_string()));
+
+        let output = self
+            .run_git_output_with_options(
+                args,
+                GitExecOptions {
+                    cwd,
+                    bypass_credential_helper: guard.is_some(),
+                    extra_env: &envs,
+                    limit,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        drop(guard);
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            let raw_msg = if detail.is_empty() {
+                pick(locale, "Git 命令执行失败", "Git command failed")
+            } else {
+                &detail
+            };
+            let kind = classify_remote_error(raw_msg);
+            return Err(encode_tagged_error(kind, raw_msg));
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     async fn resolve_default_remote(&self, repo_path: &Path) -> Result<String, String> {
@@ -2757,22 +3822,46 @@ impl GitService {
         stdin_bytes: Option<&[u8]>,
         limit: Duration,
     ) -> Result<std::process::Output, String> {
+        self.run_git_output_with_options(
+            args,
+            GitExecOptions {
+                cwd,
+                no_optional_locks,
+                stdin_bytes,
+                limit,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn run_git_output_with_options(
+        &self,
+        args: &[&str],
+        opts: GitExecOptions<'_>,
+    ) -> Result<std::process::Output, String> {
         let locale = self.locale.current();
         let mut cmd = Command::new("git");
         cmd.arg("-c").arg("core.quotepath=false");
-        if no_optional_locks {
+        if opts.bypass_credential_helper {
+            cmd.arg("-c").arg("credential.helper=");
+        }
+        if opts.no_optional_locks {
             cmd.arg("--no-optional-locks");
         }
         cmd.args(args);
         cmd.env("GIT_TERMINAL_PROMPT", "0");
+        for (k, v) in opts.extra_env {
+            cmd.env(k, v);
+        }
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        if stdin_bytes.is_some() {
+        if opts.stdin_bytes.is_some() {
             cmd.stdin(Stdio::piped());
         } else {
             cmd.stdin(Stdio::null());
         }
-        if let Some(dir) = cwd {
+        if let Some(dir) = opts.cwd {
             cmd.current_dir(dir);
         }
 
@@ -2792,7 +3881,7 @@ impl GitService {
             }
         })?;
 
-        if let Some(payload) = stdin_bytes {
+        if let Some(payload) = opts.stdin_bytes {
             if let Some(mut stdin) = child.stdin.take() {
                 stdin.write_all(payload).await.map_err(|err| match locale {
                     AppLocale::ZhCn => format!("写入 Git 输入流失败: {err}"),
@@ -2801,7 +3890,7 @@ impl GitService {
             }
         }
 
-        timeout(limit, child.wait_with_output())
+        timeout(opts.limit, child.wait_with_output())
             .await
             .map_err(|_| {
                 pick(
@@ -2816,6 +3905,49 @@ impl GitService {
                 AppLocale::En => format!("Failed waiting on git process: {err}"),
             })
     }
+}
+
+pub struct PreparedClone {
+    pub task_id: String,
+    pub url: String,
+    pub parent_dir_canon: String,
+    pub target_path: PathBuf,
+    pub target_path_str: String,
+    pub dir_existed_before: bool,
+    pub branch: Option<String>,
+    pub depth: Option<u32>,
+    pub recurse_submodules: bool,
+    pub group_id: Option<String>,
+}
+
+#[derive(Default)]
+struct GitExecOptions<'a> {
+    cwd: Option<&'a Path>,
+    no_optional_locks: bool,
+    bypass_credential_helper: bool,
+    extra_env: &'a [(String, String)],
+    stdin_bytes: Option<&'a [u8]>,
+    limit: Duration,
+}
+
+fn decode_tagged_error(raw: &str) -> (Option<RemoteErrorKind>, String) {
+    if let Some(rest) = raw.strip_prefix(remote::ERR_TAG_PREFIX) {
+        if let Some((tag, msg)) = rest.split_once(remote::ERR_TAG_SUFFIX) {
+            let kind = match tag {
+                "auth-required" => Some(RemoteErrorKind::AuthRequired),
+                "ssh-key-rejected" => Some(RemoteErrorKind::SshKeyRejected),
+                "host-key-unverified" => Some(RemoteErrorKind::HostKeyUnverified),
+                "repo-not-found" => Some(RemoteErrorKind::RepoNotFound),
+                "network-error" => Some(RemoteErrorKind::NetworkError),
+                "invalid-input" => Some(RemoteErrorKind::InvalidInput),
+                "cancelled" => Some(RemoteErrorKind::Cancelled),
+                "unknown" => Some(RemoteErrorKind::Unknown),
+                _ => None,
+            };
+            return (kind, msg.to_string());
+        }
+    }
+    (None, raw.to_string())
 }
 
 fn format_push_branches_summary(
@@ -4130,5 +5262,253 @@ mod tests {
             "manual-edit\n"
         );
         git.merge_abort(dir.path()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_crud_probe_and_has_remote_summary_flow() {
+        let bare_origin = tempdir().expect("create bare origin");
+        let bare_upstream = tempdir().expect("create bare upstream");
+        for bare in [bare_origin.path(), bare_upstream.path()] {
+            assert!(StdCommand::new("git")
+                .args(["init", "--bare", "-b", "main"])
+                .current_dir(bare)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let seed = init_temp_repo();
+        let origin_url = bare_origin.path().to_string_lossy().into_owned();
+        let upstream_url = bare_upstream.path().to_string_lossy().into_owned();
+        std::fs::write(seed.path().join("readme.md"), "seed\n").unwrap();
+        assert!(StdCommand::new("git")
+            .args(["add", "-A"])
+            .current_dir(seed.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["commit", "-m", "chore: seed"])
+            .current_dir(seed.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["remote", "add", "origin", &origin_url])
+            .current_dir(seed.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["push", "-u", "origin", "main"])
+            .current_dir(seed.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let local = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        // 1. 初始无远端：has_remote 为 false
+        let initial_sum = git
+            .status_summaries(&[local.path().to_string_lossy().into_owned()])
+            .await;
+        assert!(!initial_sum[0].has_remote);
+        assert!(git.list_remote_infos(local.path()).await.unwrap().is_empty());
+
+        // 2. probe_remote 探测远端可用分支与默认分支
+        let probe = git.probe_remote(&origin_url, None, None).await.unwrap();
+        assert!(probe.reachable);
+        assert_eq!(probe.default_branch.as_deref(), Some("main"));
+        assert!(probe.branches.contains(&"main".to_string()));
+
+        // 3. add_remote 带独立 pushUrl 与 fetch_after
+        let added = git
+            .add_remote(
+                local.path(),
+                "origin",
+                &origin_url,
+                Some(&upstream_url),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(added.name, "origin");
+        assert!(added.is_default);
+        assert_eq!(added.push_url.as_deref(), Some(upstream_url.as_str()));
+
+        let after_sum = git
+            .status_summaries(&[local.path().to_string_lossy().into_owned()])
+            .await;
+        assert!(after_sum[0].has_remote);
+
+        // 4. update_remote：重命名并清空独立 pushUrl
+        let updated = git
+            .update_remote(local.path(), "origin", "upstream", &origin_url, None)
+            .await
+            .unwrap();
+        assert_eq!(updated.name, "upstream");
+        assert_eq!(updated.push_url, None);
+
+        // 5. remove_remote
+        git.remove_remote(local.path(), "upstream").await.unwrap();
+        assert!(git.list_remote_infos(local.path()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn clone_normal_empty_shallow_and_cancel_cleanup_flow() {
+        let workspace_parent = tempdir().expect("create clone parent");
+        let bare_normal = tempdir().expect("create normal bare");
+        let bare_empty = tempdir().expect("create empty bare");
+
+        for bare in [bare_normal.path(), bare_empty.path()] {
+            assert!(StdCommand::new("git")
+                .args(["init", "--bare", "-b", "main"])
+                .current_dir(bare)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let seed = init_temp_repo();
+        let normal_url = bare_normal.path().to_string_lossy().into_owned();
+        let empty_url = bare_empty.path().to_string_lossy().into_owned();
+
+        std::fs::write(seed.path().join("a.txt"), "one\n").unwrap();
+        assert!(StdCommand::new("git")
+            .args(["add", "-A"])
+            .current_dir(seed.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["commit", "-m", "c1"])
+            .current_dir(seed.path())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(seed.path().join("a.txt"), "two\n").unwrap();
+        assert!(StdCommand::new("git")
+            .args(["add", "-A"])
+            .current_dir(seed.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["commit", "-m", "c2"])
+            .current_dir(seed.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["remote", "add", "origin", &normal_url])
+            .current_dir(seed.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["push", "-u", "origin", "main"])
+            .current_dir(seed.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let locale = Arc::new(LocaleState::new(AppLocale::En));
+        let git = GitService::with_locale(locale);
+        let parent_str = workspace_parent.path().to_string_lossy().into_owned();
+
+        // 1. 路径预检 + 非法 URL / 非空目录拦截
+        let check = git.check_clone_path(&parent_str, "cloned-normal", None);
+        assert_eq!(check.status, "available");
+
+        assert!(git
+            .prepare_clone(CloneRepoRequest {
+                url: "ext::sh -c echo".to_string(),
+                parent_dir: parent_str.clone(),
+                folder_name: "evil".to_string(),
+                branch: None,
+                depth: None,
+                recurse_submodules: false,
+                group_id: None,
+            })
+            .is_err());
+
+        // 2. 浅克隆 (--depth 1) + 进度回调
+        let shallow_req = CloneRepoRequest {
+            url: format!("file://{normal_url}"),
+            parent_dir: parent_str.clone(),
+            folder_name: "cloned-shallow".to_string(),
+            branch: Some("main".to_string()),
+            depth: Some(1),
+            recurse_submodules: false,
+            group_id: None,
+        };
+        let prepared_shallow = git.prepare_clone(shallow_req).unwrap();
+        let (_tx1, rx1) = oneshot::channel();
+        let mut events = Vec::new();
+        git.run_clone_process(&prepared_shallow, None, rx1, |ev| events.push(ev))
+            .await
+            .unwrap();
+        assert!(!events.is_empty());
+        let shallow_log = git.log_page(&prepared_shallow.target_path, 0, 10, false).await.unwrap();
+        assert_eq!(shallow_log.commits.len(), 1);
+
+        // 非空目录再次预检返回 non-empty 且 prepare_clone 拒绝覆盖
+        let non_empty_check = git.check_clone_path(&parent_str, "cloned-shallow", None);
+        assert_eq!(non_empty_check.status, "non-empty");
+        assert!(git
+            .prepare_clone(CloneRepoRequest {
+                url: format!("file://{normal_url}"),
+                parent_dir: parent_str.clone(),
+                folder_name: "cloned-shallow".to_string(),
+                branch: None,
+                depth: None,
+                recurse_submodules: false,
+                group_id: None,
+            })
+            .is_err());
+
+        // 3. 空仓库克隆成功且 inspect_repo 正常识别 Unborn HEAD
+        let prepared_empty = git
+            .prepare_clone(CloneRepoRequest {
+                url: empty_url,
+                parent_dir: parent_str.clone(),
+                folder_name: "cloned-empty".to_string(),
+                branch: None,
+                depth: None,
+                recurse_submodules: false,
+                group_id: None,
+            })
+            .unwrap();
+        let (_tx2, rx2) = oneshot::channel();
+        git.run_clone_process(&prepared_empty, None, rx2, |_| {})
+            .await
+            .unwrap();
+        let inspected_empty = git.inspect_repo(&prepared_empty.target_path).await.unwrap();
+        assert_eq!(inspected_empty.name, "cloned-empty");
+        assert!(!inspected_empty.head_label.is_empty());
+
+        // 4. 取消克隆：立即中止且不残留新建半成品目录
+        let prepared_cancel = git
+            .prepare_clone(CloneRepoRequest {
+                url: format!("file://{normal_url}"),
+                parent_dir: parent_str.clone(),
+                folder_name: "cloned-cancel".to_string(),
+                branch: None,
+                depth: None,
+                recurse_submodules: false,
+                group_id: None,
+            })
+            .unwrap();
+        let (tx_cancel, rx_cancel) = oneshot::channel();
+        let _ = tx_cancel.send(());
+        let cancel_err = git
+            .run_clone_process(&prepared_cancel, None, rx_cancel, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(cancel_err.0, RemoteErrorKind::Cancelled);
+        assert!(!prepared_cancel.target_path.exists());
     }
 }

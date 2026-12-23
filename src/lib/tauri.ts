@@ -1,8 +1,11 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager'
+import {
+  readText as readClipboardTextPlugin,
+  writeText as writeClipboardText,
+} from '@tauri-apps/plugin-clipboard-manager'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
-import { revealItemInDir } from '@tauri-apps/plugin-opener'
+import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener'
 import { t } from '@/lib/i18n/locales'
 import type { Locale } from '@/lib/i18n/types'
 
@@ -262,7 +265,82 @@ export interface RepoStatusSummary {
   behind: number
   changeCount: number
   lastCommitAt: number | null
+  hasRemote: boolean
   error: string | null
+}
+
+export type RemoteErrorKind =
+  | 'auth-required'
+  | 'ssh-key-rejected'
+  | 'host-key-unverified'
+  | 'repo-not-found'
+  | 'network-error'
+  | 'invalid-input'
+  | 'cancelled'
+  | 'unknown'
+
+export interface RemoteInfo {
+  name: string
+  fetchUrl: string
+  pushUrl: string | null
+  protocol: string
+  host: string | null
+  webUrl: string | null
+  isDefault: boolean
+  trackedBranchCount: number
+}
+
+export interface RemoteProbeResult {
+  reachable: boolean
+  defaultBranch: string | null
+  branches: string[]
+  latencyMs: number
+  errorKind: RemoteErrorKind | null
+  errorMessage: string | null
+}
+
+export interface RemoteAuthInput {
+  username: string
+  secret: string
+  saveToKeychain: boolean
+}
+
+export interface CloneRepoRequest {
+  url: string
+  parentDir: string
+  folderName: string
+  branch?: string | null
+  depth?: number | null
+  recurseSubmodules: boolean
+  groupId?: string | null
+}
+
+export interface CloneStartResult {
+  taskId: string
+  targetPath: string
+}
+
+export interface CloneProgressEvent {
+  taskId: string
+  phase: string
+  percent: number | null
+  message: string
+  errorKind: RemoteErrorKind | null
+  repo: RepoRecord | null
+}
+
+export type ClonePathStatus =
+  | 'available'
+  | 'empty-dir'
+  | 'non-empty'
+  | 'not-a-dir'
+  | 'parent-missing'
+  | 'invalid'
+
+export interface ClonePathCheck {
+  targetPath: string
+  status: ClonePathStatus
+  existingRepoId: string | null
 }
 
 const BROWSER_KV_PREFIX = 'monogit.kv.'
@@ -665,6 +743,7 @@ export async function repoStatusSummary(paths: string[]): Promise<RepoStatusSumm
       behind: 0,
       changeCount: 0,
       lastCommitAt: null,
+      hasRemote: false,
       error: null,
     }))
   }
@@ -893,28 +972,42 @@ export async function repoCheckoutRemoteBranch(
 export async function repoDeleteRemoteBranch(
   path: string,
   remoteBranch: string,
+  auth?: RemoteAuthInput | null,
 ): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'delete-remote-branch', summary: '' }
   }
-  return invoke<SyncResult>('repo_delete_remote_branch', { path, remoteBranch })
+  return invoke<SyncResult>('repo_delete_remote_branch', {
+    path,
+    remoteBranch,
+    auth: auth ?? null,
+  })
 }
 
-export async function repoPushBranch(path: string, branch: string): Promise<SyncResult> {
+export async function repoPushBranch(
+  path: string,
+  branch: string,
+  auth?: RemoteAuthInput | null,
+): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'push', summary: '' }
   }
-  return invoke<SyncResult>('repo_push_branch', { path, branch })
+  return invoke<SyncResult>('repo_push_branch', { path, branch, auth: auth ?? null })
 }
 
 export async function repoPushBranches(
   path: string,
   branches: string[],
+  auth?: RemoteAuthInput | null,
 ): Promise<PushBranchesResult> {
   if (!isTauriRuntime()) {
     return { action: 'push', pushed: [...branches], upToDate: [], failed: [], summary: '' }
   }
-  return invoke<PushBranchesResult>('repo_push_branches', { path, branches })
+  return invoke<PushBranchesResult>('repo_push_branches', {
+    path,
+    branches,
+    auth: auth ?? null,
+  })
 }
 
 export async function repoCheckoutCommit(path: string, hash: string): Promise<string> {
@@ -991,25 +1084,38 @@ export async function repoMergeAbort(path: string): Promise<void> {
   await invoke<void>('repo_merge_abort', { path })
 }
 
-export async function repoFetch(path: string): Promise<SyncResult> {
+export async function repoFetch(
+  path: string,
+  options?: { remote?: string | null; auth?: RemoteAuthInput | null },
+): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'fetch', summary: '' }
   }
-  return invoke<SyncResult>('repo_fetch', { path })
+  return invoke<SyncResult>('repo_fetch', {
+    path,
+    remote: options?.remote ?? null,
+    auth: options?.auth ?? null,
+  })
 }
 
-export async function repoPull(path: string): Promise<SyncResult> {
+export async function repoPull(
+  path: string,
+  auth?: RemoteAuthInput | null,
+): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'pull', summary: '' }
   }
-  return invoke<SyncResult>('repo_pull', { path })
+  return invoke<SyncResult>('repo_pull', { path, auth: auth ?? null })
 }
 
-export async function repoPush(path: string): Promise<SyncResult> {
+export async function repoPush(
+  path: string,
+  auth?: RemoteAuthInput | null,
+): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'push', summary: '' }
   }
-  return invoke<SyncResult>('repo_push', { path })
+  return invoke<SyncResult>('repo_push', { path, auth: auth ?? null })
 }
 
 export async function repoStashList(path: string): Promise<StashEntry[]> {
@@ -1168,25 +1274,36 @@ export async function repoDeleteTag(path: string, name: string): Promise<void> {
   await invoke<void>('repo_delete_tag', { path, name })
 }
 
-export async function repoPushTag(path: string, name: string): Promise<SyncResult> {
+export async function repoPushTag(
+  path: string,
+  name: string,
+  auth?: RemoteAuthInput | null,
+): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'push-tag', summary: '' }
   }
-  return invoke<SyncResult>('repo_push_tag', { path, name })
+  return invoke<SyncResult>('repo_push_tag', { path, name, auth: auth ?? null })
 }
 
-export async function repoPushTags(path: string): Promise<SyncResult> {
+export async function repoPushTags(
+  path: string,
+  auth?: RemoteAuthInput | null,
+): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'push-tags', summary: '' }
   }
-  return invoke<SyncResult>('repo_push_tags', { path })
+  return invoke<SyncResult>('repo_push_tags', { path, auth: auth ?? null })
 }
 
-export async function repoDeleteRemoteTag(path: string, name: string): Promise<SyncResult> {
+export async function repoDeleteRemoteTag(
+  path: string,
+  name: string,
+  auth?: RemoteAuthInput | null,
+): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'delete-remote-tag', summary: '' }
   }
-  return invoke<SyncResult>('repo_delete_remote_tag', { path, name })
+  return invoke<SyncResult>('repo_delete_remote_tag', { path, name, auth: auth ?? null })
 }
 
 export async function repoCommitDetail(
@@ -1197,6 +1314,152 @@ export async function repoCommitDetail(
     return null
   }
   return invoke<CommitSummary | null>('repo_commit_detail', { path, hash })
+}
+
+export async function repoRemotes(path: string): Promise<RemoteInfo[]> {
+  if (!isTauriRuntime()) {
+    return []
+  }
+  return invoke<RemoteInfo[]>('repo_remotes', { path })
+}
+
+export async function repoRemoteAdd(params: {
+  path: string
+  name: string
+  url: string
+  pushUrl?: string | null
+  fetchAfter?: boolean
+  auth?: RemoteAuthInput | null
+}): Promise<RemoteInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      name: params.name,
+      fetchUrl: params.url,
+      pushUrl: params.pushUrl ?? null,
+      protocol: params.url.startsWith('http') ? 'https' : 'ssh',
+      host: null,
+      webUrl: null,
+      isDefault: params.name === 'origin',
+      trackedBranchCount: 0,
+    }
+  }
+  return invoke<RemoteInfo>('repo_remote_add', {
+    path: params.path,
+    name: params.name,
+    url: params.url,
+    pushUrl: params.pushUrl ?? null,
+    fetchAfter: params.fetchAfter ?? false,
+    auth: params.auth ?? null,
+  })
+}
+
+export async function repoRemoteUpdate(params: {
+  path: string
+  oldName: string
+  newName: string
+  fetchUrl: string
+  pushUrl?: string | null
+}): Promise<RemoteInfo> {
+  if (!isTauriRuntime()) {
+    return {
+      name: params.newName,
+      fetchUrl: params.fetchUrl,
+      pushUrl: params.pushUrl ?? null,
+      protocol: params.fetchUrl.startsWith('http') ? 'https' : 'ssh',
+      host: null,
+      webUrl: null,
+      isDefault: params.newName === 'origin',
+      trackedBranchCount: 0,
+    }
+  }
+  return invoke<RemoteInfo>('repo_remote_update', {
+    path: params.path,
+    oldName: params.oldName,
+    newName: params.newName,
+    fetchUrl: params.fetchUrl,
+    pushUrl: params.pushUrl ?? null,
+  })
+}
+
+export async function repoRemoteRemove(path: string, name: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_remote_remove', { path, name })
+}
+
+export async function repoRemoteProbe(
+  url: string,
+  repoPath?: string | null,
+  auth?: RemoteAuthInput | null,
+): Promise<RemoteProbeResult> {
+  if (!isTauriRuntime()) {
+    return {
+      reachable: false,
+      defaultBranch: null,
+      branches: [],
+      latencyMs: 0,
+      errorKind: 'network-error',
+      errorMessage: t('runtime.browserGitMessage'),
+    }
+  }
+  return invoke<RemoteProbeResult>('repo_remote_probe', {
+    url,
+    repoPath: repoPath ?? null,
+    auth: auth ?? null,
+  })
+}
+
+export async function repoCloneCheckPath(
+  parentDir: string,
+  folderName: string,
+): Promise<ClonePathCheck> {
+  if (!isTauriRuntime()) {
+    const cleanDir = parentDir.replace(/[/\\]+$/, '')
+    const cleanFolder = folderName.trim()
+    return {
+      targetPath: cleanDir && cleanFolder ? `${cleanDir}/${cleanFolder}` : '',
+      status: cleanDir && cleanFolder ? 'available' : 'invalid',
+      existingRepoId: null,
+    }
+  }
+  return invoke<ClonePathCheck>('repo_clone_check_path', { parentDir, folderName })
+}
+
+export async function defaultCloneDir(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  return invoke<string | null>('default_clone_dir')
+}
+
+export async function repoCloneStart(
+  request: CloneRepoRequest,
+  auth?: RemoteAuthInput | null,
+): Promise<CloneStartResult> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('runtime.browserGitMessage'))
+  }
+  return invoke<CloneStartResult>('repo_clone_start', {
+    request,
+    auth: auth ?? null,
+  })
+}
+
+export async function repoCloneCancel(taskId: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return false
+  }
+  return invoke<boolean>('repo_clone_cancel', { taskId })
+}
+
+export async function onCloneProgress(
+  handler: (payload: CloneProgressEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {}
+  }
+  return listen<CloneProgressEvent>('monogit://clone-progress', (event) => {
+    handler(event.payload)
+  })
 }
 
 export async function onRepoChanged(
@@ -1219,14 +1482,14 @@ export async function onOpenSettings(handler: () => void): Promise<UnlistenFn> {
   })
 }
 
-export async function openDirectoryDialog(): Promise<string | null> {
+export async function openDirectoryDialog(title?: string): Promise<string | null> {
   if (!isTauriRuntime()) {
     return null
   }
   const selected = await openDialog({
     directory: true,
     multiple: false,
-    title: t('dialog.chooseRepoTitle'),
+    title: title ?? t('dialog.chooseRepoTitle'),
   })
   return typeof selected === 'string' ? selected : null
 }
@@ -1234,6 +1497,35 @@ export async function openDirectoryDialog(): Promise<string | null> {
 export async function revealInFileManager(path: string): Promise<void> {
   if (!isTauriRuntime()) return
   await revealItemInDir(path)
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim()
+  if (!/^https?:\/\//i.test(trimmed)) {
+    throw new Error(t('error.actionFailed'))
+  }
+  if (isTauriRuntime()) {
+    await openUrl(trimmed)
+    return
+  }
+  if (typeof window !== 'undefined') {
+    window.open(trimmed, '_blank', 'noopener,noreferrer')
+  }
+}
+
+export async function readClipboardText(): Promise<string | null> {
+  try {
+    if (isTauriRuntime()) {
+      const value = await readClipboardTextPlugin()
+      return typeof value === 'string' ? value : null
+    }
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+      return await navigator.clipboard.readText()
+    }
+    return null
+  } catch {
+    return null
+  }
 }
 
 export async function copyText(text: string): Promise<void> {
@@ -1247,13 +1539,37 @@ export async function copyText(text: string): Promise<void> {
   await navigator.clipboard.writeText(text)
 }
 
-/** 统一提取 Tauri/JS 异常的可读文案 */
-export function formatInvokeError(err: unknown): string {
+const ERR_TAG_REGEX = /^\[\[MONOGIT_ERR:([a-z-]+)\]\]([\s\S]*)$/
+
+function extractRawInvokeMessage(err: unknown): string | null {
   if (typeof err === 'string' && err.trim().length > 0) return err
   if (err instanceof Error && err.message.trim().length > 0) return err.message
   if (typeof err === 'object' && err !== null && 'message' in err) {
     const message = (err as { message?: unknown }).message
     if (typeof message === 'string' && message.trim().length > 0) return message
   }
-  return t('error.actionFailed')
+  return null
+}
+
+/** 解析远端调用错误，剥离结构化错误标签前缀并提取错误类型 */
+export function parseRemoteInvokeError(err: unknown): {
+  kind: RemoteErrorKind | null
+  message: string
+} {
+  const raw = extractRawInvokeMessage(err)
+  if (!raw) {
+    return { kind: null, message: t('error.actionFailed') }
+  }
+  const match = raw.match(ERR_TAG_REGEX)
+  if (match) {
+    const kind = match[1] as RemoteErrorKind
+    const body = match[2].trim() || t('error.actionFailed')
+    return { kind, message: body }
+  }
+  return { kind: null, message: raw }
+}
+
+/** 统一提取 Tauri/JS 异常的可读文案 */
+export function formatInvokeError(err: unknown): string {
+  return parseRemoteInvokeError(err).message
 }

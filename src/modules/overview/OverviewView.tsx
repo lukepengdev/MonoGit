@@ -8,7 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
-import { useReducedMotion } from 'framer-motion'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
   ArrowDown,
   ArrowUp,
@@ -26,9 +26,10 @@ import {
   Search,
   X,
 } from 'lucide-react'
-import { Button, EmptyState, Kbd, Tooltip } from '@/components/ui'
+import { Button, EmptyState, Kbd, Tooltip, useFloatingPopover } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
+import { motionTransitions } from '@/lib/motion'
+import { useShortcuts } from '@/lib/shortcuts'
 import {
   applyGroupDrop,
   applyRepoDrop,
@@ -66,6 +67,8 @@ export interface OverviewViewProps {
   fetchingAll: boolean
   onOpenRepo: (id: string) => void
   onAddRepo: (groupId?: string | null) => void
+  onCloneRepo: (groupId?: string | null) => void
+  onConfigureRemotes: (repo: RepoRecord) => void
   onRemoveRepo: (repo: RepoRecord) => void
   onTogglePinRepo: (repo: RepoRecord) => void
   onCopyRepoPath: (path: string) => void
@@ -135,6 +138,8 @@ export function OverviewView({
   fetchingAll,
   onOpenRepo,
   onAddRepo,
+  onCloneRepo,
+  onConfigureRemotes,
   onRemoveRepo,
   onTogglePinRepo,
   onCopyRepoPath,
@@ -149,11 +154,13 @@ export function OverviewView({
   const { t, locale } = useI18n()
   const shortcuts = useShortcuts()
   const openRepoHint = shortcuts.format('openRepo')
+  const cloneRepoHint = shortcuts.format('cloneRepo')
   const reducedMotion = useReducedMotion()
 
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<OverviewFilter>('all')
   const [contextMenu, setContextMenu] = useState<OverviewContextMenuState | null>(null)
+  const [addMenuOpen, setAddMenuOpen] = useState(false)
   const [creatingGroup, setCreatingGroup] = useState(false)
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null)
   const [liveAnnouncement, setLiveAnnouncement] = useState('')
@@ -161,10 +168,42 @@ export function OverviewView({
   const searchRef = useRef<HTMLInputElement>(null)
   const treeRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const addMenuTriggerRef = useRef<HTMLButtonElement>(null)
+  const addMenuPanelRef = useRef<HTMLDivElement>(null)
   const createInputRef = useRef<HTMLInputElement>(null)
   const renameInputRef = useRef<HTMLInputElement>(null)
   const createSettledRef = useRef(false)
   const renameSettledRef = useRef(false)
+
+  const closeAddMenu = useCallback((restoreFocus: boolean) => {
+    setAddMenuOpen(false)
+    if (restoreFocus) {
+      addMenuTriggerRef.current?.focus()
+    }
+  }, [])
+
+  const addMenuPosition = useFloatingPopover({
+    open: addMenuOpen,
+    onClose: closeAddMenu,
+    triggerRef: addMenuTriggerRef,
+    panelRef: addMenuPanelRef,
+    align: 'end',
+    preferredSide: 'bottom',
+    sideOffset: 6,
+    preferredWidth: 236,
+    estimatedHeight: 84,
+  })
+
+  useEffect(() => {
+    if (!addMenuOpen) return
+    const timer = window.setTimeout(() => {
+      const first = addMenuPanelRef.current?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]',
+      )
+      first?.focus()
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [addMenuOpen])
 
   const tree = useMemo(() => buildSidebarRepoTree(groups, repos), [groups, repos])
   const openSet = useMemo(() => new Set(openRepoIds), [openRepoIds])
@@ -667,15 +706,28 @@ export function OverviewView({
               <ListPlus className="h-3.5 w-3.5" strokeWidth={1.65} />
             </Button>
           </Tooltip>
-          <Tooltip content={appendShortcutHint(t('shell.sidebar.openRepoTooltip'), openRepoHint, locale)} side="bottom">
+          <Tooltip content={t('shell.sidebar.openRepoTooltip')} side="bottom">
             <Button
+              ref={addMenuTriggerRef}
               variant="secondary"
               size="sm"
+              aria-haspopup="menu"
+              aria-expanded={addMenuOpen}
               leftIcon={<Plus className="h-3.5 w-3.5" strokeWidth={1.75} />}
-              onClick={() => onAddRepo(null)}
+              onClick={() => setAddMenuOpen((prev) => !prev)}
               className="h-9 rounded-[var(--radius-control)] px-3"
             >
-              {t('shell.sidebar.openRepo')}
+              <span className="inline-flex items-center gap-1.5">
+                <span>{t('shell.sidebar.openRepo')}</span>
+                <ChevronDown
+                  aria-hidden="true"
+                  className={cn(
+                    'h-3.5 w-3.5 text-[var(--text-tertiary)] transition-transform duration-150',
+                    addMenuOpen && 'rotate-180',
+                  )}
+                  strokeWidth={1.75}
+                />
+              </span>
             </Button>
           </Tooltip>
         </div>
@@ -690,21 +742,34 @@ export function OverviewView({
               title={t('workspace.empty.title')}
               description={t('workspace.empty.description')}
               action={
-                <Button
-                  variant="primary"
-                  size="md"
-                  leftIcon={<FolderPlus className="h-4 w-4" strokeWidth={1.65} />}
-                  onClick={() => onAddRepo(null)}
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <span>{t('workspace.empty.openAction')}</span>
-                    {openRepoHint && (
-                      <Kbd className="border-transparent bg-[var(--on-accent)]/15 text-[var(--on-accent)]">
-                        {openRepoHint}
-                      </Kbd>
-                    )}
-                  </span>
-                </Button>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <Button
+                    variant="primary"
+                    size="md"
+                    leftIcon={<FolderPlus className="h-4 w-4" strokeWidth={1.65} />}
+                    onClick={() => onAddRepo(null)}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <span>{t('workspace.empty.openAction')}</span>
+                      {openRepoHint && (
+                        <Kbd className="border-transparent bg-[var(--on-accent)]/15 text-[var(--on-accent)]">
+                          {openRepoHint}
+                        </Kbd>
+                      )}
+                    </span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    leftIcon={<Download className="h-4 w-4" strokeWidth={1.65} />}
+                    onClick={() => onCloneRepo(null)}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <span>{t('workspace.empty.cloneAction')}</span>
+                      {cloneRepoHint && <Kbd>{cloneRepoHint}</Kbd>}
+                    </span>
+                  </Button>
+                </div>
               }
             />
           </div>
@@ -958,6 +1023,8 @@ export function OverviewView({
         repos={repos}
         onClose={closeContextMenu}
         onAddRepo={onAddRepo}
+        onCloneRepo={onCloneRepo}
+        onConfigureRemotes={onConfigureRemotes}
         onRemoveRepo={onRemoveRepo}
         onTogglePinRepo={onTogglePinRepo}
         onCopyRepoPath={onCopyRepoPath}
@@ -968,6 +1035,92 @@ export function OverviewView({
         onReorderCommit={onReorderCommit}
         onStartRenameGroup={setEditingGroupId}
       />
+
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {addMenuOpen && (
+              <motion.div
+                ref={addMenuPanelRef}
+                role="menu"
+                aria-label={t('shell.sidebar.openRepo')}
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: -4 }}
+                animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 }}
+                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: -4 }}
+                transition={reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy}
+                style={{
+                  top: `${addMenuPosition?.top ?? 0}px`,
+                  left: `${addMenuPosition?.left ?? 0}px`,
+                  minWidth: '232px',
+                  transformOrigin: addMenuPosition?.transformOrigin ?? '100% 0%',
+                  visibility: addMenuPosition ? 'visible' : 'hidden',
+                }}
+                onKeyDown={(event) => {
+                  if (!addMenuPanelRef.current) return
+                  const items = Array.from(
+                    addMenuPanelRef.current.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+                  )
+                  if (items.length === 0) return
+                  const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
+                  if (event.key === 'ArrowDown') {
+                    event.preventDefault()
+                    items[(currentIdx + 1) % items.length]?.focus()
+                  } else if (event.key === 'ArrowUp') {
+                    event.preventDefault()
+                    items[(currentIdx - 1 + items.length) % items.length]?.focus()
+                  } else if (event.key === 'Home') {
+                    event.preventDefault()
+                    items[0]?.focus()
+                  } else if (event.key === 'End') {
+                    event.preventDefault()
+                    items[items.length - 1]?.focus()
+                  }
+                }}
+                className="fixed z-[70] rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeAddMenu(false)
+                    onAddRepo(null)
+                  }}
+                  className="type-compact focus-ring flex h-8 w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]"
+                >
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <FolderPlus
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('shell.sidebar.addLocalRepo')}</span>
+                  </span>
+                  {openRepoHint && <Kbd>{openRepoHint}</Kbd>}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    closeAddMenu(false)
+                    onCloneRepo(null)
+                  }}
+                  className="type-compact focus-ring flex h-8 w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]"
+                >
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <Download
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('shell.sidebar.cloneRemoteRepo')}</span>
+                  </span>
+                  {cloneRepoHint && <Kbd>{cloneRepoHint}</Kbd>}
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
 
       {activeDrag &&
         typeof document !== 'undefined' &&

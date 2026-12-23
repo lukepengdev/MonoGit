@@ -64,6 +64,30 @@ const tauriMocks = vi.hoisted(() => ({
   repoPushTags: vi.fn(async () => ({ action: 'push-tags', summary: '' })),
   repoDeleteRemoteTag: vi.fn(async () => ({ action: 'delete-remote-tag', summary: '' })),
   repoCommitDetail: vi.fn(async () => null),
+  repoRemotes: vi.fn(async () => []),
+  repoRemoteAdd: vi.fn(),
+  repoRemoteUpdate: vi.fn(),
+  repoRemoteRemove: vi.fn(async () => {}),
+  repoRemoteProbe: vi.fn(async () => ({
+    reachable: true,
+    defaultBranch: 'main',
+    branches: ['main'],
+    latencyMs: 10,
+    errorKind: null,
+    errorMessage: null,
+  })),
+  repoCloneCheckPath: vi.fn(async () => ({
+    targetPath: '',
+    status: 'available',
+    existingRepoId: null,
+  })),
+  defaultCloneDir: vi.fn(async () => '/tmp'),
+  repoCloneStart: vi.fn(async () => ({ taskId: 't1', targetPath: '' })),
+  repoCloneCancel: vi.fn(async () => true),
+  onCloneProgress: vi.fn(async () => () => {}),
+  openExternalUrl: vi.fn(async () => {}),
+  readClipboardText: vi.fn(async () => null),
+  parseRemoteInvokeError: (err: unknown) => ({ kind: null, message: String(err) }),
   repoStashList: vi.fn(async () => []),
   repoWorktrees: vi.fn<(path: string) => Promise<WorktreeInfo[]>>(async () => []),
   repoLogPage: vi.fn<
@@ -1130,6 +1154,14 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
 
     await act(async () => {
       clickButton(addInOverviewBtn!)
+      await flushAsync()
+    })
+
+    const addLocalMenuItem = findButtonByText(document.body, '添加本地仓库…')
+    expect(addLocalMenuItem).not.toBeNull()
+
+    await act(async () => {
+      clickButton(addLocalMenuItem!)
       await flushAsync()
     })
 

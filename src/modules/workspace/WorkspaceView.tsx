@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { FolderPlus } from 'lucide-react'
+import { Download, FolderPlus } from 'lucide-react'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
 import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
@@ -73,6 +73,7 @@ export interface WorkspaceViewProps {
   historyShortcutsEnabled?: boolean
   historyVisible?: boolean
   onOpenRepo: () => void
+  onCloneRepo?: () => void
   onOpenHistory?: () => void
   onRefreshStatus: () => void
   onSelectFile: (file: StatusFile) => void
@@ -180,6 +181,7 @@ export function WorkspaceView({
   historyShortcutsEnabled = true,
   historyVisible = true,
   onOpenRepo,
+  onCloneRepo,
   onOpenHistory,
   onRefreshStatus,
   onSelectFile,
@@ -228,6 +230,7 @@ export function WorkspaceView({
   const { t } = useI18n()
   const shortcuts = useShortcuts()
   const openRepoHint = shortcuts.format('openRepo')
+  const cloneRepoHint = shortcuts.format('cloneRepo')
   const [stashOpen, setStashOpen] = useState(false)
   const [galleryOpen, setGalleryOpen] = useState(false)
   const [returnToGallery, setReturnToGallery] = useState(false)
@@ -305,21 +308,36 @@ export function WorkspaceView({
             title={t('workspace.empty.title')}
             description={t('workspace.empty.description')}
             action={
-              <Button
-                variant="primary"
-                size="md"
-                leftIcon={<FolderPlus className="h-4 w-4" strokeWidth={1.65} />}
-                onClick={onOpenRepo}
-              >
-                <span className="inline-flex items-center gap-2">
-                  <span>{t('workspace.empty.openAction')}</span>
-                  {openRepoHint && (
-                    <Kbd className="border-transparent bg-[var(--on-accent)]/15 text-[var(--on-accent)]">
-                      {openRepoHint}
-                    </Kbd>
-                  )}
-                </span>
-              </Button>
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                <Button
+                  variant="primary"
+                  size="md"
+                  leftIcon={<FolderPlus className="h-4 w-4" strokeWidth={1.65} />}
+                  onClick={onOpenRepo}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <span>{t('workspace.empty.openAction')}</span>
+                    {openRepoHint && (
+                      <Kbd className="border-transparent bg-[var(--on-accent)]/15 text-[var(--on-accent)]">
+                        {openRepoHint}
+                      </Kbd>
+                    )}
+                  </span>
+                </Button>
+                {onCloneRepo && (
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    leftIcon={<Download className="h-4 w-4" strokeWidth={1.65} />}
+                    onClick={onCloneRepo}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <span>{t('workspace.empty.cloneAction')}</span>
+                      {cloneRepoHint && <Kbd>{cloneRepoHint}</Kbd>}
+                    </span>
+                  </Button>
+                )}
+              </div>
             }
           />
           <div className="flex justify-center">{gitStatusBadge}</div>

@@ -164,6 +164,6 @@ describe('shortcuts validation, conflict scopes, formatting, and persistence', (
     expect(parseShortcutOverrides(noisy)).toEqual({
       historyNextCommit: { key: 'N' },
     })
-    expect(SHORTCUT_DEFINITIONS).toHaveLength(20)
+    expect(SHORTCUT_DEFINITIONS).toHaveLength(21)
   })
 })

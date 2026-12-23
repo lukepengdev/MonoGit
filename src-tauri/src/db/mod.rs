@@ -490,6 +490,21 @@ impl Database {
         Ok(())
     }
 
+    pub fn repo_find_id_by_path(&self, path: &str) -> Result<Option<String>, DbError> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id FROM repositories WHERE path = ?1",
+            params![trimmed],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     pub fn repo_update_head(&self, path: &str, head_label: &str) -> Result<(), DbError> {
         let trimmed_path = path.trim();
         let trimmed_head = head_label.trim();
@@ -1112,6 +1127,13 @@ mod tests {
         let after = db.repo_list().unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].id, second.id);
+
+        assert_eq!(
+            db.repo_find_id_by_path("/repos/beta").unwrap().as_deref(),
+            Some(second.id.as_str())
+        );
+        assert_eq!(db.repo_find_id_by_path("/repos/alpha").unwrap(), None);
+        assert_eq!(db.repo_find_id_by_path("   ").unwrap(), None);
 
         assert!(db.repo_upsert("   ", "blank", "main").is_err());
     }

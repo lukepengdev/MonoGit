@@ -17,6 +17,7 @@ export function mergeLiveStatus(
   summary: RepoStatusSummary | undefined,
   path: string,
   status: RepoStatus | null,
+  hasRemote?: boolean,
 ): RepoStatusSummary | undefined {
   if (!status) return summary
   return {
@@ -27,6 +28,7 @@ export function mergeLiveStatus(
     behind: status.behind,
     changeCount: countChangedPaths(status),
     lastCommitAt: summary?.lastCommitAt ?? null,
+    hasRemote: hasRemote ?? summary?.hasRemote ?? Boolean(status.upstream),
     error: null,
   }
 }

@@ -3,7 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { Check, Minus, Search, X } from 'lucide-react'
 import { Button, CapsuleBadge, Dialog, Eyebrow } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import type { BranchInfo, TagInfo } from '@/lib/tauri'
+import type { BranchInfo, RemoteInfo, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import {
   buildPushSelectionSummary,
@@ -14,6 +14,7 @@ import {
   formatRepoDisplay,
   getDefaultSelectedPushBranches,
   hasNonDefaultUpstreamDisplay,
+  isNoRemoteBlockedSync,
   sortPushableBranches,
   toggleRangeBranchSelection,
   toggleSelectAllVisible,
@@ -30,8 +31,10 @@ export interface SyncConfirmDialogProps {
   context: SyncContext | null
   branches?: readonly BranchInfo[]
   tags?: readonly TagInfo[]
+  remotes?: readonly RemoteInfo[]
   onCancel: () => void
   onConfirm: (action: SyncAction, selectedBranches?: string[], pushTags?: boolean) => void
+  onConfigureRemotes?: () => void
 }
 
 function MonoCheckbox({ state }: { state: 'none' | 'partial' | 'all' }) {
@@ -65,8 +68,10 @@ export function SyncConfirmDialog({
   context,
   branches = [],
   tags = [],
+  remotes,
   onCancel,
   onConfirm,
+  onConfigureRemotes,
 }: SyncConfirmDialogProps) {
   const { t } = useI18n()
   const cancelRef = useRef<HTMLButtonElement>(null)
@@ -76,6 +81,7 @@ export function SyncConfirmDialog({
   const lastActionRef = useRef<SyncAction | null>(null)
   const lastContextRef = useRef<SyncContext | null>(null)
   const lastBranchesRef = useRef<readonly BranchInfo[]>([])
+  const lastRemotesRef = useRef<readonly RemoteInfo[] | undefined>(undefined)
   const lastContentRef = useRef<SyncConfirmContent | null>(null)
 
   const open = action !== null && context !== null
@@ -83,11 +89,13 @@ export function SyncConfirmDialog({
     lastActionRef.current = action
     lastContextRef.current = context
     lastBranchesRef.current = branches
+    lastRemotesRef.current = remotes
   }
 
   const displayAction = action ?? lastActionRef.current
   const displayContext = context ?? lastContextRef.current
   const displayBranches = open ? branches : lastBranchesRef.current
+  const displayRemotes = open ? remotes : lastRemotesRef.current
 
   const [selectedNames, setSelectedNames] = useState<Set<string>>(() => new Set())
   const [query, setQuery] = useState('')
@@ -106,7 +114,8 @@ export function SyncConfirmDialog({
     return detectMultipleRemotes(displayBranches)
   }, [displayAction, displayBranches])
 
-  const isMultiPushMode = displayAction === 'push' && sortedLocalBranches.length > 0
+  const noRemoteMode = isNoRemoteBlockedSync(displayAction, displayRemotes)
+  const isMultiPushMode = !noRemoteMode && displayAction === 'push' && sortedLocalBranches.length > 0
 
   useEffect(() => {
     const becameOpen = open && !wasOpenRef.current
@@ -245,15 +254,18 @@ export function SyncConfirmDialog({
 
   const canPushTags = isMultiPushMode && tags.length > 0
   const effectivePushTags = canPushTags && pushTags
-  const confirmDisabled =
-    isMultiPushMode && orderedSelectedNames.length === 0 && !effectivePushTags
-  const confirmLabel = isMultiPushMode
-    ? orderedSelectedNames.length === 0 && effectivePushTags
-      ? t('sync.push.confirmTagsOnly')
-      : orderedSelectedNames.length > 1
-        ? t('sync.push.confirmCount', { count: orderedSelectedNames.length })
-        : t('topbar.push')
-    : (content?.confirmLabel ?? t('ui.confirm'))
+  const confirmDisabled = noRemoteMode
+    ? !onConfigureRemotes
+    : isMultiPushMode && orderedSelectedNames.length === 0 && !effectivePushTags
+  const confirmLabel = noRemoteMode
+    ? t('sync.noRemote.configureAction')
+    : isMultiPushMode
+      ? orderedSelectedNames.length === 0 && effectivePushTags
+        ? t('sync.push.confirmTagsOnly')
+        : orderedSelectedNames.length > 1
+          ? t('sync.push.confirmCount', { count: orderedSelectedNames.length })
+          : t('topbar.push')
+      : (content?.confirmLabel ?? t('ui.confirm'))
 
   return (
     <Dialog
@@ -261,11 +273,19 @@ export function SyncConfirmDialog({
       onOpenChange={(next) => {
         if (!next) onCancel()
       }}
-      title={isMultiPushMode ? t('sync.confirm.pushBranchesTitle') : (content?.title ?? '')}
-      description={
-        isMultiPushMode && displayContext ? formatRepoDisplay(displayContext) : undefined
+      title={
+        noRemoteMode
+          ? t('sync.noRemote.title')
+          : isMultiPushMode
+            ? t('sync.confirm.pushBranchesTitle')
+            : (content?.title ?? '')
       }
-      size={isMultiPushMode ? 'md' : 'sm'}
+      description={
+        (noRemoteMode || isMultiPushMode) && displayContext
+          ? formatRepoDisplay(displayContext)
+          : undefined
+      }
+      size={noRemoteMode ? 'sm' : isMultiPushMode ? 'md' : 'sm'}
       initialFocusRef={cancelRef}
       footer={
         <>
@@ -283,6 +303,11 @@ export function SyncConfirmDialog({
             disabled={confirmDisabled}
             onClick={() => {
               if (!action) return
+              if (noRemoteMode) {
+                onCancel()
+                onConfigureRemotes?.()
+                return
+              }
               if (isMultiPushMode) {
                 if (orderedSelectedNames.length === 0 && !effectivePushTags) return
                 onConfirm('push', orderedSelectedNames, effectivePushTags)
@@ -296,7 +321,14 @@ export function SyncConfirmDialog({
         </>
       }
     >
-      {isMultiPushMode ? (
+      {noRemoteMode ? (
+        <div className="space-y-2 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-4 py-3">
+          <Eyebrow className="text-[var(--warning)]">REMOTE</Eyebrow>
+          <p className="type-compact text-[var(--text-primary)]">
+            {t('sync.noRemote.desc', { name: displayContext?.repoName ?? '' })}
+          </p>
+        </div>
+      ) : isMultiPushMode ? (
         <div className="space-y-3">
           <div className="overflow-hidden rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)]">
             {sortedLocalBranches.length > 1 && (
