@@ -15,8 +15,9 @@ flowchart LR
   end
 
   subgraph Backend["Backend (Tauri 2 + Rust)"]
-    Commands["commands/mod.rs\n38 个 IPC Commands"]
-    Git["git/{mod,status,diff,log,branch,stash,worktree}.rs\nGitService (tokio::process)"]
+    Commands["commands/mod.rs\n109 个 IPC Commands"]
+    Git["git/{mod,status,diff,log,blame,branch,commit_ops,rebase,conflict,init_ignore,remote,stash,tag,worktree}.rs\nGitService (tokio::process)"]
+    ExtTools["external_tools.rs\nIDE 与终端安全探测/拉起"]
     Watcher["git/watcher.rs\nnotify-debouncer-mini (400ms)"]
     DB["db/mod.rs\nSQLite WAL + schema_migrations"]
     Locale["i18n.rs\nAtomicU8 LocaleState"]
@@ -29,6 +30,7 @@ flowchart LR
   Theme --> IPC
   IPC <--> Commands
   Commands --> Git
+  Commands --> ExtTools
   Commands --> Watcher
   Commands --> DB
   Commands --> Locale
@@ -114,8 +116,8 @@ flowchart LR
 | `repo_create_branch` | `path, name, startPoint` | `()` | 新建并切换本地分支（兼容 unborn HEAD） |
 | `repo_merge_branch` | `path, branch` | `SyncResult` | 执行 `git merge --no-edit <branch>` 合并本地分支 |
 | `repo_fetch` | `path, remote?, auth?` | `SyncResult` | 支持全远端 `--all --prune` 或指定 `remote` 获取，兼容 `AskpassGuard` 临时 HTTPS 鉴权 |
-| `repo_pull` | `path, auth?` | `SyncResult` | 拉取当前分支远端更新（支持 `AskpassGuard` 临时 HTTPS 鉴权） |
-| `repo_push` | `path, remote?, setUpstream?, auth?` | `SyncResult` | 推送本地提交至指定或默认远端（支持主上游保护 `setUpstream` 控制与 `AskpassGuard`） |
+| `repo_pull` | `path, strategy?, autostash?, auth?` | `SyncResult` | 拉取当前分支远端更新（支持 `merge`/`rebase`/`ff-only`、`--autostash` 与 `AskpassGuard` 临时 HTTPS 鉴权） |
+| `repo_push` | `path, remote?, setUpstream?, forceWithLease?, auth?` | `SyncResult` | 推送本地提交至指定或默认远端（支持 `--force-with-lease` 及受保护主分支后端硬拦截、主上游保护与 `AskpassGuard`） |
 | `repo_stash_list` | `path: String` | `Vec<StashEntry>` | 读取当前仓库储藏条目列表 |
 | `repo_stash_push` | `path, message, includeUntracked` | `()` | 储藏工作区本地变更（可选包含未跟踪文件） |
 | `repo_stash_apply` | `path, reference` | `()` | 校验 `stash@{N}` 后应用储藏 |
@@ -136,11 +138,31 @@ flowchart LR
 | `repo_clone_start` | `request, auth?` | `CloneStartResult` | 后台启动 `git clone --progress` 任务并通过 `monogit://clone-progress` 推送流式进度与纳管结果 |
 | `repo_clone_cancel` | `taskId: String` | `bool` | 向指定克隆任务发送即时取消信号并在新建目录下执行安全回滚清理 |
 | `default_clone_dir` | 无 | `Option<String>` | 读取最近记忆的克隆父目录或回退至系统用户文档目录 |
+| `repo_init_check_path` | `path: String` | `InitPathCheck` | 预检目标目录状态（空目录/既有条目数/已是 Git 仓库/已纳管 ID/无效路径） |
+| `repo_init` | `path, defaultBranch, gitignoreTemplate, createReadme, initialCommit, groupId?` | `RepoRecord` | 校验分支与路径并初始化仓库、按需生成 `.gitignore` 模板与 README 及初始提交并纳管 |
+| `repo_gitignore_preview` | `repoPath, filePath, customPattern?` | `GitignorePreviewResult` | 计算 4 档忽略规则建议及当前未跟踪文件实时命中数 |
+| `repo_gitignore_append` | `repoPath, pattern, target` | `GitignoreAppendResult` | 安全追加忽略规则至 `.gitignore` 或兼容 Worktree 的 `info/exclude`，返回字节级撤销快照 |
+| `repo_gitignore_undo` | `repoPath, snapshot` | `()` | 按快照安全回滚刚写入的忽略规则 |
+| `repo_rebase_preview` | `path, onto` | `RebasePreview` | 预检待重放提交数、已推送提交数、目标领先数、工作区脏文件数与主分支保护状态 |
+| `repo_rebase` | `path, onto, autostash` | `CommitOpResult` | 执行变基（支持 `--autostash` 与脏工作区拦截）并返回冲突状态 |
+| `repo_rebase_continue` | `path: String` | `CommitOpResult` | 注入 `GIT_EDITOR=true` 非交互继续变基，未清冲突时拦截 |
+| `repo_rebase_skip` | `path: String` | `CommitOpResult` | 跳过当前冲突提交继续变基 |
+| `repo_rebase_abort` | `path: String` | `()` | 中止进行中的变基并还原原分支与 HEAD |
+| `repo_log_search` | `path, query, mode, sinceDays?, hideMerges?, currentOnly?, skip, limit` | `CommitLogPage` | 后端 `--no-optional-locks` 分页全仓检索（`all`/`subject`/`author`/`path`/`pickaxe -S` 5 模式） |
+| `repo_file_history` | `path, filePath, skip, limit` | `FileHistoryPage` | 执行 `git log --follow --name-status --numstat` 返回单文件含重命名轨迹的分页提交历史 |
+| `repo_file_at_commit` | `path, hash, filePath` | `FileSnapshotResult` | 读取指定提交时的单文件文本快照（含 1 MB 与二进制保护） |
+| `repo_restore_file_from_commit` | `path, hash, filePath` | `()` | 将指定历史提交的单文件安全恢复至当前工作区 |
+| `repo_file_blame` | `path, filePath, rev?` | `FileBlameResult` | 解析 `git blame --porcelain`（支持 `rev` 穿透追溯与大文件/二进制保护） |
+| `repo_read_conflict_blocks` | `path, filePath` | `ConflictFileData` | 安全校验路径并结构化解析两路/diff3 冲突块（含二进制与过大保护） |
+| `repo_write_resolved_file` | `path, filePath, content, stageAfter` | `()` | 拦截路径穿越、悬空符号链接与残留冲突标记，写回净文本并按需暂存 |
+| `detect_external_tools` | 无 | `DetectedExternalTools` | 探测本机已安装代码编辑器（Cursor/VS Code/Zed/Antigravity/Xcode/Sublime Text）与终端 |
+| `open_in_external_editor` | `filePath, line?, toolId?, customCommand?` | `()` | 参数数组安全拉起外部编辑器并按需定位行号（零 Shell 拼接注入） |
+| `open_in_terminal` | `dirPath, toolId?` | `()` | 参数数组安全在指定仓库或 Worktree 目录打开外部终端 |
 
-> 同步分支/标签类命令（`repo_push_branch`、`repo_push_branches`、`repo_delete_remote_branch`、`repo_push_tag`、`repo_push_tags`、`repo_delete_remote_tag`）同样接收可选 `auth?: RemoteAuthInput` 以支持 HTTPS 401 重试闭环；其中 `repo_push_branches` 与 `repo_push_tags` 还支持可选 `remote`（及 `repo_push_branches` 的 `setUpstream`）以驱动并发多远端推送与失败单远端重试。
+> 当前 `src-tauri/src/lib.rs` 共注册 **109 个 IPC Commands**（除上表外还涵盖仓库分组排序、提交补救 `amend/undo/reset/revert/cherry-pick`、完整分支/标签/储藏操作及多远端 `push_branches`/`push_tags` 鉴权与 `--force-with-lease` 扩展）。
 
 ### 5.2 M3 后续预留扩展接口（规划）
-- **M3 后续**：三方冲突块解析、本地 AI 提交摘要与变更审阅命令
+- **M3 后续**：本地 AI 提交摘要与变更审阅命令
 
 ---
 
