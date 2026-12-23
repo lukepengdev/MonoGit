@@ -820,6 +820,14 @@ describe('HistoryView virtualizer scroll behavior', () => {
       (btn.textContent ?? '').includes('alice@example.org'),
     )
     expect(emailBtn).toBeDefined()
+    const emailBtnClass = emailBtn!.getAttribute('class') ?? ''
+    const tooltipWrapClass =
+      (emailBtn!.parentNode as HTMLElement | null)?.getAttribute('class') ?? ''
+    expect(emailBtnClass).toContain('min-w-0')
+    expect(emailBtnClass).toContain('max-w-full')
+    expect(emailBtnClass).not.toContain('-ml-1')
+    expect(tooltipWrapClass).toContain('-ml-1')
+    expect(tooltipWrapClass).toContain('max-w-[calc(100%+0.25rem)]')
 
     act(() => {
       const propsKey = Object.keys(emailBtn!).find((k) => k.startsWith('__reactProps$'))
@@ -840,5 +848,62 @@ describe('HistoryView virtualizer scroll behavior', () => {
 
     // Filtered mode removes day headers -> only 1 matching commit row remains
     expect(lastTimelineCount).toBe(1)
+  })
+
+  it('aligns inspector header hash conditionally and fills inspector action buttons across the card width', () => {
+    const classTokens = (el: HTMLElement | null) =>
+      (el?.getAttribute('class') ?? '').split(/\s+/).filter(Boolean)
+
+    renderView(
+      buildProps({
+        selectedCommit: COMMITS[0],
+        onRequestCreateTagFromCommit: () => {},
+      }),
+    )
+
+    const buttons = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]
+    const hashBtn = buttons.find((btn) => (btn.textContent ?? '').includes(COMMITS[0].shortHash))
+    expect(hashBtn).toBeDefined()
+    expect(classTokens(hashBtn!)).not.toContain('ml-auto')
+    expect(classTokens(hashBtn!.parentNode as HTMLElement | null)).toContain('ml-auto')
+
+    const branchBtn = buttons.find((btn) => (btn.textContent ?? '').includes('新建分支'))
+    const tagBtn = buttons.find((btn) => (btn.textContent ?? '').includes('标签'))
+    const mergeBtn = buttons.find((btn) => (btn.textContent ?? '').includes('合并'))
+    expect(branchBtn).toBeDefined()
+    expect(tagBtn).toBeDefined()
+    expect(mergeBtn).toBeDefined()
+
+    const actionBar = branchBtn!.parentNode as HTMLElement | null
+    const moreBtn = buttons.find(
+      (btn) =>
+        btn.getAttribute('aria-haspopup') === 'menu' &&
+        (btn.parentNode as HTMLElement | null)?.parentNode === actionBar,
+    )
+    expect(moreBtn).toBeDefined()
+
+    expect(classTokens(actionBar)).toContain('flex-wrap')
+    expect(classTokens(branchBtn!)).toEqual(expect.arrayContaining(['flex-auto', 'px-2']))
+    expect(classTokens(tagBtn!)).toEqual(expect.arrayContaining(['flex-auto', 'px-2']))
+    expect(classTokens(mergeBtn!)).toEqual(expect.arrayContaining(['w-full', 'px-2']))
+    expect(classTokens(mergeBtn!.parentNode as HTMLElement | null)).toContain('flex-auto')
+    expect(classTokens(moreBtn!)).not.toContain('ml-auto')
+    expect(classTokens(moreBtn!.parentNode as HTMLElement | null)).toEqual(
+      expect.arrayContaining(['ml-auto', 'shrink-0']),
+    )
+
+    renderView(
+      buildProps({
+        selectedCommit: COMMITS[1],
+        onRequestCreateTagFromCommit: () => {},
+      }),
+    )
+
+    const buttonsNoRefs = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]
+    const hashBtnNoRefs = buttonsNoRefs.find((btn) =>
+      (btn.textContent ?? '').includes(COMMITS[1].shortHash),
+    )
+    expect(hashBtnNoRefs).toBeDefined()
+    expect(classTokens(hashBtnNoRefs!.parentNode as HTMLElement | null)).not.toContain('ml-auto')
   })
 })

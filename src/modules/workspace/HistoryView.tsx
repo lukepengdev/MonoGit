@@ -1076,7 +1076,15 @@ export function HistoryView({
                   </span>
                 )}
 
-                <Tooltip content={t('workspace.history.copyHash')} side="bottom">
+                <Tooltip
+                  content={t('workspace.history.copyHash')}
+                  side="bottom"
+                  className={
+                    selectedCommit.refs.length > 0 || selectedCommit.parents.length > 1
+                      ? 'ml-auto'
+                      : undefined
+                  }
+                >
                   <button
                     type="button"
                     aria-label={t('workspace.history.copyHash')}
@@ -1091,7 +1099,7 @@ export function HistoryView({
                         setCopiedHash(false)
                       }, 1400)
                     }}
-                    className="focus-ring type-meta-mono ml-auto inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                    className="focus-ring type-meta-mono inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
                     <span>{selectedCommit.shortHash}</span>
                     {copiedHash ? (
@@ -1152,7 +1160,11 @@ export function HistoryView({
                   </div>
 
                   {selectedCommit.authorEmail && (
-                    <Tooltip content={t('workspace.history.copyEmail')} side="bottom">
+                    <Tooltip
+                      content={t('workspace.history.copyEmail')}
+                      side="bottom"
+                      className="mt-0.5 -ml-1 max-w-[calc(100%+0.25rem)]"
+                    >
                       <button
                         type="button"
                         title={selectedCommit.authorEmail}
@@ -1168,7 +1180,7 @@ export function HistoryView({
                             setCopiedEmail(false)
                           }, 1400)
                         }}
-                        className="focus-ring type-meta-mono mt-0.5 -ml-1 inline-flex max-w-full items-center gap-1 rounded-[var(--radius-xs)] px-1 py-0.5 text-[var(--text-quaternary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                        className="focus-ring type-meta-mono inline-flex min-w-0 max-w-full items-center gap-1 rounded-[var(--radius-xs)] px-1 py-0.5 text-[var(--text-quaternary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
                       >
                         <span className="truncate">{selectedCommit.authorEmail}</span>
                         {copiedEmail && (
@@ -1183,12 +1195,12 @@ export function HistoryView({
                 </div>
               </div>
 
-              <div className="mt-3 flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-3">
+              <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] pt-3">
                 <Button
                   variant="secondary"
                   size="sm"
                   disabled={mutating}
-                  className="h-7 px-2.5 type-meta"
+                  className="h-7 flex-auto px-2 type-meta"
                   leftIcon={<GitBranch className="h-3 w-3" strokeWidth={1.65} />}
                   onClick={() =>
                     onRequestCreateBranchFromCommit({
@@ -1208,7 +1220,7 @@ export function HistoryView({
                     variant="secondary"
                     size="sm"
                     disabled={mutating}
-                    className="h-7 px-2.5 type-meta"
+                    className="h-7 flex-auto px-2 type-meta"
                     leftIcon={<Tag className="h-3 w-3" strokeWidth={1.65} />}
                     onClick={() =>
                       onRequestCreateTagFromCommit({
@@ -1231,12 +1243,13 @@ export function HistoryView({
                       : t('history.menu.mergeCommitInto', { target: targetBranchLabel })
                   }
                   side="bottom"
+                  className="flex-auto"
                 >
                   <Button
                     variant="secondary"
                     size="sm"
                     disabled={mutating || selectedIsAncestor || isDetached}
-                    className="h-7 px-2.5 type-meta"
+                    className="h-7 w-full px-2 type-meta"
                     leftIcon={<GitMerge className="h-3 w-3" strokeWidth={1.65} />}
                     onClick={() =>
                       onRequestMergeCommit({
@@ -1254,11 +1267,12 @@ export function HistoryView({
                 <Tooltip
                   content={t('history.menu.ariaLabel', { hash: selectedCommit.shortHash })}
                   side="bottom"
+                  className="ml-auto shrink-0"
                 >
                   <Button
                     variant="secondary"
                     size="icon-sm"
-                    className="ml-auto h-7 w-7"
+                    className="h-7 w-7"
                     aria-haspopup="menu"
                     aria-label={t('history.menu.ariaLabel', { hash: selectedCommit.shortHash })}
                     onClick={(event) => {
