@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Download, FolderPlus } from 'lucide-react'
+import { Archive, Download, FolderPlus } from 'lucide-react'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
-import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd } from '@/components/ui'
+import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import { useShortcuts } from '@/lib/shortcuts'
+import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import type {
   BranchInfo,
   CommitFileChange,
@@ -30,7 +30,6 @@ import { HistoryView, type HistoryScrollRequest } from './HistoryView'
 import { isImagePath, resolveWorkingImageSources, stepIndex } from './image-helpers'
 import type { ImageNav } from './ImageCompareCanvas'
 import { ImageGalleryPane } from './ImageGalleryPane'
-import { StashPopover } from './StashPopover'
 import { WorktreesView } from './WorktreesView'
 
 export type PendingDiscard =
@@ -54,7 +53,6 @@ export interface WorkspaceViewProps {
   diffMode: DiffViewMode
   pendingDiscard: PendingDiscard | null
   stashes: readonly StashEntry[]
-  loadingStashes: boolean
   pendingDropStash: StashEntry | null
   worktrees: readonly WorktreeInfo[]
   loadingWorktrees: boolean
@@ -91,11 +89,14 @@ export interface WorkspaceViewProps {
   onConfirmDiscard: () => Promise<void>
   onCancelDiscard: () => void
   onCommit: (message: string) => Promise<boolean>
-  onOpenStashPopover: () => void
-  onStashPush: (message: string, includeUntracked: boolean) => Promise<boolean>
-  onStashApply: (reference: string) => Promise<boolean>
-  onStashPop: (reference: string) => Promise<boolean>
-  onRequestDropStash: (entry: StashEntry) => void
+  onRequestCreateStash: () => void
+  onInspectLatestStash: () => void
+  onOpenChangeFileMenu?: (
+    file: StatusFile,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
   onConfirmDropStash: () => Promise<void>
   onCancelDropStash: () => void
   onRequestAbortMerge: () => void
@@ -163,7 +164,6 @@ export function WorkspaceView({
   diffMode,
   pendingDiscard,
   stashes,
-  loadingStashes,
   pendingDropStash,
   worktrees,
   loadingWorktrees,
@@ -200,11 +200,9 @@ export function WorkspaceView({
   onConfirmDiscard,
   onCancelDiscard,
   onCommit,
-  onOpenStashPopover,
-  onStashPush,
-  onStashApply,
-  onStashPop,
-  onRequestDropStash,
+  onRequestCreateStash,
+  onInspectLatestStash,
+  onOpenChangeFileMenu,
   onConfirmDropStash,
   onCancelDropStash,
   onRequestAbortMerge,
@@ -230,16 +228,14 @@ export function WorkspaceView({
   onCopyPath,
   onRevealPath,
 }: WorkspaceViewProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const shortcuts = useShortcuts()
   const openRepoHint = shortcuts.format('openRepo')
   const cloneRepoHint = shortcuts.format('cloneRepo')
-  const [stashOpen, setStashOpen] = useState(false)
   const [galleryOpen, setGalleryOpen] = useState(false)
   const [returnToGallery, setReturnToGallery] = useState(false)
 
   useEffect(() => {
-    setStashOpen(false)
     setGalleryOpen(false)
     setReturnToGallery(false)
   }, [effectiveRepoPath, activeView])
@@ -353,6 +349,13 @@ export function WorkspaceView({
     (status?.staged.length ?? 0) + (status?.unstaged.length ?? 0) > 0
   const isCleanWorkspace = status !== null && !hasLocalChanges
   const currentBranchLabel = status?.branch ?? activeRepo.headLabel ?? 'HEAD'
+  const stashShortcut = shortcuts.format('stashChanges')
+  const stashButtonTooltip = hasLocalChanges
+    ? appendShortcutHint(t('workspace.changes.stashActionTooltipPlain'), stashShortcut, locale)
+    : stashes.length > 0
+      ? t('workspace.changes.stashInspectTooltip', { count: stashes.length })
+      : t('shell.sidebar.newStashDisabledTooltip')
+  const canClickStashButton = hasLocalChanges || stashes.length > 0
 
   return (
     <>
@@ -427,19 +430,39 @@ export function WorkspaceView({
                 : undefined
             }
             headerSlot={
-              <StashPopover
-                stashes={stashes}
-                hasLocalChanges={hasLocalChanges}
-                loading={loadingStashes}
-                mutating={mutating}
-                open={stashOpen}
-                onOpenChange={setStashOpen}
-                onOpenPopover={onOpenStashPopover}
-                onStashPush={onStashPush}
-                onStashApply={onStashApply}
-                onStashPop={onStashPop}
-                onRequestDropStash={onRequestDropStash}
-              />
+              <Tooltip content={stashButtonTooltip} side="bottom">
+                <Button
+                  variant={hasLocalChanges || stashes.length === 0 ? 'ghost' : 'secondary'}
+                  size={stashes.length > 0 ? 'sm' : 'icon-sm'}
+                  disabled={!canClickStashButton || mutating}
+                  aria-label={stashButtonTooltip}
+                  leftIcon={
+                    stashes.length > 0 ? (
+                      <Archive
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 text-[var(--text-secondary)]"
+                        strokeWidth={1.65}
+                      />
+                    ) : undefined
+                  }
+                  onClick={() => {
+                    if (hasLocalChanges) {
+                      onRequestCreateStash()
+                    } else if (stashes.length > 0) {
+                      onInspectLatestStash()
+                    }
+                  }}
+                  className={stashes.length > 0 ? 'gap-1.5 px-2.5' : undefined}
+                >
+                  {stashes.length > 0 ? (
+                    <span className="type-meta-mono tabular-nums text-[var(--text-primary)]">
+                      {stashes.length}
+                    </span>
+                  ) : (
+                    <Archive aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
+                  )}
+                </Button>
+              </Tooltip>
             }
             onSelectFile={(file) => {
               setGalleryOpen(false)
@@ -451,6 +474,7 @@ export function WorkspaceView({
             onUnstagePaths={onUnstagePaths}
             onRequestDiscardFile={onRequestDiscardFile}
             onRequestAbortMerge={onRequestAbortMerge}
+            onOpenFileMenu={onOpenChangeFileMenu}
             onCommit={onCommit}
           />
 
@@ -483,10 +507,7 @@ export function WorkspaceView({
               cleanStashCount={stashes.length}
               onDiffModeChange={onDiffModeChange}
               onOpenHistory={onOpenHistory}
-              onOpenStashes={() => {
-                setStashOpen(true)
-                onOpenStashPopover()
-              }}
+              onOpenStashes={onInspectLatestStash}
               onStageFile={(path) => onStagePaths([path])}
               onUnstageFile={(path) => onUnstagePaths([path])}
               onRequestDiscardFile={onRequestDiscardFile}

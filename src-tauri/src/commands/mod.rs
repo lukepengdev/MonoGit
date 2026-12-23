@@ -17,7 +17,7 @@ use crate::git::remote::{
     RemoteErrorKind, RemoteInfo, RemoteProbeResult, CLONE_PROGRESS_EVENT,
     DEFAULT_CLONE_DIR_KV_KEY,
 };
-use crate::git::stash::StashEntry;
+use crate::git::stash::{StashApplyResult, StashEntry, StashFileChange, StashPushMode};
 use crate::git::status::{RepoStatus, RepoStatusSummary};
 use crate::git::tag::TagInfo;
 use crate::git::worktree::WorktreeInfo;
@@ -738,10 +738,27 @@ pub async fn repo_stash_push(
     path: String,
     message: Option<String>,
     include_untracked: bool,
+    mode: Option<String>,
+    paths: Option<Vec<String>>,
 ) -> Result<(), String> {
+    let parsed_mode = StashPushMode::parse(mode.as_deref()).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的储藏模式",
+            "Unsupported stash mode",
+        )
+        .to_string()
+    })?;
+    let path_list = paths.unwrap_or_default();
     state
         .git
-        .stash_push(Path::new(path.trim()), message.as_deref(), include_untracked)
+        .stash_push(
+            Path::new(path.trim()),
+            message.as_deref(),
+            include_untracked,
+            parsed_mode,
+            &path_list,
+        )
         .await
 }
 
@@ -750,10 +767,15 @@ pub async fn repo_stash_apply(
     state: State<'_, AppState>,
     path: String,
     reference: String,
-) -> Result<(), String> {
+    restore_index: Option<bool>,
+) -> Result<StashApplyResult, String> {
     state
         .git
-        .stash_apply(Path::new(path.trim()), &reference)
+        .stash_apply(
+            Path::new(path.trim()),
+            &reference,
+            restore_index.unwrap_or(false),
+        )
         .await
 }
 
@@ -762,10 +784,15 @@ pub async fn repo_stash_pop(
     state: State<'_, AppState>,
     path: String,
     reference: String,
-) -> Result<(), String> {
+    restore_index: Option<bool>,
+) -> Result<StashApplyResult, String> {
     state
         .git
-        .stash_pop(Path::new(path.trim()), &reference)
+        .stash_pop(
+            Path::new(path.trim()),
+            &reference,
+            restore_index.unwrap_or(false),
+        )
         .await
 }
 
@@ -778,6 +805,71 @@ pub async fn repo_stash_drop(
     state
         .git
         .stash_drop(Path::new(path.trim()), &reference)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_stash_clear(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    state.git.stash_clear(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_stash_branch(
+    state: State<'_, AppState>,
+    path: String,
+    reference: String,
+    branch_name: String,
+) -> Result<(), String> {
+    state
+        .git
+        .stash_branch(Path::new(path.trim()), &reference, &branch_name)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_stash_files(
+    state: State<'_, AppState>,
+    path: String,
+    reference: String,
+) -> Result<Vec<StashFileChange>, String> {
+    state
+        .git
+        .stash_files(Path::new(path.trim()), &reference)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_stash_diff_file(
+    state: State<'_, AppState>,
+    path: String,
+    reference: String,
+    file_path: String,
+    is_untracked: bool,
+    orig_path: Option<String>,
+) -> Result<FileDiff, String> {
+    state
+        .git
+        .stash_diff_file(
+            Path::new(path.trim()),
+            &reference,
+            &file_path,
+            is_untracked,
+            orig_path.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_stash_restore_file(
+    state: State<'_, AppState>,
+    path: String,
+    reference: String,
+    file_path: String,
+    is_untracked: bool,
+) -> Result<(), String> {
+    state
+        .git
+        .stash_restore_file(Path::new(path.trim()), &reference, &file_path, is_untracked)
         .await
 }
 

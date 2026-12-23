@@ -89,6 +89,25 @@ const tauriMocks = vi.hoisted(() => ({
   readClipboardText: vi.fn(async () => null),
   parseRemoteInvokeError: (err: unknown) => ({ kind: null, message: String(err) }),
   repoStashList: vi.fn(async () => []),
+  repoStashPush: vi.fn(async () => {}),
+  repoStashApply: vi.fn(async (_p: string, reference: string) => ({
+    reference,
+    conflicts: false,
+    dropped: false,
+    summary: '',
+  })),
+  repoStashPop: vi.fn(async (_p: string, reference: string) => ({
+    reference,
+    conflicts: false,
+    dropped: true,
+    summary: '',
+  })),
+  repoStashDrop: vi.fn(async () => {}),
+  repoStashClear: vi.fn(async () => {}),
+  repoStashBranch: vi.fn(async () => {}),
+  repoStashFiles: vi.fn(async () => []),
+  repoStashDiffFile: vi.fn(async () => null),
+  repoStashRestoreFile: vi.fn(async () => {}),
   repoWorktrees: vi.fn<(path: string) => Promise<WorktreeInfo[]>>(async () => []),
   repoLogPage: vi.fn<
     (path: string, skip?: number, limit?: number, currentOnly?: boolean) => Promise<CommitLogPage>

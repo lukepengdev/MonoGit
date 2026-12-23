@@ -86,10 +86,14 @@ import {
   repoSetPinned,
   repoStage,
   repoStashApply,
+  repoStashBranch,
+  repoStashClear,
   repoStashDrop,
+  repoStashFiles,
   repoStashList,
   repoStashPop,
   repoStashPush,
+  repoStashRestoreFile,
   repoStatus,
   repoTags,
   repoUnstage,
@@ -116,6 +120,8 @@ import {
   type RepoRecord,
   type RepoStatus,
   type StashEntry,
+  type StashFileChange,
+  type StashPushMode,
   type StatusFile,
   type TagInfo,
   type WorktreeAddMode,
@@ -165,6 +171,12 @@ import type { DiffViewMode } from '@/modules/workspace/DiffViewerPane'
 import { GitContextMenu, type GitContextMenuState } from '@/modules/workspace/GitContextMenu'
 import type { HistoryScrollRequest } from '@/modules/workspace/HistoryView'
 import { SyncConfirmDialog } from '@/modules/workspace/SyncConfirmDialog'
+import {
+  CreateBranchFromStashDialog,
+  CreateStashDialog,
+  type CreateStashDialogRequest,
+} from '@/modules/workspace/StashDialogs'
+import { StashDedicatedReviewView } from '@/modules/workspace/StashDedicatedReviewView'
 import { WorktreePopover } from '@/modules/workspace/WorktreePopover'
 import { WorkspaceView, type PendingDiscard } from '@/modules/workspace/WorkspaceView'
 import {
@@ -302,7 +314,23 @@ function MonoGitWorkspace() {
   const [pendingAbortMerge, setPendingAbortMerge] = useState(false)
   const [stashes, setStashes] = useState<StashEntry[]>([])
   const [loadingStashes, setLoadingStashes] = useState(false)
+  const [createStashRequest, setCreateStashRequest] = useState<CreateStashDialogRequest | null>(
+    null,
+  )
+  const [branchFromStashTarget, setBranchFromStashTarget] = useState<StashEntry | null>(null)
   const [pendingDropStash, setPendingDropStash] = useState<StashEntry | null>(null)
+  const [pendingClearStashes, setPendingClearStashes] = useState(false)
+  const [pendingRestoreStashFile, setPendingRestoreStashFile] = useState<{
+    entry: StashEntry
+    file: StashFileChange
+  } | null>(null)
+  const [stashReview, setStashReview] = useState<{
+    hash: string
+    reference: string
+    fileIndex: number
+  } | null>(null)
+  const [stashFiles, setStashFiles] = useState<StashFileChange[]>([])
+  const [loadingStashFiles, setLoadingStashFiles] = useState(false)
   const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([])
   const [loadingWorktrees, setLoadingWorktrees] = useState(false)
   const [pendingRemoveWorktree, setPendingRemoveWorktree] = useState<WorktreeInfo | null>(null)
@@ -350,6 +378,7 @@ function MonoGitWorkspace() {
     resolve: (auth: RemoteAuthInput | null) => void
   } | null>(null)
   const stashesReqSeq = useRef(0)
+  const stashFilesReqSeq = useRef(0)
   const worktreesReqSeq = useRef(0)
   const historyReqSeq = useRef(0)
   const historyScrollSeqRef = useRef(0)
@@ -745,12 +774,12 @@ function MonoGitWorkspace() {
   )
 
   const loadStashes = useCallback(
-    async (repoPath: string | null, silent = false) => {
+    async (repoPath: string | null, silent = false): Promise<StashEntry[]> => {
       const seq = ++stashesReqSeq.current
       if (!repoPath) {
         setStashes([])
         setLoadingStashes(false)
-        return
+        return []
       }
       if (!silent) {
         setLoadingStashes(true)
@@ -760,10 +789,12 @@ function MonoGitWorkspace() {
         if (stashesReqSeq.current === seq) {
           setStashes(list)
         }
+        return list
       } catch {
         if (stashesReqSeq.current === seq && !silent) {
           setStashes([])
         }
+        return []
       } finally {
         if (stashesReqSeq.current === seq && !silent) {
           setLoadingStashes(false)
@@ -1074,6 +1105,15 @@ function MonoGitWorkspace() {
     setRemotes([])
     setRemotesLoadedPath(null)
     setStashes([])
+    setCreateStashRequest(null)
+    setBranchFromStashTarget(null)
+    setPendingDropStash(null)
+    setPendingClearStashes(false)
+    setPendingRestoreStashFile(null)
+    setStashReview(null)
+    setStashFiles([])
+    setLoadingStashFiles(false)
+    stashFilesReqSeq.current += 1
     setPendingSyncAction(null)
     setGitContextMenu(null)
     setCreateBranchRequest(null)
@@ -1218,6 +1258,7 @@ function MonoGitWorkspace() {
         currentDiff.staged === targetFile.staged
           ? { file: targetFile, diff: currentDiff }
           : null
+      setStashReview(null)
       changesReviewOpenRef.current = true
       setChangesReview({
         mode,
@@ -1683,8 +1724,29 @@ function MonoGitWorkspace() {
     [effectiveRepoPath, status?.isDetached],
   )
 
+  const handleInspectStash = useCallback((entry: StashEntry) => {
+    setHistoryReview(null)
+    changesReviewOpenRef.current = false
+    setChangesReview(null)
+    setStashReview({
+      hash: entry.hash,
+      reference: entry.reference,
+      fileIndex: 0,
+    })
+  }, [])
+
+  const handleInspectLatestStash = useCallback(() => {
+    const latest = stashes[0]
+    if (latest) {
+      handleInspectStash(latest)
+    }
+  }, [handleInspectStash, stashes])
+
   const handleConfirmSwitchBranch = useCallback(
-    async (req: SwitchBranchDialogRequest): Promise<boolean> => {
+    async (
+      req: SwitchBranchDialogRequest,
+      options?: { stashBeforeSwitch?: boolean },
+    ): Promise<boolean> => {
       if (req.kind === 'worktree') {
         const targetWt = worktrees.find((wt) => wt.path === req.worktreePath)
         toast({
@@ -1699,13 +1761,90 @@ function MonoGitWorkspace() {
         setActiveWorktreePath(req.worktreePath)
         return true
       }
+
+      if (options?.stashBeforeSwitch && effectiveRepoPath) {
+        setMutating(true)
+        try {
+          await repoStashPush(effectiveRepoPath, {
+            message: t('stash.autoSwitchMessage', { branch: req.branch.name }),
+            includeUntracked: true,
+            mode: 'all',
+          })
+        } catch (err) {
+          toast({
+            title: t('workspace.toast.operationFailed'),
+            description: formatInvokeError(err),
+            variant: 'danger',
+          })
+          setMutating(false)
+          return false
+        }
+
+        try {
+          await repoCheckout(effectiveRepoPath, req.branch.name)
+          setFocusedBranchKey(null)
+          const [, , latestStashes] = await Promise.all([
+            refreshRepoStatus(effectiveRepoPath, null),
+            loadBranches(effectiveRepoPath),
+            loadStashes(effectiveRepoPath),
+            loadWorktrees(effectiveRepoPath, true),
+            refreshHistory(effectiveRepoPath, false, undefined, {
+              target: { branchName: req.branch.name },
+              scrollToTarget: true,
+            }),
+          ])
+          const createdStash = latestStashes[0]
+          toast({
+            title: t('branch.switch.stashedAndSwitchedToast', { name: req.branch.name }),
+            variant: 'success',
+            duration: 3200,
+            action: createdStash
+              ? {
+                  label: t('stash.viewLatestAction'),
+                  onClick: () => handleInspectStash(createdStash),
+                }
+              : undefined,
+          })
+          return true
+        } catch (checkoutErr) {
+          await Promise.all([
+            refreshRepoStatus(effectiveRepoPath, null),
+            loadStashes(effectiveRepoPath),
+            loadWorktrees(effectiveRepoPath, true),
+          ])
+          toast({
+            title: t('workspace.toast.operationFailed'),
+            description: t('branch.switch.stashedButSwitchFailedDesc', {
+              reason: formatInvokeError(checkoutErr),
+            }),
+            variant: 'danger',
+            duration: 5000,
+          })
+          return false
+        } finally {
+          setMutating(false)
+        }
+      }
+
       const ok = await handleSwitchBranch(req.branch.name)
       if (ok) {
         setFocusedBranchKey(null)
       }
       return ok
     },
-    [handleSwitchBranch, t, toast, worktrees],
+    [
+      effectiveRepoPath,
+      handleInspectStash,
+      handleSwitchBranch,
+      loadBranches,
+      loadStashes,
+      loadWorktrees,
+      refreshHistory,
+      refreshRepoStatus,
+      t,
+      toast,
+      worktrees,
+    ],
   )
 
   const handleCreateBranch = useCallback(
@@ -2669,11 +2808,21 @@ function MonoGitWorkspace() {
   )
 
   const handleStashPush = useCallback(
-    async (message: string, includeUntracked: boolean): Promise<boolean> => {
+    async (params: {
+      message: string
+      includeUntracked: boolean
+      mode: StashPushMode
+      paths?: string[]
+    }): Promise<boolean> => {
       if (!effectiveRepoPath) return false
       setMutating(true)
       try {
-        await repoStashPush(effectiveRepoPath, message || undefined, includeUntracked)
+        await repoStashPush(effectiveRepoPath, {
+          message: params.message || undefined,
+          includeUntracked: params.includeUntracked,
+          mode: params.mode,
+          paths: params.paths,
+        })
         toast({
           title: t('stash.savedToast'),
           variant: 'success',
@@ -2699,24 +2848,44 @@ function MonoGitWorkspace() {
     [effectiveRepoPath, loadStashes, loadWorktrees, refreshRepoStatus, t, toast],
   )
 
-  const handleStashApply = useCallback(
-    async (reference: string): Promise<boolean> => {
+  const runStashRestore = useCallback(
+    async (isPop: boolean, reference: string, restoreIndex = false): Promise<boolean> => {
       if (!effectiveRepoPath) return false
       setMutating(true)
       try {
-        await repoStashApply(effectiveRepoPath, reference)
-        toast({
-          title: t('stash.appliedToast', { reference }),
-          variant: 'success',
-          duration: 2200,
-        })
+        const res = isPop
+          ? await repoStashPop(effectiveRepoPath, reference, restoreIndex)
+          : await repoStashApply(effectiveRepoPath, reference, restoreIndex)
         await Promise.all([
           refreshRepoStatus(effectiveRepoPath),
           loadStashes(effectiveRepoPath),
           loadWorktrees(effectiveRepoPath, true),
         ])
+        setStashReview(null)
+        setActiveView('changes')
+        if (res.conflicts) {
+          toast({
+            title: t(isPop ? 'stash.conflictPopToast' : 'stash.conflictApplyToast', {
+              reference,
+            }),
+            description: t(isPop ? 'stash.conflictPopDesc' : 'stash.conflictApplyDesc'),
+            variant: 'warning',
+            duration: 5000,
+          })
+        } else {
+          toast({
+            title: t(isPop ? 'stash.poppedToast' : 'stash.appliedToast', { reference }),
+            variant: 'success',
+            duration: 2200,
+          })
+        }
         return true
       } catch (err) {
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath),
+          loadStashes(effectiveRepoPath, true),
+          loadWorktrees(effectiveRepoPath, true),
+        ])
         toast({
           title: t('workspace.toast.operationFailed'),
           description: formatInvokeError(err),
@@ -2730,46 +2899,72 @@ function MonoGitWorkspace() {
     [effectiveRepoPath, loadStashes, loadWorktrees, refreshRepoStatus, t, toast],
   )
 
+  const handleStashApply = useCallback(
+    (reference: string, restoreIndex = false) => runStashRestore(false, reference, restoreIndex),
+    [runStashRestore],
+  )
+
   const handleStashPop = useCallback(
-    async (reference: string): Promise<boolean> => {
-      if (!effectiveRepoPath) return false
-      setMutating(true)
-      try {
-        await repoStashPop(effectiveRepoPath, reference)
-        toast({
-          title: t('stash.poppedToast', { reference }),
-          variant: 'success',
-          duration: 2200,
-        })
-        await Promise.all([
-          refreshRepoStatus(effectiveRepoPath),
-          loadStashes(effectiveRepoPath),
-          loadWorktrees(effectiveRepoPath, true),
-        ])
-        return true
-      } catch (err) {
-        toast({
-          title: t('workspace.toast.operationFailed'),
-          description: formatInvokeError(err),
-          variant: 'danger',
-        })
-        return false
-      } finally {
-        setMutating(false)
-      }
-    },
-    [effectiveRepoPath, loadStashes, loadWorktrees, refreshRepoStatus, t, toast],
+    (reference: string, restoreIndex = false) => runStashRestore(true, reference, restoreIndex),
+    [runStashRestore],
   )
 
   const handleConfirmDropStash = useCallback(async () => {
     if (!effectiveRepoPath || !pendingDropStash) return
     const target = pendingDropStash
+    const oldIdx = stashes.findIndex((s) =>
+      target.hash ? s.hash === target.hash : s.reference === target.reference,
+    )
+    const wasInspectingDropped =
+      stashReview !== null &&
+      (stashReview.hash
+        ? stashReview.hash === target.hash
+        : stashReview.reference === target.reference)
+
     setMutating(true)
     try {
       await repoStashDrop(effectiveRepoPath, target.reference)
       setPendingDropStash(null)
       toast({
         title: t('stash.droppedToast', { reference: target.reference }),
+        variant: 'neutral',
+        duration: 2200,
+      })
+      const nextList = await loadStashes(effectiveRepoPath)
+      if (wasInspectingDropped) {
+        if (nextList.length > 0) {
+          const fallbackIdx = Math.max(0, Math.min(nextList.length - 1, oldIdx >= 0 ? oldIdx : 0))
+          const nextEntry = nextList[fallbackIdx]
+          setStashReview({
+            hash: nextEntry.hash,
+            reference: nextEntry.reference,
+            fileIndex: 0,
+          })
+        } else {
+          setStashReview(null)
+        }
+      }
+    } catch (err) {
+      toast({
+        title: t('workspace.toast.operationFailed'),
+        description: formatInvokeError(err),
+        variant: 'danger',
+      })
+    } finally {
+      setMutating(false)
+    }
+  }, [effectiveRepoPath, loadStashes, pendingDropStash, stashReview, stashes, t, toast])
+
+  const handleConfirmClearStashes = useCallback(async () => {
+    if (!effectiveRepoPath) return
+    setMutating(true)
+    try {
+      await repoStashClear(effectiveRepoPath)
+      setPendingClearStashes(false)
+      setStashReview(null)
+      setStashFiles([])
+      toast({
+        title: t('stash.clear.clearedToast'),
         variant: 'neutral',
         duration: 2200,
       })
@@ -2783,7 +2978,107 @@ function MonoGitWorkspace() {
     } finally {
       setMutating(false)
     }
-  }, [effectiveRepoPath, loadStashes, pendingDropStash, t, toast])
+  }, [effectiveRepoPath, loadStashes, t, toast])
+
+  const handleCreateBranchFromStash = useCallback(
+    async (reference: string, branchName: string): Promise<boolean> => {
+      if (!effectiveRepoPath) return false
+      setMutating(true)
+      try {
+        await repoStashBranch(effectiveRepoPath, reference, branchName)
+        setStashReview(null)
+        setActiveView('changes')
+        toast({
+          title: t('stash.branch.createdToast', { branch: branchName }),
+          variant: 'success',
+          duration: 2400,
+        })
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath, null),
+          loadBranches(effectiveRepoPath),
+          loadStashes(effectiveRepoPath),
+          loadWorktrees(effectiveRepoPath, true),
+          refreshHistory(effectiveRepoPath, false, undefined, {
+            target: { branchName },
+            scrollToTarget: true,
+          }),
+        ])
+        return true
+      } catch (err) {
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath),
+          loadBranches(effectiveRepoPath, true),
+          loadStashes(effectiveRepoPath, true),
+          loadWorktrees(effectiveRepoPath, true),
+        ])
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [
+      effectiveRepoPath,
+      loadBranches,
+      loadStashes,
+      loadWorktrees,
+      refreshHistory,
+      refreshRepoStatus,
+      t,
+      toast,
+    ],
+  )
+
+  const handleConfirmRestoreStashFile = useCallback(async () => {
+    if (!effectiveRepoPath || !pendingRestoreStashFile) return
+    const { entry, file } = pendingRestoreStashFile
+    setMutating(true)
+    try {
+      await repoStashRestoreFile(effectiveRepoPath, entry.reference, file.path, file.isUntracked)
+      setPendingRestoreStashFile(null)
+      toast({
+        title: t('stash.restoreFile.restoredToast', { path: file.path }),
+        variant: 'success',
+        duration: 2200,
+      })
+      await Promise.all([
+        refreshRepoStatus(effectiveRepoPath),
+        loadWorktrees(effectiveRepoPath, true),
+      ])
+    } catch (err) {
+      toast({
+        title: t('workspace.toast.operationFailed'),
+        description: formatInvokeError(err),
+        variant: 'danger',
+      })
+    } finally {
+      setMutating(false)
+    }
+  }, [effectiveRepoPath, loadWorktrees, pendingRestoreStashFile, refreshRepoStatus, t, toast])
+
+  const handleCopyStashRef = useCallback(
+    async (reference: string) => {
+      try {
+        await copyText(reference)
+        toast({
+          title: t('stash.menu.referenceCopied', { reference }),
+          variant: 'success',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
+  )
 
   const handleToggleGroupCollapse = useCallback(
     async (id: string, collapsed: boolean) => {
@@ -3251,6 +3546,58 @@ function MonoGitWorkspace() {
       setGitContextMenu({
         kind: 'remote',
         remote,
+        left: pos.left,
+        top: pos.top,
+        triggerEl,
+      })
+    },
+    [],
+  )
+
+  const openStashContextMenu = useCallback(
+    (
+      stash: StashEntry,
+      clientX: number,
+      clientY: number,
+      triggerEl: HTMLElement | null,
+    ) => {
+      const pos = clampContextMenuPosition(
+        clientX,
+        clientY,
+        256,
+        360,
+        window.innerWidth,
+        window.innerHeight,
+      )
+      setGitContextMenu({
+        kind: 'stash',
+        stash,
+        left: pos.left,
+        top: pos.top,
+        triggerEl,
+      })
+    },
+    [],
+  )
+
+  const openChangeFileContextMenu = useCallback(
+    (
+      file: StatusFile,
+      clientX: number,
+      clientY: number,
+      triggerEl: HTMLElement | null,
+    ) => {
+      const pos = clampContextMenuPosition(
+        clientX,
+        clientY,
+        248,
+        260,
+        window.innerWidth,
+        window.innerHeight,
+      )
+      setGitContextMenu({
+        kind: 'change-file',
+        file,
         left: pos.left,
         top: pos.top,
         triggerEl,
@@ -3781,6 +4128,7 @@ function MonoGitWorkspace() {
         event.preventDefault()
         setHistoryReview(null)
         setChangesReview(null)
+        setStashReview(null)
         setActiveView(view)
         if (showOverview && activeRepoId) {
           setTabs((prev) => openRepoTab(prev, activeRepoId))
@@ -3793,6 +4141,31 @@ function MonoGitWorkspace() {
         selectView('history')
       } else if (shortcuts.matches('viewWorktrees', event)) {
         selectView('worktrees')
+      } else if (
+        shortcuts.matches('stashChanges', event) &&
+        !showOverview &&
+        !switcherOpen &&
+        effectiveRepoPath &&
+        !stashReview &&
+        !changesReview &&
+        !historyReview
+      ) {
+        event.preventDefault()
+        if (activeRepoChangeCount > 0) {
+          setCreateStashRequest({})
+        } else {
+          toast({
+            title: t('stash.noLocalChangesToast'),
+            variant: 'neutral',
+            duration: 2400,
+            action: stashes[0]
+              ? {
+                  label: t('stash.viewLatestAction'),
+                  onClick: () => handleInspectStash(stashes[0]),
+                }
+              : undefined,
+          })
+        }
       } else if (shortcuts.matches('openOverview', event)) {
         event.preventDefault()
         handleNewTab()
@@ -3823,12 +4196,16 @@ function MonoGitWorkspace() {
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [
+    activeRepoChangeCount,
     activeRepoId,
     allRepoPaths,
+    changesReview,
     effectiveRepoPath,
+    handleInspectStash,
     handleNewTab,
     handleOpenCloneDialog,
     handleOpenRepo,
+    historyReview,
     loadBranches,
     loadRemotes,
     loadStashes,
@@ -3839,8 +4216,73 @@ function MonoGitWorkspace() {
     refreshSummaries,
     shortcuts,
     showOverview,
+    stashReview,
+    stashes,
     switcherOpen,
+    t,
+    toast,
   ])
+
+  const localBranchNames = useMemo(
+    () => branches.filter((branch) => !branch.isRemote).map((branch) => branch.name),
+    [branches],
+  )
+
+  const activeReviewStash = useMemo(() => {
+    if (!stashReview) return null
+    return (
+      stashes.find((entry) =>
+        stashReview.hash
+          ? entry.hash === stashReview.hash
+          : entry.reference === stashReview.reference,
+      ) ??
+      stashes.find((entry) => entry.reference === stashReview.reference) ??
+      null
+    )
+  }, [stashReview, stashes])
+
+  useEffect(() => {
+    if (stashReview && !loadingStashes && !activeReviewStash) {
+      setStashReview(null)
+    }
+  }, [activeReviewStash, loadingStashes, stashReview])
+
+  const activeReviewStashKey = activeReviewStash
+    ? activeReviewStash.hash || activeReviewStash.reference
+    : null
+  const activeReviewStashRef = activeReviewStash?.reference ?? null
+
+  useEffect(() => {
+    const seq = ++stashFilesReqSeq.current
+    if (!effectiveRepoPath || !activeReviewStashRef) {
+      setStashFiles([])
+      setLoadingStashFiles(false)
+      return
+    }
+    setStashFiles([])
+    setLoadingStashFiles(true)
+    void repoStashFiles(effectiveRepoPath, activeReviewStashRef)
+      .then((files) => {
+        if (stashFilesReqSeq.current === seq) {
+          setStashFiles(files)
+        }
+      })
+      .catch((err) => {
+        if (stashFilesReqSeq.current === seq) {
+          setStashFiles([])
+          toast({
+            title: t('workspace.toast.operationFailed'),
+            description: formatInvokeError(err),
+            variant: 'danger',
+          })
+        }
+      })
+      .finally(() => {
+        if (stashFilesReqSeq.current === seq) {
+          setLoadingStashFiles(false)
+        }
+      })
+  }, [activeReviewStashKey, activeReviewStashRef, effectiveRepoPath, t, toast])
 
   const lastPendingRemoveRepoRef = useRef<RepoRecord | null>(null)
   if (pendingRemoveRepo) {
@@ -3891,6 +4333,7 @@ function MonoGitWorkspace() {
     setHistoryReview(null)
     changesReviewOpenRef.current = false
     setChangesReview(null)
+    setStashReview(null)
   }, [effectiveRepoPath])
 
   const prevChangesReviewGuardRef = useRef<{ open: boolean; repoPath: string | null }>({
@@ -4140,6 +4583,9 @@ function MonoGitWorkspace() {
           changeCount: activeRepoChangeCount,
           worktreeCount: activeRepo ? worktrees.length : 0,
           branches: activeRepo ? branches : [],
+          stashes: activeRepo ? stashes : [],
+          hasLocalChanges: activeRepoChangeCount > 0,
+          activeStashKey: activeReviewStashKey,
           tags: activeRepo ? tags : [],
           remotes: activeRepo ? remotes : [],
           isDetached: Boolean(status?.isDetached),
@@ -4152,6 +4598,9 @@ function MonoGitWorkspace() {
           onRequestCheckoutRemote: (branch) =>
             setCreateBranchRequest({ trackingRemoteBranch: branch.name }),
           onOpenBranchMenu: openBranchContextMenu,
+          onInspectStash: handleInspectStash,
+          onRequestCreateStash: () => setCreateStashRequest({}),
+          onOpenStashMenu: openStashContextMenu,
           onFocusTag: (tag) => void handleFocusTag(tag),
           onRequestCreateTag: () => setCreateTagRequest({}),
           onOpenTagMenu: openTagContextMenu,
@@ -4165,7 +4614,46 @@ function MonoGitWorkspace() {
         behind={status?.behind}
         headerActions={headerActions}
         dedicatedView={
-          activeView === 'changes' && changesReview && effectiveRepoPath ? (
+          activeReviewStash && effectiveRepoPath ? (
+            <StashDedicatedReviewView
+              repoPath={effectiveRepoPath}
+              entry={activeReviewStash}
+              stashes={stashes}
+              stashFiles={stashFiles}
+              loadingStashFiles={loadingStashFiles}
+              diffMode={diffMode}
+              fileIndex={stashReview?.fileIndex ?? 0}
+              isVisible={!showOverview && !switcherOpen}
+              mutating={mutating}
+              onFileIndexChange={(fileIndex) =>
+                setStashReview((prev) =>
+                  prev
+                    ? { ...prev, fileIndex }
+                    : {
+                        hash: activeReviewStash.hash,
+                        reference: activeReviewStash.reference,
+                        fileIndex,
+                      },
+                )
+              }
+              onDiffModeChange={setDiffMode}
+              onSelectStash={(nextEntry) =>
+                setStashReview({
+                  hash: nextEntry.hash,
+                  reference: nextEntry.reference,
+                  fileIndex: 0,
+                })
+              }
+              onClose={() => setStashReview(null)}
+              onApply={(reference, restoreIndex) => handleStashApply(reference, restoreIndex)}
+              onPop={(reference, restoreIndex) => handleStashPop(reference, restoreIndex)}
+              onRequestCreateBranch={setBranchFromStashTarget}
+              onRequestDrop={setPendingDropStash}
+              onRequestRestoreFile={(entry, file) => setPendingRestoreStashFile({ entry, file })}
+              onCopyPath={(path) => void handleCopyPath(path)}
+              onRevealPath={(path) => void handleRevealPath(path)}
+            />
+          ) : activeView === 'changes' && changesReview && effectiveRepoPath ? (
             <ChangesDedicatedReviewView
               repoPath={effectiveRepoPath}
               branchLabel={branchLabel ?? 'HEAD'}
@@ -4273,7 +4761,6 @@ function MonoGitWorkspace() {
           diffMode={diffMode}
           pendingDiscard={pendingDiscard}
           stashes={stashes}
-          loadingStashes={loadingStashes}
           pendingDropStash={pendingDropStash}
           worktrees={worktrees}
           loadingWorktrees={loadingWorktrees}
@@ -4303,7 +4790,10 @@ function MonoGitWorkspace() {
           onSelectFile={handleSelectFile}
           onDiffModeChange={setDiffMode}
           onOpenChangesReview={handleOpenChangesReview}
-          onOpenHistoryReview={(mode, fileIndex) => setHistoryReview({ mode, fileIndex })}
+          onOpenHistoryReview={(mode, fileIndex) => {
+            setStashReview(null)
+            setHistoryReview({ mode, fileIndex })
+          }}
           onStagePaths={(paths) => void handleStagePaths(paths)}
           onUnstagePaths={(paths) => void handleUnstagePaths(paths)}
           onRequestDiscardFile={(file) => setPendingDiscard({ type: 'file', file })}
@@ -4314,11 +4804,9 @@ function MonoGitWorkspace() {
           onConfirmDiscard={handleConfirmDiscard}
           onCancelDiscard={() => setPendingDiscard(null)}
           onCommit={handleCommit}
-          onOpenStashPopover={() => effectiveRepoPath && void loadStashes(effectiveRepoPath)}
-          onStashPush={handleStashPush}
-          onStashApply={handleStashApply}
-          onStashPop={handleStashPop}
-          onRequestDropStash={setPendingDropStash}
+          onRequestCreateStash={() => setCreateStashRequest({})}
+          onInspectLatestStash={handleInspectLatestStash}
+          onOpenChangeFileMenu={openChangeFileContextMenu}
           onConfirmDropStash={handleConfirmDropStash}
           onCancelDropStash={() => setPendingDropStash(null)}
           onRequestAbortMerge={() => setPendingAbortMerge(true)}
@@ -4355,6 +4843,7 @@ function MonoGitWorkspace() {
         branches={branches}
         tags={tags}
         remotes={remotes}
+        stashes={stashes}
         currentBranch={branchLabel ?? 'HEAD'}
         isDetached={Boolean(status?.isDetached)}
         activeWorktreePath={effectiveRepoPath}
@@ -4396,6 +4885,75 @@ function MonoGitWorkspace() {
         onCopyRemoteUrl={(url) => void handleCopyRemoteUrl(url)}
         onOpenRemoteInBrowser={(url) => void handleOpenRemoteInBrowser(url)}
         onRemoveRemote={setPendingRemoveRemote}
+        onInspectStash={handleInspectStash}
+        onStashApply={(reference, restoreIndex) => void handleStashApply(reference, restoreIndex)}
+        onStashPop={(reference) => void handleStashPop(reference)}
+        onRequestCreateBranchFromStash={setBranchFromStashTarget}
+        onCopyStashRef={(reference) => void handleCopyStashRef(reference)}
+        onRequestDropStash={setPendingDropStash}
+        onRequestClearStashes={() => setPendingClearStashes(true)}
+        onStageFile={(path) => void handleStagePaths([path])}
+        onUnstageFile={(path) => void handleUnstagePaths([path])}
+        onRequestStashFile={(file) =>
+          setCreateStashRequest({
+            paths:
+              file.origPath && file.origPath !== file.path
+                ? [file.origPath, file.path]
+                : [file.path],
+          })
+        }
+        onRequestDiscardFile={(file) => setPendingDiscard({ type: 'file', file })}
+        onCopyFilePath={(path) => void handleCopyPath(path)}
+        onRevealFilePath={(path) => void handleRevealPath(path)}
+      />
+
+      <CreateStashDialog
+        request={createStashRequest}
+        branchLabel={branchLabel ?? 'HEAD'}
+        status={status}
+        mutating={mutating}
+        onClose={() => setCreateStashRequest(null)}
+        onSubmit={handleStashPush}
+      />
+
+      <CreateBranchFromStashDialog
+        entry={branchFromStashTarget}
+        existingLocalBranches={localBranchNames}
+        mutating={mutating}
+        onClose={() => setBranchFromStashTarget(null)}
+        onSubmit={handleCreateBranchFromStash}
+      />
+
+      <ConfirmDialog
+        open={pendingClearStashes}
+        onOpenChange={(open) => {
+          if (!open && !mutating) setPendingClearStashes(false)
+        }}
+        title={t('stash.clear.confirmTitle')}
+        description={t('stash.clear.confirmDesc', { count: stashes.length })}
+        confirmText={t('stash.clear.confirmAction')}
+        destructive
+        isLoading={mutating}
+        onConfirm={handleConfirmClearStashes}
+      />
+
+      <ConfirmDialog
+        open={pendingRestoreStashFile !== null}
+        onOpenChange={(open) => {
+          if (!open && !mutating) setPendingRestoreStashFile(null)
+        }}
+        title={t('stash.restoreFile.confirmTitle')}
+        description={
+          pendingRestoreStashFile
+            ? t('stash.restoreFile.confirmDesc', {
+                path: pendingRestoreStashFile.file.path,
+                reference: pendingRestoreStashFile.entry.reference,
+              })
+            : ''
+        }
+        confirmText={t('stash.restoreFile.action')}
+        isLoading={mutating}
+        onConfirm={handleConfirmRestoreStashFile}
       />
 
       <CreateBranchDialog

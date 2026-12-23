@@ -57,6 +57,9 @@ const SOURCE_LABELS: Record<FileBlobSource, string> = {
   worktree: 'WORKTREE',
   commit: 'COMMIT',
   parent: 'PARENT',
+  stash: 'STASH',
+  'stash-parent': 'PARENT',
+  'stash-untracked': 'UNTRACKED',
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {

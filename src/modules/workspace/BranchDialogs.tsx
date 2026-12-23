@@ -523,7 +523,10 @@ export interface SwitchBranchDialogProps {
   isMerging: boolean
   mutating: boolean
   onClose: () => void
-  onConfirm: (request: SwitchBranchDialogRequest) => Promise<boolean>
+  onConfirm: (
+    request: SwitchBranchDialogRequest,
+    options?: { stashBeforeSwitch?: boolean },
+  ) => Promise<boolean>
 }
 
 /**
@@ -549,6 +552,11 @@ export function SwitchBranchDialog({
   const displayRequest = request ?? lastRequestRef.current
   const isWorktree = displayRequest?.kind === 'worktree'
   const targetBranch = displayRequest?.branch
+  const [stashBeforeSwitch, setStashBeforeSwitch] = useState(false)
+
+  useEffect(() => {
+    setStashBeforeSwitch(false)
+  }, [request])
 
   const currentDisplay = isDetached
     ? `${currentBranchLabel || 'HEAD'} (${t('branch.detachedLabel')})`
@@ -599,7 +607,12 @@ export function SwitchBranchDialog({
             disabled={!request}
             onClick={() => {
               if (!request) return
-              void onConfirm(request).then((ok) => {
+              void onConfirm(request, {
+                stashBeforeSwitch:
+                  request.kind === 'checkout' && dirtyCount > 0 && !isMerging
+                    ? stashBeforeSwitch
+                    : false,
+              }).then((ok) => {
                 if (ok) onClose()
               })
             }}
@@ -692,9 +705,21 @@ export function SwitchBranchDialog({
               </p>
 
               {warningText && (
-                <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+                <div className="space-y-2 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
                   <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
                   <p className="type-compact text-[var(--text-primary)]">{warningText}</p>
+                  {displayRequest.kind === 'checkout' && dirtyCount > 0 && !isMerging && (
+                    <label className="type-compact-medium flex cursor-pointer items-center gap-2 pt-0.5 text-[var(--text-primary)]">
+                      <input
+                        type="checkbox"
+                        checked={stashBeforeSwitch}
+                        disabled={mutating}
+                        onChange={(event) => setStashBeforeSwitch(event.target.checked)}
+                        className="focus-ring h-4 w-4 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
+                      />
+                      <span>{t('branch.switch.stashBeforeLabel')}</span>
+                    </label>
+                  )}
                 </div>
               )}
             </>

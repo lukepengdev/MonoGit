@@ -45,7 +45,10 @@ use remote::{
     RemoteErrorKind, RemoteInfo, RemoteProbeResult, GIT_CLONE_STALL_TIMEOUT,
     GIT_REMOTE_PROBE_TIMEOUT, PROGRESS_EMIT_INTERVAL,
 };
-use stash::{parse_stash_list, validate_stash_ref, StashEntry};
+use stash::{
+    parse_stash_list, validate_stash_ref, StashApplyResult, StashEntry, StashFileChange,
+    StashPushMode,
+};
 use status::{
     collect_worktree_metadata, count_changed_paths, merge_status_numstat, parse_last_commit_line,
     parse_porcelain_v2_z, RepoStatus, RepoStatusSummary,
@@ -2308,13 +2311,14 @@ impl GitService {
 
     pub async fn stash_list(&self, repo_path: &Path) -> Result<Vec<StashEntry>, String> {
         self.ensure_repo_dir(repo_path)?;
-        let raw = self
-            .run_git(
+        let raw_bytes = self
+            .run_git_raw_no_locks(
                 Some(repo_path),
-                &["stash", "list", "--format=%gd%x1f%at%x1f%gs%x1e"],
+                &["stash", "list", "--format=%gd%x1f%H%x1f%h%x1f%at%x1f%gs%x1e"],
                 GIT_PROBE_TIMEOUT,
             )
             .await?;
+        let raw = String::from_utf8_lossy(&raw_bytes);
         Ok(parse_stash_list(&raw))
     }
 
@@ -2323,21 +2327,71 @@ impl GitService {
         repo_path: &Path,
         message: Option<&str>,
         include_untracked: bool,
+        mode: StashPushMode,
+        paths: &[String],
     ) -> Result<(), String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
 
-        let mut args = vec!["stash", "push"];
-        if include_untracked {
-            args.push("-u");
+        let mut cleaned_paths: Vec<&str> = Vec::with_capacity(paths.len());
+        for raw_path in paths {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            self.resolve_safe_repo_subpath(repo_path, trimmed)?;
+            cleaned_paths.push(trimmed);
         }
+
+        let mut args: Vec<&str> = vec!["stash", "push"];
+        match mode {
+            StashPushMode::All => {
+                if include_untracked {
+                    args.push("-u");
+                }
+            }
+            StashPushMode::KeepIndex => {
+                args.push("--keep-index");
+                if include_untracked {
+                    args.push("-u");
+                }
+            }
+            StashPushMode::Staged => {
+                // Git 不允许同时传入 --staged 与 -u
+                args.push("--staged");
+            }
+        }
+
         let cleaned_msg = message.map(str::trim).filter(|s| !s.is_empty());
         if let Some(msg) = cleaned_msg {
             args.push("-m");
             args.push(msg);
         }
 
-        let stdout = self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await?;
+        if !cleaned_paths.is_empty() {
+            args.push("--");
+            args.extend(cleaned_paths.iter().copied());
+        }
+
+        let stdout = match self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await {
+            Ok(out) => out,
+            Err(err) => {
+                let lower = err.to_ascii_lowercase();
+                if mode == StashPushMode::Staged
+                    && lower.contains("unknown option")
+                    && lower.contains("staged")
+                {
+                    return Err(pick(
+                        locale,
+                        "当前 Git 版本不支持仅储藏已暂存更改，请升级至 Git 2.35+",
+                        "Your Git version does not support stashing staged changes only (requires Git 2.35+)",
+                    )
+                    .to_string());
+                }
+                return Err(err);
+            }
+        };
+
         if stdout
             .to_ascii_lowercase()
             .contains("no local changes to save")
@@ -2352,28 +2406,91 @@ impl GitService {
         Ok(())
     }
 
-    pub async fn stash_apply(&self, repo_path: &Path, reference: &str) -> Result<(), String> {
+    async fn stash_apply_or_pop(
+        &self,
+        repo_path: &Path,
+        reference: &str,
+        is_pop: bool,
+        restore_index: bool,
+    ) -> Result<StashApplyResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let trimmed = reference.trim();
         if !validate_stash_ref(trimmed) {
             return Err(pick(locale, "非法的储藏引用", "Invalid stash reference").to_string());
         }
-        self.run_git(Some(repo_path), &["stash", "apply", trimmed], GIT_IO_TIMEOUT)
+
+        let mut args = vec!["stash", if is_pop { "pop" } else { "apply" }];
+        if restore_index {
+            args.push("--index");
+        }
+        args.push(trimmed);
+
+        let output = self
+            .run_git_output_inner(Some(repo_path), false, &args, None, GIT_IO_TIMEOUT)
             .await?;
-        Ok(())
+
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let summary = if !stdout.is_empty() && !stderr.is_empty() {
+            format!("{stdout}\n{stderr}")
+        } else if !stderr.is_empty() {
+            stderr
+        } else {
+            stdout
+        };
+
+        if output.status.success() {
+            return Ok(StashApplyResult {
+                reference: trimmed.to_string(),
+                conflicts: false,
+                dropped: is_pop,
+                summary,
+            });
+        }
+
+        let has_unmerged = self
+            .run_git_raw_no_locks(Some(repo_path), &["ls-files", "-u"], GIT_PROBE_TIMEOUT)
+            .await
+            .map(|bytes| !bytes.is_empty())
+            .unwrap_or(false);
+        let mentions_conflict =
+            summary.contains("CONFLICT (") || summary.to_ascii_lowercase().contains("merge conflict");
+
+        if has_unmerged || mentions_conflict {
+            return Ok(StashApplyResult {
+                reference: trimmed.to_string(),
+                conflicts: true,
+                dropped: false,
+                summary,
+            });
+        }
+
+        Err(if summary.is_empty() {
+            pick(locale, "储藏恢复失败", "Failed to apply stash").to_string()
+        } else {
+            summary
+        })
     }
 
-    pub async fn stash_pop(&self, repo_path: &Path, reference: &str) -> Result<(), String> {
-        let locale = self.locale.current();
-        self.ensure_repo_dir(repo_path)?;
-        let trimmed = reference.trim();
-        if !validate_stash_ref(trimmed) {
-            return Err(pick(locale, "非法的储藏引用", "Invalid stash reference").to_string());
-        }
-        self.run_git(Some(repo_path), &["stash", "pop", trimmed], GIT_IO_TIMEOUT)
-            .await?;
-        Ok(())
+    pub async fn stash_apply(
+        &self,
+        repo_path: &Path,
+        reference: &str,
+        restore_index: bool,
+    ) -> Result<StashApplyResult, String> {
+        self.stash_apply_or_pop(repo_path, reference, false, restore_index)
+            .await
+    }
+
+    pub async fn stash_pop(
+        &self,
+        repo_path: &Path,
+        reference: &str,
+        restore_index: bool,
+    ) -> Result<StashApplyResult, String> {
+        self.stash_apply_or_pop(repo_path, reference, true, restore_index)
+            .await
     }
 
     pub async fn stash_drop(&self, repo_path: &Path, reference: &str) -> Result<(), String> {
@@ -2386,6 +2503,342 @@ impl GitService {
         self.run_git(Some(repo_path), &["stash", "drop", trimmed], GIT_IO_TIMEOUT)
             .await?;
         Ok(())
+    }
+
+    pub async fn stash_clear(&self, repo_path: &Path) -> Result<(), String> {
+        self.ensure_repo_dir(repo_path)?;
+        self.run_git(Some(repo_path), &["stash", "clear"], GIT_IO_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn stash_branch(
+        &self,
+        repo_path: &Path,
+        reference: &str,
+        branch_name: &str,
+    ) -> Result<(), String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed_ref = reference.trim();
+        if !validate_stash_ref(trimmed_ref) {
+            return Err(pick(locale, "非法的储藏引用", "Invalid stash reference").to_string());
+        }
+        let trimmed_branch = branch_name.trim();
+        if !validate_branch_name(trimmed_branch) {
+            return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
+        }
+        self.run_git(
+            Some(repo_path),
+            &["stash", "branch", trimmed_branch, trimmed_ref],
+            GIT_IO_TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn stash_files(
+        &self,
+        repo_path: &Path,
+        reference: &str,
+    ) -> Result<Vec<StashFileChange>, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = reference.trim();
+        if !validate_stash_ref(trimmed) {
+            return Err(pick(locale, "非法的储藏引用", "Invalid stash reference").to_string());
+        }
+
+        let base_ref = format!("{trimmed}^1");
+        let untracked_ref = format!("{trimmed}^3");
+        let name_status_args = [
+            "diff-tree",
+            "--no-commit-id",
+            "--name-status",
+            "-r",
+            "-M",
+            "-z",
+            base_ref.as_str(),
+            trimmed,
+        ];
+        let numstat_args = [
+            "diff-tree",
+            "--no-commit-id",
+            "--numstat",
+            "-r",
+            "-M",
+            "-z",
+            base_ref.as_str(),
+            trimmed,
+        ];
+
+        let untracked_probe_args = ["rev-parse", "--verify", "--quiet", untracked_ref.as_str()];
+
+        let (tracked_bytes, tracked_stat_bytes, untracked_probe) = tokio::try_join!(
+            self.run_git_raw_no_locks(Some(repo_path), &name_status_args, GIT_IO_TIMEOUT),
+            self.run_git_raw_no_locks(Some(repo_path), &numstat_args, GIT_IO_TIMEOUT),
+            self.run_git_output_inner(
+                Some(repo_path),
+                true,
+                &untracked_probe_args,
+                None,
+                GIT_PROBE_TIMEOUT,
+            ),
+        )?;
+
+        let mut tracked = parse_commit_files_z(&tracked_bytes);
+        merge_numstat(&mut tracked, &parse_numstat_z(&tracked_stat_bytes));
+
+        let mut result: Vec<StashFileChange> = tracked
+            .into_iter()
+            .map(|f| StashFileChange {
+                path: f.path,
+                orig_path: f.orig_path,
+                status: f.status,
+                additions: f.additions,
+                deletions: f.deletions,
+                is_untracked: false,
+            })
+            .collect();
+
+        if untracked_probe.status.success() {
+            let u_hash = String::from_utf8_lossy(&untracked_probe.stdout)
+                .trim()
+                .to_string();
+            if validate_commit_hash(&u_hash) {
+                let u_name_args = [
+                    "diff-tree",
+                    "--root",
+                    "--no-commit-id",
+                    "--name-status",
+                    "-r",
+                    "-z",
+                    u_hash.as_str(),
+                ];
+                let u_stat_args = [
+                    "diff-tree",
+                    "--root",
+                    "--no-commit-id",
+                    "--numstat",
+                    "-r",
+                    "-z",
+                    u_hash.as_str(),
+                ];
+                let (u_bytes, u_stat_bytes) = tokio::try_join!(
+                    self.run_git_raw_no_locks(Some(repo_path), &u_name_args, GIT_IO_TIMEOUT),
+                    self.run_git_raw_no_locks(Some(repo_path), &u_stat_args, GIT_IO_TIMEOUT),
+                )?;
+                let mut untracked = parse_commit_files_z(&u_bytes);
+                merge_numstat(&mut untracked, &parse_numstat_z(&u_stat_bytes));
+                for f in untracked {
+                    result.push(StashFileChange {
+                        path: f.path,
+                        orig_path: f.orig_path,
+                        status: "?".to_string(),
+                        additions: f.additions,
+                        deletions: f.deletions,
+                        is_untracked: true,
+                    });
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
+    pub async fn stash_diff_file(
+        &self,
+        repo_path: &Path,
+        reference: &str,
+        file_path: &str,
+        is_untracked: bool,
+        orig_path: Option<&str>,
+    ) -> Result<FileDiff, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = reference.trim();
+        if !validate_stash_ref(trimmed) {
+            return Err(pick(locale, "非法的储藏引用", "Invalid stash reference").to_string());
+        }
+        let cleaned_path = file_path.trim();
+        self.resolve_safe_repo_subpath(repo_path, cleaned_path)?;
+        let cleaned_orig = if let Some(orig) = orig_path.map(str::trim).filter(|s| !s.is_empty()) {
+            self.resolve_safe_repo_subpath(repo_path, orig)?;
+            Some(orig)
+        } else {
+            None
+        };
+
+        if is_untracked {
+            let spec = format!("{trimmed}^3:{cleaned_path}");
+            let size_raw = self
+                .run_git_raw_no_locks(
+                    Some(repo_path),
+                    &["cat-file", "-s", spec.as_str()],
+                    GIT_IO_TIMEOUT,
+                )
+                .await?;
+            let byte_size = String::from_utf8_lossy(&size_raw)
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(usize::MAX);
+            if byte_size > MAX_DIFF_BYTES {
+                return Ok(FileDiff {
+                    path: cleaned_path.to_string(),
+                    orig_path: None,
+                    staged: false,
+                    is_untracked: true,
+                    is_binary: false,
+                    too_large: true,
+                    byte_size,
+                    additions: 0,
+                    deletions: 0,
+                    file_header: String::new(),
+                    hunks: Vec::new(),
+                });
+            }
+            let bytes = self
+                .run_git_raw_no_locks(
+                    Some(repo_path),
+                    &["cat-file", "blob", spec.as_str()],
+                    GIT_IO_TIMEOUT,
+                )
+                .await?;
+            return Ok(build_untracked_file_diff(&bytes, cleaned_path));
+        }
+
+        let base_ref = format!("{trimmed}^1");
+        let mut args = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--unified=3",
+            "-M",
+            base_ref.as_str(),
+            trimmed,
+            "--",
+        ];
+        if let Some(orig) = cleaned_orig {
+            if orig != cleaned_path {
+                args.push(orig);
+            }
+        }
+        args.push(cleaned_path);
+
+        let raw_bytes = self
+            .run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT)
+            .await?;
+        let raw_text = String::from_utf8_lossy(&raw_bytes);
+        Ok(parse_unified_diff(&raw_text, cleaned_path, false))
+    }
+
+    pub async fn stash_restore_file(
+        &self,
+        repo_path: &Path,
+        reference: &str,
+        file_path: &str,
+        is_untracked: bool,
+    ) -> Result<(), String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = reference.trim();
+        if !validate_stash_ref(trimmed) {
+            return Err(pick(locale, "非法的储藏引用", "Invalid stash reference").to_string());
+        }
+        let cleaned_path = file_path.trim();
+        let target = self.resolve_safe_repo_subpath(repo_path, cleaned_path)?;
+
+        if is_untracked {
+            let spec = format!("{trimmed}^3:{cleaned_path}");
+            let bytes = self
+                .run_git_raw_no_locks(
+                    Some(repo_path),
+                    &["cat-file", "blob", spec.as_str()],
+                    GIT_IO_TIMEOUT,
+                )
+                .await?;
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|err| match locale {
+                    AppLocale::ZhCn => format!("创建目标目录失败: {err}"),
+                    AppLocale::En => format!("Failed to create parent directory: {err}"),
+                })?;
+                let canonical_root = std::fs::canonicalize(repo_path).map_err(|err| match locale {
+                    AppLocale::ZhCn => format!("解析仓库路径失败: {err}"),
+                    AppLocale::En => format!("Failed to canonicalize repository path: {err}"),
+                })?;
+                let canonical_parent = std::fs::canonicalize(parent).map_err(|err| match locale {
+                    AppLocale::ZhCn => format!("解析目标目录失败: {err}"),
+                    AppLocale::En => format!("Failed to canonicalize target directory: {err}"),
+                })?;
+                if !canonical_parent.starts_with(&canonical_root) {
+                    return Err(pick(
+                        locale,
+                        "目标路径超出仓库根目录范围",
+                        "Target path escapes repository root",
+                    )
+                    .to_string());
+                }
+            }
+            std::fs::write(&target, &bytes).map_err(|err| match locale {
+                AppLocale::ZhCn => format!("写入恢复文件失败: {err}"),
+                AppLocale::En => format!("Failed to write restored file: {err}"),
+            })?;
+            return Ok(());
+        }
+
+        let spec = format!("{trimmed}:{cleaned_path}");
+        let exists_in_stash = self
+            .run_git_output_inner(
+                Some(repo_path),
+                true,
+                &["cat-file", "-e", spec.as_str()],
+                None,
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?
+            .status
+            .success();
+
+        if exists_in_stash {
+            let source_flag = format!("--source={trimmed}");
+            self.run_git(
+                Some(repo_path),
+                &["restore", source_flag.as_str(), "--worktree", "--", cleaned_path],
+                GIT_IO_TIMEOUT,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let parent_spec = format!("{trimmed}^1:{cleaned_path}");
+        let existed_in_parent = self
+            .run_git_output_inner(
+                Some(repo_path),
+                true,
+                &["cat-file", "-e", parent_spec.as_str()],
+                None,
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?
+            .status
+            .success();
+
+        if existed_in_parent {
+            if target.exists() {
+                std::fs::remove_file(&target).map_err(|err| match locale {
+                    AppLocale::ZhCn => format!("删除工作区文件失败: {err}"),
+                    AppLocale::En => format!("Failed to remove working tree file: {err}"),
+                })?;
+            }
+            return Ok(());
+        }
+
+        Err(pick(
+            locale,
+            "储藏中不包含指定文件",
+            "File was not found in the selected stash",
+        )
+        .to_string())
     }
 
     async fn list_worktrees_raw(&self, repo_path: &Path) -> Result<Vec<WorktreeInfo>, String> {
@@ -4577,29 +5030,43 @@ mod tests {
 
         // 验证 Stash（含未跟踪文件）：push -> list -> apply -> pop -> drop
         std::fs::write(dir.path().join("scratch.txt"), "wip\n").unwrap();
-        git.stash_push(dir.path(), Some("temp stash"), true)
-            .await
-            .unwrap();
+        git.stash_push(
+            dir.path(),
+            Some("temp stash"),
+            true,
+            StashPushMode::All,
+            &[],
+        )
+        .await
+        .unwrap();
         assert!(!dir.path().join("scratch.txt").exists());
 
         let stashes = git.stash_list(dir.path()).await.unwrap();
         assert_eq!(stashes.len(), 1);
         assert_eq!(stashes[0].branch, "feat/m2");
         assert_eq!(stashes[0].message, "temp stash");
+        assert!(!stashes[0].hash.is_empty());
+        assert!(!stashes[0].short_hash.is_empty());
 
-        git.stash_apply(dir.path(), &stashes[0].reference)
+        let applied = git
+            .stash_apply(dir.path(), &stashes[0].reference, false)
             .await
             .unwrap();
+        assert!(!applied.conflicts);
+        assert!(!applied.dropped);
         assert!(dir.path().join("scratch.txt").exists());
         std::fs::remove_file(dir.path().join("scratch.txt")).unwrap();
 
-        git.stash_pop(dir.path(), &stashes[0].reference)
+        let popped = git
+            .stash_pop(dir.path(), &stashes[0].reference, false)
             .await
             .unwrap();
+        assert!(!popped.conflicts);
+        assert!(popped.dropped);
         assert!(dir.path().join("scratch.txt").exists());
         assert!(git.stash_list(dir.path()).await.unwrap().is_empty());
 
-        git.stash_push(dir.path(), Some("drop me"), true)
+        git.stash_push(dir.path(), Some("drop me"), true, StashPushMode::All, &[])
             .await
             .unwrap();
         git.stash_drop(dir.path(), "stash@{0}").await.unwrap();
@@ -5941,5 +6408,285 @@ mod tests {
             (untracked_bin.additions, untracked_bin.deletions),
             (None, None)
         );
+    }
+
+    #[tokio::test]
+    async fn full_stash_modes_inspect_restore_branch_conflict_and_clear() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::En));
+        let git = GitService::with_locale(locale);
+
+        std::fs::write(dir.path().join("tracked.txt"), "line1\nline2\n").unwrap();
+        std::fs::write(dir.path().join("remove_me.txt"), "bye\n").unwrap();
+        std::fs::write(
+            dir.path().join("rename_old.txt"),
+            "alpha\nbeta\ngamma\ndelta\nepsilon\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("icon.png"), [0x89, 0x50, 0x4E, 0x47, 0x01]).unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "chore: initial").await.unwrap();
+
+        // 1. StashPushMode::Staged 仅储藏已暂存更改，保留未暂存与未跟踪文件
+        std::fs::write(dir.path().join("staged_only.txt"), "s1\n").unwrap();
+        git.stage_paths(dir.path(), &["staged_only.txt".into()])
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("tracked.txt"), "line1\nline2\nunstaged\n").unwrap();
+        std::fs::write(dir.path().join("untracked_keep.txt"), "keep\n").unwrap();
+
+        git.stash_push(
+            dir.path(),
+            Some("staged only"),
+            true,
+            StashPushMode::Staged,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(!dir.path().join("staged_only.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "line1\nline2\nunstaged\n"
+        );
+        assert!(dir.path().join("untracked_keep.txt").exists());
+
+        // 2. StashPushMode::KeepIndex 保留暂存区内容在索引中，同时储藏全部更改
+        std::fs::write(dir.path().join("keep_idx.txt"), "idx\n").unwrap();
+        git.stage_paths(dir.path(), &["keep_idx.txt".into()])
+            .await
+            .unwrap();
+        git.stash_push(
+            dir.path(),
+            Some("keep index"),
+            false,
+            StashPushMode::KeepIndex,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(dir.path().join("keep_idx.txt").exists());
+        assert!(dir.path().join("untracked_keep.txt").exists());
+        // 清理工作区和暂存区以便测试后续场景
+        git.unstage_paths(dir.path(), &[]).await.unwrap();
+        std::fs::remove_file(dir.path().join("keep_idx.txt")).unwrap();
+        std::fs::remove_file(dir.path().join("untracked_keep.txt")).unwrap();
+
+        // 3. 单文件储藏（paths）
+        std::fs::write(dir.path().join("tracked.txt"), "line1\nline2\nonly_tracked\n").unwrap();
+        std::fs::write(dir.path().join("other.txt"), "stay\n").unwrap();
+        git.stash_push(
+            dir.path(),
+            Some("single file"),
+            true,
+            StashPushMode::All,
+            &["tracked.txt".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "line1\nline2\n"
+        );
+        assert!(dir.path().join("other.txt").exists());
+        std::fs::remove_file(dir.path().join("other.txt")).unwrap();
+
+        // 4. 综合储藏（修改、重命名、删除、图片、未跟踪文本与子目录未跟踪图片）
+        std::fs::write(dir.path().join("tracked.txt"), "line1\nline2\nmodified\n").unwrap();
+        std::fs::remove_file(dir.path().join("remove_me.txt")).unwrap();
+        std::fs::remove_file(dir.path().join("rename_old.txt")).unwrap();
+        std::fs::write(
+            dir.path().join("rename_new.txt"),
+            "alpha\nbeta\ngamma\ndelta\nepsilon\nrenamed\n",
+        )
+        .unwrap();
+        git.stage_paths(
+            dir.path(),
+            &["rename_old.txt".into(), "rename_new.txt".into()],
+        )
+        .await
+        .unwrap();
+        std::fs::write(dir.path().join("icon.png"), [0x89, 0x50, 0x4E, 0x47, 0x02, 0x03]).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "brand new\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+        std::fs::write(dir.path().join("assets/new.png"), [0x89, 0x50, 0x4E, 0x47, 0x09]).unwrap();
+
+        git.stash_push(
+            dir.path(),
+            Some("mixed stash"),
+            true,
+            StashPushMode::All,
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let stashes = git.stash_list(dir.path()).await.unwrap();
+        assert_eq!(stashes.len(), 4);
+        assert_eq!(stashes[0].message, "mixed stash");
+
+        // 检查文件清单与增删统计（包含 ^3 未跟踪文件）
+        let files = git.stash_files(dir.path(), "stash@{0}").await.unwrap();
+        let tracked_mod = files.iter().find(|f| f.path == "tracked.txt").unwrap();
+        assert_eq!(tracked_mod.status, "M");
+        assert!(!tracked_mod.is_untracked);
+        assert_eq!((tracked_mod.additions, tracked_mod.deletions), (Some(1), Some(0)));
+
+        let renamed = files.iter().find(|f| f.path == "rename_new.txt").unwrap();
+        assert_eq!(renamed.status, "R");
+        assert_eq!(renamed.orig_path.as_deref(), Some("rename_old.txt"));
+
+        let removed = files.iter().find(|f| f.path == "remove_me.txt").unwrap();
+        assert_eq!(removed.status, "D");
+
+        let untracked_notes = files.iter().find(|f| f.path == "notes.txt").unwrap();
+        assert_eq!(untracked_notes.status, "?");
+        assert!(untracked_notes.is_untracked);
+        assert_eq!((untracked_notes.additions, untracked_notes.deletions), (Some(1), Some(0)));
+
+        // 检查单文件 Diff（含 rename 与未跟踪）
+        let mod_diff = git
+            .stash_diff_file(dir.path(), "stash@{0}", "tracked.txt", false, None)
+            .await
+            .unwrap();
+        assert_eq!(mod_diff.additions, 1);
+
+        let rename_diff = git
+            .stash_diff_file(
+                dir.path(),
+                "stash@{0}",
+                "rename_new.txt",
+                false,
+                Some("rename_old.txt"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rename_diff.orig_path.as_deref(), Some("rename_old.txt"));
+        assert_eq!(rename_diff.additions, 1);
+
+        let untracked_diff = git
+            .stash_diff_file(dir.path(), "stash@{0}", "notes.txt", true, None)
+            .await
+            .unwrap();
+        assert!(untracked_diff.is_untracked);
+        assert_eq!(untracked_diff.additions, 1);
+
+        // 检查图片 Blob 读取（stash / stash-parent / stash-untracked）
+        let before_png = git
+            .read_blob(
+                dir.path(),
+                "icon.png",
+                &BlobSource::StashParent("stash@{0}".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(before_png, vec![0x89, 0x50, 0x4E, 0x47, 0x01]);
+        let after_png = git
+            .read_blob(dir.path(), "icon.png", &BlobSource::Stash("stash@{0}".into()))
+            .await
+            .unwrap();
+        assert_eq!(after_png, vec![0x89, 0x50, 0x4E, 0x47, 0x02, 0x03]);
+        let untracked_png = git
+            .read_blob(
+                dir.path(),
+                "assets/new.png",
+                &BlobSource::StashUntracked("stash@{0}".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(untracked_png, vec![0x89, 0x50, 0x4E, 0x47, 0x09]);
+
+        // 5. 单文件恢复（含未跟踪文件与删除文件）
+        git.stash_restore_file(dir.path(), "stash@{0}", "notes.txt", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+            "brand new\n"
+        );
+        git.stash_restore_file(dir.path(), "stash@{0}", "remove_me.txt", false)
+            .await
+            .unwrap();
+        assert!(!dir.path().join("remove_me.txt").exists());
+
+        // 清理工作区以便后续 pop / branch 测试
+        std::fs::remove_file(dir.path().join("notes.txt")).unwrap();
+        git.discard_paths(dir.path(), &["remove_me.txt".into()], &[])
+            .await
+            .unwrap();
+
+        // 6. stash_branch：从 stash@{0} 创建并检出新分支
+        git.stash_branch(dir.path(), "stash@{0}", "feat/from-stash")
+            .await
+            .unwrap();
+        let branches = git.list_branches(dir.path()).await.unwrap();
+        assert!(branches
+            .iter()
+            .any(|b| b.name == "feat/from-stash" && b.is_current));
+        assert!(dir.path().join("notes.txt").exists());
+        assert_eq!(git.stash_list(dir.path()).await.unwrap().len(), 3);
+
+        // 重置回干净状态再测冲突场景
+        git.unstage_paths(dir.path(), &[]).await.unwrap();
+        git.discard_paths(
+            dir.path(),
+            &[
+                "tracked.txt".into(),
+                "remove_me.txt".into(),
+                "rename_old.txt".into(),
+                "icon.png".into(),
+            ],
+            &[
+                "rename_new.txt".into(),
+                "notes.txt".into(),
+                "assets/new.png".into(),
+            ],
+        )
+        .await
+        .unwrap();
+
+        // 7. Pop 冲突测试：制造冲突，断言 conflicts == true && dropped == false 且储藏仍保留
+        std::fs::write(dir.path().join("tracked.txt"), "conflict-stash\n").unwrap();
+        git.stash_push(dir.path(), Some("conflict"), false, StashPushMode::All, &[])
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("tracked.txt"), "conflict-head\n").unwrap();
+        git.stage_paths(dir.path(), &["tracked.txt".into()])
+            .await
+            .unwrap();
+        git.commit(dir.path(), "feat: diverge tracked.txt")
+            .await
+            .unwrap();
+
+        let pop_res = git.stash_pop(dir.path(), "stash@{0}", false).await.unwrap();
+        assert!(pop_res.conflicts);
+        assert!(!pop_res.dropped);
+        assert_eq!(git.stash_list(dir.path()).await.unwrap().len(), 4);
+        let conflict_status = git.status(dir.path()).await.unwrap();
+        assert!(conflict_status
+            .unstaged
+            .iter()
+            .any(|f| f.path == "tracked.txt" && f.status == "U"));
+
+        // 解决冲突后验证 stash_clear 与安全拦截
+        git.resolve_conflict(dir.path(), "tracked.txt", ConflictResolution::Theirs)
+            .await
+            .unwrap();
+        git.commit(dir.path(), "chore: resolve").await.unwrap();
+        git.stash_clear(dir.path()).await.unwrap();
+        assert!(git.stash_list(dir.path()).await.unwrap().is_empty());
+
+        assert!(git
+            .stash_diff_file(dir.path(), "stash@{0}", "../escape.txt", false, None)
+            .await
+            .is_err());
+        assert!(git
+            .stash_restore_file(dir.path(), "stash@{bad}", "tracked.txt", false)
+            .await
+            .is_err());
+        assert!(git
+            .stash_branch(dir.path(), "stash@{0}", "--bad-branch")
+            .await
+            .is_err());
     }
 }

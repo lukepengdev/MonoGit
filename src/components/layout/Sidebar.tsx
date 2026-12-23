@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import {
+  Archive,
   Check,
   ChevronDown,
   ChevronRight,
@@ -17,10 +18,11 @@ import {
 import { Kbd, OverlayScrollArea, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { useShortcuts, type ShortcutId } from '@/lib/shortcuts'
-import type { BranchInfo, RemoteInfo, TagInfo } from '@/lib/tauri'
+import type { BranchInfo, RemoteInfo, StashEntry, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { formatCompactRemoteTarget } from '@/modules/remote/remote-helpers'
 import { partitionBranches } from '@/modules/workspace/branch-helpers'
+import { formatRelativeTime } from '@/modules/workspace/commit-graph'
 import { filterTags, formatTagTooltip } from '@/modules/workspace/tag-helpers'
 
 export type WorkspaceViewId = 'changes' | 'history' | 'worktrees'
@@ -31,6 +33,9 @@ export interface SidebarProps {
   changeCount?: number
   worktreeCount?: number
   branches?: readonly BranchInfo[]
+  stashes?: readonly StashEntry[]
+  hasLocalChanges?: boolean
+  activeStashKey?: string | null
   tags?: readonly TagInfo[]
   remotes?: readonly RemoteInfo[]
   isDetached?: boolean
@@ -43,6 +48,14 @@ export interface SidebarProps {
   onRequestCheckoutRemote?: (branch: BranchInfo) => void
   onOpenBranchMenu?: (
     branch: BranchInfo,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
+  onInspectStash?: (entry: StashEntry) => void
+  onRequestCreateStash?: () => void
+  onOpenStashMenu?: (
+    entry: StashEntry,
     clientX: number,
     clientY: number,
     triggerEl: HTMLElement | null,
@@ -72,6 +85,9 @@ function SidebarContent({
   changeCount = 0,
   worktreeCount = 0,
   branches = [],
+  stashes = [],
+  hasLocalChanges = false,
+  activeStashKey = null,
   tags = [],
   remotes = [],
   isDetached = false,
@@ -83,6 +99,9 @@ function SidebarContent({
   onRequestCreateBranch,
   onRequestCheckoutRemote,
   onOpenBranchMenu,
+  onInspectStash,
+  onRequestCreateStash,
+  onOpenStashMenu,
   onFocusTag,
   onRequestCreateTag,
   onOpenTagMenu,
@@ -94,15 +113,23 @@ function SidebarContent({
   showCloseButton?: boolean
   onClose?: () => void
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const shortcuts = useShortcuts()
   const [branchesCollapsed, setBranchesCollapsed] = useState(false)
   const [localBranchesCollapsed, setLocalBranchesCollapsed] = useState(false)
   const [remoteBranchesCollapsed, setRemoteBranchesCollapsed] = useState(false)
+  const [stashesCollapsed, setStashesCollapsed] = useState(false)
+  const [showAllStashes, setShowAllStashes] = useState(false)
   const [tagsCollapsed, setTagsCollapsed] = useState(false)
   const [remotesCollapsed, setRemotesCollapsed] = useState(false)
   const [tagQuery, setTagQuery] = useState('')
   const [showAllTags, setShowAllTags] = useState(false)
+
+  const visibleStashes = useMemo(
+    () => (showAllStashes ? stashes : stashes.slice(0, 15)),
+    [showAllStashes, stashes],
+  )
+  const hasMoreStashes = stashes.length > 15
 
   const { local: localBranches, remote: remoteBranches } = useMemo(
     () => partitionBranches(branches),
@@ -565,6 +592,175 @@ function SidebarContent({
                       </ul>
                     )}
                   </div>
+                )}
+              </div>
+            )
+          )}
+        </div>
+      )}
+
+      {/* 储藏折叠树 */}
+      {hasActiveRepo && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between px-2">
+            <button
+              type="button"
+              onClick={() => setStashesCollapsed((prev) => !prev)}
+              aria-expanded={!stashesCollapsed}
+              className="focus-ring inline-flex min-w-0 items-center gap-1 rounded-[var(--radius-xs)] px-1 py-0.5 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              {stashesCollapsed ? (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+              )}
+              <span className="type-meta truncate font-medium">
+                {t('shell.sidebar.stashesTitle')}
+              </span>
+              <span className="type-meta-mono text-[var(--text-quaternary)]">
+                {stashes.length}
+              </span>
+            </button>
+
+            {onRequestCreateStash && (
+              <Tooltip
+                content={
+                  hasLocalChanges
+                    ? t('shell.sidebar.newStashTooltip')
+                    : t('shell.sidebar.newStashDisabledTooltip')
+                }
+                side="right"
+              >
+                <button
+                  type="button"
+                  disabled={!hasLocalChanges}
+                  onClick={() => {
+                    onRequestCreateStash()
+                    onClose?.()
+                  }}
+                  aria-label={t('shell.sidebar.newStashTooltip')}
+                  className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.65} />
+                </button>
+              </Tooltip>
+            )}
+          </div>
+
+          {!stashesCollapsed && (
+            stashes.length === 0 ? (
+              <div className="px-3 py-1.5">
+                <span className="type-meta text-[var(--text-quaternary)]">
+                  {t('shell.sidebar.emptyStashes')}
+                </span>
+              </div>
+            ) : (
+              <div className="space-y-1 pl-1">
+                <ul className="space-y-0.5" role="list">
+                  {visibleStashes.map((entry) => {
+                    const entryKey = entry.hash || entry.reference
+                    const isActive = activeStashKey === entryKey
+                    return (
+                      <li key={`sb-s:${entryKey}`} className="group relative flex items-center">
+                        <button
+                          type="button"
+                          title={`${entry.reference} · ${entry.message}`}
+                          aria-haspopup="menu"
+                          onClick={() => {
+                            onInspectStash?.(entry)
+                            onClose?.()
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.shiftKey && event.key === 'F10') {
+                              event.preventDefault()
+                              const rect = event.currentTarget.getBoundingClientRect()
+                              onOpenStashMenu?.(
+                                entry,
+                                rect.right + 4,
+                                rect.bottom + 4,
+                                event.currentTarget,
+                              )
+                            }
+                          }}
+                          onContextMenu={(event) => {
+                            event.preventDefault()
+                            event.stopPropagation()
+                            onOpenStashMenu?.(
+                              entry,
+                              event.clientX,
+                              event.clientY,
+                              event.currentTarget,
+                            )
+                          }}
+                          className={cn(
+                            'focus-ring flex min-h-7 w-full items-start gap-1.5 rounded-[var(--radius-xs)] border border-transparent px-2 py-1 pr-7 text-left transition-[color,background-color,border-color] duration-150 cursor-pointer',
+                            isActive
+                              ? 'bg-[var(--selected)] text-[var(--text-primary)]'
+                              : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                          )}
+                        >
+                          <Archive
+                            aria-hidden="true"
+                            className="mt-[3px] h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                            <span className="type-compact truncate text-[var(--text-primary)]">
+                              {entry.message}
+                            </span>
+                            <span className="type-meta-mono flex items-center gap-1 truncate text-[var(--text-quaternary)]">
+                              <span className="truncate">{entry.branch || entry.reference}</span>
+                              {entry.createdAt > 0 && (
+                                <span className="shrink-0">
+                                  · {formatRelativeTime(entry.createdAt, locale)}
+                                </span>
+                              )}
+                            </span>
+                          </span>
+                        </button>
+
+                        <Tooltip
+                          content={t('shell.sidebar.stashActionsAria', {
+                            name: entry.reference,
+                          })}
+                          side="right"
+                        >
+                          <button
+                            type="button"
+                            aria-haspopup="menu"
+                            aria-label={t('shell.sidebar.stashActionsAria', {
+                              name: entry.reference,
+                            })}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              const rect = event.currentTarget.getBoundingClientRect()
+                              onOpenStashMenu?.(
+                                entry,
+                                rect.right + 4,
+                                rect.bottom + 4,
+                                event.currentTarget,
+                              )
+                            }}
+                            className="focus-ring absolute right-1 top-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                          >
+                            <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
+                          </button>
+                        </Tooltip>
+                      </li>
+                    )
+                  })}
+                </ul>
+
+                {hasMoreStashes && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllStashes((prev) => !prev)}
+                    className="focus-ring type-meta w-full rounded-[var(--radius-xs)] px-2 py-1 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    {showAllStashes
+                      ? t('shell.sidebar.collapseStashesList')
+                      : t('shell.sidebar.showAllStashes', { count: stashes.length })}
+                  </button>
                 )}
               </div>
             )

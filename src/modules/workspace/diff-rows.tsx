@@ -27,6 +27,7 @@ export const STATUS_BADGE_CLASSES: Record<string, string> = {
   R: 'text-[var(--info)]',
   C: 'text-[var(--info)]',
   U: 'text-[var(--danger)]',
+  '?': 'text-[var(--text-tertiary)]',
 }
 
 /** 渲染单行代码内容，优先展示词级增删高亮，否则回退为轻量离线语法着色 */

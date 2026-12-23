@@ -2,17 +2,26 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
+  Archive,
+  ArrowDownToLine,
   ArrowRightLeft,
   ArrowUp,
+  CheckCheck,
   CloudDownload,
   Copy,
   ExternalLink,
+  Eye,
+  FolderOpen,
   GitBranch,
+  GitBranchPlus,
   GitCommitHorizontal,
   GitMerge,
+  Minus,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Tag,
   Trash2,
@@ -20,7 +29,7 @@ import {
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
-import type { BranchInfo, CommitSummary, RemoteInfo, TagInfo } from '@/lib/tauri'
+import type { BranchInfo, CommitSummary, RemoteInfo, StashEntry, StatusFile, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { canDeleteLocalBranch } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
@@ -56,12 +65,27 @@ export type GitContextMenuState =
       top: number
       triggerEl: HTMLElement | null
     }
+  | {
+      kind: 'stash'
+      stash: StashEntry
+      left: number
+      top: number
+      triggerEl: HTMLElement | null
+    }
+  | {
+      kind: 'change-file'
+      file: StatusFile
+      left: number
+      top: number
+      triggerEl: HTMLElement | null
+    }
 
 export interface GitContextMenuProps {
   menu: GitContextMenuState | null
   branches: readonly BranchInfo[]
   tags?: readonly TagInfo[]
   remotes?: readonly RemoteInfo[]
+  stashes?: readonly StashEntry[]
   currentBranch: string
   isDetached: boolean
   activeWorktreePath: string | null
@@ -91,6 +115,19 @@ export interface GitContextMenuProps {
   onCopyRemoteUrl?: (url: string) => void
   onOpenRemoteInBrowser?: (url: string) => void
   onRemoveRemote?: (remote: RemoteInfo) => void
+  onInspectStash?: (stash: StashEntry) => void
+  onStashApply?: (reference: string, restoreIndex?: boolean) => void
+  onStashPop?: (reference: string) => void
+  onRequestCreateBranchFromStash?: (stash: StashEntry) => void
+  onCopyStashRef?: (reference: string) => void
+  onRequestDropStash?: (stash: StashEntry) => void
+  onRequestClearStashes?: () => void
+  onStageFile?: (path: string) => void
+  onUnstageFile?: (path: string) => void
+  onRequestStashFile?: (file: StatusFile) => void
+  onRequestDiscardFile?: (file: StatusFile) => void
+  onCopyFilePath?: (path: string) => void
+  onRevealFilePath?: (path: string) => void
 }
 
 /**
@@ -104,6 +141,7 @@ export function GitContextMenu({
   branches,
   tags = [],
   remotes = [],
+  stashes = [],
   currentBranch,
   isDetached,
   activeWorktreePath,
@@ -133,6 +171,19 @@ export function GitContextMenu({
   onCopyRemoteUrl,
   onOpenRemoteInBrowser,
   onRemoveRemote,
+  onInspectStash,
+  onStashApply,
+  onStashPop,
+  onRequestCreateBranchFromStash,
+  onCopyStashRef,
+  onRequestDropStash,
+  onRequestClearStashes,
+  onStageFile,
+  onUnstageFile,
+  onRequestStashFile,
+  onRequestDiscardFile,
+  onCopyFilePath,
+  onRevealFilePath,
 }: GitContextMenuProps) {
   const { t } = useI18n()
   const reducedMotion = useReducedMotion()
@@ -255,6 +306,15 @@ export function GitContextMenu({
     return remotes.find((r) => r.name === menu.remote.name) ?? menu.remote
   }, [menu, remotes])
 
+  const liveStash = useMemo(() => {
+    if (!menu || menu.kind !== 'stash') return null
+    return (
+      stashes.find((s) =>
+        menu.stash.hash ? s.hash === menu.stash.hash : s.reference === menu.stash.reference,
+      ) ?? menu.stash
+    )
+  }, [menu, stashes])
+
   const primaryCommitBranch = useMemo(() => {
     if (!menu || menu.kind !== 'commit') return null
     for (const ref of menu.commit.refs) {
@@ -280,7 +340,11 @@ export function GitContextMenu({
         ? t('tag.menu.ariaLabel', { name: menu.tag.name })
         : menu.kind === 'remote'
           ? t('remote.menu.ariaLabel', { name: menu.remote.name })
-          : t('history.menu.ariaLabel', { hash: menu.commit.shortHash })
+          : menu.kind === 'stash'
+            ? t('stash.menu.ariaLabel', { reference: menu.stash.reference })
+            : menu.kind === 'change-file'
+              ? t('workspace.changes.menu.ariaLabel', { path: menu.file.path })
+              : t('history.menu.ariaLabel', { hash: menu.commit.shortHash })
     : ''
 
   const menuTree = (
@@ -1167,6 +1231,376 @@ export function GitContextMenu({
                 </>
               )}
             </>
+          ) : menu.kind === 'stash' && liveStash ? (
+            <>
+              <div className="mb-1 space-y-0.5 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
+                <div className="type-meta-mono truncate font-medium text-[var(--text-primary)]">
+                  {liveStash.reference}
+                </div>
+                <div className="type-meta truncate text-[var(--text-tertiary)]">
+                  {liveStash.message}
+                </div>
+              </div>
+
+              {onInspectStash && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onClose(false)
+                    onInspectStash(liveStash)
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Eye
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('stash.menu.inspect')}</span>
+                  </span>
+                </button>
+              )}
+
+              {onStashApply && (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating}
+                    onClick={() => {
+                      onClose(false)
+                      onStashApply(liveStash.reference, false)
+                    }}
+                    className={itemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Play
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('stash.apply')}</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating}
+                    onClick={() => {
+                      onClose(false)
+                      onStashApply(liveStash.reference, true)
+                    }}
+                    className={itemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Play
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('stash.applyWithIndex')}</span>
+                    </span>
+                  </button>
+                </>
+              )}
+
+              {onStashPop && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={mutating}
+                  onClick={() => {
+                    onClose(false)
+                    onStashPop(liveStash.reference)
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ArrowDownToLine
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('stash.pop')}</span>
+                  </span>
+                </button>
+              )}
+
+              {onRequestCreateBranchFromStash && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={mutating}
+                  onClick={() => {
+                    onClose(false)
+                    onRequestCreateBranchFromStash(liveStash)
+                  }}
+                  className={itemClass}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <GitBranchPlus
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('stash.menu.createBranch')}</span>
+                  </span>
+                </button>
+              )}
+
+              {onCopyStashRef && (
+                <>
+                  <div className="my-1 border-t border-[var(--border-subtle)]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onClose(false)
+                      onCopyStashRef(liveStash.reference)
+                    }}
+                    className={itemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Copy
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('stash.menu.copyReference')}</span>
+                    </span>
+                  </button>
+                </>
+              )}
+
+              {(onRequestDropStash || (stashes.length > 1 && onRequestClearStashes)) && (
+                <>
+                  <div className="my-1 border-t border-[var(--border-subtle)]" />
+                  {onRequestDropStash && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestDropStash(liveStash)
+                      }}
+                      className={dangerItemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Trash2
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('stash.drop')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {stashes.length > 1 && onRequestClearStashes && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestClearStashes()
+                      }}
+                      className={dangerItemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Trash2
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('stash.clear.action')}</span>
+                      </span>
+                    </button>
+                  )}
+                </>
+              )}
+            </>
+          ) : menu.kind === 'change-file' ? (
+            (() => {
+              const file = menu.file
+              const isConflicted = file.status === 'U'
+              const absPath = activeWorktreePath ? `${activeWorktreePath}/${file.path}` : file.path
+              return (
+                <>
+                  <div className="type-meta-mono mb-1 truncate border-b border-[var(--border-subtle)] px-2.5 py-1.5 text-[var(--text-tertiary)]">
+                    {file.path}
+                  </div>
+
+                  {file.staged ? (
+                    onUnstageFile && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating}
+                        onClick={() => {
+                          onClose(false)
+                          onUnstageFile(file.path)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Minus
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">{t('workspace.changes.menu.unstage')}</span>
+                        </span>
+                      </button>
+                    )
+                  ) : isConflicted ? (
+                    onStageFile && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating}
+                        onClick={() => {
+                          onClose(false)
+                          onStageFile(file.path)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <CheckCheck
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('workspace.changes.menu.markResolved')}
+                          </span>
+                        </span>
+                      </button>
+                    )
+                  ) : (
+                    onStageFile && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating}
+                        onClick={() => {
+                          onClose(false)
+                          onStageFile(file.path)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Plus
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">{t('workspace.changes.menu.stage')}</span>
+                        </span>
+                      </button>
+                    )
+                  )}
+
+                  {!isConflicted && onRequestStashFile && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestStashFile(file)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Archive
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('workspace.changes.menu.stashFile')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {!file.staged && !isConflicted && onRequestDiscardFile && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestDiscardFile(file)
+                      }}
+                      className={dangerItemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <RotateCcw
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('workspace.changes.menu.discard')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {(onCopyFilePath || onRevealFilePath) && (
+                    <>
+                      <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      {onCopyFilePath && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onClose(false)
+                            onCopyFilePath(absPath)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Copy
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">
+                              {t('workspace.changes.menu.copyPath')}
+                            </span>
+                          </span>
+                        </button>
+                      )}
+                      {onRevealFilePath && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onClose(false)
+                            onRevealFilePath(absPath)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <FolderOpen
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">
+                              {t('workspace.changes.menu.revealInFinder')}
+                            </span>
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </>
+              )
+            })()
           ) : null}
         </motion.div>
       )}

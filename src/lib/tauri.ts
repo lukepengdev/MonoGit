@@ -250,9 +250,31 @@ export interface PushBranchesResult {
 export interface StashEntry {
   index: number
   reference: string
+  hash: string
+  shortHash: string
   message: string
   branch: string
   createdAt: number
+}
+
+export interface StashFileChange extends CommitFileChange {
+  isUntracked: boolean
+}
+
+export type StashPushMode = 'all' | 'keep-index' | 'staged'
+
+export interface StashPushOptions {
+  message?: string
+  includeUntracked?: boolean
+  mode?: StashPushMode
+  paths?: string[]
+}
+
+export interface StashApplyResult {
+  reference: string
+  conflicts: boolean
+  dropped: boolean
+  summary: string
 }
 
 export interface RepoChangedEvent {
@@ -787,7 +809,15 @@ export async function repoStage(path: string, paths: string[]): Promise<void> {
   await invoke<void>('repo_stage', { path, paths })
 }
 
-export type FileBlobSource = 'worktree' | 'index' | 'head' | 'commit' | 'parent'
+export type FileBlobSource =
+  | 'worktree'
+  | 'index'
+  | 'head'
+  | 'commit'
+  | 'parent'
+  | 'stash'
+  | 'stash-parent'
+  | 'stash-untracked'
 
 /** 读取指定来源的文件原始字节（图片预览）；commit / parent 来源需携带提交哈希 */
 export async function repoFileBlob(
@@ -1143,30 +1173,121 @@ export async function repoStashList(path: string): Promise<StashEntry[]> {
 
 export async function repoStashPush(
   path: string,
-  message?: string,
-  includeUntracked = true,
+  options?: StashPushOptions,
 ): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_stash_push', {
     path,
-    message: message ?? null,
-    includeUntracked,
+    message: options?.message ?? null,
+    includeUntracked: options?.includeUntracked ?? true,
+    mode: options?.mode ?? 'all',
+    paths: options?.paths?.length ? options.paths : null,
   })
 }
 
-export async function repoStashApply(path: string, reference: string): Promise<void> {
-  if (!isTauriRuntime()) return
-  await invoke<void>('repo_stash_apply', { path, reference })
+export async function repoStashApply(
+  path: string,
+  reference: string,
+  restoreIndex = false,
+): Promise<StashApplyResult> {
+  if (!isTauriRuntime()) {
+    return { reference, conflicts: false, dropped: false, summary: '' }
+  }
+  return invoke<StashApplyResult>('repo_stash_apply', {
+    path,
+    reference,
+    restoreIndex,
+  })
 }
 
-export async function repoStashPop(path: string, reference: string): Promise<void> {
-  if (!isTauriRuntime()) return
-  await invoke<void>('repo_stash_pop', { path, reference })
+export async function repoStashPop(
+  path: string,
+  reference: string,
+  restoreIndex = false,
+): Promise<StashApplyResult> {
+  if (!isTauriRuntime()) {
+    return { reference, conflicts: false, dropped: true, summary: '' }
+  }
+  return invoke<StashApplyResult>('repo_stash_pop', {
+    path,
+    reference,
+    restoreIndex,
+  })
 }
 
 export async function repoStashDrop(path: string, reference: string): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_stash_drop', { path, reference })
+}
+
+export async function repoStashClear(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_stash_clear', { path })
+}
+
+export async function repoStashBranch(
+  path: string,
+  reference: string,
+  branchName: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_stash_branch', { path, reference, branchName })
+}
+
+export async function repoStashFiles(
+  path: string,
+  reference: string,
+): Promise<StashFileChange[]> {
+  if (!isTauriRuntime()) {
+    return []
+  }
+  return invoke<StashFileChange[]>('repo_stash_files', { path, reference })
+}
+
+export async function repoStashDiffFile(
+  path: string,
+  reference: string,
+  filePath: string,
+  isUntracked: boolean,
+  origPath?: string | null,
+): Promise<FileDiff> {
+  if (!isTauriRuntime()) {
+    return {
+      path: filePath,
+      origPath: origPath ?? null,
+      staged: false,
+      isUntracked,
+      isBinary: false,
+      tooLarge: false,
+      byteSize: 0,
+      additions: 0,
+      deletions: 0,
+      fileHeader: '',
+      hunks: [],
+    }
+  }
+  return invoke<FileDiff>('repo_stash_diff_file', {
+    path,
+    reference,
+    filePath,
+    isUntracked,
+    origPath: origPath ?? null,
+  })
+}
+
+export async function repoStashRestoreFile(
+  path: string,
+  reference: string,
+  filePath: string,
+  isUntracked: boolean,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_stash_restore_file', {
+    path,
+    reference,
+    filePath,
+    isUntracked,
+  })
 }
 
 export async function repoWatchStart(path: string): Promise<void> {

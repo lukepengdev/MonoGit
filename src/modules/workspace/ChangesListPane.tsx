@@ -48,6 +48,12 @@ export interface ChangesListPaneProps {
   onUnstagePaths: (paths: string[]) => void
   onRequestDiscardFile: (file: StatusFile) => void
   onRequestAbortMerge?: () => void
+  onOpenFileMenu?: (
+    file: StatusFile,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
   onCommit: (message: string) => Promise<boolean>
 }
 
@@ -116,6 +122,7 @@ export function ChangesListPane({
   onUnstagePaths,
   onRequestDiscardFile,
   onRequestAbortMerge,
+  onOpenFileMenu,
   onCommit,
 }: ChangesListPaneProps) {
   const { locale, t } = useI18n()
@@ -499,7 +506,31 @@ export function ChangesListPane({
                 >
                   <button
                     type="button"
+                    aria-haspopup={onOpenFileMenu ? 'menu' : undefined}
                     onClick={() => onSelectFile(file)}
+                    onKeyDown={(event) => {
+                      if (event.shiftKey && event.key === 'F10' && onOpenFileMenu) {
+                        event.preventDefault()
+                        const rect = event.currentTarget.getBoundingClientRect()
+                        onOpenFileMenu(
+                          file,
+                          rect.left + Math.min(rect.width * 0.5, 160),
+                          rect.bottom + 4,
+                          event.currentTarget,
+                        )
+                      }
+                    }}
+                    onContextMenu={(event) => {
+                      if (!onOpenFileMenu) return
+                      event.preventDefault()
+                      event.stopPropagation()
+                      onOpenFileMenu(
+                        file,
+                        event.clientX,
+                        event.clientY,
+                        event.currentTarget,
+                      )
+                    }}
                     aria-current={isSelected ? 'true' : undefined}
                     className={cn(
                       'focus-ring relative flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] border px-2 text-left cursor-pointer',

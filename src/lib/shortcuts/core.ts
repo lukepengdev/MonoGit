@@ -27,6 +27,7 @@ export type ShortcutId =
   | 'nextTab'
   | 'prevTab'
   | 'commitStaged'
+  | 'stashChanges'
   | 'historyOpenReview'
   | 'historyNextCommit'
   | 'historyPrevCommit'
@@ -179,6 +180,14 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     requireModifier: true,
     defaultBinding: { mod: true, key: 'Enter' },
     labelKey: 'shortcuts.action.commitStaged',
+  },
+  {
+    id: 'stashChanges',
+    group: 'changes',
+    scope: 'global',
+    requireModifier: true,
+    defaultBinding: { mod: true, shift: true, key: 'S' },
+    labelKey: 'shortcuts.action.stashChanges',
   },
   {
     id: 'historyOpenReview',

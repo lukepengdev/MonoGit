@@ -1,4 +1,4 @@
-import type { CommitFileChange, FileBlobSource, StatusFile } from '@/lib/tauri'
+import type { CommitFileChange, FileBlobSource, StashFileChange, StatusFile } from '@/lib/tauri'
 
 const IMAGE_MIME: Record<string, string> = {
   png: 'image/png',
@@ -105,6 +105,47 @@ export function resolveCommitImageSources(
         ? null
         : { kind: 'parent', path: file.origPath ?? file.path, hash, contentKey: hash },
     after: file.status === 'D' ? null : { kind: 'commit', path: file.path, hash, contentKey: hash },
+  }
+}
+
+/** 储藏条目的图片前后版本：父提交 → 储藏提交（或 ^3 未跟踪文件），优先以对象哈希作缓存标识 */
+export function resolveStashImageSources(
+  file: StashFileChange,
+  reference: string,
+  hash: string,
+): ImageSourcePair | null {
+  if (!isImagePath(file.path)) return null
+  const contentKey = hash || reference
+  if (file.isUntracked) {
+    return {
+      before: null,
+      after: {
+        kind: 'stash-untracked',
+        path: file.path,
+        hash: reference,
+        contentKey,
+      },
+    }
+  }
+  return {
+    before:
+      file.status === 'A'
+        ? null
+        : {
+            kind: 'stash-parent',
+            path: file.origPath ?? file.path,
+            hash: reference,
+            contentKey,
+          },
+    after:
+      file.status === 'D'
+        ? null
+        : {
+            kind: 'stash',
+            path: file.path,
+            hash: reference,
+            contentKey,
+          },
   }
 }
 
