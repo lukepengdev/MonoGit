@@ -47,10 +47,14 @@ import {
   repoCheckoutCommit,
   repoCheckoutRemoteBranch,
   repoCommit,
+  repoCommitDetail,
   repoCommitFiles,
   repoCreateBranch,
+  repoCreateTag,
   repoDeleteBranch,
   repoDeleteRemoteBranch,
+  repoDeleteRemoteTag,
+  repoDeleteTag,
   repoDiffFile,
   repoDiscard,
   repoFetch,
@@ -67,6 +71,8 @@ import {
   repoPush,
   repoPushBranch,
   repoPushBranches,
+  repoPushTag,
+  repoPushTags,
   repoRemove,
   repoRenameBranch,
   repoReorder,
@@ -78,6 +84,7 @@ import {
   repoStashPop,
   repoStashPush,
   repoStatus,
+  repoTags,
   repoUnstage,
   repoWatchStart,
   repoWatchStop,
@@ -99,6 +106,7 @@ import {
   type RepoStatus,
   type StashEntry,
   type StatusFile,
+  type TagInfo,
   type WorktreeAddMode,
   type WorktreeInfo,
 } from '@/lib/tauri'
@@ -115,6 +123,11 @@ import {
   type CreateBranchDialogRequest,
   type MergeRequestTarget,
 } from '@/modules/workspace/BranchDialogs'
+import {
+  CreateTagDialog,
+  DeleteTagDialog,
+  type CreateTagDialogRequest,
+} from '@/modules/workspace/TagDialogs'
 import { BranchPopover } from '@/modules/workspace/BranchPopover'
 import {
   CommitDedicatedReviewView,
@@ -203,9 +216,12 @@ function MonoGitWorkspace() {
   const [committing, setCommitting] = useState(false)
   const [pendingDiscard, setPendingDiscard] = useState<PendingDiscard | null>(null)
 
-  // 分支、远端同步、储藏与工作树（M2 / M3.1）
+  // 分支、标签、远端同步、储藏与工作树（M2 / M3.1）
   const [branches, setBranches] = useState<BranchInfo[]>([])
   const [loadingBranches, setLoadingBranches] = useState(false)
+  const [tags, setTags] = useState<TagInfo[]>([])
+  const [createTagRequest, setCreateTagRequest] = useState<CreateTagDialogRequest | null>(null)
+  const [pendingDeleteTag, setPendingDeleteTag] = useState<TagInfo | null>(null)
   const [syncingAction, setSyncingAction] = useState<SyncAction | null>(null)
   const [pendingSyncAction, setPendingSyncAction] = useState<SyncAction | null>(null)
   const [gitContextMenu, setGitContextMenu] = useState<GitContextMenuState | null>(null)
@@ -241,6 +257,7 @@ function MonoGitWorkspace() {
   const statusReqSeq = useRef(0)
   const diffReqSeq = useRef(0)
   const branchesReqSeq = useRef(0)
+  const tagsReqSeq = useRef(0)
   const stashesReqSeq = useRef(0)
   const worktreesReqSeq = useRef(0)
   const historyReqSeq = useRef(0)
@@ -264,6 +281,10 @@ function MonoGitWorkspace() {
   )
   const activeRepoBasePath = activeRepo?.path ?? null
   const effectiveRepoPath = activeWorktreePath ?? activeRepoBasePath
+  const effectiveRepoPathRef = useRef<string | null>(effectiveRepoPath)
+  effectiveRepoPathRef.current = effectiveRepoPath
+  const commitsRef = useRef<CommitSummary[]>(commits)
+  commitsRef.current = commits
 
   const activeWorktree = useMemo(
     () =>
@@ -456,6 +477,24 @@ function MonoGitWorkspace() {
     [],
   )
 
+  const loadTags = useCallback(async (repoPath: string | null, silent = false) => {
+    const seq = ++tagsReqSeq.current
+    if (!repoPath) {
+      setTags([])
+      return
+    }
+    try {
+      const list = await repoTags(repoPath)
+      if (tagsReqSeq.current === seq) {
+        setTags(list)
+      }
+    } catch {
+      if (tagsReqSeq.current === seq && !silent) {
+        setTags([])
+      }
+    }
+  }, [])
+
   const loadStashes = useCallback(
     async (repoPath: string | null, silent = false) => {
       const seq = ++stashesReqSeq.current
@@ -565,8 +604,12 @@ function MonoGitWorkspace() {
       repoPath: string | null,
       silent = false,
       currentOnlyOverride?: boolean,
-      locateOpts?: { target?: BranchCommitTarget; scrollToTarget?: boolean },
-    ) => {
+      locateOpts?: {
+        target?: BranchCommitTarget
+        scrollToTarget?: boolean
+        skipFallbackOnMiss?: boolean
+      },
+    ): Promise<CommitSummary | null> => {
       const seq = ++historyReqSeq.current
       if (!repoPath) {
         commitsCountRef.current = 0
@@ -578,7 +621,7 @@ function MonoGitWorkspace() {
         setHistoryScrollRequest(null)
         setCommitFiles([])
         setLoadingHistory(false)
-        return
+        return null
       }
       if (!silent) {
         setLoadingHistory(true)
@@ -593,7 +636,7 @@ function MonoGitWorkspace() {
             )
       try {
         const firstPage = await repoLogPage(repoPath, 0, HISTORY_PAGE_SIZE, currentOnly)
-        if (historyReqSeq.current !== seq) return
+        if (historyReqSeq.current !== seq) return null
 
         const accumulated: CommitSummary[] = [...firstPage.commits]
         const seenHashes = new Set(accumulated.map((c) => c.hash))
@@ -625,7 +668,7 @@ function MonoGitWorkspace() {
               HISTORY_PAGE_SIZE,
               currentOnly,
             )
-            if (historyReqSeq.current !== seq) return
+            if (historyReqSeq.current !== seq) return null
             appendExtraPage(extraPage)
             located = resolveBranchTargetCommit(accumulated, locateOpts.target)
             if (extraPage.commits.length === 0) break
@@ -638,7 +681,7 @@ function MonoGitWorkspace() {
               HISTORY_PAGE_SIZE,
               currentOnly,
             )
-            if (historyReqSeq.current !== seq) return
+            if (historyReqSeq.current !== seq) return null
             appendExtraPage(extraPage)
             if (extraPage.commits.length === 0) break
           }
@@ -651,15 +694,29 @@ function MonoGitWorkspace() {
 
         const currentSelected = selectedCommitRef.current
         if (locateOpts?.target) {
+          if (located) {
+            if (locateOpts.scrollToTarget) {
+              requestHistoryScroll(located.hash)
+            }
+            if (!currentSelected || located.hash !== currentSelected.hash) {
+              await selectCommitAndInspect(repoPath, located)
+              if (historyReqSeq.current !== seq) return null
+            }
+            return located
+          }
+          if (locateOpts.skipFallbackOnMiss) {
+            return null
+          }
           const targetCommit =
-            located ?? resolveBranchTargetCommit(accumulated, {}) ?? accumulated[0] ?? null
+            resolveBranchTargetCommit(accumulated, {}) ?? accumulated[0] ?? null
           if (targetCommit && locateOpts.scrollToTarget) {
             requestHistoryScroll(targetCommit.hash)
           }
           if (!currentSelected || targetCommit?.hash !== currentSelected.hash) {
             await selectCommitAndInspect(repoPath, targetCommit)
-            if (historyReqSeq.current !== seq) return
+            if (historyReqSeq.current !== seq) return null
           }
+          return null
         } else {
           const matching = currentSelected
             ? accumulated.find((c) => c.hash === currentSelected.hash) ?? null
@@ -669,6 +726,7 @@ function MonoGitWorkspace() {
           if (!targetCommit || targetCommit.hash !== currentSelected?.hash) {
             await selectCommitAndInspect(repoPath, targetCommit)
           }
+          return null
         }
       } catch (err) {
         if (historyReqSeq.current === seq) {
@@ -678,6 +736,7 @@ function MonoGitWorkspace() {
             variant: 'danger',
           })
         }
+        return null
       } finally {
         if (historyReqSeq.current === seq && !silent) {
           setLoadingHistory(false)
@@ -762,10 +821,13 @@ function MonoGitWorkspace() {
     setActiveDiff(null)
     setStatus(null)
     setBranches([])
+    setTags([])
     setStashes([])
     setPendingSyncAction(null)
     setGitContextMenu(null)
     setCreateBranchRequest(null)
+    setCreateTagRequest(null)
+    setPendingDeleteTag(null)
     setPendingRenameBranch(null)
     setPendingDeleteBranch(null)
     setPendingMergeTarget(null)
@@ -782,6 +844,7 @@ function MonoGitWorkspace() {
     if (effectiveRepoPath) {
       void refreshRepoStatus(effectiveRepoPath, null)
       void loadBranches(effectiveRepoPath)
+      void loadTags(effectiveRepoPath)
       void loadStashes(effectiveRepoPath)
       void loadWorktrees(effectiveRepoPath)
       void refreshHistory(effectiveRepoPath, false, undefined, {
@@ -795,7 +858,15 @@ function MonoGitWorkspace() {
       setLoadingCommitFiles(false)
       setWorktrees([])
     }
-  }, [effectiveRepoPath, loadBranches, loadStashes, loadWorktrees, refreshHistory, refreshRepoStatus])
+  }, [
+    effectiveRepoPath,
+    loadBranches,
+    loadStashes,
+    loadTags,
+    loadWorktrees,
+    refreshHistory,
+    refreshRepoStatus,
+  ])
 
   // Tauri 桌面端对当前激活的工作树启用防抖文件监听；浏览器预览保留焦点刷新兜底
   useEffect(() => {
@@ -819,6 +890,7 @@ function MonoGitWorkspace() {
         if (payload.path !== effectiveRepoPath) return
         void refreshRepoStatus(effectiveRepoPath, undefined, true)
         void loadBranches(effectiveRepoPath, true)
+        void loadTags(effectiveRepoPath, true)
         void loadStashes(effectiveRepoPath, true)
         void loadWorktrees(effectiveRepoPath, true)
         if (activeViewRef.current === 'history') {
@@ -847,6 +919,7 @@ function MonoGitWorkspace() {
       timer = window.setTimeout(() => {
         timer = null
         void refreshRepoStatus(effectiveRepoPath, undefined, true)
+        void loadTags(effectiveRepoPath, true)
       }, 400)
     }
     window.addEventListener('focus', handleFocus)
@@ -860,6 +933,7 @@ function MonoGitWorkspace() {
     effectiveRepoPath,
     loadBranches,
     loadStashes,
+    loadTags,
     loadWorktrees,
     refreshHistory,
     refreshRepoStatus,
@@ -1509,7 +1583,7 @@ function MonoGitWorkspace() {
   }, [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast])
 
   const handleSync = useCallback(
-    async (action: SyncAction, selectedBranches?: string[]) => {
+    async (action: SyncAction, selectedBranches?: string[], pushTags = false) => {
       if (!effectiveRepoPath || syncingAction) return
       setSyncingAction(action)
       const actionLabel =
@@ -1521,7 +1595,38 @@ function MonoGitWorkspace() {
       try {
         if (action === 'push' && selectedBranches && selectedBranches.length > 0) {
           const res = await repoPushBranches(effectiveRepoPath, selectedBranches)
-          if (res.failed.length > 0) {
+          if (pushTags) {
+            try {
+              const tagsRes = await repoPushTags(effectiveRepoPath)
+              if (res.failed.length > 0) {
+                toast({
+                  title: t('topbar.pushPartialDone'),
+                  description:
+                    [res.summary, tagsRes.summary].filter(Boolean).join(' · ') || undefined,
+                  variant: 'warning',
+                  duration: 4800,
+                })
+              } else {
+                toast({
+                  title: t('topbar.syncDone', { action: actionLabel }),
+                  description:
+                    [res.summary, t('tag.toast.pushedAll')].filter(Boolean).join(' · ') ||
+                    undefined,
+                  variant: 'success',
+                  duration: 2800,
+                })
+              }
+            } catch (tagErr) {
+              toast({
+                title: t('topbar.pushPartialDone'),
+                description:
+                  [res.summary, formatInvokeError(tagErr)].filter(Boolean).join(' · ') ||
+                  undefined,
+                variant: 'warning',
+                duration: 4800,
+              })
+            }
+          } else if (res.failed.length > 0) {
             toast({
               title: t('topbar.pushPartialDone'),
               description: res.summary || undefined,
@@ -1536,6 +1641,14 @@ function MonoGitWorkspace() {
               duration: 2400,
             })
           }
+        } else if (action === 'push' && pushTags) {
+          const res = await repoPushTags(effectiveRepoPath)
+          toast({
+            title: t('tag.toast.pushedAll'),
+            description: res.summary || undefined,
+            variant: 'success',
+            duration: 2400,
+          })
         } else {
           const res =
             action === 'fetch'
@@ -1553,6 +1666,7 @@ function MonoGitWorkspace() {
         await Promise.all([
           refreshRepoStatus(effectiveRepoPath),
           loadBranches(effectiveRepoPath),
+          loadTags(effectiveRepoPath, true),
           loadWorktrees(effectiveRepoPath, true),
           refreshHistory(effectiveRepoPath),
         ])
@@ -1569,6 +1683,7 @@ function MonoGitWorkspace() {
     [
       effectiveRepoPath,
       loadBranches,
+      loadTags,
       loadWorktrees,
       refreshHistory,
       refreshRepoStatus,
@@ -1579,11 +1694,268 @@ function MonoGitWorkspace() {
   )
 
   const handleConfirmSync = useCallback(
-    (action: SyncAction, selectedBranches?: string[]) => {
+    (action: SyncAction, selectedBranches?: string[], pushTags = false) => {
       setPendingSyncAction(null)
-      void handleSync(action, selectedBranches)
+      void handleSync(action, selectedBranches, pushTags)
     },
     [handleSync],
+  )
+
+  const handleFocusTag = useCallback(
+    async (tag: TagInfo) => {
+      setHistoryReview(null)
+      setActiveView('history')
+      if (!effectiveRepoPath) return
+      const repoPath = effectiveRepoPath
+      const target: BranchCommitTarget = {
+        tagName: tag.name,
+        commitHash: tag.commitHash,
+      }
+      const loaded = resolveBranchTargetCommit(commits, target)
+      if (loaded) {
+        if (selectedCommitRef.current?.hash !== loaded.hash) {
+          await selectCommitAndInspect(repoPath, loaded)
+        }
+        requestHistoryScroll(loaded.hash)
+        return
+      }
+
+      if (historyCurrentOnlyRef.current) {
+        setHistoryCurrentOnly(false)
+        historyCurrentOnlyRef.current = false
+      }
+
+      const located = await refreshHistory(repoPath, false, false, {
+        target,
+        scrollToTarget: true,
+        skipFallbackOnMiss: true,
+      })
+      if (located || effectiveRepoPathRef.current !== repoPath) {
+        return
+      }
+
+      if (tag.commitHash) {
+        try {
+          const detail = await repoCommitDetail(repoPath, tag.commitHash)
+          if (effectiveRepoPathRef.current !== repoPath) return
+          if (detail) {
+            await selectCommitAndInspect(repoPath, detail)
+            toast({
+              title: t('tag.toast.locatedOutsideTimeline', {
+                name: tag.name,
+                hash: detail.shortHash || tag.shortHash,
+              }),
+              variant: 'info',
+              duration: 2800,
+            })
+            return
+          }
+        } catch {
+          // 读取失败时回退至当前时间轴首条提交
+        }
+      }
+
+      const fallback =
+        resolveBranchTargetCommit(commitsRef.current, {}) ?? commitsRef.current[0] ?? null
+      if (fallback && selectedCommitRef.current?.hash !== fallback.hash) {
+        await selectCommitAndInspect(repoPath, fallback)
+      }
+    },
+    [
+      commits,
+      effectiveRepoPath,
+      refreshHistory,
+      requestHistoryScroll,
+      selectCommitAndInspect,
+      t,
+      toast,
+    ],
+  )
+
+  const handleCreateTag = useCallback(
+    async (params: {
+      name: string
+      target?: string
+      message?: string
+      pushAfter: boolean
+    }): Promise<boolean> => {
+      if (!effectiveRepoPath) return false
+      setMutating(true)
+      try {
+        await repoCreateTag(
+          effectiveRepoPath,
+          params.name,
+          params.target,
+          params.message,
+        )
+        if (params.pushAfter) {
+          try {
+            const res = await repoPushTag(effectiveRepoPath, params.name)
+            toast({
+              title: t('tag.toast.createdAndPushed', { name: params.name }),
+              description: res.summary || undefined,
+              variant: 'success',
+              duration: 2400,
+            })
+          } catch (pushErr) {
+            toast({
+              title: t('tag.toast.createdPushFailed', { name: params.name }),
+              description: formatInvokeError(pushErr),
+              variant: 'warning',
+              duration: 3600,
+            })
+          }
+        } else {
+          toast({
+            title: t('tag.toast.created', { name: params.name }),
+            variant: 'success',
+            duration: 2200,
+          })
+        }
+        await Promise.all([
+          loadTags(effectiveRepoPath),
+          refreshHistory(effectiveRepoPath),
+        ])
+        return true
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadTags, refreshHistory, t, toast],
+  )
+
+  const handleDeleteTag = useCallback(
+    async (tag: TagInfo, deleteRemote: boolean): Promise<boolean> => {
+      if (!effectiveRepoPath) return false
+      setMutating(true)
+      try {
+        await repoDeleteTag(effectiveRepoPath, tag.name)
+        if (deleteRemote) {
+          try {
+            const res = await repoDeleteRemoteTag(effectiveRepoPath, tag.name)
+            toast({
+              title: t('tag.toast.deletedWithRemote', { name: tag.name }),
+              description: res.summary || undefined,
+              variant: 'neutral',
+              duration: 2400,
+            })
+          } catch (remoteErr) {
+            toast({
+              title: t('tag.toast.deletedRemoteFailed', { name: tag.name }),
+              description: formatInvokeError(remoteErr),
+              variant: 'warning',
+              duration: 3600,
+            })
+          }
+        } else {
+          toast({
+            title: t('tag.toast.deleted', { name: tag.name }),
+            variant: 'neutral',
+            duration: 2200,
+          })
+        }
+        await Promise.all([
+          loadTags(effectiveRepoPath),
+          refreshHistory(effectiveRepoPath),
+        ])
+        return true
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadTags, refreshHistory, t, toast],
+  )
+
+  const handlePushTag = useCallback(
+    async (tagName: string) => {
+      if (!effectiveRepoPath) return
+      setMutating(true)
+      try {
+        const res = await repoPushTag(effectiveRepoPath, tagName)
+        toast({
+          title: t('tag.toast.pushed', { name: tagName }),
+          description: res.summary || undefined,
+          variant: 'success',
+          duration: 2400,
+        })
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, t, toast],
+  )
+
+  const handleCheckoutTag = useCallback(
+    async (tag: TagInfo) => {
+      if (!effectiveRepoPath || !tag.commitHash) return
+      setMutating(true)
+      try {
+        const shortHash = await repoCheckoutCommit(effectiveRepoPath, tag.commitHash)
+        toast({
+          title: t('tag.toast.detached', { name: tag.name, hash: shortHash }),
+          variant: 'info',
+          duration: 2400,
+        })
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath, null),
+          loadBranches(effectiveRepoPath),
+          loadWorktrees(effectiveRepoPath, true),
+          refreshHistory(effectiveRepoPath, false, undefined, {
+            target: { tagName: tag.name, commitHash: tag.commitHash, isDetached: true },
+            scrollToTarget: true,
+          }),
+        ])
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
+  )
+
+  const handleCopyTagName = useCallback(
+    async (tagName: string) => {
+      try {
+        await copyText(tagName)
+        toast({
+          title: t('tag.toast.nameCopied', { name: tagName }),
+          variant: 'success',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
   )
 
   const handleStashPush = useCallback(
@@ -2095,6 +2467,32 @@ function MonoGitWorkspace() {
     [],
   )
 
+  const openTagContextMenu = useCallback(
+    (
+      tag: TagInfo,
+      clientX: number,
+      clientY: number,
+      triggerEl: HTMLElement | null,
+    ) => {
+      const pos = clampContextMenuPosition(
+        clientX,
+        clientY,
+        268,
+        350,
+        window.innerWidth,
+        window.innerHeight,
+      )
+      setGitContextMenu({
+        kind: 'tag',
+        tag,
+        left: pos.left,
+        top: pos.top,
+        triggerEl,
+      })
+    },
+    [],
+  )
+
   const handleHistoryScopeChange = useCallback(
     (nextCurrentOnly: boolean) => {
       setHistoryCurrentOnly(nextCurrentOnly)
@@ -2193,11 +2591,13 @@ function MonoGitWorkspace() {
     if (effectiveRepoPath) {
       void refreshRepoStatus(effectiveRepoPath, undefined, true)
       void loadBranches(effectiveRepoPath, true)
+      void loadTags(effectiveRepoPath, true)
     }
   }, [
     effectiveRepoPath,
     fetchingAll,
     loadBranches,
+    loadTags,
     refreshRepoStatus,
     refreshSummaries,
     repos,
@@ -2279,6 +2679,7 @@ function MonoGitWorkspace() {
       } else if (key === 'r' && effectiveRepoPath) {
         event.preventDefault()
         void loadBranches(effectiveRepoPath)
+        void loadTags(effectiveRepoPath)
         void loadStashes(effectiveRepoPath)
         void loadWorktrees(effectiveRepoPath)
         if (activeViewRef.current === 'history') {
@@ -2299,6 +2700,7 @@ function MonoGitWorkspace() {
     handleOpenRepo,
     loadBranches,
     loadStashes,
+    loadTags,
     loadWorktrees,
     refreshHistory,
     refreshRepoStatus,
@@ -2475,6 +2877,7 @@ function MonoGitWorkspace() {
               onClick={() => {
                 if (effectiveRepoPath) {
                   void loadBranches(effectiveRepoPath, true)
+                  void loadTags(effectiveRepoPath, true)
                 }
                 setPendingSyncAction('push')
               }}
@@ -2548,6 +2951,7 @@ function MonoGitWorkspace() {
           changeCount: activeRepoChangeCount,
           worktreeCount: activeRepo ? worktrees.length : 0,
           branches: activeRepo ? branches : [],
+          tags: activeRepo ? tags : [],
           isDetached: Boolean(status?.isDetached),
           activeWorktreePath: effectiveRepoPath,
           onSelectView: setActiveView,
@@ -2558,6 +2962,9 @@ function MonoGitWorkspace() {
           onRequestCheckoutRemote: (branch) =>
             setCreateBranchRequest({ trackingRemoteBranch: branch.name }),
           onOpenBranchMenu: openBranchContextMenu,
+          onFocusTag: (tag) => void handleFocusTag(tag),
+          onRequestCreateTag: () => setCreateTagRequest({}),
+          onOpenTagMenu: openTagContextMenu,
         }}
         pageTitle={pageTitle}
         branchLabel={branchLabel}
@@ -2620,6 +3027,7 @@ function MonoGitWorkspace() {
           loadingWorktrees={loadingWorktrees}
           pendingRemoveWorktree={pendingRemoveWorktree}
           branches={branches}
+          tags={tags}
           commits={commits}
           historyHasMore={historyHasMore}
           loadingHistory={loadingHistory}
@@ -2667,13 +3075,19 @@ function MonoGitWorkspace() {
           onCancelRemoveWorktree={() => setPendingRemoveWorktree(null)}
           onPruneWorktrees={handlePruneWorktrees}
           onHistoryScopeChange={handleHistoryScopeChange}
-          onRefreshHistory={() => effectiveRepoPath && void refreshHistory(effectiveRepoPath)}
+          onRefreshHistory={() => {
+            if (!effectiveRepoPath) return
+            void refreshHistory(effectiveRepoPath)
+            void loadTags(effectiveRepoPath, true)
+          }}
           onLoadMoreHistory={() => void loadMoreHistory()}
           onSelectCommit={handleSelectCommit}
           onRequestMergeCommit={setPendingMergeTarget}
           onRequestCreateBranchFromCommit={setCreateBranchRequest}
+          onRequestCreateTagFromCommit={setCreateTagRequest}
           onOpenCommitMenu={openCommitContextMenu}
           onOpenBranchMenu={openBranchContextMenu}
+          onOpenTagMenu={openTagContextMenu}
           onCopyHash={(hash) => void handleCopyHash(hash)}
           onCopyPath={(path) => void handleCopyPath(path)}
           onRevealPath={(path) => void handleRevealPath(path)}
@@ -2683,6 +3097,7 @@ function MonoGitWorkspace() {
       <GitContextMenu
         menu={gitContextMenu}
         branches={branches}
+        tags={tags}
         currentBranch={branchLabel ?? 'HEAD'}
         isDetached={Boolean(status?.isDetached)}
         activeWorktreePath={effectiveRepoPath}
@@ -2709,6 +3124,12 @@ function MonoGitWorkspace() {
         onCheckoutCommit={(commit) => void handleCheckoutCommit(commit)}
         onCopyHash={(hash) => void handleCopyHash(hash)}
         onCopySubject={(subject) => void handleCopySubject(subject)}
+        onFocusTag={(tag) => void handleFocusTag(tag)}
+        onPushTag={(tagName) => void handlePushTag(tagName)}
+        onRequestDeleteTag={setPendingDeleteTag}
+        onCheckoutTag={(tag) => void handleCheckoutTag(tag)}
+        onCopyTagName={(tagName) => void handleCopyTagName(tagName)}
+        onRequestCreateTag={setCreateTagRequest}
       />
 
       <CreateBranchDialog
@@ -2720,6 +3141,23 @@ function MonoGitWorkspace() {
         onSubmit={({ name, startPoint, checkout, trackingRemoteBranch }) =>
           handleCreateBranch(name, startPoint, checkout, trackingRemoteBranch)
         }
+      />
+
+      <CreateTagDialog
+        request={createTagRequest}
+        tags={tags}
+        branches={branches}
+        currentBranchLabel={branchLabel ?? 'HEAD'}
+        mutating={mutating}
+        onClose={() => setCreateTagRequest(null)}
+        onSubmit={handleCreateTag}
+      />
+
+      <DeleteTagDialog
+        tag={pendingDeleteTag}
+        mutating={mutating}
+        onClose={() => setPendingDeleteTag(null)}
+        onSubmit={handleDeleteTag}
       />
 
       <RenameBranchDialog
@@ -2785,6 +3223,7 @@ function MonoGitWorkspace() {
         action={pendingSyncAction}
         context={syncContext}
         branches={branches}
+        tags={tags}
         onCancel={() => setPendingSyncAction(null)}
         onConfirm={handleConfirmSync}
       />

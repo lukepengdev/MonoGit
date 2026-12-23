@@ -175,20 +175,29 @@ export const MAX_BRANCH_LOCATE_PAGES = 10
 
 export interface BranchCommitTarget {
   branchName?: string | null
+  tagName?: string | null
   isRemote?: boolean
   commitHash?: string | null
   isDetached?: boolean
 }
 
-/** 按「分支引用 -> 提交哈希（含短哈希前缀）-> 默认 HEAD」优先级在已加载提交列表中定位目标提交。 */
+/** 按「标签引用 / 分支引用 -> 提交哈希（含短哈希前缀）-> 默认 HEAD」优先级在已加载提交列表中定位目标提交。 */
 export function resolveBranchTargetCommit(
   commits: readonly CommitSummary[],
   target: BranchCommitTarget,
 ): CommitSummary | null {
   if (commits.length === 0) return null
 
+  const tagName = target.tagName?.trim() ?? ''
   const branchName = target.branchName?.trim() ?? ''
   const rawCommitHash = target.commitHash?.trim() ?? ''
+
+  if (tagName) {
+    const tagMatch = commits.find((commit) =>
+      commit.refs.some((ref) => ref.kind === 'tag' && ref.name === tagName),
+    )
+    if (tagMatch) return tagMatch
+  }
 
   if (branchName) {
     if (target.isRemote) {
@@ -223,7 +232,7 @@ export function resolveBranchTargetCommit(
     if (hashMatch) return hashMatch
   }
 
-  if (branchName || rawCommitHash) {
+  if (tagName || branchName || rawCommitHash) {
     return null
   }
 

@@ -10,6 +10,7 @@ import {
   MoreHorizontal,
   RefreshCw,
   Search,
+  Tag,
   X,
 } from 'lucide-react'
 import { Button, EmptyState, Kbd, Tooltip, hasOpenDialog } from '@/components/ui'
@@ -19,16 +20,20 @@ import type {
   CommitFileChange,
   CommitRef,
   CommitSummary,
+  TagInfo,
 } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { computeCommitAncestors, resolveHeadCommitHash } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
+import type { CreateTagDialogRequest } from './TagDialogs'
+import { formatTagTooltip } from './tag-helpers'
 import {
   buildTimelineItems,
   computeCommitGraph,
   formatCompactCommitDate,
   formatRelativeTime,
   laneColorVar,
+  sortCommitRefsForDisplay,
   splitCommitSubject,
   type CommitDayBucket,
   type GraphEdge,
@@ -52,6 +57,7 @@ export interface HistoryScrollRequest {
 
 export interface HistoryViewProps {
   branches: readonly BranchInfo[]
+  tags?: readonly TagInfo[]
   currentBranch: string
   isDetached: boolean
   commits: readonly CommitSummary[]
@@ -74,6 +80,7 @@ export interface HistoryViewProps {
   onOpenReview: (mode: CommitReviewDisplayMode, fileIndex: number) => void
   onRequestMergeCommit: (target: MergeRequestTarget) => void
   onRequestCreateBranchFromCommit: (req: CreateBranchDialogRequest) => void
+  onRequestCreateTagFromCommit?: (req: CreateTagDialogRequest) => void
   onOpenCommitMenu: (
     commit: CommitSummary,
     clientX: number,
@@ -82,6 +89,12 @@ export interface HistoryViewProps {
   ) => void
   onOpenBranchMenu: (
     branch: BranchInfo,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
+  onOpenTagMenu?: (
+    tag: TagInfo,
     clientX: number,
     clientY: number,
     triggerEl: HTMLElement | null,
@@ -225,6 +238,7 @@ function DayHeaderLabel({ bucket }: { bucket: CommitDayBucket }) {
  */
 export function HistoryView({
   branches,
+  tags = [],
   currentBranch,
   isDetached,
   commits,
@@ -247,8 +261,10 @@ export function HistoryView({
   onOpenReview,
   onRequestMergeCommit,
   onRequestCreateBranchFromCommit,
+  onRequestCreateTagFromCommit,
   onOpenCommitMenu,
   onOpenBranchMenu,
+  onOpenTagMenu,
   onCopyHash,
 }: HistoryViewProps) {
   const { locale, t } = useI18n()
@@ -301,6 +317,14 @@ export function HistoryView({
     [commits, headHash],
   )
 
+  const tagByName = useMemo(() => {
+    const map = new Map<string, TagInfo>()
+    for (const tag of tags) {
+      map.set(tag.name, tag)
+    }
+    return map
+  }, [tags])
+
   const findBranchForRef = (refItem: CommitRef): BranchInfo | null => {
     if (refItem.kind === 'tag') return null
     if (refItem.kind === 'head' && refItem.name === 'HEAD') return null
@@ -308,6 +332,21 @@ export function HistoryView({
       return branches.find((b) => b.isRemote && b.name === refItem.name) ?? null
     }
     return branches.find((b) => !b.isRemote && b.name === refItem.name) ?? null
+  }
+
+  const findTagForRef = (refItem: CommitRef, commit: CommitSummary): TagInfo | null => {
+    if (refItem.kind !== 'tag') return null
+    return (
+      tagByName.get(refItem.name) ?? {
+        name: refItem.name,
+        commitHash: commit.hash,
+        shortHash: commit.shortHash,
+        isAnnotated: false,
+        message: '',
+        taggerName: '',
+        createdAt: commit.authoredAt,
+      }
+    )
   }
 
   const selectedIsAncestor = selectedCommit ? headAncestors.has(selectedCommit.hash) : true
@@ -767,7 +806,8 @@ export function HistoryView({
                 const isSelected = selectedCommit?.hash === commit.hash
                 const { prefix, rest } = splitCommitSubject(commit.subject)
                 const hasHeadRef = commit.refs.some((r) => r.kind === 'head')
-                const visibleRefs = commit.refs.slice(0, 2)
+                const orderedRefs = sortCommitRefsForDisplay(commit.refs)
+                const visibleRefs = orderedRefs.slice(0, 3)
 
                 return (
                   <div
@@ -844,12 +884,15 @@ export function HistoryView({
 
                         {visibleRefs.map((refItem) => {
                           const matchedBranch = findBranchForRef(refItem)
+                          const matchedTag = findTagForRef(refItem, commit)
+                          const canOpenTagMenu = Boolean(matchedTag && onOpenTagMenu)
                           return (
                             <CommitRefPill
                               key={`${refItem.kind}:${refItem.name}`}
                               refItem={refItem}
+                              title={matchedTag ? formatTagTooltip(matchedTag) : undefined}
                               maxWidthClass="max-w-[120px]"
-                              interactive={Boolean(matchedBranch)}
+                              interactive={Boolean(matchedBranch || canOpenTagMenu)}
                               onContextMenu={
                                 matchedBranch
                                   ? (event) => {
@@ -862,18 +905,32 @@ export function HistoryView({
                                         event.currentTarget,
                                       )
                                     }
-                                  : undefined
+                                  : matchedTag && onOpenTagMenu
+                                    ? (event) => {
+                                        event.preventDefault()
+                                        event.stopPropagation()
+                                        onOpenTagMenu(
+                                          matchedTag,
+                                          event.clientX,
+                                          event.clientY,
+                                          event.currentTarget,
+                                        )
+                                      }
+                                    : undefined
                               }
                             />
                           )
                         })}
 
-                        {commit.refs.length > 2 && (
+                        {orderedRefs.length > 3 && (
                           <span
-                            title={commit.refs.map((r) => r.name).join(', ')}
+                            title={orderedRefs
+                              .slice(3)
+                              .map((r) => r.name)
+                              .join(', ')}
                             className="type-badge shrink-0 rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface-raised)] px-1.5 font-mono text-[var(--text-tertiary)]"
                           >
-                            +{commit.refs.length - 2}
+                            +{orderedRefs.length - 3}
                           </span>
                         )}
                       </span>
@@ -930,13 +987,16 @@ export function HistoryView({
             {/* 顶部提交信息卡 */}
             <div className="shrink-0 rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)] p-4">
               <div className="flex flex-wrap items-center gap-1.5">
-                {selectedCommit.refs.map((refItem) => {
+                {sortCommitRefsForDisplay(selectedCommit.refs).map((refItem) => {
                   const matchedBranch = findBranchForRef(refItem)
+                  const matchedTag = findTagForRef(refItem, selectedCommit)
+                  const canOpenTagMenu = Boolean(matchedTag && onOpenTagMenu)
                   return (
                     <CommitRefPill
                       key={`insp-${refItem.kind}:${refItem.name}`}
                       refItem={refItem}
-                      interactive={Boolean(matchedBranch)}
+                      title={matchedTag ? formatTagTooltip(matchedTag) : undefined}
+                      interactive={Boolean(matchedBranch || canOpenTagMenu)}
                       onContextMenu={
                         matchedBranch
                           ? (event) => {
@@ -949,7 +1009,18 @@ export function HistoryView({
                                 event.currentTarget,
                               )
                             }
-                          : undefined
+                          : matchedTag && onOpenTagMenu
+                            ? (event) => {
+                                event.preventDefault()
+                                event.stopPropagation()
+                                onOpenTagMenu(
+                                  matchedTag,
+                                  event.clientX,
+                                  event.clientY,
+                                  event.currentTarget,
+                                )
+                              }
+                            : undefined
                       }
                     />
                   )
@@ -1053,6 +1124,27 @@ export function HistoryView({
                 >
                   {t('workspace.history.createBranchAction')}
                 </Button>
+
+                {onRequestCreateTagFromCommit && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={mutating}
+                    className="h-7 px-2.5 type-meta"
+                    leftIcon={<Tag className="h-3 w-3" strokeWidth={1.65} />}
+                    onClick={() =>
+                      onRequestCreateTagFromCommit({
+                        target: selectedCommit.hash,
+                        targetLabel: t('branch.create.startCommitOption', {
+                          hash: selectedCommit.shortHash,
+                          subject: selectedCommit.subject,
+                        }),
+                      })
+                    }
+                  >
+                    {t('workspace.history.createTagAction')}
+                  </Button>
+                )}
 
                 <Tooltip
                   content={

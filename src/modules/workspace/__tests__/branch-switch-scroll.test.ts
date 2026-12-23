@@ -55,6 +55,13 @@ const tauriMocks = vi.hoisted(() => ({
   repoStatus: vi.fn<(path: string) => Promise<RepoStatus>>(),
   repoStatusSummary: vi.fn(async () => []),
   repoBranches: vi.fn<(path: string) => Promise<BranchInfo[]>>(async () => []),
+  repoTags: vi.fn(async () => []),
+  repoCreateTag: vi.fn(async () => {}),
+  repoDeleteTag: vi.fn(async () => {}),
+  repoPushTag: vi.fn(async () => ({ action: 'push-tag', summary: '' })),
+  repoPushTags: vi.fn(async () => ({ action: 'push-tags', summary: '' })),
+  repoDeleteRemoteTag: vi.fn(async () => ({ action: 'delete-remote-tag', summary: '' })),
+  repoCommitDetail: vi.fn(async () => null),
   repoStashList: vi.fn(async () => []),
   repoWorktrees: vi.fn<(path: string) => Promise<WorktreeInfo[]>>(async () => []),
   repoLogPage: vi.fn<

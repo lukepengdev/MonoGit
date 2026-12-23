@@ -14,10 +14,12 @@ import type {
   RepoStatus,
   StashEntry,
   StatusFile,
+  TagInfo,
   WorktreeAddMode,
   WorktreeInfo,
 } from '@/lib/tauri'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
+import type { CreateTagDialogRequest } from './TagDialogs'
 import { ChangesListPane } from './ChangesListPane'
 import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
 import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
@@ -55,6 +57,7 @@ export interface WorkspaceViewProps {
   loadingWorktrees: boolean
   pendingRemoveWorktree: WorktreeInfo | null
   branches: readonly BranchInfo[]
+  tags?: readonly TagInfo[]
   commits: readonly CommitSummary[]
   historyHasMore: boolean
   loadingHistory: boolean
@@ -107,6 +110,7 @@ export interface WorkspaceViewProps {
   onSelectCommit: (commit: CommitSummary) => void
   onRequestMergeCommit: (target: MergeRequestTarget) => void
   onRequestCreateBranchFromCommit: (req: CreateBranchDialogRequest) => void
+  onRequestCreateTagFromCommit?: (req: CreateTagDialogRequest) => void
   onOpenCommitMenu: (
     commit: CommitSummary,
     clientX: number,
@@ -115,6 +119,12 @@ export interface WorkspaceViewProps {
   ) => void
   onOpenBranchMenu: (
     branch: BranchInfo,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
+  onOpenTagMenu?: (
+    tag: TagInfo,
     clientX: number,
     clientY: number,
     triggerEl: HTMLElement | null,
@@ -152,6 +162,7 @@ export function WorkspaceView({
   loadingWorktrees,
   pendingRemoveWorktree,
   branches,
+  tags = [],
   commits,
   historyHasMore,
   loadingHistory,
@@ -200,8 +211,10 @@ export function WorkspaceView({
   onSelectCommit,
   onRequestMergeCommit,
   onRequestCreateBranchFromCommit,
+  onRequestCreateTagFromCommit,
   onOpenCommitMenu,
   onOpenBranchMenu,
+  onOpenTagMenu,
   onCopyHash,
   onCopyPath,
   onRevealPath,
@@ -315,6 +328,7 @@ export function WorkspaceView({
       {activeView === 'history' ? (
         <HistoryView
           branches={branches}
+          tags={tags}
           currentBranch={currentBranchLabel}
           isDetached={Boolean(status?.isDetached)}
           commits={commits}
@@ -337,8 +351,10 @@ export function WorkspaceView({
           onOpenReview={onOpenHistoryReview}
           onRequestMergeCommit={onRequestMergeCommit}
           onRequestCreateBranchFromCommit={onRequestCreateBranchFromCommit}
+          onRequestCreateTagFromCommit={onRequestCreateTagFromCommit}
           onOpenCommitMenu={onOpenCommitMenu}
           onOpenBranchMenu={onOpenBranchMenu}
+          onOpenTagMenu={onOpenTagMenu}
           onCopyHash={onCopyHash}
         />
       ) : activeView === 'worktrees' ? (

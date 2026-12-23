@@ -124,6 +124,16 @@ export interface CommitRef {
   kind: 'head' | 'local' | 'remote' | 'tag'
 }
 
+export interface TagInfo {
+  name: string
+  commitHash: string
+  shortHash: string
+  isAnnotated: boolean
+  message: string
+  taggerName: string
+  createdAt: number
+}
+
 export interface CommitSummary {
   hash: string
   shortHash: string
@@ -1055,6 +1065,66 @@ export async function repoWorktreeRemove(
 export async function repoWorktreePrune(path: string): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_worktree_prune', { path })
+}
+
+export async function repoTags(path: string): Promise<TagInfo[]> {
+  if (!isTauriRuntime()) {
+    return []
+  }
+  return invoke<TagInfo[]>('repo_tags', { path })
+}
+
+export async function repoCreateTag(
+  path: string,
+  name: string,
+  target?: string,
+  message?: string,
+  force = false,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_create_tag', {
+    path,
+    name,
+    target: target ?? null,
+    message: message ?? null,
+    force,
+  })
+}
+
+export async function repoDeleteTag(path: string, name: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_delete_tag', { path, name })
+}
+
+export async function repoPushTag(path: string, name: string): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'push-tag', summary: '' }
+  }
+  return invoke<SyncResult>('repo_push_tag', { path, name })
+}
+
+export async function repoPushTags(path: string): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'push-tags', summary: '' }
+  }
+  return invoke<SyncResult>('repo_push_tags', { path })
+}
+
+export async function repoDeleteRemoteTag(path: string, name: string): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'delete-remote-tag', summary: '' }
+  }
+  return invoke<SyncResult>('repo_delete_remote_tag', { path, name })
+}
+
+export async function repoCommitDetail(
+  path: string,
+  hash: string,
+): Promise<CommitSummary | null> {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  return invoke<CommitSummary | null>('repo_commit_detail', { path, hash })
 }
 
 export async function onRepoChanged(

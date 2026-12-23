@@ -10,13 +10,16 @@ import {
   GitPullRequestDraft,
   MoreHorizontal,
   Plus,
+  Search,
+  Tag,
   X,
 } from 'lucide-react'
 import { Kbd, OverlayScrollArea, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import type { BranchInfo } from '@/lib/tauri'
+import type { BranchInfo, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { partitionBranches } from '@/modules/workspace/branch-helpers'
+import { filterTags, formatTagTooltip } from '@/modules/workspace/tag-helpers'
 
 export type WorkspaceViewId = 'changes' | 'history' | 'worktrees'
 
@@ -26,6 +29,7 @@ export interface SidebarProps {
   changeCount?: number
   worktreeCount?: number
   branches?: readonly BranchInfo[]
+  tags?: readonly TagInfo[]
   isDetached?: boolean
   activeWorktreePath?: string | null
   onSelectView: (view: WorkspaceViewId) => void
@@ -40,6 +44,14 @@ export interface SidebarProps {
     clientY: number,
     triggerEl: HTMLElement | null,
   ) => void
+  onFocusTag?: (tag: TagInfo) => void
+  onRequestCreateTag?: () => void
+  onOpenTagMenu?: (
+    tag: TagInfo,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
   mobileOpen?: boolean
   onMobileClose?: () => void
 }
@@ -50,6 +62,7 @@ function SidebarContent({
   changeCount = 0,
   worktreeCount = 0,
   branches = [],
+  tags = [],
   isDetached = false,
   activeWorktreePath = null,
   onSelectView,
@@ -59,6 +72,9 @@ function SidebarContent({
   onRequestCreateBranch,
   onRequestCheckoutRemote,
   onOpenBranchMenu,
+  onFocusTag,
+  onRequestCreateTag,
+  onOpenTagMenu,
   showCloseButton = false,
   onClose,
 }: Omit<SidebarProps, 'mobileOpen' | 'onMobileClose'> & {
@@ -69,11 +85,26 @@ function SidebarContent({
   const [branchesCollapsed, setBranchesCollapsed] = useState(false)
   const [localBranchesCollapsed, setLocalBranchesCollapsed] = useState(false)
   const [remoteBranchesCollapsed, setRemoteBranchesCollapsed] = useState(false)
+  const [tagsCollapsed, setTagsCollapsed] = useState(false)
+  const [tagQuery, setTagQuery] = useState('')
+  const [showAllTags, setShowAllTags] = useState(false)
 
   const { local: localBranches, remote: remoteBranches } = useMemo(
     () => partitionBranches(branches),
     [branches],
   )
+
+  const effectiveTagQuery = tags.length > 10 ? tagQuery : ''
+  const filteredTags = useMemo(
+    () => filterTags(tags, effectiveTagQuery),
+    [tags, effectiveTagQuery],
+  )
+  const isTagFiltered = effectiveTagQuery.trim().length > 0
+  const visibleTags = useMemo(
+    () => (showAllTags || isTagFiltered ? filteredTags : filteredTags.slice(0, 20)),
+    [filteredTags, isTagFiltered, showAllTags],
+  )
+  const hasMoreTags = !isTagFiltered && filteredTags.length > 20
 
   const viewItems: readonly {
     id: WorkspaceViewId
@@ -485,6 +516,194 @@ function SidebarContent({
                       </ul>
                     )}
                   </div>
+                )}
+              </div>
+            )
+          )}
+        </div>
+      )}
+
+      {/* 标签折叠树 */}
+      {hasActiveRepo && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between px-2">
+            <button
+              type="button"
+              onClick={() => setTagsCollapsed((prev) => !prev)}
+              aria-expanded={!tagsCollapsed}
+              className="focus-ring inline-flex min-w-0 items-center gap-1 rounded-[var(--radius-xs)] px-1 py-0.5 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              {tagsCollapsed ? (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+              )}
+              <span className="type-meta truncate font-medium">
+                {t('shell.sidebar.tagsTitle')}
+              </span>
+              <span className="type-meta-mono text-[var(--text-quaternary)]">
+                {tags.length}
+              </span>
+            </button>
+
+            {onRequestCreateTag && (
+              <Tooltip content={t('shell.sidebar.newTagTooltip')} side="right">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRequestCreateTag()
+                    onClose?.()
+                  }}
+                  aria-label={t('shell.sidebar.newTagTooltip')}
+                  className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.65} />
+                </button>
+              </Tooltip>
+            )}
+          </div>
+
+          {!tagsCollapsed && (
+            tags.length === 0 ? (
+              <div className="px-3 py-1.5">
+                <span className="type-meta text-[var(--text-quaternary)]">
+                  {t('shell.sidebar.emptyTags')}
+                </span>
+              </div>
+            ) : (
+              <div className="space-y-1.5 pl-1">
+                {tags.length > 10 && (
+                  <div className="px-1">
+                    <div className="flex h-7 items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--surface)] px-2 focus-within:border-[var(--border-hover)]">
+                      <Search
+                        aria-hidden="true"
+                        className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <input
+                        type="text"
+                        value={tagQuery}
+                        onChange={(event) => setTagQuery(event.target.value)}
+                        placeholder={t('shell.sidebar.filterTagsPlaceholder')}
+                        aria-label={t('shell.sidebar.filterTagsPlaceholder')}
+                        className="type-meta w-full min-w-0 bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] outline-none"
+                      />
+                      {tagQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setTagQuery('')}
+                          aria-label={t('shell.sidebar.clearTagFilter')}
+                          className="focus-ring inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-2xs)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <X className="h-3 w-3" strokeWidth={1.75} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {visibleTags.length === 0 ? (
+                  <div className="px-2 py-1.5">
+                    <span className="type-meta text-[var(--text-quaternary)]">
+                      {t('shell.sidebar.noMatchingTags')}
+                    </span>
+                  </div>
+                ) : (
+                  <ul className="space-y-0.5" role="list">
+                    {visibleTags.map((tag) => (
+                      <li key={`sb-t:${tag.name}`} className="group relative flex items-center">
+                        <button
+                          type="button"
+                          title={formatTagTooltip(tag)}
+                          aria-haspopup="menu"
+                          onClick={() => {
+                            onFocusTag?.(tag)
+                            onClose?.()
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.shiftKey && event.key === 'F10') {
+                              event.preventDefault()
+                              const rect = event.currentTarget.getBoundingClientRect()
+                              onOpenTagMenu?.(
+                                tag,
+                                rect.right + 4,
+                                rect.bottom + 4,
+                                event.currentTarget,
+                              )
+                            }
+                          }}
+                          onContextMenu={(event) => {
+                            event.preventDefault()
+                            event.stopPropagation()
+                            onOpenTagMenu?.(
+                              tag,
+                              event.clientX,
+                              event.clientY,
+                              event.currentTarget,
+                            )
+                          }}
+                          className="focus-ring flex min-h-7 w-full items-start justify-between gap-1.5 rounded-[var(--radius-xs)] border border-transparent bg-transparent px-2 py-1 pr-7 text-left text-[var(--text-secondary)] transition-[color,background-color,border-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <span className="flex min-w-0 flex-1 items-start gap-1.5">
+                            <Tag
+                              aria-hidden="true"
+                              className="mt-[3px] h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="type-compact min-w-0 flex-1 font-mono [overflow-wrap:anywhere]">
+                              {tag.name}
+                            </span>
+                          </span>
+
+                          {tag.shortHash && (
+                            <span className="mt-[1px] shrink-0 type-meta-mono text-[var(--text-quaternary)]">
+                              {tag.shortHash}
+                            </span>
+                          )}
+                        </button>
+
+                        <Tooltip
+                          content={t('shell.sidebar.tagActionsAria', {
+                            name: tag.name,
+                          })}
+                          side="right"
+                        >
+                          <button
+                            type="button"
+                            aria-haspopup="menu"
+                            aria-label={t('shell.sidebar.tagActionsAria', {
+                              name: tag.name,
+                            })}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              const rect = event.currentTarget.getBoundingClientRect()
+                              onOpenTagMenu?.(
+                                tag,
+                                rect.right + 4,
+                                rect.bottom + 4,
+                                event.currentTarget,
+                              )
+                            }}
+                            className="focus-ring absolute right-1 top-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 cursor-pointer"
+                          >
+                            <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
+                          </button>
+                        </Tooltip>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {hasMoreTags && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllTags((prev) => !prev)}
+                    className="focus-ring type-meta w-full rounded-[var(--radius-xs)] px-2 py-1 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    {showAllTags
+                      ? t('shell.sidebar.collapseTagsList')
+                      : t('shell.sidebar.showAllTags', { count: filteredTags.length })}
+                  </button>
                 )}
               </div>
             )
