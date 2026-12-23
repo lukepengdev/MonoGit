@@ -1378,7 +1378,7 @@ export function ChangesReviewPane({
   return (
     <div ref={paneRootRef} className="flex min-h-0 min-w-0 flex-1 bg-[var(--bg)]">
       {/* 主审阅滚动区 + 吸顶文件头覆盖层 */}
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {ignoreWhitespace && (
           <IgnoreWhitespaceLockBanner
             onDisable={
@@ -1388,8 +1388,9 @@ export function ChangesReviewPane({
             }
           />
         )}
-        {allFind.open && rows.length > 0 && (
-          <div className="absolute right-4 top-3 z-30">
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {allFind.open && rows.length > 0 && (
+            <div className="absolute right-4 top-3 z-30">
             <DiffFindBar
               query={allFind.query}
               caseSensitive={allFind.caseSensitive}
@@ -1909,6 +1910,7 @@ export function ChangesReviewPane({
               )}
             </div>
           )}
+          </div>
         </div>
       </div>
 

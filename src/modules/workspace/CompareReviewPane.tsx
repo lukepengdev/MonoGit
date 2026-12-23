@@ -21,7 +21,6 @@ import type { CompareSummary } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import {
-  activeFileIndexAt,
   autoCollapseReason,
   buildReviewRows,
   computeDefaultExpandedPaths,
@@ -30,7 +29,10 @@ import {
   resolveReviewFileStep,
   type CollapseReason,
 } from './commit-review-helpers'
-import { buildCompareSessionKey } from './compare-helpers'
+import {
+  buildCompareSessionKey,
+  summarizeCompareFiles,
+} from './compare-helpers'
 import { resolveCompareContextSource } from './diff-context-expand'
 import { DiffFileMetaBadges } from './DiffDisplayOptions'
 import { DiffFindBar } from './DiffFindBar'
@@ -116,10 +118,12 @@ export function CompareReviewPane({
   onRevealPath,
 }: CompareReviewPaneProps) {
   const { t } = useI18n()
-  const { codeFontSize } = useTheme()
+  const { codeFontSize, uiFontSize } = useTheme()
   const shortcuts = useShortcuts()
   const lineHeight = codeRowHeight(codeFontSize)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const headerRef = useRef<HTMLDivElement>(null)
+  const [headerHeight, setHeaderHeight] = useState(0)
   const [imageMode, setImageMode] = useImageCompareMode()
   const [svgSourcePaths, setSvgSourcePaths] = useState<Set<string>>(() => new Set())
   const [copiedPath, setCopiedPath] = useState<string | null>(null)
@@ -133,6 +137,7 @@ export function CompareReviewPane({
     ignoreWhitespace,
   )
   const baseObjectRef = summary.mergeBaseHash ?? summary.baseRef
+  const stats = useMemo(() => summarizeCompareFiles(summary.files), [summary.files])
 
   const origPathByPath = useMemo(() => {
     const map = new Map<string, string | null>()
@@ -168,7 +173,7 @@ export function CompareReviewPane({
     repoPath,
   )
 
-  const { rows, fileHeaderIndexes, fileEndIndexes } = useMemo(
+  const { rows, fileHeaderIndexes } = useMemo(
     () =>
       buildReviewRows({
         commitHash: sessionKey,
@@ -196,47 +201,15 @@ export function CompareReviewPane({
   const suppressAnchorRef = useRef(false)
   const lockedActiveRef = useRef<{ fileIndex: number; scrollTop: number } | null>(null)
 
-  const captureAnchor = useCallback(
-    (fallbackIndex?: number) => {
-      const scroller = scrollRef.current
-      if (!scroller) return
-      const offset = scroller.scrollTop
-      const targetIdx =
-        fallbackIndex !== undefined
-          ? fallbackIndex
-          : Math.max(
-              0,
-              activeFileIndexAt(fileHeaderIndexes, Math.floor((offset + 48) / lineHeight)),
-            )
-      const headerRowIdx = fileHeaderIndexes[targetIdx]
-      const targetFile = summary.files[targetIdx]
-      if (headerRowIdx === undefined || !targetFile) return
-      const rowOffset = headerRowIdx * lineHeight
-      anchorRef.current = {
-        filePath: targetFile.path,
-        ratio: Math.max(0, offset - rowOffset),
-      }
-    },
-    [fileHeaderIndexes, lineHeight, summary.files],
-  )
+  const allExpanded =
+    summary.files.length > 0 && summary.files.every((file) => expanded.has(file.path))
 
-  const handleToggleFile = useCallback(
-    (fileIndex: number) => {
-      const file = summary.files[fileIndex]
-      if (!file) return
-      captureAnchor(fileIndex)
-      setExpanded((prev) => {
-        const next = new Set(prev)
-        if (next.has(file.path)) {
-          next.delete(file.path)
-        } else {
-          next.add(file.path)
-        }
-        return next
-      })
-    },
-    [captureAnchor, summary.files],
-  )
+  const handleToggleExpandAll = useCallback(() => {
+    suppressAnchorRef.current = true
+    setExpanded(
+      allExpanded ? new Set() : new Set(summary.files.map((file) => file.path)),
+    )
+  }, [allExpanded, summary.files])
 
   const handleToggleSvgSource = useCallback((path: string) => {
     setSvgSourcePaths((prev) => {
@@ -257,6 +230,7 @@ export function CompareReviewPane({
 
   const virtualizer = useVirtualizer({
     count: rows.length,
+    scrollMargin: headerHeight,
     getScrollElement: () => scrollRef.current,
     getItemKey: (index) => rows[index]?.key ?? index,
     estimateSize: (index) => {
@@ -285,6 +259,55 @@ export function CompareReviewPane({
     overscan: 16,
   })
 
+  const captureAnchor = useCallback(
+    (fallbackIndex?: number) => {
+      const scroller = scrollRef.current
+      if (!scroller) return
+      virtualizer.getTotalSize()
+      const cache = virtualizer.measurementsCache
+      const offset = scroller.scrollTop
+      let targetIdx = fallbackIndex ?? -1
+      if (targetIdx < 0 && fileHeaderIndexes.length > 0) {
+        targetIdx = 0
+        for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
+          const start = cache[fileHeaderIndexes[i]]?.start ?? 0
+          if (start <= offset + 48) {
+            targetIdx = i
+          } else {
+            break
+          }
+        }
+      }
+      const headerRowIdx = targetIdx >= 0 ? fileHeaderIndexes[targetIdx] : undefined
+      const targetFile = targetIdx >= 0 ? summary.files[targetIdx] : undefined
+      if (headerRowIdx === undefined || !targetFile) return
+      const start = cache[headerRowIdx]?.start ?? 0
+      anchorRef.current = {
+        filePath: targetFile.path,
+        ratio: Math.max(0, offset - start),
+      }
+    },
+    [fileHeaderIndexes, summary.files, virtualizer],
+  )
+
+  const handleToggleFile = useCallback(
+    (fileIndex: number) => {
+      const file = summary.files[fileIndex]
+      if (!file) return
+      captureAnchor(fileIndex)
+      setExpanded((prev) => {
+        const next = new Set(prev)
+        if (next.has(file.path)) {
+          next.delete(file.path)
+        } else {
+          next.add(file.path)
+        }
+        return next
+      })
+    },
+    [captureAnchor, summary.files],
+  )
+
   const allFind = useDiffFindController({
     diffMode,
     unifiedRows: diffMode === 'unified' ? rows : [],
@@ -304,20 +327,25 @@ export function CompareReviewPane({
     allFind.openFind()
   }, [allFind, findRequest])
 
-  useEffect(() => {
-    if (!isVisible || !allFind.open) return
-    const handleEscCapture = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
-      allFind.closeFind()
-    }
-    window.addEventListener('keydown', handleEscCapture, true)
-    return () => window.removeEventListener('keydown', handleEscCapture, true)
-  }, [allFind, isVisible])
-
   const virtualItems = virtualizer.getVirtualItems()
   const totalListSize = virtualizer.getTotalSize()
+
+  const measureHeaderAndScrollbar = useCallback(() => {
+    const headerEl = headerRef.current
+    const scroller = scrollRef.current
+    if (headerEl) {
+      const nextHeight = headerEl.offsetHeight
+      setHeaderHeight((prev) => (prev === nextHeight ? prev : nextHeight))
+    }
+    if (scroller) {
+      const nextScrollbar = Math.max(0, scroller.offsetWidth - scroller.clientWidth)
+      setScrollbarWidth((prev) => (prev === nextScrollbar ? prev : nextScrollbar))
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    measureHeaderAndScrollbar()
+  }, [measureHeaderAndScrollbar, sessionKey, summary.files.length, uiFontSize, diffMode, rows.length])
 
   useLayoutEffect(() => {
     virtualizer.measure()
@@ -332,6 +360,7 @@ export function CompareReviewPane({
     if (scroller) {
       scroller.scrollTop = 0
     }
+    setScrollTop(0)
   }, [sessionKey])
 
   useLayoutEffect(() => {
@@ -347,7 +376,9 @@ export function CompareReviewPane({
     const fileIndex = summary.files.findIndex((f) => f.path === anchor.filePath)
     const rowIdx = fileIndex >= 0 ? fileHeaderIndexes[fileIndex] : undefined
     if (rowIdx === undefined) return
-    const targetTop = virtualizer.getOffsetForIndex(rowIdx, 'start')?.[0]
+    const targetTop =
+      virtualizer.measurementsCache[rowIdx]?.start ??
+      virtualizer.getOffsetForIndex(rowIdx, 'start')?.[0]
     if (targetTop !== undefined) {
       scroller.scrollTop = Math.max(0, targetTop + anchor.ratio)
     }
@@ -361,8 +392,12 @@ export function CompareReviewPane({
       const row = rows[item.index]
       if (!row || !('fileIndex' in row)) continue
       const file = summary.files[row.fileIndex]
-      if (!file || !expanded.has(file.path) || isImagePath(file.path)) continue
-      if (isVectorImage(file.path) && !activeSvgSourcePaths.has(file.path)) continue
+      if (!file || !expanded.has(file.path)) continue
+      if (isBinaryCommitFile(file)) continue
+      const showImage =
+        isImagePath(file.path) &&
+        !(isVectorImage(file.path) && activeSvgSourcePaths.has(file.path))
+      if (showImage) continue
       toEnsure.add(file.path)
     }
     if (toEnsure.size > 0) {
@@ -371,7 +406,10 @@ export function CompareReviewPane({
   }, [activeSvgSourcePaths, ensureLoaded, expanded, rows, summary.files, virtualItems])
 
   const rowOffset = useCallback(
-    (rowIdx: number) => virtualizer.getOffsetForIndex(rowIdx, 'start')?.[0] ?? 0,
+    (rowIdx: number) =>
+      virtualizer.measurementsCache[rowIdx]?.start ??
+      virtualizer.getOffsetForIndex(rowIdx, 'start')?.[0] ??
+      0,
     [virtualizer],
   )
 
@@ -379,22 +417,21 @@ export function CompareReviewPane({
   const [scrollbarWidth, setScrollbarWidth] = useState(0)
 
   useEffect(() => {
+    const headerEl = headerRef.current
     const el = scrollRef.current
-    if (!el) return
-    const syncWidth = () => {
-      const w = Math.max(0, el.offsetWidth - el.clientWidth)
-      setScrollbarWidth((prev) => (prev === w ? prev : w))
-    }
-    syncWidth()
-    const observer = new ResizeObserver(syncWidth)
-    observer.observe(el)
+    if (!headerEl && !el) return
+    if (typeof ResizeObserver === 'undefined') return
+    measureHeaderAndScrollbar()
+    const observer = new ResizeObserver(measureHeaderAndScrollbar)
+    if (headerEl) observer.observe(headerEl)
+    if (el) observer.observe(el)
     return () => observer.disconnect()
-  }, [rows.length])
+  }, [measureHeaderAndScrollbar, rows.length])
 
   const computeOverlay = useCallback(
     (top: number) => {
       if (fileHeaderIndexes.length === 0) {
-        return { activeFileIndex: 0, sticky: false, pushOffset: 0 }
+        return { activeFileIndex: -1, sticky: false, pushOffset: 0 }
       }
       const locked = lockedActiveRef.current
       if (locked && Math.abs(top - locked.scrollTop) < 6) {
@@ -407,6 +444,10 @@ export function CompareReviewPane({
       }
       if (locked && Math.abs(top - locked.scrollTop) >= 6) {
         lockedActiveRef.current = null
+      }
+      const firstFileStart = rowOffset(fileHeaderIndexes[0])
+      if (top + 24 < firstFileStart) {
+        return { activeFileIndex: -1, sticky: false, pushOffset: 0 }
       }
       let activeIdx = 0
       for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
@@ -437,7 +478,9 @@ export function CompareReviewPane({
   useEffect(() => {
     if (overlay.activeFileIndex !== lastNotifiedActiveRef.current) {
       lastNotifiedActiveRef.current = overlay.activeFileIndex
-      onActiveFileChange?.(overlay.activeFileIndex)
+      if (overlay.activeFileIndex >= 0) {
+        onActiveFileChange?.(overlay.activeFileIndex)
+      }
     }
   }, [onActiveFileChange, overlay.activeFileIndex])
 
@@ -521,9 +564,9 @@ export function CompareReviewPane({
   ])
 
   const handleCopyFilePath = useCallback(
-    (path: string) => {
-      onCopyPath(path)
-      setCopiedPath(path)
+    (absolutePath: string, fileKey: string) => {
+      onCopyPath(absolutePath)
+      setCopiedPath(fileKey)
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current)
       }
@@ -551,6 +594,7 @@ export function CompareReviewPane({
   ) => {
     const file = summary.files[fileIndex]
     if (!file) return null
+    const absolutePath = `${repoPath}/${file.path}`
     const display = formatCommitFileDisplay(file)
     const state = diffs.get(file.path)
     const loadedDiff = state?.status === 'ready' ? state.diff : null
@@ -579,8 +623,8 @@ export function CompareReviewPane({
       <div
         className={cn(
           'flex h-full items-center justify-between gap-2 border border-[var(--border)] bg-[var(--surface-raised)] px-3',
-          options?.sticky ? 'rounded-t-[var(--radius-card)]' : 'rounded-t-[var(--radius-card)]',
-          options?.showEndRadius && 'rounded-b-[var(--radius-card)]',
+          options?.sticky ? 'rounded-none border-t-0' : 'rounded-t-[var(--radius-card)]',
+          !options?.sticky && options?.showEndRadius && 'rounded-b-[var(--radius-card)]',
         )}
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -588,50 +632,57 @@ export function CompareReviewPane({
             type="button"
             onClick={() => handleToggleFile(fileIndex)}
             aria-expanded={isExpanded}
-            className="focus-ring inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            title={display.fullPath}
+            className="focus-ring flex min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-xs)] py-1 pr-2 text-left hover:bg-[var(--surface-hover)] cursor-pointer"
           >
             {isExpanded ? (
-              <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <ChevronDown
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                strokeWidth={1.75}
+              />
             ) : (
-              <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <ChevronRight
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                strokeWidth={1.75}
+              />
             )}
-          </button>
 
-          <span
-            className={cn(
-              'type-badge inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border font-mono',
-              badgeClass,
-            )}
-          >
-            {file.status}
-          </span>
-
-          <button
-            type="button"
-            onClick={() => onFocusSingleFile?.(fileIndex)}
-            className="focus-ring min-w-0 truncate rounded-[var(--radius-xs)] px-1 py-0.5 text-left hover:bg-[var(--surface-hover)] cursor-pointer"
-          >
-            <span className="type-compact-medium text-[var(--text-primary)]">
-              {display.fileName}
+            <span
+              className={cn(
+                'type-badge inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border font-mono',
+                badgeClass,
+              )}
+            >
+              {file.status}
             </span>
-            {display.dirPath && (
-              <span className="type-meta-mono ml-2 text-[var(--text-tertiary)]">
-                {display.dirPath}
+
+            <span className="min-w-0 truncate">
+              <span className="type-compact-medium text-[var(--text-primary)]">
+                {display.fileName}
+              </span>
+              {display.dirPath && (
+                <span className="type-meta-mono ml-2 text-[var(--text-tertiary)]">
+                  {display.dirPath}
+                </span>
+              )}
+            </span>
+
+            {file.origPath && (
+              <span className="type-meta-mono hidden truncate text-[var(--text-quaternary)] xl:inline">
+                ← {file.origPath}
               </span>
             )}
+
+            {collapseHint && !isExpanded && (
+              <CapsuleBadge variant="subtle" className="shrink-0">
+                {collapseHint}
+              </CapsuleBadge>
+            )}
+
+            <DiffFileMetaBadges diff={loadedDiff} />
           </button>
-
-          {file.origPath && (
-            <span className="type-meta-mono hidden truncate text-[var(--text-quaternary)] xl:inline">
-              ← {file.origPath}
-            </span>
-          )}
-
-          {collapseHint && !isExpanded && (
-            <CapsuleBadge variant="subtle">{collapseHint}</CapsuleBadge>
-          )}
-
-          <DiffFileMetaBadges diff={loadedDiff} />
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
@@ -670,7 +721,7 @@ export function CompareReviewPane({
             <button
               type="button"
               aria-label={t('topbar.copyPath')}
-              onClick={() => handleCopyFilePath(file.path)}
+              onClick={() => handleCopyFilePath(absolutePath, file.path)}
               className="focus-ring inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               {copiedPath === file.path ? (
@@ -685,30 +736,40 @@ export function CompareReviewPane({
             <button
               type="button"
               aria-label={t('topbar.revealInFinder')}
-              onClick={() => onRevealPath(file.path)}
+              onClick={() => onRevealPath(absolutePath)}
               className="focus-ring inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
             </button>
           </Tooltip>
+
+          {onFocusSingleFile && (
+            <Button
+              variant="secondary"
+              size="sm"
+              className="h-7 px-2.5 type-meta"
+              onClick={() => onFocusSingleFile(fileIndex)}
+            >
+              {t('review.focusSingleFile')}
+            </Button>
+          )}
         </div>
       </div>
     )
   }
 
-  const stickyFile = summary.files[overlay.activeFileIndex]
+  const stickyFile =
+    overlay.activeFileIndex >= 0 ? summary.files[overlay.activeFileIndex] : undefined
   const stickyExpanded = stickyFile ? expanded.has(stickyFile.path) : false
-  const stickyShowEndRadius =
-    overlay.sticky &&
-    (!stickyExpanded ||
-      (fileEndIndexes[overlay.activeFileIndex] !== undefined &&
-        fileEndIndexes[overlay.activeFileIndex] === fileHeaderIndexes[overlay.activeFileIndex]))
+
+  const totalDelta = stats.additions + stats.deletions
+  const cardWrapClass = 'h-full w-full px-4'
 
   return (
     <div className="relative flex min-h-0 flex-1 overflow-hidden">
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
         {allFind.open && (
-          <div className="pointer-events-none absolute right-5 top-3 z-30 flex justify-end">
+          <div className="absolute right-4 top-3 z-30">
             <DiffFindBar
               query={allFind.query}
               caseSensitive={allFind.caseSensitive}
@@ -740,7 +801,7 @@ export function CompareReviewPane({
                 overlay.activeFileIndex,
                 stickyExpanded,
                 autoCollapseReason(stickyFile, summary.files.length),
-                { sticky: true, showEndRadius: stickyShowEndRadius },
+                { sticky: true },
               )}
             </div>
           </div>
@@ -749,8 +810,62 @@ export function CompareReviewPane({
         <div
           ref={scrollRef}
           onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
-          className="h-full overflow-y-auto overscroll-contain px-4 pb-6 pt-3"
+          className="h-full overflow-y-auto overscroll-contain pb-6"
         >
+          <div ref={headerRef} className="w-full px-4 pb-3 pt-3">
+            <article className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-card)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="type-compact-medium font-mono text-[var(--text-primary)]">
+                  {summary.baseRef} {summary.mode === 'three-dot' ? '...' : '..'}{' '}
+                  {summary.headRef}
+                </span>
+                {summary.mergeBaseShortHash ? (
+                  <CapsuleBadge variant="subtle" mono>
+                    {t('compare.mergeBaseTag', { hash: summary.mergeBaseShortHash })}
+                  </CapsuleBadge>
+                ) : summary.mode === 'three-dot' ? (
+                  <CapsuleBadge variant="subtle">
+                    {t('compare.orphanFallbackTag')}
+                  </CapsuleBadge>
+                ) : (
+                  <CapsuleBadge variant="subtle">
+                    {t('compare.directDiffTag')}
+                  </CapsuleBadge>
+                )}
+                <span className="type-meta-mono text-[var(--text-tertiary)]">
+                  {summary.commitsTruncated
+                    ? t('compare.summaryStatsTruncated', {
+                        commits: summary.commits.length,
+                        files: summary.files.length,
+                      })
+                    : t('compare.summaryStats', {
+                        commits: summary.commits.length,
+                        files: summary.files.length,
+                      })}
+                </span>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                {totalDelta > 0 && (
+                  <span className="type-meta-mono flex items-center gap-1.5 tabular-nums">
+                    <span className="text-[var(--success)]">+{stats.additions}</span>
+                    <span className="text-[var(--danger)]">−{stats.deletions}</span>
+                  </span>
+                )}
+                {summary.files.length > 0 && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 px-2 type-meta"
+                    onClick={handleToggleExpandAll}
+                  >
+                    {allExpanded ? t('review.collapseAll') : t('review.expandAll')}
+                  </Button>
+                )}
+              </div>
+            </article>
+          </div>
+
           <div
             style={{
               height: `${totalListSize}px`,
@@ -761,6 +876,7 @@ export function CompareReviewPane({
             {virtualItems.map((vItem) => {
               const row = rows[vItem.index]
               if (!row) return null
+              const translateY = vItem.start - headerHeight
 
               if (row.type === 'file-gap') {
                 return (
@@ -772,7 +888,7 @@ export function CompareReviewPane({
                       left: 0,
                       width: '100%',
                       height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
+                      transform: `translateY(${translateY}px)`,
                     }}
                   />
                 )
@@ -788,9 +904,9 @@ export function CompareReviewPane({
                       left: 0,
                       width: '100%',
                       height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
+                      transform: `translateY(${translateY}px)`,
                     }}
-                    className="flex items-center justify-center"
+                    className="flex items-center justify-center px-4"
                   >
                     <span className="type-meta font-mono text-[var(--text-quaternary)]">
                       — {t('review.end')} —
@@ -809,18 +925,26 @@ export function CompareReviewPane({
                       left: 0,
                       width: '100%',
                       height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
+                      transform: `translateY(${translateY}px)`,
                     }}
                   >
-                    {renderFileHeader(row.fileIndex, row.expanded, row.collapseReason, {
-                      showEndRadius: row.isLastInFile,
-                    })}
+                    <div className={cardWrapClass}>
+                      {renderFileHeader(row.fileIndex, row.expanded, row.collapseReason, {
+                        showEndRadius: row.isLastInFile,
+                      })}
+                    </div>
                   </div>
                 )
               }
 
               const file = summary.files[row.fileIndex]
               if (!file) return null
+
+              const bodyCardClass = cn(
+                wordWrap ? 'min-h-full' : 'h-full',
+                'overflow-hidden border-x border-[var(--border)] bg-[var(--surface-raised)]',
+                row.isLastInFile && 'rounded-b-[var(--radius-card)] border-b',
+              )
 
               if (row.type === 'image-preview') {
                 const sources = resolveCompareImageSources(
@@ -837,34 +961,37 @@ export function CompareReviewPane({
                       left: 0,
                       width: '100%',
                       height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
+                      transform: `translateY(${translateY}px)`,
                     }}
-                    className="overflow-hidden rounded-b-[var(--radius-card)] border-x border-b border-[var(--border)] bg-[var(--surface-raised)]"
                   >
-                    {sources ? (
-                      <div className="flex h-full flex-col p-2.5">
-                        <div className="mb-2 flex items-center justify-end">
-                          <SegmentedControl
-                            value={imageMode}
-                            ariaLabel={t('workspace.image.compareAria')}
-                            options={[
-                              { value: 'side', label: t('workspace.image.modeSide') },
-                              { value: 'swipe', label: t('workspace.image.modeSwipe') },
-                              { value: 'onion', label: t('workspace.image.modeOnion') },
-                            ]}
-                            onChange={setImageMode}
-                          />
-                        </div>
-                        <div className="flex min-h-0 flex-1 overflow-hidden">
-                          <ImageCompareCanvas
-                            repoPath={repoPath}
-                            filePath={file.path}
-                            sources={sources}
-                            mode={imageMode}
-                          />
-                        </div>
+                    <div className={cardWrapClass}>
+                      <div className={bodyCardClass}>
+                        {sources ? (
+                          <div className="flex h-full flex-col p-2.5">
+                            <div className="mb-2 flex items-center justify-end">
+                              <SegmentedControl
+                                value={imageMode}
+                                ariaLabel={t('workspace.image.compareAria')}
+                                options={[
+                                  { value: 'side', label: t('workspace.image.modeSide') },
+                                  { value: 'swipe', label: t('workspace.image.modeSwipe') },
+                                  { value: 'onion', label: t('workspace.image.modeOnion') },
+                                ]}
+                                onChange={setImageMode}
+                              />
+                            </div>
+                            <div className="flex min-h-0 flex-1 overflow-hidden">
+                              <ImageCompareCanvas
+                                repoPath={repoPath}
+                                filePath={file.path}
+                                sources={sources}
+                                mode={imageMode}
+                              />
+                            </div>
+                          </div>
+                        ) : null}
                       </div>
-                    ) : null}
+                    </div>
                   </div>
                 )
               }
@@ -879,35 +1006,40 @@ export function CompareReviewPane({
                       left: 0,
                       width: '100%',
                       height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
+                      transform: `translateY(${translateY}px)`,
                     }}
-                    className={cn(
-                      'flex items-center justify-between gap-3 border-x border-b border-[var(--border)] bg-[var(--surface-raised)] px-4',
-                      row.isLastInFile && 'rounded-b-[var(--radius-card)]',
-                    )}
                   >
-                    <span className="type-compact text-[var(--text-tertiary)]">
-                      {row.notice === 'loading'
-                        ? t('review.loading')
-                        : row.notice === 'binary'
-                          ? t('review.binary')
-                          : row.notice === 'too-large'
-                            ? t('review.tooLarge', {
-                                size: formatByteSize(row.byteSize ?? 0),
-                              })
-                            : row.notice === 'error'
-                              ? row.errorMessage || t('review.loadFailed')
-                              : t('review.empty')}
-                    </span>
-                    {row.notice === 'error' && (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => retryFile(file.path)}
+                    <div className={cardWrapClass}>
+                      <div
+                        className={cn(
+                          'flex h-full items-center justify-between gap-3 border-x border-[var(--border)] bg-[var(--surface-raised)] px-4',
+                          row.isLastInFile && 'rounded-b-[var(--radius-card)] border-b',
+                        )}
                       >
-                        {t('review.retry')}
-                      </Button>
-                    )}
+                        <span className="type-compact text-[var(--text-tertiary)]">
+                          {row.notice === 'loading'
+                            ? t('review.loading')
+                            : row.notice === 'binary'
+                              ? t('review.binary')
+                              : row.notice === 'too-large'
+                                ? t('review.tooLarge', {
+                                    size: formatByteSize(row.byteSize ?? 0),
+                                  })
+                                : row.notice === 'error'
+                                  ? row.errorMessage || t('review.loadFailed')
+                                  : t('review.empty')}
+                        </span>
+                        {row.notice === 'error' && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => retryFile(file.path)}
+                          >
+                            {t('review.retry')}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
                   </div>
                 )
               }
@@ -922,14 +1054,14 @@ export function CompareReviewPane({
                       left: 0,
                       width: '100%',
                       height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
+                      transform: `translateY(${translateY}px)`,
                     }}
-                    className={cn(
-                      'overflow-hidden border-x border-[var(--border)] bg-[var(--surface-raised)]',
-                      row.isLastInFile && 'rounded-b-[var(--radius-card)] border-b',
-                    )}
                   >
-                    <HunkHeaderText header={row.header} borderTop={false} />
+                    <div className={cardWrapClass}>
+                      <div className={bodyCardClass}>
+                        <HunkHeaderText header={row.header} borderTop={false} />
+                      </div>
+                    </div>
                   </div>
                 )
               }
@@ -949,25 +1081,25 @@ export function CompareReviewPane({
                       left: 0,
                       width: '100%',
                       height: `${vItem.size}px`,
-                      transform: `translateY(${vItem.start}px)`,
+                      transform: `translateY(${translateY}px)`,
                     }}
-                    className={cn(
-                      'overflow-hidden border-x border-[var(--border)] bg-[var(--surface-raised)]',
-                      row.isLastInFile && 'rounded-b-[var(--radius-card)] border-b',
-                    )}
                   >
-                    <ContextExpandRow
-                      gap={row.gap}
-                      onExpand={(gap, dir) => {
-                        if (!source) return
-                        void expandGap({
-                          fileKey: file.path,
-                          source,
-                          gap,
-                          direction: dir,
-                        })
-                      }}
-                    />
+                    <div className={cardWrapClass}>
+                      <div className={bodyCardClass}>
+                        <ContextExpandRow
+                          gap={row.gap}
+                          onExpand={(gap, dir) => {
+                            if (!source) return
+                            void expandGap({
+                              fileKey: file.path,
+                              source,
+                              gap,
+                              direction: dir,
+                            })
+                          }}
+                        />
+                      </div>
+                    </div>
                   </div>
                 )
               }
@@ -986,11 +1118,6 @@ export function CompareReviewPane({
                   key={row.key}
                   data-index={vItem.index}
                   ref={wordWrap ? virtualizer.measureElement : undefined}
-                  onWheel={(event) => {
-                    if (!wordWrap) {
-                      handleCodeWheel(scrollKey, row.type === 'split-line', event)
-                    }
-                  }}
                   style={{
                     position: 'absolute',
                     top: 0,
@@ -998,38 +1125,45 @@ export function CompareReviewPane({
                     width: '100%',
                     height: wordWrap ? undefined : `${vItem.size}px`,
                     minHeight: wordWrap ? `${lineHeight}px` : undefined,
-                    transform: `translateY(${vItem.start}px)`,
+                    transform: `translateY(${translateY}px)`,
                   }}
-                  className={cn(
-                    'overflow-hidden border-x border-[var(--border)] bg-[var(--surface-raised)]',
-                    row.isLastInFile && 'rounded-b-[var(--radius-card)] border-b',
-                  )}
                 >
-                  {row.type === 'line' ? (
-                    <UnifiedLineRow
-                      row={row.row}
-                      language={language}
-                      wordWrap={wordWrap}
-                      findHighlight={allFind.getUnifiedHighlight(vItem.index)}
-                      scrollInsideCell={!wordWrap}
-                      codeScrollKey={scrollKey}
-                      initialScrollLeft={initialScrollLeft}
-                      onCodeScroll={handleCodeScroll}
-                    />
-                  ) : (
-                    <SplitLineRow
-                      row={row.row}
-                      language={language}
-                      wordWrap={wordWrap}
-                      leftFindHighlight={allFind.getSplitHighlight(vItem.index, 'left')}
-                      rightFindHighlight={allFind.getSplitHighlight(vItem.index, 'right')}
-                      scrollInsideCell={!wordWrap}
-                      codeScrollKey={scrollKey}
-                      initialScrollLeft={initialScrollLeft}
-                      initialScrollLeftRight={initialScrollLeftRight}
-                      onCodeScroll={handleCodeScroll}
-                    />
-                  )}
+                  <div className={cn(wordWrap ? 'min-h-full' : 'h-full', 'w-full px-4')}>
+                    <div
+                      className={bodyCardClass}
+                      onWheel={(event) => {
+                        if (!wordWrap) {
+                          handleCodeWheel(scrollKey, row.type === 'split-line', event)
+                        }
+                      }}
+                    >
+                      {row.type === 'line' ? (
+                        <UnifiedLineRow
+                          row={row.row}
+                          language={language}
+                          wordWrap={wordWrap}
+                          findHighlight={allFind.getUnifiedHighlight(vItem.index)}
+                          scrollInsideCell={!wordWrap}
+                          codeScrollKey={scrollKey}
+                          initialScrollLeft={initialScrollLeft}
+                          onCodeScroll={handleCodeScroll}
+                        />
+                      ) : (
+                        <SplitLineRow
+                          row={row.row}
+                          language={language}
+                          wordWrap={wordWrap}
+                          leftFindHighlight={allFind.getSplitHighlight(vItem.index, 'left')}
+                          rightFindHighlight={allFind.getSplitHighlight(vItem.index, 'right')}
+                          scrollInsideCell={!wordWrap}
+                          codeScrollKey={scrollKey}
+                          initialScrollLeft={initialScrollLeft}
+                          initialScrollLeftRight={initialScrollLeftRight}
+                          onCodeScroll={handleCodeScroll}
+                        />
+                      )}
+                    </div>
+                  </div>
                 </div>
               )
             })}

@@ -282,7 +282,7 @@ export function useWorkingTreeFileDiffs(
       visible.set(seedEntry.key, { status: 'ready', diff: seedEntry.diff })
     }
     return visible
-  }, [currentSignatures, repoPath, seedEntry, store])
+  }, [currentSignatures, seedEntry, sessionScope, store])
 
   return {
     diffs,

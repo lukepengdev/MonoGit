@@ -1525,7 +1525,10 @@ const zhCnMessages = {
   'compare.sameRefNotice': '基准与目标指向同一引用，请选择不同的分支或提交。',
   'compare.inspectCommitTooltip': '在历史时间轴查看此提交',
   'compare.mergeAction': '合并 {head}…',
-  'compare.rebaseAction': '变基到此…',
+  'compare.rebaseAction': '变基…',
+  'compare.mergeTooltip': '将 {target} 合并到当前分支 {current}',
+  'compare.rebaseTooltip': '将当前分支 {current} 变基到 {target}',
+  'compare.directDiffTag': '直接对比',
   'compare.outlineTop': '对比摘要',
 } as const
 
@@ -3056,6 +3059,9 @@ const enMessages: Record<MessageKey, string> = {
   'compare.inspectCommitTooltip': 'Inspect commit in timeline',
   'compare.mergeAction': 'Merge {head}…',
   'compare.rebaseAction': 'Rebase…',
+  'compare.mergeTooltip': 'Merge {target} into current branch {current}',
+  'compare.rebaseTooltip': 'Rebase current branch {current} onto {target}',
+  'compare.directDiffTag': 'Direct diff',
   'compare.outlineTop': 'Summary',
 }
 

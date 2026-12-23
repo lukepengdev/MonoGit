@@ -1325,6 +1325,20 @@ export function ChangesListPane({
                 const bulkLabel = isStagedGroup
                   ? t('workspace.changes.unstageAll')
                   : t('workspace.changes.stageAll')
+                const filteredStagedPaths = isFilterActive
+                  ? filteredFiles.staged.map((f) => f.path)
+                  : []
+                const filteredStageableUnstagedPaths = isFilterActive
+                  ? filteredFiles.unstaged
+                      .filter((f) => f.status !== 'U')
+                      .map((f) => f.path)
+                  : []
+                const bulkDisabled =
+                  mutating ||
+                  (isFilterActive &&
+                    (isStagedGroup
+                      ? filteredStagedPaths.length === 0
+                      : filteredStageableUnstagedPaths.length === 0))
 
                 return (
                   <div
@@ -1371,16 +1385,22 @@ export function ChangesListPane({
 
                     <button
                       type="button"
-                      disabled={mutating}
+                      disabled={bulkDisabled}
                       onClick={() => {
                         if (isStagedGroup) {
-                          onUnstagePaths(
-                            isFilterActive ? filteredFiles.staged.map((f) => f.path) : [],
-                          )
+                          if (isFilterActive) {
+                            if (filteredStagedPaths.length > 0) {
+                              onUnstagePaths(filteredStagedPaths)
+                            }
+                          } else {
+                            onUnstagePaths([])
+                          }
+                        } else if (isFilterActive) {
+                          if (filteredStageableUnstagedPaths.length > 0) {
+                            onStagePaths(filteredStageableUnstagedPaths)
+                          }
                         } else {
-                          onStagePaths(
-                            isFilterActive ? filteredFiles.unstaged.map((f) => f.path) : [],
-                          )
+                          onStagePaths([])
                         }
                       }}
                       className="type-meta focus-ring shrink-0 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"

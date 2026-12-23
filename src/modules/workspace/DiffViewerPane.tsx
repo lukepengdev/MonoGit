@@ -749,14 +749,15 @@ export function DiffViewerPane({
       </div>
 
       {/* Diff 审阅主容器（16px 圆角 + surface-raised + 1px border） */}
-      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
         {patchLockedByWhitespace && !showConflictBlockResolver && !showImage && (
           <IgnoreWhitespaceLockBanner
             onDisable={() => handleIgnoreWhitespaceChange(false)}
           />
         )}
-        {find.open && canSearchDiff && (
-          <div className="absolute right-3 top-3 z-20">
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+          {find.open && canSearchDiff && (
+            <div className="absolute right-3 top-3 z-20">
             <DiffFindBar
               query={find.query}
               caseSensitive={find.caseSensitive}
@@ -1181,6 +1182,7 @@ export function DiffViewerPane({
             </div>
           </div>
         )}
+        </div>
       </div>
     </section>
   )

@@ -160,6 +160,19 @@ export function useDiffFindController(input: {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [enabled, shortcuts])
 
+  useEffect(() => {
+    if (!enabled || !open) return
+    const handleEscapeCapture = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || hasOpenDialog()) return
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setOpen(false)
+    }
+    window.addEventListener('keydown', handleEscapeCapture, true)
+    return () => window.removeEventListener('keydown', handleEscapeCapture, true)
+  }, [enabled, open])
+
   const openFind = useCallback(() => {
     setOpen(true)
     setFocusToken((n) => n + 1)

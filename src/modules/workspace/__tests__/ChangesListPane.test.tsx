@@ -835,4 +835,53 @@ describe('ChangesListPane', () => {
     expect(commitSpy).toHaveBeenCalledWith('feat: refined commit')
     expect(draftChangeSpy).toHaveBeenCalledWith('/repos/MonoGit/wt-a', '')
   })
+
+  it('excludes conflict files from filtered stage-all and disables it when only conflicts match', () => {
+    const stageSpy = vi.fn()
+    renderPane({
+      onStagePaths: stageSpy,
+      status: makeStatus({
+        unstaged: [
+          makeStatusFile('src/a.ts'),
+          makeStatusFile('src/conflict.ts', { status: 'U' }),
+        ],
+      }),
+    })
+
+    const searchInput = container.querySelector('input')
+    expect(searchInput).not.toBeNull()
+
+    // 1. Filter matches both modified and conflicted file: stage-all stages only non-conflict paths
+    act(() => {
+      getReactProps<{ onChange?: (e: { target: { value: string } }) => void }>(
+        searchInput,
+      )?.onChange?.({ target: { value: 'src/' } })
+    })
+    const stageAllBtn = Array.from(container.querySelectorAll('button')).find(
+      (btn) => (btn.textContent ?? '').trim() === '全部暂存',
+    )
+    expect(stageAllBtn).toBeDefined()
+    expect(stageAllBtn?.hasAttribute('disabled')).toBe(false)
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(stageAllBtn ?? null)?.onClick?.()
+    })
+    expect(stageSpy).toHaveBeenCalledWith(['src/a.ts'])
+
+    // 2. Filter matches only conflict file: stage-all is disabled and never triggers git add -A ([])
+    stageSpy.mockClear()
+    act(() => {
+      getReactProps<{ onChange?: (e: { target: { value: string } }) => void }>(
+        searchInput,
+      )?.onChange?.({ target: { value: 'conflict' } })
+    })
+    const disabledStageAllBtn = Array.from(container.querySelectorAll('button')).find(
+      (btn) => (btn.textContent ?? '').trim() === '全部暂存',
+    )
+    expect(disabledStageAllBtn).toBeDefined()
+    expect(disabledStageAllBtn?.hasAttribute('disabled')).toBe(true)
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(disabledStageAllBtn ?? null)?.onClick?.()
+    })
+    expect(stageSpy).not.toHaveBeenCalled()
+  })
 })

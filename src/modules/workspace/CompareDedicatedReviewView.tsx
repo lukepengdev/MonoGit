@@ -6,9 +6,10 @@ import {
   ArrowRightLeft,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
+  Code2,
   Copy,
-  FileCode2,
   Folder,
   FolderOpen,
   FolderTree,
@@ -29,6 +30,7 @@ import {
   Tooltip,
   hasOpenDialog,
 } from '@/components/ui'
+import { resolvePreferredEditor, useExternalTools } from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
@@ -104,6 +106,7 @@ export interface CompareDedicatedReviewViewProps {
   onInspectCommit: (hash: string) => void
   onRequestMerge?: (target: MergeRequestTarget) => void
   onRequestRebase?: (target: RebaseRequestTarget) => void
+  onOpenInEditor?: (filePath: string) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
 }
@@ -159,6 +162,7 @@ export function CompareDedicatedReviewView({
   onInspectCommit,
   onRequestMerge,
   onRequestRebase,
+  onOpenInEditor,
   onCopyPath,
   onRevealPath,
 }: CompareDedicatedReviewViewProps) {
@@ -166,6 +170,17 @@ export function CompareDedicatedReviewView({
   const reducedMotion = useReducedMotion()
   const shortcuts = useShortcuts()
   const { codeFontSize } = useTheme()
+  const { detected, editorPref } = useExternalTools()
+  const preferredEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        detected.editors,
+        editorPref,
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [detected.editors, editorPref, t],
+  )
   const lineHeight = codeRowHeight(codeFontSize)
 
   const [drawerOpen, setDrawerOpen] = useState(true)
@@ -393,14 +408,26 @@ export function CompareDedicatedReviewView({
   const drawerVirtualizer = useVirtualizer({
     count: drawerRows.length,
     getScrollElement: () => drawerScrollRef.current,
-    estimateSize: (idx) => (drawerRows[idx]?.type === 'dir' ? 28 : 34),
+    estimateSize: (idx) => {
+      const row = drawerRows[idx]
+      if (!row) return 34
+      if (row.type === 'dir') return 28
+      if (!row.insideTree && formatCommitFileDisplay(row.entry.file).dirPath) {
+        return 46
+      }
+      return 34
+    },
     overscan: 12,
   })
+
+  useEffect(() => {
+    drawerVirtualizer.measure()
+  }, [collapsedDirs, drawerRows.length, drawerVirtualizer, viewMode])
 
   const commitsVirtualizer = useVirtualizer({
     count: commits.length,
     getScrollElement: () => commitsScrollRef.current,
-    estimateSize: () => 58,
+    estimateSize: () => 72,
     overscan: 10,
   })
 
@@ -476,6 +503,16 @@ export function CompareDedicatedReviewView({
     shortcuts.format('reviewToggleDrawer'),
     locale,
   )
+  const prevFileTooltip = appendShortcutHint(
+    t('review.prevFileTooltip'),
+    shortcuts.format('reviewPrevFile'),
+    locale,
+  )
+  const nextFileTooltip = appendShortcutHint(
+    t('review.nextFileTooltip'),
+    shortcuts.format('reviewNextFile'),
+    locale,
+  )
 
   const handleCopyActivePath = useCallback(
     (path: string) => {
@@ -492,38 +529,67 @@ export function CompareDedicatedReviewView({
     [onCopyPath],
   )
 
-  const matchedHeadBranch = useMemo(
-    () => branches.find((b) => b.name === headRef) ?? null,
-    [branches, headRef],
-  )
-  const canTransferHead =
+  const canMutateCurrentBranch =
     !isDetached &&
     !hasInProgressOp &&
+    Boolean(baseRef) &&
     Boolean(headRef) &&
-    headRef !== 'HEAD' &&
-    headRef !== currentBranchLabel
+    baseRef !== headRef
 
-  const buildTransferTarget = useCallback((): {
-    kind: 'branch' | 'commit'
-    ref: string
-    displayName: string
-    shortHash?: string
-  } => {
-    if (matchedHeadBranch) {
-      return {
-        kind: 'branch',
-        ref: matchedHeadBranch.name,
-        displayName: matchedHeadBranch.name,
-        shortHash: matchedHeadBranch.commitHash || undefined,
+  const mergeTargetRef = useMemo(() => {
+    if (!canMutateCurrentBranch) return null
+    if (headRef !== 'HEAD' && headRef !== currentBranchLabel) return headRef
+    if (baseRef !== 'HEAD' && baseRef !== currentBranchLabel) return baseRef
+    return null
+  }, [baseRef, canMutateCurrentBranch, currentBranchLabel, headRef])
+
+  const rebaseTargetRef = useMemo(() => {
+    if (!canMutateCurrentBranch) return null
+    if (
+      headRef === currentBranchLabel &&
+      baseRef !== 'HEAD' &&
+      baseRef !== currentBranchLabel
+    ) {
+      return baseRef
+    }
+    if (headRef !== 'HEAD' && headRef !== currentBranchLabel) return headRef
+    if (baseRef !== 'HEAD' && baseRef !== currentBranchLabel) return baseRef
+    return null
+  }, [baseRef, canMutateCurrentBranch, currentBranchLabel, headRef])
+
+  const resolveTransferTarget = useCallback(
+    (
+      refName: string,
+    ): {
+      kind: 'branch' | 'commit'
+      ref: string
+      displayName: string
+      shortHash?: string
+    } => {
+      const matched = branches.find((b) => b.name === refName)
+      if (matched) {
+        return {
+          kind: 'branch',
+          ref: matched.name,
+          displayName: matched.name,
+          shortHash: matched.commitHash || undefined,
+        }
       }
-    }
-    return {
-      kind: 'commit',
-      ref: headRef,
-      displayName: formatRefBadge(headRef),
-      shortHash: summary?.headShortHash || formatRefBadge(headRef),
-    }
-  }, [headRef, matchedHeadBranch, summary?.headShortHash])
+      const shortHash =
+        refName === headRef
+          ? summary?.headShortHash || formatRefBadge(refName)
+          : refName === baseRef
+            ? summary?.baseShortHash || formatRefBadge(refName)
+            : formatRefBadge(refName)
+      return {
+        kind: 'commit',
+        ref: refName,
+        displayName: formatRefBadge(refName),
+        shortHash,
+      }
+    },
+    [baseRef, branches, headRef, summary?.baseShortHash, summary?.headShortHash],
+  )
 
   const renderSingleContent = () => {
     if (baseRef === headRef) {
@@ -606,6 +672,7 @@ export function CompareDedicatedReviewView({
     }
 
     if (!activeFile) return null
+    const absolutePath = `${repoPath}/${activeFile.path}`
     const display = formatCommitFileDisplay(activeFile)
     const badgeClass =
       STATUS_BADGE_CLASSES[activeFile.status] ??
@@ -670,11 +737,66 @@ export function CompareDedicatedReviewView({
                 </span>
               )}
 
+              {summary && (
+                <span className="type-meta-mono hidden text-[var(--text-quaternary)] lg:inline">
+                  {summary.mergeBaseShortHash
+                    ? t('compare.mergeBaseTag', { hash: summary.mergeBaseShortHash })
+                    : t('compare.directDiffTag')}
+                </span>
+              )}
+
+              <span className="type-meta-mono tabular-nums text-[var(--text-quaternary)]">
+                {safeFileIndex + 1} / {files.length}
+              </span>
+
+              <Tooltip content={prevFileTooltip} side="bottom">
+                <Button
+                  variant="secondary"
+                  size="icon-sm"
+                  className="h-7 w-7"
+                  disabled={safeFileIndex <= 0}
+                  aria-label={prevFileTooltip}
+                  onClick={() => setFileIndex((prev) => Math.max(0, prev - 1))}
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" strokeWidth={1.65} />
+                </Button>
+              </Tooltip>
+
+              <Tooltip content={nextFileTooltip} side="bottom">
+                <Button
+                  variant="secondary"
+                  size="icon-sm"
+                  className="h-7 w-7"
+                  disabled={safeFileIndex >= files.length - 1}
+                  aria-label={nextFileTooltip}
+                  onClick={() => setFileIndex((prev) => Math.min(files.length - 1, prev + 1))}
+                >
+                  <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.65} />
+                </Button>
+              </Tooltip>
+
+              {activeFile.status !== 'D' && onOpenInEditor && (
+                <Tooltip
+                  content={t('externalTools.openInEditor', { editor: preferredEditor.name })}
+                  side="bottom"
+                >
+                  <Button
+                    variant="secondary"
+                    size="icon-sm"
+                    className="h-7 w-7"
+                    aria-label={t('externalTools.openInEditor', { editor: preferredEditor.name })}
+                    onClick={() => onOpenInEditor(absolutePath)}
+                  >
+                    <Code2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+                  </Button>
+                </Tooltip>
+              )}
+
               <Tooltip content={t('topbar.copyPath')} side="bottom">
                 <button
                   type="button"
                   aria-label={t('topbar.copyPath')}
-                  onClick={() => handleCopyActivePath(activeFile.path)}
+                  onClick={() => handleCopyActivePath(absolutePath)}
                   className="focus-ring inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   {copiedPath ? (
@@ -689,7 +811,7 @@ export function CompareDedicatedReviewView({
                 <button
                   type="button"
                   aria-label={t('topbar.revealInFinder')}
-                  onClick={() => onRevealPath(activeFile.path)}
+                  onClick={() => onRevealPath(absolutePath)}
                   className="focus-ring inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
@@ -770,7 +892,7 @@ export function CompareDedicatedReviewView({
           ) : (
             <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
               {singleFind.open && canSearchSingleDiff && (
-                <div className="pointer-events-none absolute right-4 top-3 z-20 flex justify-end">
+                <div className="absolute right-3 top-3 z-20">
                   <DiffFindBar
                     query={singleFind.query}
                     caseSensitive={singleFind.caseSensitive}
@@ -1096,30 +1218,46 @@ export function CompareDedicatedReviewView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {canTransferHead && onRequestMerge && (
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={mutating}
-              leftIcon={<GitMerge className="h-3.5 w-3.5" strokeWidth={1.65} />}
-              onClick={() => onRequestMerge(buildTransferTarget())}
-              className="hidden h-7 px-2.5 type-meta lg:inline-flex"
+          {rebaseTargetRef && onRequestRebase && (
+            <Tooltip
+              content={t('compare.rebaseTooltip', {
+                current: currentBranchLabel,
+                target: formatRefBadge(rebaseTargetRef),
+              })}
+              side="bottom"
             >
-              {t('compare.mergeAction', { head: formatRefBadge(headRef) })}
-            </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={mutating}
+                leftIcon={<GitCommitHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                onClick={() => onRequestRebase(resolveTransferTarget(rebaseTargetRef))}
+                className="hidden h-7 px-2.5 type-meta lg:inline-flex"
+              >
+                {t('compare.rebaseAction')}
+              </Button>
+            </Tooltip>
           )}
 
-          {canTransferHead && onRequestRebase && (
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={mutating}
-              leftIcon={<GitCommitHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />}
-              onClick={() => onRequestRebase(buildTransferTarget())}
-              className="hidden h-7 px-2.5 type-meta 2xl:inline-flex"
+          {mergeTargetRef && onRequestMerge && (
+            <Tooltip
+              content={t('compare.mergeTooltip', {
+                current: currentBranchLabel,
+                target: formatRefBadge(mergeTargetRef),
+              })}
+              side="bottom"
             >
-              {t('compare.rebaseAction')}
-            </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={mutating}
+                leftIcon={<GitMerge className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                onClick={() => onRequestMerge(resolveTransferTarget(mergeTargetRef))}
+                className="hidden h-7 px-2.5 type-meta lg:inline-flex"
+              >
+                {t('compare.mergeAction', { head: formatRefBadge(mergeTargetRef) })}
+              </Button>
+            </Tooltip>
           )}
 
           {/* 单文件 / 全部文件 */}
@@ -1303,6 +1441,13 @@ export function CompareDedicatedReviewView({
                       type="text"
                       value={fileQuery}
                       onChange={(e) => setFileQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape' && fileQuery.length > 0) {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setFileQuery('')
+                        }
+                      }}
                       placeholder={t('compare.searchPlaceholder')}
                       aria-label={t('compare.searchPlaceholder')}
                       className="focus-ring h-7 w-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] pl-7 pr-7 type-meta text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)]"
@@ -1432,6 +1577,14 @@ export function CompareDedicatedReviewView({
                         const badgeClass =
                           STATUS_BADGE_CLASSES[entry.file.status] ??
                           'border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)]'
+                        const showFlatDir = !row.insideTree && Boolean(display.dirPath)
+                        const isImage = isImagePath(entry.file.path)
+                        const isBinary = !isImage && isBinaryCommitFile(entry.file)
+                        const hasLineStats =
+                          !isImage &&
+                          !isBinary &&
+                          (entry.file.additions !== null || entry.file.deletions !== null) &&
+                          ((entry.file.additions ?? 0) > 0 || (entry.file.deletions ?? 0) > 0)
 
                         return (
                           <div
@@ -1447,6 +1600,7 @@ export function CompareDedicatedReviewView({
                           >
                             <button
                               type="button"
+                              title={display.fullPath}
                               onClick={() => {
                                 setFileIndex(entry.originalIndex)
                                 if (displayMode === 'all') {
@@ -1462,19 +1616,12 @@ export function CompareDedicatedReviewView({
                               }}
                               className={cn(
                                 'focus-ring relative flex h-full w-full items-center gap-2 rounded-[var(--radius-sm)] pr-2 text-left cursor-pointer transition-[color,background-color] duration-150',
+                                showFlatDir && 'py-1',
                                 isActive
                                   ? 'bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0 before:top-[7px] before:bottom-[7px] before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
                                   : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                               )}
                             >
-                              <FileCode2
-                                aria-hidden="true"
-                                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                                strokeWidth={1.6}
-                              />
-                              <span className="min-w-0 flex-1 truncate type-compact">
-                                {display.fileName}
-                              </span>
                               <span
                                 className={cn(
                                   'type-badge inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[var(--radius-xs)] border font-mono',
@@ -1483,6 +1630,45 @@ export function CompareDedicatedReviewView({
                               >
                                 {entry.file.status}
                               </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span
+                                    className={cn(
+                                      'min-w-0 truncate type-compact',
+                                      isActive && 'font-medium text-[var(--text-primary)]',
+                                    )}
+                                  >
+                                    {display.fileName}
+                                  </span>
+                                  {isImage ? (
+                                    <span className="type-badge shrink-0 font-mono text-[var(--text-quaternary)]">
+                                      {imageFormatLabel(entry.file.path)}
+                                    </span>
+                                  ) : isBinary ? (
+                                    <span className="type-badge shrink-0 font-mono text-[var(--text-quaternary)]">
+                                      BIN
+                                    </span>
+                                  ) : hasLineStats ? (
+                                    <span className="type-meta-mono flex shrink-0 items-center gap-1 tabular-nums">
+                                      {(entry.file.additions ?? 0) > 0 && (
+                                        <span className="text-[var(--success)]">
+                                          +{entry.file.additions}
+                                        </span>
+                                      )}
+                                      {(entry.file.deletions ?? 0) > 0 && (
+                                        <span className="text-[var(--danger)]">
+                                          −{entry.file.deletions}
+                                        </span>
+                                      )}
+                                    </span>
+                                  ) : null}
+                                </div>
+                                {showFlatDir && (
+                                  <div className="type-meta-mono truncate text-[var(--text-quaternary)]">
+                                    {display.dirPath}
+                                  </div>
+                                )}
+                              </div>
                             </button>
                           </div>
                         )
@@ -1543,6 +1729,11 @@ export function CompareDedicatedReviewView({
                                 <div className="type-compact truncate text-[var(--text-primary)]">
                                   {commit.subject}
                                 </div>
+                                {commit.authorName && (
+                                  <div className="type-meta truncate text-[var(--text-tertiary)]">
+                                    {commit.authorName}
+                                  </div>
+                                )}
                               </button>
                             </Tooltip>
                           </div>

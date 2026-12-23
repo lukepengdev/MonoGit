@@ -2798,6 +2798,7 @@ function MonoGitWorkspace() {
             duration: 3600,
           })
           setHistoryReview(null)
+          setCompareSession(null)
           setActiveView('changes')
           if (res.conflictedFiles.length > 0) {
             preferredConflictFile = {
@@ -2818,6 +2819,7 @@ function MonoGitWorkspace() {
             duration: 2800,
           })
           setHistoryReview(null)
+          setCompareSession(null)
           setActiveView('changes')
         } else if (noCommit && res.pendingCommit) {
           toast({
@@ -2827,6 +2829,7 @@ function MonoGitWorkspace() {
             duration: 2800,
           })
           setHistoryReview(null)
+          setCompareSession(null)
           setActiveView('changes')
         } else {
           toast({
@@ -2836,6 +2839,7 @@ function MonoGitWorkspace() {
             duration: 2600,
           })
           setHistoryReview(null)
+          setCompareSession(null)
         }
 
         await Promise.all([
@@ -2947,6 +2951,7 @@ function MonoGitWorkspace() {
           duration: 3600,
         })
         setHistoryReview(null)
+        setCompareSession(null)
         setActiveView('changes')
         if (res.conflictedFiles.length > 0) {
           preferredConflictFile = {
@@ -2967,6 +2972,7 @@ function MonoGitWorkspace() {
           duration: 2600,
         })
         setHistoryReview(null)
+        setCompareSession(null)
       }
 
       await Promise.all([
@@ -6155,6 +6161,7 @@ function MonoGitWorkspace() {
               onInspectCommit={(hash) => void handleInspectCommitFromCompare(hash)}
               onRequestMerge={(target) => openMergeDialog(target)}
               onRequestRebase={setRebaseTarget}
+              onOpenInEditor={(targetPath) => void handleOpenInEditor(targetPath)}
               onCopyPath={(path) => void handleCopyPath(path)}
               onRevealPath={(path) => void handleRevealPath(path)}
             />
@@ -6403,6 +6410,7 @@ function MonoGitWorkspace() {
             !switcherOpen &&
             changesReview === null &&
             stashReview === null &&
+            fileHistoryView === null &&
             compareSession === null &&
             activeView === 'changes'
           }

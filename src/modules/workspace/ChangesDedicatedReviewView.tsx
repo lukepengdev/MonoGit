@@ -1154,14 +1154,15 @@ export function ChangesDedicatedReviewView({
 
         {/* 16px surface-raised Diff 审阅容器 */}
         <div className="flex min-h-0 flex-1 flex-col p-4">
-          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
             {singlePatchLockedByWhitespace && !showConflictBlockResolver && !showImage && (
               <IgnoreWhitespaceLockBanner
                 onDisable={() => handleIgnoreWhitespaceChange(false)}
               />
             )}
-            {singleFind.open && canSearchSingleDiff && (
-              <div className="absolute right-3 top-3 z-20">
+            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+              {singleFind.open && canSearchSingleDiff && (
+                <div className="absolute right-3 top-3 z-20">
                 <DiffFindBar
                   query={singleFind.query}
                   caseSensitive={singleFind.caseSensitive}
@@ -1643,6 +1644,7 @@ export function ChangesDedicatedReviewView({
                 </div>
               </div>
             )}
+            </div>
           </div>
         </div>
       </div>
