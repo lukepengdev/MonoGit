@@ -12,6 +12,7 @@ import type {
   DiffHunk,
   FileDiff,
   GitEnvironment,
+  InProgressOpKind,
   RepoRecord,
   RepoStatus,
   StashEntry,
@@ -89,6 +90,10 @@ export interface WorkspaceViewProps {
   onConfirmDiscard: () => Promise<void>
   onCancelDiscard: () => void
   onCommit: (message: string) => Promise<boolean>
+  onAmendCommit?: (message: string) => Promise<boolean>
+  onRequestUndoLastCommit?: () => void
+  onRequestRevertHead?: () => void
+  commitDraftSeed?: { text: string; seq: number } | null
   onRequestCreateStash: () => void
   onInspectLatestStash: () => void
   onOpenChangeFileMenu?: (
@@ -99,7 +104,7 @@ export interface WorkspaceViewProps {
   ) => void
   onConfirmDropStash: () => Promise<void>
   onCancelDropStash: () => void
-  onRequestAbortMerge: () => void
+  onRequestAbortOperation: (kind: InProgressOpKind) => void
   onRefreshWorktrees: () => void
   onSelectWorktree: (worktreePath: string) => void
   onCreateWorktree: (params: {
@@ -200,12 +205,16 @@ export function WorkspaceView({
   onConfirmDiscard,
   onCancelDiscard,
   onCommit,
+  onAmendCommit,
+  onRequestUndoLastCommit,
+  onRequestRevertHead,
+  commitDraftSeed = null,
   onRequestCreateStash,
   onInspectLatestStash,
   onOpenChangeFileMenu,
   onConfirmDropStash,
   onCancelDropStash,
-  onRequestAbortMerge,
+  onRequestAbortOperation,
   onRefreshWorktrees,
   onSelectWorktree,
   onCreateWorktree,
@@ -473,9 +482,13 @@ export function WorkspaceView({
             onStagePaths={onStagePaths}
             onUnstagePaths={onUnstagePaths}
             onRequestDiscardFile={onRequestDiscardFile}
-            onRequestAbortMerge={onRequestAbortMerge}
+            onRequestAbortOperation={onRequestAbortOperation}
             onOpenFileMenu={onOpenChangeFileMenu}
             onCommit={onCommit}
+            onAmendCommit={onAmendCommit}
+            onRequestUndoLastCommit={onRequestUndoLastCommit}
+            onRequestRevertHead={onRequestRevertHead}
+            commitDraftSeed={commitDraftSeed}
           />
 
           {galleryOpen ? (

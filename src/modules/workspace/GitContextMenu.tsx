@@ -90,10 +90,15 @@ export interface GitContextMenuProps {
   isDetached: boolean
   activeWorktreePath: string | null
   headAncestors: ReadonlySet<string>
+  headCommitHash?: string | null
+  hasInProgressOp?: boolean
   mutating: boolean
   onClose: (restoreFocus: boolean) => void
   onRequestSwitchBranch: (branch: BranchInfo) => void
   onRequestMerge: (target: MergeRequestTarget) => void
+  onRequestCherryPick?: (commit: CommitSummary) => void
+  onRequestRevertCommit?: (commit: CommitSummary) => void
+  onRequestResetToCommit?: (commit: CommitSummary) => void
   onRequestCreateBranch: (req: CreateBranchDialogRequest) => void
   onRequestRenameBranch: (branch: BranchInfo) => void
   onRequestDeleteBranch: (branch: BranchInfo) => void
@@ -146,10 +151,15 @@ export function GitContextMenu({
   isDetached,
   activeWorktreePath,
   headAncestors,
+  headCommitHash = null,
+  hasInProgressOp = false,
   mutating,
   onClose,
   onRequestSwitchBranch,
   onRequestMerge,
+  onRequestCherryPick,
+  onRequestRevertCommit,
+  onRequestResetToCommit,
   onRequestCreateBranch,
   onRequestRenameBranch,
   onRequestDeleteBranch,
@@ -665,6 +675,7 @@ export function GitContextMenu({
             (() => {
               const commit = menu.commit
               const isAncestor = headAncestors.has(commit.hash)
+              const isCurrentHead = Boolean(headCommitHash && headCommitHash === commit.hash)
               const primaryDeleteGuard = primaryCommitBranch
                 ? canDeleteLocalBranch(primaryCommitBranch, activeWorktreePath)
                 : { allowed: false, reason: null }
@@ -683,7 +694,7 @@ export function GitContextMenu({
                   <button
                     type="button"
                     role="menuitem"
-                    disabled={mutating || isAncestor || isDetached}
+                    disabled={mutating || isAncestor || isDetached || hasInProgressOp}
                     onClick={() => {
                       onClose(false)
                       onRequestMerge({
@@ -711,6 +722,35 @@ export function GitContextMenu({
                       </span>
                     )}
                   </button>
+
+                  {onRequestCherryPick && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating || isAncestor || isDetached || hasInProgressOp}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestCherryPick(commit)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <GitBranchPlus
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">
+                          {t('history.menu.cherryPickInto', { target: targetBranchLabel })}
+                        </span>
+                      </span>
+                      {isAncestor && (
+                        <span className="type-meta shrink-0 text-[var(--text-quaternary)]">
+                          {t('history.menu.alreadyMergedHint')}
+                        </span>
+                      )}
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -815,6 +855,66 @@ export function GitContextMenu({
                           </span>
                         </span>
                       </button>
+                    </>
+                  )}
+
+                  {(onRequestRevertCommit || onRequestResetToCommit) && (
+                    <>
+                      <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      <div className="type-eyebrow px-2.5 py-0.5 text-[var(--text-quaternary)]">
+                        {t('history.menu.remedySection')}
+                      </div>
+                      {onRequestRevertCommit && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={mutating || isDetached || hasInProgressOp}
+                          onClick={() => {
+                            onClose(false)
+                            onRequestRevertCommit(commit)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <RotateCcw
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">
+                              {t('history.menu.revertCommit')}
+                            </span>
+                          </span>
+                        </button>
+                      )}
+                      {onRequestResetToCommit && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={mutating || isDetached || hasInProgressOp || isCurrentHead}
+                          onClick={() => {
+                            onClose(false)
+                            onRequestResetToCommit(commit)
+                          }}
+                          className={dangerItemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <ArrowRightLeft
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">
+                              {t('history.menu.resetToCommit', { target: targetBranchLabel })}
+                            </span>
+                          </span>
+                          {isCurrentHead && (
+                            <span className="type-meta shrink-0">
+                              {t('history.menu.currentHeadHint')}
+                            </span>
+                          )}
+                        </button>
+                      )}
                     </>
                   )}
 

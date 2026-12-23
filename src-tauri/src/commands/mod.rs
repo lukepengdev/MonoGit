@@ -10,6 +10,9 @@ use crate::git::branch::{
     BranchInfo, ConflictResolution, MergePreview, MergeResult, MergeStrategy, PushBranchesResult,
     SyncResult,
 };
+use crate::git::commit_ops::{
+    CommitOpResult, ResetMode, ResetPreview, UndoCommitResult,
+};
 use crate::git::diff::FileDiff;
 use crate::git::log::{CommitFileChange, CommitLogPage, CommitSummary};
 use crate::git::remote::{
@@ -380,6 +383,114 @@ pub async fn repo_commit(
         let _ = state.db.repo_update_head(trimmed, &res.branch);
     }
     Ok(res)
+}
+
+#[tauri::command]
+pub async fn repo_commit_amend(
+    state: State<'_, AppState>,
+    path: String,
+    message: String,
+) -> Result<CommitResult, String> {
+    let trimmed = path.trim();
+    let res = state.git.commit_amend(Path::new(trimmed), &message).await?;
+    if !res.branch.is_empty() {
+        let _ = state.db.repo_update_head(trimmed, &res.branch);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn repo_undo_last_commit(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<UndoCommitResult, String> {
+    state.git.undo_last_commit(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_reset_preview(
+    state: State<'_, AppState>,
+    path: String,
+    target_hash: String,
+) -> Result<ResetPreview, String> {
+    state
+        .git
+        .reset_preview(Path::new(path.trim()), &target_hash)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_reset(
+    state: State<'_, AppState>,
+    path: String,
+    target_hash: String,
+    mode: String,
+) -> Result<SyncResult, String> {
+    let parsed_mode = ResetMode::parse(&mode).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的重置模式",
+            "Unsupported reset mode",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .reset_branch(Path::new(path.trim()), &target_hash, parsed_mode)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_revert(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+    mainline: Option<u32>,
+    no_commit: Option<bool>,
+) -> Result<CommitOpResult, String> {
+    state
+        .git
+        .revert_commit(
+            Path::new(path.trim()),
+            &hash,
+            mainline,
+            no_commit.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_revert_abort(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    state.git.revert_abort(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_cherry_pick(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+    mainline: Option<u32>,
+    no_commit: Option<bool>,
+    append_origin: Option<bool>,
+) -> Result<CommitOpResult, String> {
+    state
+        .git
+        .cherry_pick(
+            Path::new(path.trim()),
+            &hash,
+            mainline,
+            no_commit.unwrap_or(false),
+            append_origin.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_cherry_pick_abort(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    state.git.cherry_pick_abort(Path::new(path.trim())).await
 }
 
 #[tauri::command]

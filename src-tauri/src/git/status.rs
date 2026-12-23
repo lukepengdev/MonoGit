@@ -6,6 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 
+use crate::git::commit_ops::{HeadCommitInfo, InProgressOperation};
 use crate::git::diff::MAX_DIFF_BYTES;
 
 pub const MAX_UNTRACKED_STAT_FILES: usize = 256;
@@ -186,6 +187,8 @@ pub struct RepoStatus {
     pub is_merging: bool,
     pub merge_head: Option<String>,
     pub merge_message: Option<String>,
+    pub in_progress_op: Option<InProgressOperation>,
+    pub head_commit: Option<HeadCommitInfo>,
     pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
@@ -405,6 +408,8 @@ pub fn parse_porcelain_v2_z(bytes: &[u8]) -> RepoStatus {
         is_merging: false,
         merge_head: None,
         merge_message: None,
+        in_progress_op: None,
+        head_commit: None,
         upstream,
         ahead,
         behind,

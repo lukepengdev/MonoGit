@@ -1,5 +1,6 @@
 pub mod blob;
 pub mod branch;
+pub mod commit_ops;
 pub mod diff;
 pub mod log;
 pub mod remote;
@@ -29,6 +30,10 @@ use branch::{
     parse_remote_branches_output, parse_rev_list_left_right_count, split_remote_branch_name,
     validate_branch_name, validate_git_ref, BranchInfo, ConflictResolution, MergePreview,
     MergeResult, MergeStrategy, PushBranchFailure, PushBranchesResult, PushRefOutcome, SyncResult,
+};
+use commit_ops::{
+    clean_git_commit_msg_text, compose_commit_message, parse_head_commit_output, CommitOpResult,
+    HeadCommitInfo, InProgressOperation, ResetMode, ResetPreview, UndoCommitResult,
 };
 use diff::{
     build_hunk_patch, build_untracked_file_diff, parse_unified_diff, FileDiff, MAX_DIFF_BYTES,
@@ -289,11 +294,12 @@ impl GitService {
             .unwrap_or_default()
         };
 
-        let (staged_stats, unstaged_stats, worktree_meta, merge_state) = tokio::join!(
+        let (staged_stats, unstaged_stats, worktree_meta, in_progress_op, head_commit) = tokio::join!(
             staged_stats_fut,
             unstaged_stats_fut,
             worktree_meta_fut,
-            self.read_merge_state(repo_path),
+            self.read_in_progress_operation(repo_path),
+            self.read_head_commit_info(repo_path, status.is_initial_commit),
         );
 
         if let Some(stats) = staged_stats.as_ref() {
@@ -311,11 +317,15 @@ impl GitService {
                 }
             }
         }
-        if let Some((merge_head, merge_message)) = merge_state {
-            status.is_merging = true;
-            status.merge_head = Some(merge_head);
-            status.merge_message = merge_message;
+        if let Some(op) = in_progress_op {
+            if op.kind == "merge" {
+                status.is_merging = true;
+                status.merge_head = Some(op.head.clone());
+                status.merge_message = op.message.clone();
+            }
+            status.in_progress_op = Some(op);
         }
+        status.head_commit = head_commit;
         Ok(status)
     }
 
@@ -588,9 +598,84 @@ impl GitService {
             .to_string());
         }
 
+        if let Err(err) = self
+            .run_git_raw(
+                Some(repo_path),
+                &["commit", "-F", "-"],
+                Some(trimmed.as_bytes()),
+                GIT_IO_TIMEOUT,
+            )
+            .await
+        {
+            let lower = err.to_ascii_lowercase();
+            if lower.contains("now empty") || lower.contains("nothing to commit") {
+                if let Some(op) = self.read_in_progress_operation(repo_path).await {
+                    if op.kind == "cherry-pick" || op.kind == "revert" {
+                        return Err(match (locale, op.kind.as_str()) {
+                            (AppLocale::ZhCn, "cherry-pick") => {
+                                "冲突解决后工作区与当前分支完全一致，无新增改动可提交。请点击上方横幅的「中止拣选」退出当前状态。".to_string()
+                            }
+                            (AppLocale::En, "cherry-pick") => {
+                                "Resolved changes match the current branch with nothing to commit. Click \"Abort Cherry-pick\" in the banner to finish cleanly.".to_string()
+                            }
+                            (AppLocale::ZhCn, _) => {
+                                "冲突解决后工作区与当前分支完全一致，无新增改动可提交。请点击上方横幅的「中止还原」退出当前状态。".to_string()
+                            }
+                            (AppLocale::En, _) => {
+                                "Resolved changes match the current branch with nothing to commit. Click \"Abort Revert\" in the banner to finish cleanly.".to_string()
+                            }
+                        });
+                    }
+                }
+            }
+            return Err(err);
+        }
+
+        let hash = self
+            .run_git(
+                Some(repo_path),
+                &["rev-parse", "--short", "HEAD"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "HEAD".to_string());
+        let (branch, _) = self.resolve_head_label(repo_path).await;
+
+        Ok(CommitResult { hash, branch })
+    }
+
+    /// 修改最近一次本地提交（`git commit --amend`）；强防呆拦截已推送至远端、进行中操作与分离头指针。
+    pub async fn commit_amend(
+        &self,
+        repo_path: &Path,
+        message: &str,
+    ) -> Result<CommitResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return Err(pick(
+                locale,
+                "提交说明不能为空",
+                "Commit message cannot be empty",
+            )
+            .to_string());
+        }
+
+        self.ensure_ready_for_head_rewrite(repo_path).await?;
+        if self.is_commit_pushed(repo_path, "HEAD").await {
+            return Err(pick(
+                locale,
+                "上次提交已推送至远端，已禁用修改上次提交以防历史分叉；请新建提交或前往历史页使用安全还原",
+                "The last commit has already been pushed to a remote. Amending is blocked to prevent history divergence; create a new commit or use Revert in History.",
+            )
+            .to_string());
+        }
+
         self.run_git_raw(
             Some(repo_path),
-            &["commit", "-F", "-"],
+            &["commit", "--amend", "-F", "-"],
             Some(trimmed.as_bytes()),
             GIT_IO_TIMEOUT,
         )
@@ -608,6 +693,500 @@ impl GitService {
         let (branch, _) = self.resolve_head_label(repo_path).await;
 
         Ok(CommitResult { hash, branch })
+    }
+
+    /// 撤回最近一次本地提交（保留所有改动在暂存区）；兼容仓库唯一根提交并硬拦截已推送提交。
+    pub async fn undo_last_commit(&self, repo_path: &Path) -> Result<UndoCommitResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        self.ensure_ready_for_head_rewrite(repo_path).await?;
+
+        if self.is_commit_pushed(repo_path, "HEAD").await {
+            return Err(pick(
+                locale,
+                "上次提交已推送至远端，已禁用撤回提交以防历史分叉；请前往历史页使用安全还原",
+                "The last commit has already been pushed to a remote. Undoing is blocked to prevent history divergence; use Revert in History instead.",
+            )
+            .to_string());
+        }
+
+        let Some(head_info) = self.read_head_commit_info(repo_path, false).await else {
+            return Err(pick(
+                locale,
+                "当前分支尚无提交记录，无法撤回",
+                "Current branch has no commits to undo",
+            )
+            .to_string());
+        };
+
+        let message = compose_commit_message(&head_info.subject, &head_info.body);
+        let was_root_commit = head_info.parent_count == 0;
+
+        if was_root_commit {
+            self.run_git(Some(repo_path), &["update-ref", "-d", "HEAD"], GIT_IO_TIMEOUT)
+                .await?;
+        } else {
+            self.run_git(
+                Some(repo_path),
+                &["reset", "--soft", "HEAD~1"],
+                GIT_IO_TIMEOUT,
+            )
+            .await?;
+        }
+
+        Ok(UndoCommitResult {
+            undone_hash: head_info.hash,
+            undone_short_hash: head_info.short_hash,
+            message,
+            was_root_commit,
+        })
+    }
+
+    /// 预检将当前分支重置到指定提交的影响范围（回退提交数、是否含已推送提交、当前脏文件数）。
+    pub async fn reset_preview(
+        &self,
+        repo_path: &Path,
+        target_hash: &str,
+    ) -> Result<ResetPreview, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = target_hash.trim();
+        if !validate_commit_hash(trimmed) {
+            return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
+        }
+
+        let target_arg = format!("{trimmed}^{{commit}}");
+        let head_args = ["log", "-1", "--format=%H%x1f%h", "HEAD"];
+        let target_args = ["log", "-1", "--format=%H%x1f%h%x1f%s", target_arg.as_str()];
+        let remote_args = [
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "refs/remotes",
+        ];
+        let (head_res, target_res, status_res, remotes_res) = tokio::join!(
+            self.run_git_raw_no_locks(Some(repo_path), &head_args, GIT_PROBE_TIMEOUT),
+            self.run_git_raw_no_locks(Some(repo_path), &target_args, GIT_PROBE_TIMEOUT),
+            self.status(repo_path),
+            self.run_git_raw_no_locks(Some(repo_path), &remote_args, GIT_PROBE_TIMEOUT),
+        );
+
+        let head_raw = head_res.map_err(|_| {
+            pick(locale, "当前分支尚无提交记录", "Current branch has no commits yet").to_string()
+        })?;
+        let head_line = String::from_utf8_lossy(&head_raw);
+        let mut head_parts = head_line.trim().splitn(2, '\x1f');
+        let head_full_hash = head_parts.next().unwrap_or("").trim().to_string();
+        let current_head_short_hash = head_parts.next().unwrap_or("").trim().to_string();
+        if head_full_hash.is_empty() {
+            return Err(
+                pick(locale, "无法定位当前 HEAD 提交", "Failed to resolve current HEAD commit")
+                    .to_string(),
+            );
+        }
+
+        let target_raw = target_res.map_err(|_| {
+            pick(locale, "未找到指定的目标提交", "Target commit not found").to_string()
+        })?;
+        let target_line = String::from_utf8_lossy(&target_raw);
+        let mut target_parts = target_line.trim().splitn(3, '\x1f');
+        let resolved_target_hash = target_parts.next().unwrap_or("").trim().to_string();
+        let target_short_hash = target_parts.next().unwrap_or("").trim().to_string();
+        let target_subject = target_parts.next().unwrap_or("").trim().to_string();
+        if resolved_target_hash.is_empty() {
+            return Err(
+                pick(locale, "未找到指定的目标提交", "Target commit not found").to_string(),
+            );
+        }
+
+        let status = status_res?;
+        let dirty_count = count_changed_paths(&status);
+        let current_branch = status.branch;
+        let has_remote_refs = remotes_res
+            .map(|bytes| !String::from_utf8_lossy(&bytes).trim().is_empty())
+            .unwrap_or(false);
+
+        let is_same_as_head = resolved_target_hash == head_full_hash;
+        let range = format!("{resolved_target_hash}..HEAD");
+        let ancestor_args = [
+            "merge-base",
+            "--is-ancestor",
+            resolved_target_hash.as_str(),
+            "HEAD",
+        ];
+        let total_args = ["rev-list", "--count", range.as_str()];
+        let (ancestor_res, total_res) = tokio::join!(
+            self.run_git_raw_no_locks(Some(repo_path), &ancestor_args, GIT_PROBE_TIMEOUT),
+            self.run_git_raw_no_locks(Some(repo_path), &total_args, GIT_PROBE_TIMEOUT),
+        );
+
+        let is_target_ancestor = ancestor_res.is_ok();
+        let commits_to_rewind = if is_same_as_head {
+            0
+        } else {
+            total_res
+                .ok()
+                .and_then(|bytes| String::from_utf8_lossy(&bytes).trim().parse::<u32>().ok())
+                .unwrap_or(0)
+        };
+
+        let pushed_commits_count = if commits_to_rewind > 0 && has_remote_refs {
+            let unpushed = self
+                .run_git_raw_no_locks(
+                    Some(repo_path),
+                    &["rev-list", "--count", &range, "--not", "--remotes"],
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await
+                .ok()
+                .and_then(|bytes| String::from_utf8_lossy(&bytes).trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            commits_to_rewind.saturating_sub(unpushed)
+        } else {
+            0
+        };
+
+        Ok(ResetPreview {
+            target_hash: resolved_target_hash,
+            target_short_hash,
+            target_subject,
+            current_branch,
+            current_head_short_hash,
+            is_same_as_head,
+            is_target_ancestor,
+            commits_to_rewind,
+            pushed_commits_count,
+            dirty_count,
+        })
+    }
+
+    /// 将当前分支重置到指定提交（支持 Soft / Mixed / Hard）；硬拦截已推送提交、进行中操作与分离头指针。
+    pub async fn reset_branch(
+        &self,
+        repo_path: &Path,
+        target_hash: &str,
+        mode: ResetMode,
+    ) -> Result<SyncResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = target_hash.trim();
+        if !validate_commit_hash(trimmed) {
+            return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
+        }
+
+        self.ensure_ready_for_head_rewrite(repo_path).await?;
+        let preview = self.reset_preview(repo_path, trimmed).await?;
+        if preview.is_same_as_head {
+            return Err(pick(
+                locale,
+                "目标提交已是当前 HEAD，无需重置",
+                "Target commit is already the current HEAD",
+            )
+            .to_string());
+        }
+        if preview.pushed_commits_count > 0 {
+            return Err(match locale {
+                AppLocale::ZhCn => format!(
+                    "待回退范围包含 {} 个已推送至远端的提交，已禁止重置以防历史分叉；请改用安全还原（Revert）",
+                    preview.pushed_commits_count
+                ),
+                AppLocale::En => format!(
+                    "{} commit(s) to rewind have already been pushed to a remote. Reset is blocked to prevent history divergence; use Revert instead.",
+                    preview.pushed_commits_count
+                ),
+            });
+        }
+
+        self.run_git(
+            Some(repo_path),
+            &["reset", mode.as_flag(), &preview.target_hash],
+            GIT_IO_TIMEOUT,
+        )
+        .await?;
+
+        let short = &preview.target_short_hash;
+        let summary = match (locale, mode) {
+            (AppLocale::ZhCn, ResetMode::Soft) => {
+                format!("已将分支重置至 {short}（改动保留在暂存区）")
+            }
+            (AppLocale::En, ResetMode::Soft) => {
+                format!("Reset branch to {short} (changes kept staged)")
+            }
+            (AppLocale::ZhCn, ResetMode::Mixed) => {
+                format!("已将分支重置至 {short}（改动保留在工作区）")
+            }
+            (AppLocale::En, ResetMode::Mixed) => {
+                format!("Reset branch to {short} (changes kept in working tree)")
+            }
+            (AppLocale::ZhCn, ResetMode::Hard) => {
+                format!("已硬重置分支至 {short}")
+            }
+            (AppLocale::En, ResetMode::Hard) => {
+                format!("Hard reset branch to {short}")
+            }
+        };
+
+        Ok(SyncResult {
+            action: "reset".to_string(),
+            summary,
+        })
+    }
+
+    /// 安全还原指定提交（`git revert`）：自动拦截脏工作区、校验合并提交 `-m` 主线、返回冲突清单。
+    pub async fn revert_commit(
+        &self,
+        repo_path: &Path,
+        hash: &str,
+        mainline: Option<u32>,
+        no_commit: bool,
+    ) -> Result<CommitOpResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = hash.trim();
+        if !validate_commit_hash(trimmed) {
+            return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
+        }
+
+        self.ensure_ready_for_commit_transfer(repo_path).await?;
+        let parent_count = self.read_commit_parent_count(repo_path, trimmed).await?;
+        let mainline_str = if parent_count > 1 {
+            let m = mainline.ok_or_else(|| {
+                pick(
+                    locale,
+                    "还原合并提交时必须指定要保留的父分支主线",
+                    "Must choose a parent mainline when reverting a merge commit",
+                )
+                .to_string()
+            })?;
+            if m == 0 || m > parent_count {
+                return Err(pick(
+                    locale,
+                    "非法的父分支主线编号",
+                    "Invalid parent mainline number",
+                )
+                .to_string());
+            }
+            Some(m.to_string())
+        } else {
+            None
+        };
+
+        let mut args: Vec<&str> = vec!["revert"];
+        if no_commit {
+            args.push("--no-commit");
+        } else {
+            args.push("--no-edit");
+        }
+        if let Some(ref m) = mainline_str {
+            args.push("-m");
+            args.push(m.as_str());
+        }
+        args.push(trimmed);
+
+        let short = &trimmed[..trimmed.len().min(7)];
+        match self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await {
+            Ok(output) => {
+                let summary = summarize_sync_output(&output, || match (locale, no_commit) {
+                    (AppLocale::ZhCn, true) => {
+                        format!("已将提交 {short} 的反向改动写入暂存区，请审阅后提交")
+                    }
+                    (AppLocale::En, true) => {
+                        format!("Staged revert changes for {short}; review and commit")
+                    }
+                    (AppLocale::ZhCn, false) => format!("已安全还原提交 {short}"),
+                    (AppLocale::En, false) => format!("Reverted commit {short}"),
+                });
+                Ok(CommitOpResult {
+                    action: "revert".to_string(),
+                    summary,
+                    has_conflicts: false,
+                    conflicted_files: Vec::new(),
+                    pending_commit: no_commit,
+                })
+            }
+            Err(err) => {
+                let (in_progress, conflicted_files) = match self.status(repo_path).await {
+                    Ok(st) => (
+                        st.in_progress_op.is_some(),
+                        st.unstaged
+                            .into_iter()
+                            .filter(|f| f.status == "U")
+                            .map(|f| f.path)
+                            .collect::<Vec<_>>(),
+                    ),
+                    Err(_) => (false, Vec::new()),
+                };
+
+                if !conflicted_files.is_empty() {
+                    let count = conflicted_files.len();
+                    let summary = match locale {
+                        AppLocale::ZhCn => {
+                            format!("还原 {short} 产生 {count} 处冲突，请在变更视图解决后提交或中止还原")
+                        }
+                        AppLocale::En => {
+                            format!("Reverting {short} produced {count} conflict(s). Resolve and commit, or abort the revert.")
+                        }
+                    };
+                    return Ok(CommitOpResult {
+                        action: "revert".to_string(),
+                        summary,
+                        has_conflicts: true,
+                        conflicted_files,
+                        pending_commit: true,
+                    });
+                }
+
+                if in_progress {
+                    let _ = self.revert_abort(repo_path).await;
+                }
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("nothing to commit") || lower.contains("empty") {
+                    return Err(pick(
+                        locale,
+                        "该提交的改动已被后续提交抵消或移除，无需再次还原",
+                        "Changes from this commit are already absent; nothing to revert",
+                    )
+                    .to_string());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn revert_abort(&self, repo_path: &Path) -> Result<(), String> {
+        self.ensure_repo_dir(repo_path)?;
+        self.run_git(Some(repo_path), &["revert", "--abort"], GIT_IO_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    /// 拣选指定提交到当前分支（`git cherry-pick`）：自动拦截脏工作区、返回冲突清单并支持 `-x` 与 `--no-commit`。
+    pub async fn cherry_pick(
+        &self,
+        repo_path: &Path,
+        hash: &str,
+        mainline: Option<u32>,
+        no_commit: bool,
+        append_origin: bool,
+    ) -> Result<CommitOpResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = hash.trim();
+        if !validate_commit_hash(trimmed) {
+            return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
+        }
+
+        self.ensure_ready_for_commit_transfer(repo_path).await?;
+        let parent_count = self.read_commit_parent_count(repo_path, trimmed).await?;
+        let mainline_str = if parent_count > 1 {
+            let m = mainline.ok_or_else(|| {
+                pick(
+                    locale,
+                    "拣选合并提交时必须指定父分支主线",
+                    "Must choose a parent mainline when cherry-picking a merge commit",
+                )
+                .to_string()
+            })?;
+            if m == 0 || m > parent_count {
+                return Err(pick(
+                    locale,
+                    "非法的父分支主线编号",
+                    "Invalid parent mainline number",
+                )
+                .to_string());
+            }
+            Some(m.to_string())
+        } else {
+            None
+        };
+
+        let mut args: Vec<&str> = vec!["cherry-pick"];
+        if no_commit {
+            args.push("--no-commit");
+        } else if append_origin {
+            args.push("-x");
+        }
+        if let Some(ref m) = mainline_str {
+            args.push("-m");
+            args.push(m.as_str());
+        }
+        args.push(trimmed);
+
+        let short = &trimmed[..trimmed.len().min(7)];
+        match self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await {
+            Ok(output) => {
+                let summary = summarize_sync_output(&output, || match (locale, no_commit) {
+                    (AppLocale::ZhCn, true) => {
+                        format!("已将提交 {short} 的改动拣选至暂存区，请审阅后提交")
+                    }
+                    (AppLocale::En, true) => {
+                        format!("Staged cherry-picked changes from {short}; review and commit")
+                    }
+                    (AppLocale::ZhCn, false) => format!("已拣选提交 {short} 到当前分支"),
+                    (AppLocale::En, false) => format!("Cherry-picked commit {short}"),
+                });
+                Ok(CommitOpResult {
+                    action: "cherry-pick".to_string(),
+                    summary,
+                    has_conflicts: false,
+                    conflicted_files: Vec::new(),
+                    pending_commit: no_commit,
+                })
+            }
+            Err(err) => {
+                let (in_progress, conflicted_files) = match self.status(repo_path).await {
+                    Ok(st) => (
+                        st.in_progress_op.is_some(),
+                        st.unstaged
+                            .into_iter()
+                            .filter(|f| f.status == "U")
+                            .map(|f| f.path)
+                            .collect::<Vec<_>>(),
+                    ),
+                    Err(_) => (false, Vec::new()),
+                };
+
+                if !conflicted_files.is_empty() {
+                    let count = conflicted_files.len();
+                    let summary = match locale {
+                        AppLocale::ZhCn => {
+                            format!("拣选 {short} 产生 {count} 处冲突，请在变更视图解决后提交或中止拣选")
+                        }
+                        AppLocale::En => {
+                            format!("Cherry-picking {short} produced {count} conflict(s). Resolve and commit, or abort.")
+                        }
+                    };
+                    return Ok(CommitOpResult {
+                        action: "cherry-pick".to_string(),
+                        summary,
+                        has_conflicts: true,
+                        conflicted_files,
+                        pending_commit: true,
+                    });
+                }
+
+                if in_progress {
+                    let _ = self.cherry_pick_abort(repo_path).await;
+                }
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("now empty") || lower.contains("nothing to commit") {
+                    return Err(pick(
+                        locale,
+                        "该提交的改动已存在于当前分支，无需重复拣选",
+                        "Changes from this commit are already present on the current branch",
+                    )
+                    .to_string());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn cherry_pick_abort(&self, repo_path: &Path) -> Result<(), String> {
+        self.ensure_repo_dir(repo_path)?;
+        self.run_git(Some(repo_path), &["cherry-pick", "--abort"], GIT_IO_TIMEOUT)
+            .await?;
+        Ok(())
     }
 
     pub async fn log_page(
@@ -1357,7 +1936,10 @@ impl GitService {
 
         match self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await {
             Ok(output) => {
-                let has_merge_head = self.read_merge_state(repo_path).await.is_some();
+                let has_merge_head = self
+                    .read_in_progress_operation(repo_path)
+                    .await
+                    .is_some_and(|op| op.kind == "merge");
                 let already_up_to_date = output.to_ascii_lowercase().contains("already up to date");
                 let pending_commit = if strategy == MergeStrategy::Squash {
                     !already_up_to_date
@@ -4219,61 +4801,207 @@ impl GitService {
         Ok(())
     }
 
-    async fn read_merge_state(&self, repo_path: &Path) -> Option<(String, Option<String>)> {
-        let head_bytes = self
+    async fn read_head_file(&self, repo_path: &Path, name: &str) -> Option<String> {
+        let bytes = self
             .run_git_raw_no_locks(
                 Some(repo_path),
-                &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+                &["rev-parse", "--verify", "--quiet", name],
                 GIT_PROBE_TIMEOUT,
             )
             .await
             .ok()?;
-        let merge_head = String::from_utf8_lossy(&head_bytes).trim().to_string();
-        if merge_head.is_empty() {
-            return None;
+        let val = String::from_utf8_lossy(&bytes).trim().to_string();
+        if val.is_empty() {
+            None
+        } else {
+            Some(val)
         }
+    }
 
-        let merge_message = match self
+    async fn read_merge_msg_file(&self, repo_path: &Path) -> Option<String> {
+        let path_bytes = self
             .run_git_raw_no_locks(
                 Some(repo_path),
                 &["rev-parse", "--git-path", "MERGE_MSG"],
                 GIT_PROBE_TIMEOUT,
             )
             .await
-        {
-            Ok(path_bytes) => {
-                let raw_path = String::from_utf8_lossy(&path_bytes).trim().to_string();
-                if raw_path.is_empty() {
-                    None
-                } else {
-                    let msg_path = {
-                        let p = PathBuf::from(&raw_path);
-                        if p.is_absolute() {
-                            p
-                        } else {
-                            repo_path.join(p)
-                        }
-                    };
-                    std::fs::read_to_string(&msg_path).ok().and_then(|text| {
-                        let cleaned: String = text
-                            .lines()
-                            .filter(|line| !line.trim_start().starts_with('#'))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                            .trim()
-                            .to_string();
-                        if cleaned.is_empty() {
-                            None
-                        } else {
-                            Some(cleaned)
-                        }
-                    })
-                }
+            .ok()?;
+        let raw_path = String::from_utf8_lossy(&path_bytes).trim().to_string();
+        if raw_path.is_empty() {
+            return None;
+        }
+        let msg_path = {
+            let p = PathBuf::from(&raw_path);
+            if p.is_absolute() {
+                p
+            } else {
+                repo_path.join(p)
             }
-            Err(_) => None,
+        };
+        std::fs::read_to_string(&msg_path)
+            .ok()
+            .and_then(|text| clean_git_commit_msg_text(&text))
+    }
+
+    async fn read_in_progress_operation(&self, repo_path: &Path) -> Option<InProgressOperation> {
+        let (merge_head, cherry_head, revert_head) = tokio::join!(
+            self.read_head_file(repo_path, "MERGE_HEAD"),
+            self.read_head_file(repo_path, "CHERRY_PICK_HEAD"),
+            self.read_head_file(repo_path, "REVERT_HEAD"),
+        );
+
+        let (kind, head) = if let Some(h) = merge_head {
+            ("merge".to_string(), h)
+        } else if let Some(h) = cherry_head {
+            ("cherry-pick".to_string(), h)
+        } else {
+            ("revert".to_string(), revert_head?)
         };
 
-        Some((merge_head, merge_message))
+        let message = self.read_merge_msg_file(repo_path).await;
+        Some(InProgressOperation {
+            kind,
+            head,
+            message,
+        })
+    }
+
+    async fn is_commit_pushed(&self, repo_path: &Path, commit_ref: &str) -> bool {
+        let Ok(bytes) = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["branch", "-r", "--contains", commit_ref],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+        else {
+            return false;
+        };
+        !String::from_utf8_lossy(&bytes).trim().is_empty()
+    }
+
+    async fn read_head_commit_info(
+        &self,
+        repo_path: &Path,
+        is_initial_commit: bool,
+    ) -> Option<HeadCommitInfo> {
+        if is_initial_commit {
+            return None;
+        }
+        let (log_res, pushed) = tokio::join!(
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["log", "-1", "--format=%H%x1f%h%x1f%P%x1f%s%x1f%b", "HEAD"],
+                GIT_PROBE_TIMEOUT,
+            ),
+            self.is_commit_pushed(repo_path, "HEAD"),
+        );
+        let bytes = log_res.ok()?;
+        let raw = String::from_utf8_lossy(&bytes);
+        parse_head_commit_output(&raw, pushed)
+    }
+
+    async fn ensure_ready_for_head_rewrite(&self, repo_path: &Path) -> Result<(), String> {
+        let locale = self.locale.current();
+        if self.read_in_progress_operation(repo_path).await.is_some() {
+            return Err(pick(
+                locale,
+                "当前存在未完成的合并、拣选或还原操作，请先完成或中止",
+                "Another merge, cherry-pick, or revert operation is in progress",
+            )
+            .to_string());
+        }
+        if self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .is_err()
+        {
+            return Err(pick(
+                locale,
+                "当前分支尚无提交记录",
+                "Current branch has no commits yet",
+            )
+            .to_string());
+        }
+        if self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["symbolic-ref", "--quiet", "HEAD"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .is_err()
+        {
+            return Err(pick(
+                locale,
+                "当前处于分离头指针状态，请先切回本地分支再执行此操作",
+                "HEAD is detached; switch to a local branch before rewriting history",
+            )
+            .to_string());
+        }
+        Ok(())
+    }
+
+    async fn ensure_ready_for_commit_transfer(&self, repo_path: &Path) -> Result<(), String> {
+        let locale = self.locale.current();
+        let status = self.status(repo_path).await?;
+        if status.in_progress_op.is_some() {
+            return Err(pick(
+                locale,
+                "当前存在未完成的合并、拣选或还原操作，请先完成或中止",
+                "Another merge, cherry-pick, or revert operation is in progress",
+            )
+            .to_string());
+        }
+        if status.is_detached {
+            return Err(pick(
+                locale,
+                "当前处于分离头指针状态，请先切回本地分支再执行此操作",
+                "HEAD is detached; switch to a local branch first",
+            )
+            .to_string());
+        }
+        if status.is_initial_commit {
+            return Err(pick(
+                locale,
+                "当前分支尚无初始提交，请先完成首次提交",
+                "Current branch has no commits yet",
+            )
+            .to_string());
+        }
+        if count_changed_paths(&status) > 0 {
+            return Err(pick(
+                locale,
+                "工作区存在未提交变更，请先提交或储藏后再执行",
+                "Working tree has uncommitted changes; commit or stash them first",
+            )
+            .to_string());
+        }
+        Ok(())
+    }
+
+    async fn read_commit_parent_count(
+        &self,
+        repo_path: &Path,
+        hash: &str,
+    ) -> Result<u32, String> {
+        let locale = self.locale.current();
+        let target_arg = format!("{hash}^{{commit}}");
+        let bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["log", "-1", "--format=%P", &target_arg],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .map_err(|_| pick(locale, "未找到指定的目标提交", "Target commit not found").to_string())?;
+        let line = String::from_utf8_lossy(&bytes);
+        Ok(line.split_whitespace().filter(|p| !p.is_empty()).count() as u32)
     }
 
     async fn resolve_head_label(&self, repo_root: &Path) -> (String, bool) {
@@ -6688,5 +7416,314 @@ mod tests {
             .stash_branch(dir.path(), "stash@{0}", "--bad-branch")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn commit_amend_and_undo_last_commit_handle_root_local_and_pushed_guardrails() {
+        let bare = tempdir().expect("create bare remote");
+        assert!(StdCommand::new("git")
+            .args(["init", "--bare"])
+            .current_dir(bare.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let dir = init_temp_repo();
+        let remote_url = bare.path().to_string_lossy().into_owned();
+        assert!(StdCommand::new("git")
+            .args(["remote", "add", "origin", &remote_url])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        // 1. 根提交创建后：验证 head_commit 暴露且 is_pushed == false，支持 Amend（含仅改文案）
+        std::fs::write(dir.path().join("init.txt"), "v1\n").unwrap();
+        git.stage_paths(dir.path(), &["init.txt".into()])
+            .await
+            .unwrap();
+        git.commit(dir.path(), "feat: init\n\ninitial body")
+            .await
+            .unwrap();
+
+        let status_after_root = git.status(dir.path()).await.unwrap();
+        let root_head = status_after_root.head_commit.expect("head_commit present");
+        assert_eq!(root_head.subject, "feat: init");
+        assert_eq!(root_head.body, "initial body");
+        assert_eq!(root_head.parent_count, 0);
+        assert!(!root_head.is_pushed);
+
+        let amended = git
+            .commit_amend(dir.path(), "feat: init amended\n\nupdated body")
+            .await
+            .unwrap();
+        assert_ne!(amended.hash, root_head.short_hash);
+
+        // 2. 撤回唯一根提交：代码安全保留在已暂存区，回到 unborn HEAD
+        let undone_root = git.undo_last_commit(dir.path()).await.unwrap();
+        assert!(undone_root.was_root_commit);
+        assert_eq!(undone_root.message, "feat: init amended\n\nupdated body");
+        let unborn_status = git.status(dir.path()).await.unwrap();
+        assert!(unborn_status.is_initial_commit);
+        assert!(unborn_status.head_commit.is_none());
+        assert_eq!(unborn_status.staged.len(), 1);
+        assert_eq!(unborn_status.staged[0].path, "init.txt");
+
+        // 3. 重新提交并推送 -> 验证已推送硬拦截 Amend & Undo
+        git.commit(dir.path(), "feat: init").await.unwrap();
+        git.push_branch(dir.path(), "main").await.unwrap();
+
+        let pushed_status = git.status(dir.path()).await.unwrap();
+        assert!(pushed_status.head_commit.as_ref().unwrap().is_pushed);
+        assert!(git.commit_amend(dir.path(), "blocked amend").await.is_err());
+        assert!(git.undo_last_commit(dir.path()).await.is_err());
+
+        // 4. 在本地新增一条提交 -> 允许 Amend 合并新文件与 Undo 拆回暂存区
+        std::fs::write(dir.path().join("local.txt"), "local 1\n").unwrap();
+        git.stage_paths(dir.path(), &["local.txt".into()])
+            .await
+            .unwrap();
+        git.commit(dir.path(), "feat: local work").await.unwrap();
+
+        std::fs::write(dir.path().join("missed.txt"), "missed\n").unwrap();
+        git.stage_paths(dir.path(), &["missed.txt".into()])
+            .await
+            .unwrap();
+        git.commit_amend(dir.path(), "feat: local work + missed")
+            .await
+            .unwrap();
+
+        let undone_local = git.undo_last_commit(dir.path()).await.unwrap();
+        assert!(!undone_local.was_root_commit);
+        assert_eq!(undone_local.message, "feat: local work + missed");
+        let after_undo = git.status(dir.path()).await.unwrap();
+        assert_eq!(after_undo.staged.len(), 2);
+        assert!(after_undo.head_commit.as_ref().unwrap().is_pushed);
+    }
+
+    #[tokio::test]
+    async fn reset_preview_and_branch_enforce_pushed_blocks_and_support_soft_mixed_hard() {
+        let bare = tempdir().expect("create bare remote");
+        assert!(StdCommand::new("git")
+            .args(["init", "--bare"])
+            .current_dir(bare.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let dir = init_temp_repo();
+        let remote_url = bare.path().to_string_lossy().into_owned();
+        assert!(StdCommand::new("git")
+            .args(["remote", "add", "origin", &remote_url])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let locale = Arc::new(LocaleState::new(AppLocale::En));
+        let git = GitService::with_locale(locale);
+
+        std::fs::write(dir.path().join("app.txt"), "c1\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "c1").await.unwrap();
+        let c1_hash = git.status(dir.path()).await.unwrap().head_commit.unwrap().hash;
+
+        std::fs::write(dir.path().join("app.txt"), "c2\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "c2").await.unwrap();
+        git.push_branch(dir.path(), "main").await.unwrap();
+        let c2_hash = git.status(dir.path()).await.unwrap().head_commit.unwrap().hash;
+
+        std::fs::write(dir.path().join("app.txt"), "c3\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "c3").await.unwrap();
+
+        std::fs::write(dir.path().join("extra.txt"), "c4\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "c4").await.unwrap();
+
+        // 回退到 c1 会包含已推送的 c2 -> 预览报告 pushed_commits_count == 1 且 reset_branch 硬拦截
+        let blocked_preview = git.reset_preview(dir.path(), &c1_hash).await.unwrap();
+        assert_eq!(blocked_preview.commits_to_rewind, 3);
+        assert_eq!(blocked_preview.pushed_commits_count, 1);
+        assert!(git
+            .reset_branch(dir.path(), &c1_hash, ResetMode::Mixed)
+            .await
+            .is_err());
+        assert!(git
+            .reset_branch(dir.path(), &c1_hash, ResetMode::Hard)
+            .await
+            .is_err());
+
+        // 回退到 c2（仅回退本地 c3/c4）-> pushed_commits_count == 0，允许 Soft / Mixed / Hard
+        let safe_preview = git.reset_preview(dir.path(), &c2_hash).await.unwrap();
+        assert_eq!(safe_preview.commits_to_rewind, 2);
+        assert_eq!(safe_preview.pushed_commits_count, 0);
+
+        // Soft：改动留在 staged
+        git.reset_branch(dir.path(), &c2_hash, ResetMode::Soft)
+            .await
+            .unwrap();
+        let soft_st = git.status(dir.path()).await.unwrap();
+        assert_eq!(soft_st.head_commit.unwrap().hash, c2_hash);
+        assert!(!soft_st.staged.is_empty());
+
+        // 重新提交再测 Mixed（改动留在 unstaged / untracked）
+        git.commit(dir.path(), "c34").await.unwrap();
+        git.reset_branch(dir.path(), &c2_hash, ResetMode::Mixed)
+            .await
+            .unwrap();
+        let mixed_st = git.status(dir.path()).await.unwrap();
+        assert!(mixed_st.staged.is_empty());
+        assert_eq!(mixed_st.unstaged.len(), 2);
+
+        // 再提交后测 Hard（抹除 tracked 变更并回退指针）
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "c34-again").await.unwrap();
+        std::fs::write(dir.path().join("app.txt"), "dirty\n").unwrap();
+        git.reset_branch(dir.path(), &c2_hash, ResetMode::Hard)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("app.txt")).unwrap(),
+            "c2\n"
+        );
+        assert!(!dir.path().join("extra.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn revert_and_cherry_pick_support_merge_commits_dirty_guards_and_conflict_loop() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        // main: c1 -> c2
+        std::fs::write(dir.path().join("app.txt"), "line1\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "chore: c1").await.unwrap();
+
+        // feat: f1 (修改 feature.txt) -> f2 (修改 app.txt 冲突点)
+        git.create_branch(dir.path(), "feat", None, true)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("feature.txt"), "feature ok\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: add feature.txt")
+            .await
+            .unwrap();
+        let f1_hash = git.status(dir.path()).await.unwrap().head_commit.unwrap().hash;
+
+        std::fs::write(dir.path().join("app.txt"), "from feat\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: edit app.txt")
+            .await
+            .unwrap();
+        let f2_hash = git.status(dir.path()).await.unwrap().head_commit.unwrap().hash;
+
+        // 切回 main 改 app.txt 制造与 f2 的冲突
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+        std::fs::write(dir.path().join("app.txt"), "from main\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "main: edit app.txt")
+            .await
+            .unwrap();
+
+        // 1. 脏工作区硬拦截 Cherry-pick 与 Revert
+        std::fs::write(dir.path().join("dirty.txt"), "dirty\n").unwrap();
+        assert!(git
+            .cherry_pick(dir.path(), &f1_hash, None, false, true)
+            .await
+            .is_err());
+        assert!(git.revert_commit(dir.path(), &f1_hash, None, false).await.is_err());
+        std::fs::remove_file(dir.path().join("dirty.txt")).unwrap();
+
+        // 2. 无冲突 Cherry-pick f1（带 -x）
+        let cp_ok = git
+            .cherry_pick(dir.path(), &f1_hash, None, false, true)
+            .await
+            .unwrap();
+        assert!(!cp_ok.has_conflicts);
+        let head_after_cp = git.status(dir.path()).await.unwrap().head_commit.unwrap();
+        assert!(head_after_cp.body.contains("cherry picked from commit"));
+
+        // 3. 冲突 Cherry-pick f2 -> 验证 CHERRY_PICK_HEAD -> 解决冲突并提交闭环
+        let cp_conflict = git
+            .cherry_pick(dir.path(), &f2_hash, None, false, false)
+            .await
+            .unwrap();
+        assert!(cp_conflict.has_conflicts);
+        assert_eq!(cp_conflict.conflicted_files, vec!["app.txt".to_string()]);
+        let cp_st = git.status(dir.path()).await.unwrap();
+        let op = cp_st.in_progress_op.expect("cherry-pick in progress");
+        assert_eq!(op.kind, "cherry-pick");
+        assert!(!cp_st.is_merging);
+
+        // 先测 Abort 无损恢复
+        git.cherry_pick_abort(dir.path()).await.unwrap();
+        assert!(git.status(dir.path()).await.unwrap().in_progress_op.is_none());
+
+        // 再次冲突并采用 Theirs 完成提交
+        let cp_conflict2 = git
+            .cherry_pick(dir.path(), &f2_hash, None, false, false)
+            .await
+            .unwrap();
+        assert!(cp_conflict2.has_conflicts);
+        git.resolve_conflict(dir.path(), "app.txt", ConflictResolution::Theirs)
+            .await
+            .unwrap();
+        git.commit(dir.path(), "feat: cherry-picked app.txt")
+            .await
+            .unwrap();
+        assert!(git.status(dir.path()).await.unwrap().in_progress_op.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("app.txt")).unwrap(),
+            "from feat\n"
+        );
+
+        // 4. Revert 合并提交（必须传 mainline）与普通提交
+        git.create_branch(dir.path(), "topic", None, true)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("topic.txt"), "topic\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "topic: add file").await.unwrap();
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+        git.merge_target(dir.path(), "topic", MergeStrategy::NoFf, false)
+            .await
+            .unwrap();
+        let merge_hash = git.status(dir.path()).await.unwrap().head_commit.unwrap().hash;
+
+        // 未传 mainline 拒绝还原合并提交
+        assert!(git
+            .revert_commit(dir.path(), &merge_hash, None, false)
+            .await
+            .is_err());
+        // 传入 mainline=1 成功还原合并提交
+        let rev_merge = git
+            .revert_commit(dir.path(), &merge_hash, Some(1), false)
+            .await
+            .unwrap();
+        assert!(!rev_merge.has_conflicts);
+        assert!(!dir.path().join("topic.txt").exists());
+
+        // 5. Revert 产生冲突 + revert_abort 恢复
+        // main 上把 feature.txt 改掉，再 revert earlier cp_ok (head_after_cp) 制造冲突
+        std::fs::write(dir.path().join("feature.txt"), "modified on main\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "main: modify feature.txt")
+            .await
+            .unwrap();
+        let rev_conflict = git
+            .revert_commit(dir.path(), &head_after_cp.hash, None, false)
+            .await
+            .unwrap();
+        assert!(rev_conflict.has_conflicts);
+        let rev_st = git.status(dir.path()).await.unwrap();
+        assert_eq!(rev_st.in_progress_op.unwrap().kind, "revert");
+        git.revert_abort(dir.path()).await.unwrap();
+        assert!(git.status(dir.path()).await.unwrap().in_progress_op.is_none());
     }
 }

@@ -70,6 +70,24 @@ export interface StatusFile {
   worktreeStamp?: string | null
 }
 
+export type InProgressOpKind = 'merge' | 'cherry-pick' | 'revert'
+
+export interface InProgressOperation {
+  kind: InProgressOpKind
+  head: string
+  message: string | null
+}
+
+export interface HeadCommitInfo {
+  hash: string
+  shortHash: string
+  subject: string
+  body: string
+  parentCount: number
+  isMerge: boolean
+  isPushed: boolean
+}
+
 export interface RepoStatus {
   branch: string
   isDetached: boolean
@@ -77,11 +95,43 @@ export interface RepoStatus {
   isMerging: boolean
   mergeHead: string | null
   mergeMessage: string | null
+  inProgressOp?: InProgressOperation | null
+  headCommit?: HeadCommitInfo | null
   upstream: string | null
   ahead: number
   behind: number
   staged: StatusFile[]
   unstaged: StatusFile[]
+}
+
+export interface UndoCommitResult {
+  undoneHash: string
+  undoneShortHash: string
+  message: string
+  wasRootCommit: boolean
+}
+
+export type ResetMode = 'soft' | 'mixed' | 'hard'
+
+export interface ResetPreview {
+  targetHash: string
+  targetShortHash: string
+  targetSubject: string
+  currentBranch: string
+  currentHeadShortHash: string
+  isSameAsHead: boolean
+  isTargetAncestor: boolean
+  commitsToRewind: number
+  pushedCommitsCount: number
+  dirtyCount: number
+}
+
+export interface CommitOpResult {
+  action: string
+  summary: string
+  hasConflicts: boolean
+  conflictedFiles: string[]
+  pendingCommit: boolean
 }
 
 export type DiffLineKind = 'context' | 'add' | 'delete' | 'noNewline'
@@ -747,6 +797,8 @@ export async function repoStatus(path: string): Promise<RepoStatus> {
       isMerging: false,
       mergeHead: null,
       mergeMessage: null,
+      inProgressOp: null,
+      headCommit: null,
       upstream: null,
       ahead: 0,
       behind: 0,
@@ -875,6 +927,112 @@ export async function repoCommit(path: string, message: string): Promise<CommitR
     return { hash: 'preview', branch: 'main' }
   }
   return invoke<CommitResult>('repo_commit', { path, message })
+}
+
+export async function repoCommitAmend(path: string, message: string): Promise<CommitResult> {
+  if (!isTauriRuntime()) {
+    return { hash: 'preview', branch: 'main' }
+  }
+  return invoke<CommitResult>('repo_commit_amend', { path, message })
+}
+
+export async function repoUndoLastCommit(path: string): Promise<UndoCommitResult> {
+  if (!isTauriRuntime()) {
+    return {
+      undoneHash: 'preview',
+      undoneShortHash: 'preview',
+      message: '',
+      wasRootCommit: false,
+    }
+  }
+  return invoke<UndoCommitResult>('repo_undo_last_commit', { path })
+}
+
+export async function repoResetPreview(
+  path: string,
+  targetHash: string,
+): Promise<ResetPreview> {
+  if (!isTauriRuntime()) {
+    return {
+      targetHash,
+      targetShortHash: targetHash.slice(0, 7),
+      targetSubject: '',
+      currentBranch: 'main',
+      currentHeadShortHash: 'preview',
+      isSameAsHead: false,
+      isTargetAncestor: true,
+      commitsToRewind: 0,
+      pushedCommitsCount: 0,
+      dirtyCount: 0,
+    }
+  }
+  return invoke<ResetPreview>('repo_reset_preview', { path, targetHash })
+}
+
+export async function repoReset(
+  path: string,
+  targetHash: string,
+  mode: ResetMode,
+): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'reset', summary: '' }
+  }
+  return invoke<SyncResult>('repo_reset', { path, targetHash, mode })
+}
+
+export async function repoRevert(
+  path: string,
+  hash: string,
+  options?: { mainline?: number | null; noCommit?: boolean },
+): Promise<CommitOpResult> {
+  if (!isTauriRuntime()) {
+    return {
+      action: 'revert',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: Boolean(options?.noCommit),
+    }
+  }
+  return invoke<CommitOpResult>('repo_revert', {
+    path,
+    hash,
+    mainline: options?.mainline ?? null,
+    noCommit: options?.noCommit ?? false,
+  })
+}
+
+export async function repoRevertAbort(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_revert_abort', { path })
+}
+
+export async function repoCherryPick(
+  path: string,
+  hash: string,
+  options?: { mainline?: number | null; noCommit?: boolean; appendOrigin?: boolean },
+): Promise<CommitOpResult> {
+  if (!isTauriRuntime()) {
+    return {
+      action: 'cherry-pick',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: Boolean(options?.noCommit),
+    }
+  }
+  return invoke<CommitOpResult>('repo_cherry_pick', {
+    path,
+    hash,
+    mainline: options?.mainline ?? null,
+    noCommit: options?.noCommit ?? false,
+    appendOrigin: options?.appendOrigin ?? false,
+  })
+}
+
+export async function repoCherryPickAbort(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_cherry_pick_abort', { path })
 }
 
 export async function repoLogPage(

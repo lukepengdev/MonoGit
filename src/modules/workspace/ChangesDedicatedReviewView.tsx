@@ -46,6 +46,7 @@ import {
   type ChangesReviewDisplayMode,
   type ChangesReviewScope,
 } from './changes-review-helpers'
+import { resolveInProgressOp } from './commit-ops-helpers'
 import { ChangesReviewPane, WorkingHunkHeaderRow } from './ChangesReviewPane'
 import { formatCommitFileDisplay } from './commit-review-helpers'
 import { buildSplitRows, buildUnifiedRows } from './diff-helpers'
@@ -202,7 +203,8 @@ export function ChangesDedicatedReviewView({
     [stagedStats, unstagedStats],
   )
   const scopedStats = useMemo(() => sumStatusStats(scopedFiles), [scopedFiles])
-  const isMerging = Boolean(status?.isMerging)
+  const inProgressOp = resolveInProgressOp(status)
+  const isMerging = Boolean(inProgressOp)
   const unresolvedCount = useMemo(
     () => (status?.unstaged ?? []).filter((file) => file.status === 'U').length,
     [status],
@@ -1062,9 +1064,13 @@ export function ChangesDedicatedReviewView({
             </span>
           )}
 
-          {isMerging && (
+          {inProgressOp && (
             <CapsuleBadge variant="warning" dot className="hidden sm:inline-flex">
-              {t('workspace.merge.mergingBadge')}
+              {inProgressOp.kind === 'cherry-pick'
+                ? t('workspace.cherryPick.badge')
+                : inProgressOp.kind === 'revert'
+                  ? t('workspace.revert.badge')
+                  : t('workspace.merge.mergingBadge')}
             </CapsuleBadge>
           )}
         </div>
@@ -1436,6 +1442,7 @@ export function ChangesDedicatedReviewView({
             repoPath={repoPath}
             branchLabel={branchLabel}
             isMerging={isMerging}
+            inProgressKind={inProgressOp?.kind ?? null}
             scope={scope}
             files={scopedFiles}
             stagedCount={stagedCount}

@@ -527,4 +527,68 @@ describe('ChangesListPane', () => {
     expect(binaryRowBtn?.textContent).not.toContain('+0')
     expect(binaryRowBtn?.textContent).not.toContain('−0')
   })
+
+  it('keeps clean workspace free of persistent last-commit bar while exposing header commit-actions trigger', () => {
+    renderPane({
+      status: makeStatus({
+        headCommit: {
+          hash: '1111111111111111111111111111111111111111',
+          shortHash: '1111111',
+          subject: 'feat: latest local',
+          body: '',
+          parentCount: 1,
+          isMerge: false,
+          isPushed: false,
+        },
+      }),
+      onAmendCommit: vi.fn(async () => true),
+      onRequestUndoLastCommit: vi.fn(),
+    })
+
+    // 干净工作区不常驻展示上次提交文案与提交输入框
+    expect(container.textContent).not.toContain('feat: latest local')
+    const menuTrigger = Array.from(container.querySelectorAll('button')).find(
+      (btn) => btn.getAttribute('aria-label') === '上次提交操作',
+    )
+    expect(menuTrigger).toBeDefined()
+  })
+
+  it('renders unified cherry-pick and revert in-progress banners with matching abort and complete actions', () => {
+    const abortSpy = vi.fn()
+    renderPane({
+      status: makeStatus({
+        inProgressOp: {
+          kind: 'cherry-pick',
+          head: 'abc1234567',
+          message: 'feat: picked feature',
+        },
+        unstaged: [makeStatusFile('src/conflict.ts', { status: 'U' })],
+      }),
+      onRequestAbortOperation: abortSpy,
+    })
+
+    expect(container.textContent).toContain('CHERRY-PICK IN PROGRESS')
+    expect(container.textContent).toContain('abc1234')
+    expect(container.textContent).toContain('仍有冲突文件未解决')
+    const abortBtn = Array.from(container.querySelectorAll('button')).find((btn) =>
+      (btn.textContent ?? '').includes('中止拣选'),
+    )
+    expect(abortBtn).toBeDefined()
+
+    renderPane({
+      status: makeStatus({
+        inProgressOp: {
+          kind: 'revert',
+          head: 'def5678901',
+          message: 'Revert "feat: bad"',
+        },
+        staged: [makeStatusFile('src/fixed.ts', { staged: true })],
+      }),
+      onRequestAbortOperation: abortSpy,
+    })
+
+    expect(container.textContent).toContain('REVERT IN PROGRESS')
+    expect(container.textContent).toContain('完成还原提交')
+    expect(container.textContent).toContain('中止还原')
+  })
 })

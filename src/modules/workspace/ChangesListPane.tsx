@@ -1,23 +1,50 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react'
+import { createPortal } from 'react-dom'
 import { useVirtualizer } from '@tanstack/react-virtual'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
   CheckCheck,
   ChevronDown,
   ChevronRight,
+  GitCommitHorizontal,
+  History,
   Images,
   Maximize2,
   Minus,
+  MoreHorizontal,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Undo2,
 } from 'lucide-react'
-import { Button, CapsuleBadge, Eyebrow, Textarea, Tooltip } from '@/components/ui'
+import {
+  Button,
+  CapsuleBadge,
+  Eyebrow,
+  Textarea,
+  Tooltip,
+  useFloatingPopover,
+} from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
+import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
-import type { RepoStatus, StatusFile } from '@/lib/tauri'
+import type { InProgressOpKind, RepoStatus, StatusFile } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
-import { buildDefaultMergeCommitMessage } from './branch-helpers'
+import {
+  buildDefaultInProgressCommitMessage,
+  checkHeadRewriteAllowed,
+  composeHeadCommitMessage,
+  resolveInProgressOp,
+} from './commit-ops-helpers'
 import {
   resolveChangeFileStats,
   sumStatusStats,
@@ -47,7 +74,7 @@ export interface ChangesListPaneProps {
   onStagePaths: (paths: string[]) => void
   onUnstagePaths: (paths: string[]) => void
   onRequestDiscardFile: (file: StatusFile) => void
-  onRequestAbortMerge?: () => void
+  onRequestAbortOperation?: (kind: InProgressOpKind) => void
   onOpenFileMenu?: (
     file: StatusFile,
     clientX: number,
@@ -55,6 +82,10 @@ export interface ChangesListPaneProps {
     triggerEl: HTMLElement | null,
   ) => void
   onCommit: (message: string) => Promise<boolean>
+  onAmendCommit?: (message: string) => Promise<boolean>
+  onRequestUndoLastCommit?: () => void
+  onRequestRevertHead?: () => void
+  commitDraftSeed?: { text: string; seq: number } | null
 }
 
 type FlatRow =
@@ -121,39 +152,136 @@ export function ChangesListPane({
   onStagePaths,
   onUnstagePaths,
   onRequestDiscardFile,
-  onRequestAbortMerge,
+  onRequestAbortOperation,
   onOpenFileMenu,
   onCommit,
+  onAmendCommit,
+  onRequestUndoLastCommit,
+  onRequestRevertHead,
+  commitDraftSeed = null,
 }: ChangesListPaneProps) {
   const { locale, t } = useI18n()
   const shortcuts = useShortcuts()
+  const reducedMotion = useReducedMotion()
   const [thumbBackground] = useCanvasBackground()
   const scrollRef = useRef<HTMLDivElement>(null)
+  const commitTextareaRef = useRef<HTMLTextAreaElement>(null)
+  const commitMenuTriggerRef = useRef<HTMLButtonElement>(null)
+  const commitMenuPanelRef = useRef<HTMLDivElement>(null)
+
   const [stagedCollapsed, setStagedCollapsed] = useState(false)
   const [unstagedCollapsed, setUnstagedCollapsed] = useState(false)
   const [commitMessage, setCommitMessage] = useState('')
-  const prevMergingRef = useRef(false)
-  const autoMergeMessageRef = useRef<string | null>(null)
+  const [amendMode, setAmendMode] = useState(false)
+  const [commitMenuOpen, setCommitMenuOpen] = useState(false)
+  const draftBeforeAmendRef = useRef('')
+  const handledDraftSeqRef = useRef(0)
+  const prevInProgressRef = useRef(false)
+  const autoInProgressMessageRef = useRef<string | null>(null)
 
-  const isMerging = Boolean(status?.isMerging)
+  const inProgressOp = resolveInProgressOp(status)
+  const isMerging = Boolean(inProgressOp)
+  const headCommit = status?.headCommit ?? null
+  const rewriteGuard = checkHeadRewriteAllowed(status)
+
+  const closeCommitMenu = useCallback((restoreFocus: boolean) => {
+    setCommitMenuOpen(false)
+    if (restoreFocus) {
+      commitMenuTriggerRef.current?.focus()
+    }
+  }, [])
+
+  const commitMenuPosition = useFloatingPopover({
+    open: commitMenuOpen,
+    onClose: closeCommitMenu,
+    triggerRef: commitMenuTriggerRef,
+    panelRef: commitMenuPanelRef,
+    align: 'end',
+    preferredSide: 'bottom',
+    sideOffset: 6,
+    preferredWidth: 256,
+    estimatedHeight: 204,
+  })
 
   useEffect(() => {
-    if (isMerging && !prevMergingRef.current && status) {
+    setAmendMode(false)
+    setCommitMenuOpen(false)
+    draftBeforeAmendRef.current = ''
+  }, [repoPath])
+
+  useEffect(() => {
+    if (!commitMenuOpen) return
+    const timer = window.setTimeout(() => {
+      const first = commitMenuPanelRef.current?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled])',
+      )
+      first?.focus()
+    }, 0)
+
+    const handleMenuKeyDown = (event: globalThis.KeyboardEvent) => {
+      const panel = commitMenuPanelRef.current
+      if (!panel) return
+      const items = Array.from(
+        panel.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'),
+      )
+      if (items.length === 0) return
+      const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
+      if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        items[(currentIdx + 1) % items.length]?.focus()
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault()
+        items[(currentIdx - 1 + items.length) % items.length]?.focus()
+      } else if (event.key === 'Home') {
+        event.preventDefault()
+        items[0]?.focus()
+      } else if (event.key === 'End') {
+        event.preventDefault()
+        items[items.length - 1]?.focus()
+      }
+    }
+
+    window.addEventListener('keydown', handleMenuKeyDown)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('keydown', handleMenuKeyDown)
+    }
+  }, [commitMenuOpen])
+
+  useEffect(() => {
+    if (!rewriteGuard.allowed && amendMode) {
+      setAmendMode(false)
+    }
+  }, [amendMode, rewriteGuard.allowed])
+
+  useEffect(() => {
+    if (!commitDraftSeed || commitDraftSeed.seq === handledDraftSeqRef.current) return
+    handledDraftSeqRef.current = commitDraftSeed.seq
+    setAmendMode(false)
+    setCommitMessage(commitDraftSeed.text)
+    window.setTimeout(() => {
+      commitTextareaRef.current?.focus()
+    }, 0)
+  }, [commitDraftSeed])
+
+  useEffect(() => {
+    if (isMerging && !prevInProgressRef.current && status) {
+      setAmendMode(false)
       if (commitMessage.trim().length === 0) {
-        const defaultMsg = buildDefaultMergeCommitMessage(status)
-        autoMergeMessageRef.current = defaultMsg
+        const defaultMsg = buildDefaultInProgressCommitMessage(status)
+        autoInProgressMessageRef.current = defaultMsg
         setCommitMessage(defaultMsg)
       }
-    } else if (!isMerging && prevMergingRef.current) {
+    } else if (!isMerging && prevInProgressRef.current) {
       if (
-        autoMergeMessageRef.current &&
-        commitMessage.trim() === autoMergeMessageRef.current.trim()
+        autoInProgressMessageRef.current &&
+        commitMessage.trim() === autoInProgressMessageRef.current.trim()
       ) {
         setCommitMessage('')
       }
-      autoMergeMessageRef.current = null
+      autoInProgressMessageRef.current = null
     }
-    prevMergingRef.current = isMerging
+    prevInProgressRef.current = isMerging
   }, [commitMessage, isMerging, status])
 
   const staged = useMemo(() => status?.staged ?? [], [status])
@@ -236,7 +364,7 @@ export function ChangesListPane({
   })
 
   const canCommit =
-    (staged.length > 0 || isMerging) &&
+    (staged.length > 0 || isMerging || (amendMode && rewriteGuard.allowed)) &&
     unresolvedCount === 0 &&
     commitMessage.trim().length > 0 &&
     !committing &&
@@ -244,11 +372,42 @@ export function ChangesListPane({
 
   const handleCommitSubmit = async () => {
     if (!canCommit) return
+    if (amendMode && onAmendCommit) {
+      const ok = await onAmendCommit(commitMessage)
+      if (ok) {
+        setAmendMode(false)
+        draftBeforeAmendRef.current = ''
+        setCommitMessage('')
+      }
+      return
+    }
     const ok = await onCommit(commitMessage)
     if (ok) {
       setCommitMessage('')
     }
   }
+
+  const handleEnterAmendMode = () => {
+    if (!headCommit || !rewriteGuard.allowed) return
+    draftBeforeAmendRef.current = commitMessage
+    setAmendMode(true)
+    setCommitMessage(composeHeadCommitMessage(headCommit))
+    closeCommitMenu(false)
+    window.setTimeout(() => {
+      commitTextareaRef.current?.focus()
+    }, 0)
+  }
+
+  const handleExitAmendMode = () => {
+    setAmendMode(false)
+    setCommitMessage(draftBeforeAmendRef.current)
+    draftBeforeAmendRef.current = ''
+  }
+
+  const showCommitActionsMenu =
+    Boolean(headCommit) &&
+    !inProgressOp &&
+    Boolean(onAmendCommit || onRequestUndoLastCommit || onRequestRevertHead)
 
   const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (shortcuts.matches('commitStaged', event)) {
@@ -266,6 +425,137 @@ export function ChangesListPane({
     shortcuts.format('refresh'),
     locale,
   )
+
+  const menuItemClass =
+    'type-compact focus-ring flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40'
+
+  const commitPopover =
+    typeof document !== 'undefined'
+      ? createPortal(
+          <AnimatePresence>
+            {commitMenuOpen && headCommit && commitMenuPosition && (
+              <motion.div
+                ref={commitMenuPanelRef}
+                role="menu"
+                aria-label={t('workspace.changes.moreCommitActions')}
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+                animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+                transition={
+                  reducedMotion
+                    ? motionTransitions.reduced
+                    : motionTransitions.springSnappy
+                }
+                style={{
+                  position: 'fixed',
+                  top: `${commitMenuPosition.top}px`,
+                  left: `${commitMenuPosition.left}px`,
+                  width: `${commitMenuPosition.width}px`,
+                  maxWidth: `${commitMenuPosition.maxWidth}px`,
+                  maxHeight: `${commitMenuPosition.maxHeight}px`,
+                  transformOrigin: commitMenuPosition.transformOrigin,
+                }}
+                className="z-[75] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
+              >
+                <div className="mb-1 space-y-0.5 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="type-meta-mono font-medium text-[var(--text-primary)]">
+                      {t('workspace.changes.lastCommitLabel')} · {headCommit.shortHash}
+                    </span>
+                    {headCommit.isPushed && (
+                      <CapsuleBadge variant="warning">
+                        {t('workspace.changes.pushedBadge')}
+                      </CapsuleBadge>
+                    )}
+                  </div>
+                  <p className="type-meta truncate text-[var(--text-tertiary)]">
+                    {headCommit.subject}
+                  </p>
+                </div>
+
+                {rewriteGuard.reason === 'pushed' && (
+                  <div className="mx-1 mb-1 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-2">
+                    <p className="type-meta text-[var(--text-primary)]">
+                      {t('workspace.changes.amendLockedPushed')}
+                    </p>
+                  </div>
+                )}
+
+                {rewriteGuard.reason === 'detached' && (
+                  <div className="mx-1 mb-1 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-2">
+                    <p className="type-meta text-[var(--text-primary)]">
+                      {t('workspace.changes.amendLockedDetached')}
+                    </p>
+                  </div>
+                )}
+
+                {onAmendCommit && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating || committing || !rewriteGuard.allowed}
+                    onClick={handleEnterAmendMode}
+                    className={menuItemClass}
+                  >
+                    <Pencil
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('workspace.changes.amendAction')}</span>
+                  </button>
+                )}
+
+                {onRequestUndoLastCommit && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating || committing || !rewriteGuard.allowed}
+                    onClick={() => {
+                      closeCommitMenu(false)
+                      onRequestUndoLastCommit()
+                    }}
+                    className={menuItemClass}
+                  >
+                    <Undo2
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">{t('workspace.changes.undoLastAction')}</span>
+                  </button>
+                )}
+
+                {rewriteGuard.reason === 'pushed' && onRequestRevertHead && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating || committing}
+                      onClick={() => {
+                        closeCommitMenu(false)
+                        onRequestRevertHead()
+                      }}
+                      className={menuItemClass}
+                    >
+                      <History
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--success)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">
+                        {t('workspace.changes.goRevertInHistory')}
+                      </span>
+                    </button>
+                  </>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )
+      : null
 
   return (
     <section className="flex h-[280px] max-h-[48%] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:h-auto md:max-h-none md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
@@ -314,6 +604,21 @@ export function ChangesListPane({
             </Tooltip>
           )}
           {headerSlot}
+          {showCommitActionsMenu && (
+            <Tooltip content={t('workspace.changes.moreCommitActions')} side="bottom">
+              <Button
+                ref={commitMenuTriggerRef}
+                variant={amendMode ? 'secondary' : 'ghost'}
+                size="icon-sm"
+                aria-haspopup="menu"
+                aria-expanded={commitMenuOpen}
+                aria-label={t('workspace.changes.moreCommitActions')}
+                onClick={() => setCommitMenuOpen((prev) => !prev)}
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </Button>
+            </Tooltip>
+          )}
           <Tooltip content={refreshTooltip} side="bottom">
             <Button
               variant="ghost"
@@ -359,32 +664,50 @@ export function ChangesListPane({
         )
       })()}
 
-      {/* 合并进行中状态横幅（MERGE_HEAD） */}
-      {isMerging && (
+      {/* 进行中操作状态横幅（MERGE_HEAD / CHERRY_PICK_HEAD / REVERT_HEAD） */}
+      {inProgressOp && (
         <div className="mx-3 mt-3 shrink-0 space-y-2 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
-            <Eyebrow className="text-[var(--warning)]">MERGE IN PROGRESS</Eyebrow>
-            {status?.mergeHead && (
+            <Eyebrow className="text-[var(--warning)]">
+              {inProgressOp.kind === 'cherry-pick'
+                ? 'CHERRY-PICK IN PROGRESS'
+                : inProgressOp.kind === 'revert'
+                  ? 'REVERT IN PROGRESS'
+                  : 'MERGE IN PROGRESS'}
+            </Eyebrow>
+            {inProgressOp.head && (
               <span className="type-meta-mono text-[var(--text-tertiary)]">
-                {status.mergeHead.slice(0, 7)}
+                {inProgressOp.head.slice(0, 7)}
               </span>
             )}
           </div>
           <p className="type-compact text-[var(--text-primary)]">
-            {unresolvedCount > 0
-              ? t('workspace.merge.inProgressDesc', { count: unresolvedCount })
-              : t('workspace.merge.readyToCommitDesc')}
+            {inProgressOp.kind === 'cherry-pick'
+              ? unresolvedCount > 0
+                ? t('workspace.cherryPick.inProgressDesc', { count: unresolvedCount })
+                : t('workspace.cherryPick.readyToCommitDesc')
+              : inProgressOp.kind === 'revert'
+                ? unresolvedCount > 0
+                  ? t('workspace.revert.inProgressDesc', { count: unresolvedCount })
+                  : t('workspace.revert.readyToCommitDesc')
+                : unresolvedCount > 0
+                  ? t('workspace.merge.inProgressDesc', { count: unresolvedCount })
+                  : t('workspace.merge.readyToCommitDesc')}
           </p>
-          {onRequestAbortMerge && (
+          {onRequestAbortOperation && (
             <div className="flex justify-end">
               <Button
                 variant="destructive"
                 size="sm"
                 disabled={mutating || committing}
                 leftIcon={<Undo2 className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                onClick={onRequestAbortMerge}
+                onClick={() => onRequestAbortOperation(inProgressOp.kind)}
               >
-                {t('workspace.merge.abortAction')}
+                {inProgressOp.kind === 'cherry-pick'
+                  ? t('workspace.cherryPick.abortAction')
+                  : inProgressOp.kind === 'revert'
+                    ? t('workspace.revert.abortAction')
+                    : t('workspace.merge.abortAction')}
               </Button>
             </div>
           )}
@@ -670,10 +993,32 @@ export function ChangesListPane({
         )}
       </div>
 
-      {/* 底部提交区：无变更且无草稿且非合并态时不占位，保留居中空白态呼吸感 */}
-      {totalCount === 0 && !isMerging && commitMessage.trim().length === 0 ? null : (
+      {/* 底部提交区：无变更且无草稿且非进行中/Amend态时不占位，保留居中空白态呼吸感 */}
+      {totalCount === 0 && !isMerging && !amendMode && commitMessage.trim().length === 0 ? null : (
         <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-3">
+          {amendMode && headCommit && (
+            <div className="space-y-1 rounded-[var(--radius-control)] border border-[var(--info-border)] bg-[var(--info-soft)] px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <Eyebrow className="text-[var(--info)]">
+                  {t('workspace.changes.amendModeEyebrow', { hash: headCommit.shortHash })}
+                </Eyebrow>
+                <button
+                  type="button"
+                  onClick={handleExitAmendMode}
+                  className="type-meta focus-ring cursor-pointer rounded-[var(--radius-xs)] px-1 text-[var(--text-secondary)] underline underline-offset-2 transition-[color] duration-150 hover:text-[var(--text-primary)]"
+                >
+                  {t('workspace.changes.amendExit')}
+                </button>
+              </div>
+              <p className="type-meta text-[var(--text-primary)]">
+                {staged.length > 0
+                  ? t('workspace.changes.amendDescWithStaged', { count: staged.length })
+                  : t('workspace.changes.amendDescMessageOnly')}
+              </p>
+            </div>
+          )}
           <Textarea
+            ref={commitTextareaRef}
             rows={3}
             value={commitMessage}
             disabled={committing}
@@ -689,24 +1034,38 @@ export function ChangesListPane({
             fullWidth
             isLoading={committing}
             disabled={!canCommit}
+            leftIcon={
+              amendMode ? (
+                <GitCommitHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
+              ) : undefined
+            }
             onClick={() => void handleCommitSubmit()}
           >
-            {isMerging
+            {inProgressOp
               ? unresolvedCount > 0
                 ? t('workspace.merge.unresolvedHint')
-                : t('workspace.merge.completeAction')
-              : renderCommitBranchLabel(
-                  staged.length > 0
-                    ? t('workspace.changes.commitToBranchCount', {
-                        branch: '{branch}',
-                        count: staged.length,
-                      })
-                    : t('workspace.changes.commitToBranch', { branch: '{branch}' }),
-                  branchLabel || 'HEAD',
-                )}
+                : inProgressOp.kind === 'cherry-pick'
+                  ? t('workspace.cherryPick.completeAction')
+                  : inProgressOp.kind === 'revert'
+                    ? t('workspace.revert.completeAction')
+                    : t('workspace.merge.completeAction')
+              : amendMode
+                ? staged.length > 0
+                  ? t('workspace.changes.amendSubmitWithStaged', { count: staged.length })
+                  : t('workspace.changes.amendSubmitMessageOnly')
+                : renderCommitBranchLabel(
+                    staged.length > 0
+                      ? t('workspace.changes.commitToBranchCount', {
+                          branch: '{branch}',
+                          count: staged.length,
+                        })
+                      : t('workspace.changes.commitToBranch', { branch: '{branch}' }),
+                    branchLabel || 'HEAD',
+                  )}
           </Button>
         </div>
       )}
+      {commitPopover}
     </section>
   )
 }

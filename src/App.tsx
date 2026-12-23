@@ -49,7 +49,10 @@ import {
   repoCheckout,
   repoCheckoutCommit,
   repoCheckoutRemoteBranch,
+  repoCherryPick,
+  repoCherryPickAbort,
   repoCommit,
+  repoCommitAmend,
   repoCommitDetail,
   repoCommitFiles,
   repoCreateBranch,
@@ -82,7 +85,10 @@ import {
   repoRemove,
   repoRenameBranch,
   repoReorder,
+  repoReset,
   repoResolveConflict,
+  repoRevert,
+  repoRevertAbort,
   repoSetPinned,
   repoStage,
   repoStashApply,
@@ -96,6 +102,7 @@ import {
   repoStashRestoreFile,
   repoStatus,
   repoTags,
+  repoUndoLastCommit,
   repoUnstage,
   repoWatchStart,
   repoWatchStop,
@@ -106,12 +113,14 @@ import {
   revealInFileManager,
   type BranchInfo,
   type CommitFileChange,
+  type CommitOpResult,
   type CommitLogPage,
   type CommitSummary,
   type ConflictResolution,
   type DiffHunk,
   type FileDiff,
   type GitEnvironment,
+  type InProgressOpKind,
   type MergeStrategy,
   type RemoteAuthInput,
   type RemoteInfo,
@@ -119,6 +128,7 @@ import {
   type RepoGroupRecord,
   type RepoRecord,
   type RepoStatus,
+  type ResetMode,
   type StashEntry,
   type StashFileChange,
   type StashPushMode,
@@ -163,6 +173,13 @@ import {
   type ChangesReviewScope,
 } from '@/modules/workspace/changes-review-helpers'
 import type { WorkingTreeSeedDiff } from '@/modules/workspace/useWorkingTreeFileDiffs'
+import {
+  CherryPickDialog,
+  ResetBranchDialog,
+  RevertCommitDialog,
+  UndoCommitDialog,
+} from '@/modules/workspace/CommitActionDialogs'
+import { resolveInProgressOp } from '@/modules/workspace/commit-ops-helpers'
 import {
   CommitDedicatedReviewView,
   type CommitReviewDisplayMode,
@@ -311,7 +328,21 @@ function MonoGitWorkspace() {
     null,
   )
   const [focusedBranchKey, setFocusedBranchKey] = useState<string | null>(null)
-  const [pendingAbortMerge, setPendingAbortMerge] = useState(false)
+  const [pendingAbortOp, setPendingAbortOp] = useState<InProgressOpKind | null>(null)
+  const lastAbortOpRef = useRef<InProgressOpKind | null>(null)
+  if (pendingAbortOp) {
+    lastAbortOpRef.current = pendingAbortOp
+  }
+  const [pendingUndoOpen, setPendingUndoOpen] = useState(false)
+  const [revertDialogCommit, setRevertDialogCommit] = useState<CommitSummary | null>(null)
+  const [resetDialogCommit, setResetDialogCommit] = useState<CommitSummary | null>(null)
+  const [cherryPickDialogCommit, setCherryPickDialogCommit] = useState<CommitSummary | null>(
+    null,
+  )
+  const [commitDraftSeed, setCommitDraftSeed] = useState<{ text: string; seq: number } | null>(
+    null,
+  )
+  const commitDraftSeedSeqRef = useRef(0)
   const [stashes, setStashes] = useState<StashEntry[]>([])
   const [loadingStashes, setLoadingStashes] = useState(false)
   const [createStashRequest, setCreateStashRequest] = useState<CreateStashDialogRequest | null>(
@@ -1124,7 +1155,12 @@ function MonoGitWorkspace() {
     setMergeDialog({ open: false, target: null })
     setPendingSwitchBranch(null)
     setFocusedBranchKey(null)
-    setPendingAbortMerge(false)
+    setPendingAbortOp(null)
+    setPendingUndoOpen(false)
+    setRevertDialogCommit(null)
+    setResetDialogCommit(null)
+    setCherryPickDialogCommit(null)
+    setCommitDraftSeed(null)
     commitsCountRef.current = 0
     setCommits([])
     setHistoryHasMore(false)
@@ -1612,6 +1648,89 @@ function MonoGitWorkspace() {
     },
     [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
   )
+
+  const handleCommitAmend = useCallback(
+    async (message: string): Promise<boolean> => {
+      if (!effectiveRepoPath) return false
+      setCommitting(true)
+      try {
+        const result = await repoCommitAmend(effectiveRepoPath, message)
+        toast({
+          title: t('workspace.toast.amendSuccess', { hash: result.hash }),
+          variant: 'success',
+          duration: 2800,
+        })
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath, null),
+          loadBranches(effectiveRepoPath, true),
+          loadWorktrees(effectiveRepoPath, true),
+          refreshHistory(effectiveRepoPath),
+        ])
+        return true
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.amendFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setCommitting(false)
+      }
+    },
+    [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
+  )
+
+  const handleConfirmUndoLastCommit = useCallback(async (): Promise<boolean> => {
+    if (!effectiveRepoPath) return false
+    setMutating(true)
+    try {
+      const res = await repoUndoLastCommit(effectiveRepoPath)
+      const seq = ++commitDraftSeedSeqRef.current
+      setCommitDraftSeed({ text: res.message, seq })
+      toast({
+        title: t('workspace.toast.undoSuccess', { hash: res.undoneShortHash }),
+        variant: 'success',
+        duration: 2800,
+      })
+      await Promise.all([
+        refreshRepoStatus(effectiveRepoPath, null),
+        loadBranches(effectiveRepoPath, true),
+        loadWorktrees(effectiveRepoPath, true),
+        refreshHistory(effectiveRepoPath),
+      ])
+      return true
+    } catch (err) {
+      toast({
+        title: t('workspace.toast.operationFailed'),
+        description: formatInvokeError(err),
+        variant: 'danger',
+      })
+      return false
+    } finally {
+      setMutating(false)
+    }
+  }, [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast])
+
+  const handleRequestRevertHead = useCallback(async () => {
+    if (!effectiveRepoPath) return
+    const targetHash = status?.headCommit?.hash ?? headHashRef.current
+    if (!targetHash) return
+    let summary = commits.find((c) => c.hash === targetHash) ?? null
+    if (!summary) {
+      try {
+        summary = await repoCommitDetail(effectiveRepoPath, targetHash)
+      } catch {
+        summary = null
+      }
+    }
+    if (!summary) return
+    setHistoryReview(null)
+    setActiveView('history')
+    void selectCommitAndInspect(effectiveRepoPath, summary)
+    requestHistoryScroll(summary.hash)
+    setRevertDialogCommit(summary)
+  }, [commits, effectiveRepoPath, requestHistoryScroll, selectCommitAndInspect, status?.headCommit?.hash])
 
   const handleFocusBranch = useCallback(
     (branch: BranchInfo) => {
@@ -2184,14 +2303,26 @@ function MonoGitWorkspace() {
     ],
   )
 
-  const handleConfirmAbortMerge = useCallback(async () => {
-    if (!effectiveRepoPath) return
+  const handleConfirmAbortOperation = useCallback(async () => {
+    if (!effectiveRepoPath || !pendingAbortOp) return
+    const opKind = pendingAbortOp
     setMutating(true)
     try {
-      await repoMergeAbort(effectiveRepoPath)
-      setPendingAbortMerge(false)
+      if (opKind === 'cherry-pick') {
+        await repoCherryPickAbort(effectiveRepoPath)
+      } else if (opKind === 'revert') {
+        await repoRevertAbort(effectiveRepoPath)
+      } else {
+        await repoMergeAbort(effectiveRepoPath)
+      }
+      setPendingAbortOp(null)
       toast({
-        title: t('branch.mergeAbortedToast'),
+        title:
+          opKind === 'cherry-pick'
+            ? t('workspace.cherryPick.abortedToast')
+            : opKind === 'revert'
+              ? t('workspace.revert.abortedToast')
+              : t('branch.mergeAbortedToast'),
         variant: 'neutral',
         duration: 2200,
       })
@@ -2210,7 +2341,195 @@ function MonoGitWorkspace() {
     } finally {
       setMutating(false)
     }
-  }, [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast])
+  }, [effectiveRepoPath, loadBranches, loadWorktrees, pendingAbortOp, refreshHistory, refreshRepoStatus, t, toast])
+
+  const executeCommitTransfer = useCallback(
+    async (
+      kind: 'revert' | 'cherryPick',
+      commit: CommitSummary,
+      run: (repoPath: string) => Promise<CommitOpResult>,
+    ): Promise<boolean> => {
+      if (!effectiveRepoPath) return false
+      const toastKeys =
+        kind === 'revert'
+          ? {
+              conflict: 'commitOp.revert.toastConflict' as const,
+              staged: 'commitOp.revert.toastStaged' as const,
+              success: 'commitOp.revert.toastSuccess' as const,
+            }
+          : {
+              conflict: 'commitOp.cherryPick.toastConflict' as const,
+              staged: 'commitOp.cherryPick.toastStaged' as const,
+              success: 'commitOp.cherryPick.toastSuccess' as const,
+            }
+
+      setMutating(true)
+      try {
+        const res = await run(effectiveRepoPath)
+        const currentBranch = status?.branch?.trim() || ''
+        const isDetachedNow = Boolean(status?.isDetached)
+        let preferredConflictFile: StatusFile | null | undefined
+
+        if (res.hasConflicts) {
+          toast({
+            title: t(toastKeys.conflict, { hash: commit.shortHash }),
+            description: res.summary || undefined,
+            variant: 'warning',
+            duration: 3600,
+          })
+          setHistoryReview(null)
+          setActiveView('changes')
+          if (res.conflictedFiles.length > 0) {
+            preferredConflictFile = {
+              path: res.conflictedFiles[0],
+              origPath: null,
+              status: 'U',
+              staged: false,
+              headOid: null,
+              indexOid: null,
+              worktreeStamp: null,
+            }
+          }
+        } else if (res.pendingCommit) {
+          toast({
+            title: t(toastKeys.staged, { hash: commit.shortHash }),
+            description: res.summary || undefined,
+            variant: 'success',
+            duration: 2800,
+          })
+          setHistoryReview(null)
+          setActiveView('changes')
+        } else {
+          toast({
+            title: t(toastKeys.success, { hash: commit.shortHash }),
+            description: res.summary || undefined,
+            variant: 'success',
+            duration: 2600,
+          })
+          setHistoryReview(null)
+        }
+
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath, preferredConflictFile ?? null),
+          loadBranches(effectiveRepoPath),
+          loadTags(effectiveRepoPath, true),
+          loadWorktrees(effectiveRepoPath, true),
+          refreshHistory(
+            effectiveRepoPath,
+            false,
+            undefined,
+            res.pendingCommit
+              ? undefined
+              : {
+                  target: {
+                    branchName: isDetachedNow ? null : currentBranch || null,
+                    isDetached: isDetachedNow,
+                  },
+                  scrollToTarget: true,
+                },
+          ),
+        ])
+        return true
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [
+      effectiveRepoPath,
+      loadBranches,
+      loadTags,
+      loadWorktrees,
+      refreshHistory,
+      refreshRepoStatus,
+      status?.branch,
+      status?.isDetached,
+      t,
+      toast,
+    ],
+  )
+
+  const handleExecuteRevert = useCallback(
+    async (
+      commit: CommitSummary,
+      options: { mainline: number | null; noCommit: boolean },
+    ): Promise<boolean> =>
+      executeCommitTransfer('revert', commit, (repoPath) =>
+        repoRevert(repoPath, commit.hash, options),
+      ),
+    [executeCommitTransfer],
+  )
+
+  const handleExecuteReset = useCallback(
+    async (commit: CommitSummary, mode: ResetMode): Promise<boolean> => {
+      if (!effectiveRepoPath) return false
+      setMutating(true)
+      try {
+        const res = await repoReset(effectiveRepoPath, commit.hash, mode)
+        const currentBranch = status?.branch?.trim() || ''
+        const isDetachedNow = Boolean(status?.isDetached)
+        setHistoryReview(null)
+        toast({
+          title: t('commitOp.reset.toastSuccess', { hash: commit.shortHash }),
+          description: res.summary || undefined,
+          variant: 'success',
+          duration: 2800,
+        })
+        await Promise.all([
+          refreshRepoStatus(effectiveRepoPath, null),
+          loadBranches(effectiveRepoPath),
+          loadTags(effectiveRepoPath, true),
+          loadWorktrees(effectiveRepoPath, true),
+          refreshHistory(effectiveRepoPath, false, undefined, {
+            target: {
+              branchName: isDetachedNow ? null : currentBranch || null,
+              isDetached: isDetachedNow,
+            },
+            scrollToTarget: true,
+          }),
+        ])
+        return true
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [
+      effectiveRepoPath,
+      loadBranches,
+      loadTags,
+      loadWorktrees,
+      refreshHistory,
+      refreshRepoStatus,
+      status?.branch,
+      status?.isDetached,
+      t,
+      toast,
+    ],
+  )
+
+  const handleExecuteCherryPick = useCallback(
+    async (
+      commit: CommitSummary,
+      options: { mainline: number | null; noCommit: boolean; appendOrigin: boolean },
+    ): Promise<boolean> =>
+      executeCommitTransfer('cherryPick', commit, (repoPath) =>
+        repoCherryPick(repoPath, commit.hash, options),
+      ),
+    [executeCommitTransfer],
+  )
 
   const handleSyncRef = useRef<
     (
@@ -3486,8 +3805,8 @@ function MonoGitWorkspace() {
       const pos = clampContextMenuPosition(
         clientX,
         clientY,
-        268,
-        350,
+        276,
+        460,
         window.innerWidth,
         window.innerHeight,
       )
@@ -4307,10 +4626,15 @@ function MonoGitWorkspace() {
         : t('shell.nav.worktrees')
 
   const branchLabel = status?.branch ?? activeRepo?.headLabel ?? null
+  const inProgressOp = resolveInProgressOp(status)
+  const hasInProgressOp = Boolean(inProgressOp)
+  const dirtyCount = status ? countChangedPaths(status) : 0
   const headHash = useMemo(
     () => resolveHeadCommitHash(commits, branchLabel, Boolean(status?.isDetached)),
     [commits, branchLabel, status?.isDetached],
   )
+  const headHashRef = useRef<string | null>(null)
+  headHashRef.current = headHash
   const headAncestors = useMemo(
     () => computeCommitAncestors(commits, headHash),
     [commits, headHash],
@@ -4410,14 +4734,18 @@ function MonoGitWorkspace() {
         />
       )}
 
-      {status?.isMerging && (
+      {inProgressOp && (
         <button
           type="button"
           onClick={() => setActiveView('changes')}
           className="focus-ring shrink-0 cursor-pointer rounded-[var(--radius-pill)]"
         >
           <CapsuleBadge variant="warning" dot>
-            {t('workspace.merge.mergingBadge')}
+            {inProgressOp.kind === 'cherry-pick'
+              ? t('workspace.cherryPick.badge')
+              : inProgressOp.kind === 'revert'
+                ? t('workspace.revert.badge')
+                : t('workspace.merge.mergingBadge')}
           </CapsuleBadge>
         </button>
       )}
@@ -4481,7 +4809,7 @@ function MonoGitWorkspace() {
 
           <Tooltip
             content={
-              status?.isMerging
+              hasInProgressOp
                 ? t('topbar.mergeTooltipMerging')
                 : status?.isDetached
                   ? t('topbar.mergeTooltipDetached')
@@ -4493,10 +4821,10 @@ function MonoGitWorkspace() {
               variant="secondary"
               size="sm"
               aria-label={t('topbar.merge')}
-              disabled={mutating || syncingAction !== null || (Boolean(status?.isDetached) && !status?.isMerging)}
+              disabled={mutating || syncingAction !== null || (Boolean(status?.isDetached) && !hasInProgressOp)}
               leftIcon={<GitMerge className="h-3.5 w-3.5" strokeWidth={1.65} />}
               onClick={() => {
-                if (status?.isMerging) {
+                if (hasInProgressOp) {
                   setHistoryReview(null)
                   setActiveView('changes')
                   return
@@ -4508,7 +4836,7 @@ function MonoGitWorkspace() {
                 openMergeDialog(null)
               }}
               className={
-                status?.isMerging
+                hasInProgressOp
                   ? 'w-8 gap-0 border-[var(--warning-border)] bg-[var(--warning-soft)] px-0 text-[var(--warning)] hover:border-[var(--warning-border)] hover:bg-[var(--warning-soft)] lg:w-auto lg:gap-1.5 lg:px-3'
                   : 'w-8 gap-0 px-0 lg:w-auto lg:gap-1.5 lg:px-3'
               }
@@ -4804,12 +5132,16 @@ function MonoGitWorkspace() {
           onConfirmDiscard={handleConfirmDiscard}
           onCancelDiscard={() => setPendingDiscard(null)}
           onCommit={handleCommit}
+          onAmendCommit={handleCommitAmend}
+          onRequestUndoLastCommit={() => setPendingUndoOpen(true)}
+          onRequestRevertHead={() => void handleRequestRevertHead()}
+          commitDraftSeed={commitDraftSeed}
           onRequestCreateStash={() => setCreateStashRequest({})}
           onInspectLatestStash={handleInspectLatestStash}
           onOpenChangeFileMenu={openChangeFileContextMenu}
           onConfirmDropStash={handleConfirmDropStash}
           onCancelDropStash={() => setPendingDropStash(null)}
-          onRequestAbortMerge={() => setPendingAbortMerge(true)}
+          onRequestAbortOperation={(kind) => setPendingAbortOp(kind)}
           onRefreshWorktrees={() => effectiveRepoPath && void loadWorktrees(effectiveRepoPath)}
           onSelectWorktree={(wtPath) => handleSwitchWorktree(wtPath, true)}
           onCreateWorktree={handleCreateWorktree}
@@ -4848,6 +5180,8 @@ function MonoGitWorkspace() {
         isDetached={Boolean(status?.isDetached)}
         activeWorktreePath={effectiveRepoPath}
         headAncestors={headAncestors}
+        headCommitHash={status?.headCommit?.hash ?? headHash}
+        hasInProgressOp={hasInProgressOp}
         mutating={mutating || syncingAction !== null}
         onClose={(restoreFocus) => {
           const trigger = gitContextMenu?.triggerEl
@@ -4858,6 +5192,9 @@ function MonoGitWorkspace() {
         }}
         onRequestSwitchBranch={handleRequestSwitchBranch}
         onRequestMerge={(target) => openMergeDialog(target)}
+        onRequestCherryPick={(commit) => setCherryPickDialogCommit(commit)}
+        onRequestRevertCommit={(commit) => setRevertDialogCommit(commit)}
+        onRequestResetToCommit={(commit) => setResetDialogCommit(commit)}
         onRequestCreateBranch={setCreateBranchRequest}
         onRequestRenameBranch={setPendingRenameBranch}
         onRequestDeleteBranch={setPendingDeleteBranch}
@@ -5007,8 +5344,8 @@ function MonoGitWorkspace() {
         tags={tags}
         targetBranchLabel={branchLabel ?? 'HEAD'}
         isDetached={Boolean(status?.isDetached)}
-        isMerging={Boolean(status?.isMerging)}
-        dirtyCount={(status?.staged.length ?? 0) + (status?.unstaged.length ?? 0)}
+        isMerging={hasInProgressOp}
+        dirtyCount={dirtyCount}
         mutating={mutating}
         onClose={() => setMergeDialog({ open: false, target: null })}
         onSubmit={handleExecuteMerge}
@@ -5018,24 +5355,97 @@ function MonoGitWorkspace() {
         request={pendingSwitchBranch}
         currentBranchLabel={branchLabel ?? 'HEAD'}
         isDetached={Boolean(status?.isDetached)}
-        dirtyCount={(status?.staged.length ?? 0) + (status?.unstaged.length ?? 0)}
-        isMerging={Boolean(status?.isMerging)}
+        dirtyCount={dirtyCount}
+        isMerging={hasInProgressOp}
         mutating={mutating}
         onClose={() => setPendingSwitchBranch(null)}
         onConfirm={handleConfirmSwitchBranch}
       />
 
       <ConfirmDialog
-        open={pendingAbortMerge}
+        open={pendingAbortOp !== null}
         onOpenChange={(open) => {
-          if (!open && !mutating) setPendingAbortMerge(false)
+          if (!open && !mutating) setPendingAbortOp(null)
         }}
-        title={t('workspace.merge.abortConfirmTitle')}
-        description={t('workspace.merge.abortConfirmDesc')}
-        confirmText={t('workspace.merge.abortAction')}
+        title={
+          (pendingAbortOp ?? lastAbortOpRef.current) === 'cherry-pick'
+            ? t('workspace.cherryPick.abortConfirmTitle')
+            : (pendingAbortOp ?? lastAbortOpRef.current) === 'revert'
+              ? t('workspace.revert.abortConfirmTitle')
+              : t('workspace.merge.abortConfirmTitle')
+        }
+        description={
+          (pendingAbortOp ?? lastAbortOpRef.current) === 'cherry-pick'
+            ? t('workspace.cherryPick.abortConfirmDesc')
+            : (pendingAbortOp ?? lastAbortOpRef.current) === 'revert'
+              ? t('workspace.revert.abortConfirmDesc')
+              : t('workspace.merge.abortConfirmDesc')
+        }
+        confirmText={
+          (pendingAbortOp ?? lastAbortOpRef.current) === 'cherry-pick'
+            ? t('workspace.cherryPick.abortAction')
+            : (pendingAbortOp ?? lastAbortOpRef.current) === 'revert'
+              ? t('workspace.revert.abortAction')
+              : t('workspace.merge.abortAction')
+        }
         destructive
         isLoading={mutating}
-        onConfirm={handleConfirmAbortMerge}
+        onConfirm={handleConfirmAbortOperation}
+      />
+
+      <UndoCommitDialog
+        open={pendingUndoOpen}
+        headCommit={status?.headCommit ?? null}
+        mutating={mutating}
+        onClose={() => setPendingUndoOpen(false)}
+        onConfirm={handleConfirmUndoLastCommit}
+      />
+
+      <RevertCommitDialog
+        open={revertDialogCommit !== null}
+        repoPath={effectiveRepoPath}
+        commit={revertDialogCommit}
+        targetBranchLabel={branchLabel ?? 'HEAD'}
+        isDetached={Boolean(status?.isDetached)}
+        hasInProgressOp={hasInProgressOp}
+        dirtyCount={dirtyCount}
+        mutating={mutating}
+        onClose={() => setRevertDialogCommit(null)}
+        onGoStash={() => {
+          setActiveView('changes')
+          setCreateStashRequest({})
+        }}
+        onSubmit={handleExecuteRevert}
+      />
+
+      <ResetBranchDialog
+        open={resetDialogCommit !== null}
+        repoPath={effectiveRepoPath}
+        commit={resetDialogCommit}
+        targetBranchLabel={branchLabel ?? 'HEAD'}
+        isDetached={Boolean(status?.isDetached)}
+        hasInProgressOp={hasInProgressOp}
+        mutating={mutating}
+        onClose={() => setResetDialogCommit(null)}
+        onSwitchToRevertHead={() => void handleRequestRevertHead()}
+        onSubmit={handleExecuteReset}
+      />
+
+      <CherryPickDialog
+        open={cherryPickDialogCommit !== null}
+        repoPath={effectiveRepoPath}
+        commit={cherryPickDialogCommit}
+        targetBranchLabel={branchLabel ?? 'HEAD'}
+        isDetached={Boolean(status?.isDetached)}
+        hasInProgressOp={hasInProgressOp}
+        dirtyCount={dirtyCount}
+        mutating={mutating}
+        onClose={() => setCherryPickDialogCommit(null)}
+        onGoStash={() => {
+          setActiveView('changes')
+          setCreateStashRequest({})
+        }}
+        onSubmit={handleExecuteCherryPick}
       />
 
       <RepoSwitcher

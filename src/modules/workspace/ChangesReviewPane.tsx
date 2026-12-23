@@ -23,6 +23,7 @@ import type {
   ConflictResolution,
   DiffHunk,
   FileDiff,
+  InProgressOpKind,
   StatusFile,
 } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
@@ -74,6 +75,7 @@ export interface ChangesReviewPaneProps {
   repoPath: string
   branchLabel: string
   isMerging: boolean
+  inProgressKind?: InProgressOpKind | null
   scope: ChangesReviewScope
   files: readonly StatusFile[]
   stagedCount: number
@@ -261,6 +263,7 @@ export function ChangesReviewPane({
   repoPath,
   branchLabel,
   isMerging,
+  inProgressKind = null,
   scope,
   files,
   stagedCount,
@@ -1196,9 +1199,13 @@ export function ChangesReviewPane({
             </>
           )}
 
-          {isMerging && (
+          {(inProgressKind || isMerging) && (
             <CapsuleBadge variant="warning" dot>
-              {t('workspace.merge.mergingBadge')}
+              {inProgressKind === 'cherry-pick'
+                ? t('workspace.cherryPick.badge')
+                : inProgressKind === 'revert'
+                  ? t('workspace.revert.badge')
+                  : t('workspace.merge.mergingBadge')}
             </CapsuleBadge>
           )}
 
