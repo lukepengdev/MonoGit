@@ -70,13 +70,42 @@ export interface StatusFile {
   worktreeStamp?: string | null
 }
 
-export type InProgressOpKind = 'merge' | 'cherry-pick' | 'revert'
+export type InProgressOpKind = 'merge' | 'cherry-pick' | 'revert' | 'rebase'
+
+export interface RebaseProgress {
+  currentStep: number
+  totalSteps: number
+  onto: string
+  branchName: string | null
+  currentCommit: string | null
+  currentSubject: string | null
+}
 
 export interface InProgressOperation {
   kind: InProgressOpKind
   head: string
   message: string | null
+  rebaseProgress?: RebaseProgress | null
 }
+
+export interface RebasePreview {
+  ontoRef: string
+  ontoHash: string
+  ontoShortHash: string
+  ontoSubject: string
+  currentBranch: string
+  currentHeadShortHash: string
+  isDetached: boolean
+  isSameAsHead: boolean
+  isAlreadyAncestor: boolean
+  commitsToReplay: number
+  pushedCommitsCount: number
+  ontoAheadCount: number
+  dirtyCount: number
+  isProtectedBranch: boolean
+}
+
+export type PullStrategy = 'merge' | 'rebase' | 'ff-only'
 
 export interface HeadCommitInfo {
   hash: string
@@ -1199,6 +1228,7 @@ export async function repoPushBranches(
     branches,
     remote: options?.remote ?? null,
     setUpstream: options?.setUpstream ?? null,
+    forceWithLease: options?.forceWithLease ?? null,
     auth: options?.auth ?? null,
   })
 }
@@ -1277,6 +1307,79 @@ export async function repoMergeAbort(path: string): Promise<void> {
   await invoke<void>('repo_merge_abort', { path })
 }
 
+export async function repoRebasePreview(
+  path: string,
+  onto: string,
+): Promise<RebasePreview> {
+  if (!isTauriRuntime()) {
+    return {
+      ontoRef: onto,
+      ontoHash: '',
+      ontoShortHash: onto.slice(0, 7),
+      ontoSubject: '',
+      currentBranch: 'main',
+      currentHeadShortHash: '0000000',
+      isDetached: false,
+      isSameAsHead: false,
+      isAlreadyAncestor: false,
+      commitsToReplay: 0,
+      pushedCommitsCount: 0,
+      ontoAheadCount: 0,
+      dirtyCount: 0,
+      isProtectedBranch: false,
+    }
+  }
+  return invoke<RebasePreview>('repo_rebase_preview', { path, onto })
+}
+
+export async function repoRebase(
+  path: string,
+  onto: string,
+  autostash = false,
+): Promise<CommitOpResult> {
+  if (!isTauriRuntime()) {
+    return {
+      action: 'rebase',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: false,
+    }
+  }
+  return invoke<CommitOpResult>('repo_rebase', { path, onto, autostash })
+}
+
+export async function repoRebaseContinue(path: string): Promise<CommitOpResult> {
+  if (!isTauriRuntime()) {
+    return {
+      action: 'rebase-continue',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: false,
+    }
+  }
+  return invoke<CommitOpResult>('repo_rebase_continue', { path })
+}
+
+export async function repoRebaseSkip(path: string): Promise<CommitOpResult> {
+  if (!isTauriRuntime()) {
+    return {
+      action: 'rebase-skip',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: false,
+    }
+  }
+  return invoke<CommitOpResult>('repo_rebase_skip', { path })
+}
+
+export async function repoRebaseAbort(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_rebase_abort', { path })
+}
+
 export async function repoFetch(
   path: string,
   options?: { remote?: string | null; auth?: RemoteAuthInput | null },
@@ -1291,19 +1394,31 @@ export async function repoFetch(
   })
 }
 
+export interface RepoPullOptions {
+  strategy?: PullStrategy
+  autostash?: boolean
+  auth?: RemoteAuthInput | null
+}
+
 export async function repoPull(
   path: string,
-  auth?: RemoteAuthInput | null,
+  options?: RepoPullOptions,
 ): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'pull', summary: '' }
   }
-  return invoke<SyncResult>('repo_pull', { path, auth: auth ?? null })
+  return invoke<SyncResult>('repo_pull', {
+    path,
+    strategy: options?.strategy ?? null,
+    autostash: options?.autostash ?? null,
+    auth: options?.auth ?? null,
+  })
 }
 
 export interface RepoPushOptions {
   remote?: string | null
   setUpstream?: boolean
+  forceWithLease?: boolean
   auth?: RemoteAuthInput | null
 }
 
@@ -1318,6 +1433,7 @@ export async function repoPush(
     path,
     remote: options?.remote ?? null,
     setUpstream: options?.setUpstream ?? null,
+    forceWithLease: options?.forceWithLease ?? null,
     auth: options?.auth ?? null,
   })
 }

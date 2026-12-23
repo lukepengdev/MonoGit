@@ -6,6 +6,7 @@ import {
   canRunCommitTransferOp,
   checkHeadRewriteAllowed,
   composeHeadCommitMessage,
+  isRebaseInProgress,
   resolveInProgressOp,
 } from '../commit-ops-helpers'
 
@@ -94,6 +95,29 @@ describe('commit-ops-helpers', () => {
       },
     })
     expect(buildDefaultInProgressCommitMessage(revertFallback)).toBe('Revert aaabbbccc111'.slice(0, 14))
+
+    const rebaseStatus = makeStatus({
+      inProgressOp: {
+        kind: 'rebase',
+        head: 'c4d9e1a00000',
+        message: 'feat: replaying step',
+        rebaseProgress: {
+          currentStep: 2,
+          totalSteps: 3,
+          onto: '111111111111',
+          branchName: 'feat/rebase',
+          currentCommit: 'c4d9e1a00000',
+          currentSubject: 'feat: replaying step',
+        },
+      },
+    })
+    expect(isRebaseInProgress(resolveInProgressOp(rebaseStatus))).toBe(true)
+    expect(isRebaseInProgress(resolveInProgressOp(revertFallback))).toBe(false)
+    expect(buildDefaultInProgressCommitMessage(rebaseStatus)).toBe('')
+    expect(checkHeadRewriteAllowed(rebaseStatus)).toEqual({
+      allowed: false,
+      reason: 'in-progress',
+    })
   })
 
   it('composes head commit subject and body', () => {

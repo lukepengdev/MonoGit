@@ -34,6 +34,7 @@ import type { BranchInfo, CommitSummary, RemoteInfo, StashEntry, StatusFile, Tag
 import { cn } from '@/lib/utils'
 import { canDeleteLocalBranch } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
+import type { RebaseRequestTarget } from './rebase-helpers'
 import type { CreateTagDialogRequest } from './TagDialogs'
 import { buildTagStartPointRef } from './tag-helpers'
 
@@ -97,6 +98,7 @@ export interface GitContextMenuProps {
   onClose: (restoreFocus: boolean) => void
   onRequestSwitchBranch: (branch: BranchInfo) => void
   onRequestMerge: (target: MergeRequestTarget) => void
+  onRequestRebase?: (target: RebaseRequestTarget) => void
   onRequestCherryPick?: (commit: CommitSummary) => void
   onRequestRevertCommit?: (commit: CommitSummary) => void
   onRequestResetToCommit?: (commit: CommitSummary) => void
@@ -159,6 +161,7 @@ export function GitContextMenu({
   onClose,
   onRequestSwitchBranch,
   onRequestMerge,
+  onRequestRebase,
   onRequestCherryPick,
   onRequestRevertCommit,
   onRequestResetToCommit,
@@ -433,6 +436,33 @@ export function GitContextMenu({
                   </span>
                 </button>
 
+                {onRequestRebase && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating || isDetached || hasInProgressOp}
+                    onClick={() => {
+                      onClose(false)
+                      onRequestRebase({
+                        kind: 'branch',
+                        ref: liveBranch.name,
+                        displayName: liveBranch.name,
+                        shortHash: liveBranch.commitHash || undefined,
+                      })
+                    }}
+                    className={itemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <GitCommitHorizontal
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('branch.menu.rebaseOnto')}</span>
+                    </span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   role="menuitem"
@@ -562,6 +592,38 @@ export function GitContextMenu({
                         </span>
                       </span>
                     </button>
+
+                    {onRequestRebase && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={
+                          mutating ||
+                          liveBranch.isCurrent ||
+                          isDetached ||
+                          hasInProgressOp
+                        }
+                        onClick={() => {
+                          onClose(false)
+                          onRequestRebase({
+                            kind: 'branch',
+                            ref: liveBranch.name,
+                            displayName: liveBranch.name,
+                            shortHash: liveBranch.commitHash || undefined,
+                          })
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <GitCommitHorizontal
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">{t('branch.menu.rebaseOnto')}</span>
+                        </span>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -746,6 +808,38 @@ export function GitContextMenu({
                         <span className="truncate">
                           {t('history.menu.cherryPickInto', { target: targetBranchLabel })}
                         </span>
+                      </span>
+                      {isAncestor && (
+                        <span className="type-meta shrink-0 text-[var(--text-quaternary)]">
+                          {t('history.menu.alreadyMergedHint')}
+                        </span>
+                      )}
+                    </button>
+                  )}
+
+                  {onRequestRebase && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating || isAncestor || isDetached || hasInProgressOp}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestRebase({
+                          kind: 'commit',
+                          ref: commit.hash,
+                          displayName: commit.shortHash,
+                          shortHash: commit.shortHash,
+                        })
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <GitCommitHorizontal
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('history.menu.rebaseOnto')}</span>
                       </span>
                       {isAncestor && (
                         <span className="type-meta shrink-0 text-[var(--text-quaternary)]">

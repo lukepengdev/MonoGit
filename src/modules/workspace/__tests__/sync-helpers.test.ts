@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { tForLocale } from '@/lib/i18n'
 import type { BranchInfo } from '@/lib/tauri'
 import {
+  buildPullCommandPreview,
   buildPushSelectionSummary,
   buildSyncConfirmContent,
   buildSyncTooltip,
@@ -9,10 +10,15 @@ import {
   detectMultipleRemotes,
   filterPushableBranches,
   getDefaultSelectedPushBranches,
+  getForcePushGuardState,
+  getSinglePushForceGuardState,
   hasNonDefaultUpstreamDisplay,
+  isBranchDiverged,
   isNoRemoteBlockedSync,
+  parsePullStrategyMap,
   parsePushRemotesMap,
   resolveDefaultSelectedPushRemotes,
+  serializePullStrategyMap,
   serializePushRemotesMap,
   sortPushableBranches,
   togglePushRemoteSelection,
@@ -407,5 +413,97 @@ describe('multi-branch push selection helpers', () => {
     })
     expect(parsePushRemotesMap('not-json')).toEqual({})
     expect(parsePushRemotesMap('["invalid"]')).toEqual({})
+  })
+
+  it('persists per-repo pull strategies and builds pull command previews', () => {
+    const serialized = serializePullStrategyMap({
+      '/repos/a': 'rebase',
+      '/repos/b': 'ff-only',
+      '   ': 'merge',
+    })
+    expect(parsePullStrategyMap(serialized)).toEqual({
+      '/repos/a': 'rebase',
+      '/repos/b': 'ff-only',
+    })
+    expect(parsePullStrategyMap('{"/repos/bad":"invalid","/repos/ok":"merge"}')).toEqual({
+      '/repos/ok': 'merge',
+    })
+    expect(parsePullStrategyMap('not-json')).toEqual({})
+
+    expect(buildPullCommandPreview('merge', false)).toBe('git pull')
+    expect(buildPullCommandPreview('merge', true)).toBe('git pull --autostash')
+    expect(buildPullCommandPreview('rebase', false)).toBe('git pull --rebase')
+    expect(buildPullCommandPreview('rebase', true)).toBe('git pull --rebase --autostash')
+    expect(buildPullCommandPreview('ff-only', false)).toBe('git pull --ff-only')
+    expect(buildPullCommandPreview('ff-only', true)).toBe('git pull --ff-only --autostash')
+  })
+
+  it('detects diverged branches and blocks force-with-lease on protected branches', () => {
+    const main = makeBranch({ name: 'main', upstream: 'origin/main', ahead: 1, behind: 0 })
+    const divergedFeat = makeBranch({
+      name: 'feat/rebase',
+      upstream: 'origin/feat/rebase',
+      ahead: 3,
+      behind: 2,
+    })
+    const cleanFeat = makeBranch({
+      name: 'feat/clean',
+      upstream: 'origin/feat/clean',
+      ahead: 2,
+      behind: 0,
+    })
+
+    expect(isBranchDiverged(main)).toBe(false)
+    expect(isBranchDiverged(divergedFeat)).toBe(true)
+
+    // Non-diverged selection hides force option completely
+    const noDiverged = getForcePushGuardState({
+      selectedBranches: [main, cleanFeat],
+      forceWithLease: true,
+    })
+    expect(noDiverged.showForceOption).toBe(false)
+    expect(noDiverged.effectiveForceWithLease).toBe(false)
+    expect(noDiverged.blockedByProtected).toBe(false)
+
+    // Diverged feature branch alone allows force-with-lease
+    const featOnly = getForcePushGuardState({
+      selectedBranches: [divergedFeat],
+      forceWithLease: true,
+    })
+    expect(featOnly.showForceOption).toBe(true)
+    expect(featOnly.effectiveForceWithLease).toBe(true)
+    expect(featOnly.blockedByProtected).toBe(false)
+
+    // Diverged feature + main with force-with-lease triggers protected branch block
+    const mixedWithMain = getForcePushGuardState({
+      selectedBranches: [main, divergedFeat],
+      forceWithLease: true,
+    })
+    expect(mixedWithMain.showForceOption).toBe(true)
+    expect(mixedWithMain.effectiveForceWithLease).toBe(true)
+    expect(mixedWithMain.blockedByProtected).toBe(true)
+    expect(mixedWithMain.protectedBranches.map((b) => b.name)).toEqual(['main'])
+
+    // Single-branch fallback push guard
+    const singleMainBlocked = getSinglePushForceGuardState({
+      context: makeContext({ branch: 'main', ahead: 2, behind: 1 }),
+      forceWithLease: true,
+    })
+    expect(singleMainBlocked.showForceOption).toBe(true)
+    expect(singleMainBlocked.blockedByProtected).toBe(true)
+    expect(singleMainBlocked.protectedName).toBe('main')
+
+    const singleFeatOk = getSinglePushForceGuardState({
+      context: makeContext({
+        branch: 'feat/rebase',
+        upstream: 'origin/feat/rebase',
+        ahead: 2,
+        behind: 1,
+      }),
+      forceWithLease: true,
+    })
+    expect(singleFeatOk.showForceOption).toBe(true)
+    expect(singleFeatOk.effectiveForceWithLease).toBe(true)
+    expect(singleFeatOk.blockedByProtected).toBe(false)
   })
 })

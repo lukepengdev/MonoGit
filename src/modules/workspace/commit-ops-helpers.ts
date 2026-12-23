@@ -35,10 +35,17 @@ export function composeHeadCommitMessage(head: Pick<HeadCommitInfo, 'subject' | 
   return subject || body
 }
 
-/** 生成进行中操作（Merge / Cherry-pick / Revert）的默认提交说明。 */
+/** 判断当前进行中的操作是否为变基（`rebase`）。 */
+export function isRebaseInProgress(
+  op: InProgressOperation | null | undefined,
+): boolean {
+  return op?.kind === 'rebase'
+}
+
+/** 生成进行中操作（Merge / Cherry-pick / Revert）的默认提交说明；Rebase 使用继续变基流程不填提交框。 */
 export function buildDefaultInProgressCommitMessage(status: RepoStatus): string {
   const op = resolveInProgressOp(status)
-  if (!op) return ''
+  if (!op || op.kind === 'rebase') return ''
   if (op.kind === 'merge') {
     return buildDefaultMergeCommitMessage(status)
   }

@@ -111,6 +111,8 @@ export interface WorkspaceViewProps {
   onConfirmDropStash: () => Promise<void>
   onCancelDropStash: () => void
   onRequestAbortOperation: (kind: InProgressOpKind) => void
+  onContinueRebase?: () => void
+  onRequestSkipRebase?: () => void
   onRefreshWorktrees: () => void
   onSelectWorktree: (worktreePath: string) => void
   onCreateWorktree: (params: {
@@ -225,6 +227,8 @@ export function WorkspaceView({
   onConfirmDropStash,
   onCancelDropStash,
   onRequestAbortOperation,
+  onContinueRebase,
+  onRequestSkipRebase,
   onRefreshWorktrees,
   onSelectWorktree,
   onCreateWorktree,
@@ -493,6 +497,8 @@ export function WorkspaceView({
             onUnstagePaths={onUnstagePaths}
             onRequestDiscardFile={onRequestDiscardFile}
             onRequestAbortOperation={onRequestAbortOperation}
+            onContinueRebase={onContinueRebase}
+            onRequestSkipRebase={onRequestSkipRebase}
             onOpenFileMenu={onOpenChangeFileMenu}
             onCommit={onCommit}
             onAmendCommit={onAmendCommit}

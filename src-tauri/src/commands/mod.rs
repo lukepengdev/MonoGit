@@ -13,6 +13,7 @@ use crate::git::branch::{
 use crate::git::commit_ops::{
     CommitOpResult, ResetMode, ResetPreview, UndoCommitResult,
 };
+use crate::git::rebase::{PullStrategy, RebasePreview};
 use crate::git::diff::FileDiff;
 use crate::git::init_ignore::{
     GitignoreAppendResult, GitignorePreviewResult, GitignoreTarget, GitignoreTemplate,
@@ -498,6 +499,55 @@ pub async fn repo_cherry_pick_abort(
 }
 
 #[tauri::command]
+pub async fn repo_rebase_preview(
+    state: State<'_, AppState>,
+    path: String,
+    onto: String,
+) -> Result<RebasePreview, String> {
+    state
+        .git
+        .rebase_preview(Path::new(path.trim()), &onto)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_rebase(
+    state: State<'_, AppState>,
+    path: String,
+    onto: String,
+    autostash: Option<bool>,
+) -> Result<CommitOpResult, String> {
+    state
+        .git
+        .rebase(Path::new(path.trim()), &onto, autostash.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_rebase_continue(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<CommitOpResult, String> {
+    state.git.rebase_continue(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_rebase_skip(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<CommitOpResult, String> {
+    state.git.rebase_skip(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_rebase_abort(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    state.git.rebase_abort(Path::new(path.trim())).await
+}
+
+#[tauri::command]
 pub async fn repo_log_page(
     state: State<'_, AppState>,
     path: String,
@@ -675,15 +725,17 @@ pub async fn repo_push_branches(
     branches: Vec<String>,
     remote: Option<String>,
     set_upstream: Option<bool>,
+    force_with_lease: Option<bool>,
     auth: Option<RemoteAuthInput>,
 ) -> Result<PushBranchesResult, String> {
     state
         .git
-        .push_branches_with_options(
+        .push_branches_with_force_options(
             Path::new(path.trim()),
             &branches,
             remote.as_deref(),
             set_upstream,
+            force_with_lease.unwrap_or(false),
             auth.as_ref(),
         )
         .await
@@ -812,11 +864,26 @@ pub async fn repo_fetch(
 pub async fn repo_pull(
     state: State<'_, AppState>,
     path: String,
+    strategy: Option<String>,
+    autostash: Option<bool>,
     auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
+    let parsed_strategy = PullStrategy::parse(strategy.as_deref()).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的拉取策略",
+            "Unsupported pull strategy",
+        )
+        .to_string()
+    })?;
     state
         .git
-        .pull_with_auth(Path::new(path.trim()), auth.as_ref())
+        .pull_with_options(
+            Path::new(path.trim()),
+            parsed_strategy,
+            autostash.unwrap_or(false),
+            auth.as_ref(),
+        )
         .await
 }
 
@@ -826,14 +893,16 @@ pub async fn repo_push(
     path: String,
     remote: Option<String>,
     set_upstream: Option<bool>,
+    force_with_lease: Option<bool>,
     auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
     state
         .git
-        .push_with_options(
+        .push_with_force_options(
             Path::new(path.trim()),
             remote.as_deref(),
             set_upstream,
+            force_with_lease.unwrap_or(false),
             auth.as_ref(),
         )
         .await

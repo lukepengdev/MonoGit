@@ -591,4 +591,77 @@ describe('ChangesListPane', () => {
     expect(container.textContent).toContain('完成还原提交')
     expect(container.textContent).toContain('中止还原')
   })
+
+  it('renders REBASE IN PROGRESS banner with step badge, locks continue on conflicts, unlocks when resolved, and hides commit box', () => {
+    const abortSpy = vi.fn()
+    const skipSpy = vi.fn()
+    const continueSpy = vi.fn()
+    const rebaseOp = {
+      kind: 'rebase' as const,
+      head: 'c4d9e1a123456',
+      message: 'feat: optimize sync confirm',
+      rebaseProgress: {
+        currentStep: 2,
+        totalSteps: 3,
+        onto: '8a3f21c000000',
+        branchName: 'feat/rebase',
+        currentCommit: 'c4d9e1a123456',
+        currentSubject: 'feat: optimize sync confirm',
+      },
+    }
+
+    // 1. With unresolved conflict: Continue button disabled, normal commit textarea hidden
+    renderPane({
+      status: makeStatus({
+        inProgressOp: rebaseOp,
+        unstaged: [makeStatusFile('src/conflict.ts', { status: 'U' })],
+      }),
+      onRequestAbortOperation: abortSpy,
+      onRequestSkipRebase: skipSpy,
+      onContinueRebase: continueSpy,
+    })
+
+    expect(container.textContent).toContain('REBASE IN PROGRESS')
+    expect(container.textContent).toContain('2 / 3')
+    expect(container.textContent).toContain('c4d9e1a · feat: optimize sync confirm')
+    expect(container.querySelector('textarea')).toBeNull()
+
+    const continueBtnLocked = Array.from(container.querySelectorAll('button')).find((btn) =>
+      (btn.textContent ?? '').includes('继续变基'),
+    )
+    expect(continueBtnLocked?.hasAttribute('disabled')).toBe(true)
+    expect(continueBtnLocked?.getAttribute('aria-disabled')).toBe('true')
+
+    const skipBtn = Array.from(container.querySelectorAll('button')).find((btn) =>
+      (btn.textContent ?? '').includes('跳过此提交'),
+    )
+    expect(skipBtn).toBeDefined()
+    expect(skipBtn?.hasAttribute('disabled')).toBe(false)
+
+    const abortBtn = Array.from(container.querySelectorAll('button')).find(
+      (btn) => (btn.textContent ?? '').trim() === '中止',
+    )
+    expect(abortBtn).toBeDefined()
+    expect(abortBtn?.hasAttribute('disabled')).toBe(false)
+
+    // 2. After conflict is resolved (staged only): Continue button unlocks and commit textarea stays hidden
+    renderPane({
+      status: makeStatus({
+        inProgressOp: rebaseOp,
+        staged: [makeStatusFile('src/conflict.ts', { staged: true })],
+        unstaged: [],
+      }),
+      onRequestAbortOperation: abortSpy,
+      onRequestSkipRebase: skipSpy,
+      onContinueRebase: continueSpy,
+    })
+
+    expect(container.querySelector('textarea')).toBeNull()
+    expect(container.textContent).toContain('当前步骤冲突已清除')
+    const continueBtnUnlocked = Array.from(container.querySelectorAll('button')).find((btn) =>
+      (btn.textContent ?? '').includes('继续变基'),
+    )
+    expect(continueBtnUnlocked?.hasAttribute('disabled')).toBe(false)
+    expect(continueBtnUnlocked?.getAttribute('aria-disabled')).toBeNull()
+  })
 })

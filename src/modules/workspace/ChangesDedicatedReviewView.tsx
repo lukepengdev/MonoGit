@@ -1295,11 +1295,13 @@ export function ChangesDedicatedReviewView({
 
           {inProgressOp && (
             <CapsuleBadge variant="warning" dot className="hidden sm:inline-flex">
-              {inProgressOp.kind === 'cherry-pick'
-                ? t('workspace.cherryPick.badge')
-                : inProgressOp.kind === 'revert'
-                  ? t('workspace.revert.badge')
-                  : t('workspace.merge.mergingBadge')}
+              {inProgressOp.kind === 'rebase'
+                ? t('workspace.rebase.badge')
+                : inProgressOp.kind === 'cherry-pick'
+                  ? t('workspace.cherryPick.badge')
+                  : inProgressOp.kind === 'revert'
+                    ? t('workspace.revert.badge')
+                    : t('workspace.merge.mergingBadge')}
             </CapsuleBadge>
           )}
         </div>

@@ -81,6 +81,10 @@ import {
   repoPushBranches,
   repoPushTag,
   repoPushTags,
+  repoRebase,
+  repoRebaseAbort,
+  repoRebaseContinue,
+  repoRebaseSkip,
   repoRemoteProbe,
   repoRemoteRemove,
   repoRemotes,
@@ -126,6 +130,7 @@ import {
   type GitignoreUndoSnapshot,
   type InProgressOpKind,
   type MergeStrategy,
+  type PullStrategy,
   type RemoteAuthInput,
   type RemoteInfo,
   type RemoteProbeResult,
@@ -193,7 +198,12 @@ import type { DiffViewMode } from '@/modules/workspace/DiffViewerPane'
 import { GitContextMenu, type GitContextMenuState } from '@/modules/workspace/GitContextMenu'
 import { GitignoreDialog } from '@/modules/workspace/GitignoreDialog'
 import type { HistoryScrollRequest } from '@/modules/workspace/HistoryView'
+import { RebaseDialog } from '@/modules/workspace/RebaseDialog'
 import { SyncConfirmDialog } from '@/modules/workspace/SyncConfirmDialog'
+import {
+  formatRebaseStepBadge,
+  type RebaseRequestTarget,
+} from '@/modules/workspace/rebase-helpers'
 import {
   CreateBranchFromStashDialog,
   CreateStashDialog,
@@ -211,11 +221,15 @@ import {
   type BranchCommitTarget,
 } from '@/modules/workspace/branch-helpers'
 import {
+  PULL_STRATEGY_KV_KEY,
   PUSH_REMOTES_KV_KEY,
   buildSyncTooltip,
+  parsePullStrategyMap,
   parsePushRemotesMap,
+  serializePullStrategyMap,
   serializePushRemotesMap,
   type SyncAction,
+  type SyncConfirmOptions,
   type SyncContext,
 } from '@/modules/workspace/sync-helpers'
 import { formatWorktreeShortLabel } from '@/modules/workspace/worktree-helpers'
@@ -297,6 +311,7 @@ function MonoGitWorkspace() {
   const [remotes, setRemotes] = useState<RemoteInfo[]>([])
   const [remotesLoadedPath, setRemotesLoadedPath] = useState<string | null>(null)
   const [pushRemotesByRepo, setPushRemotesByRepo] = useState<Record<string, string[]>>({})
+  const [pullStrategyByRepo, setPullStrategyByRepo] = useState<Record<string, PullStrategy>>({})
   const [cloneDialogState, setCloneDialogState] = useState<{
     open: boolean
     groupId: string | null
@@ -360,6 +375,8 @@ function MonoGitWorkspace() {
   const [cherryPickDialogCommit, setCherryPickDialogCommit] = useState<CommitSummary | null>(
     null,
   )
+  const [rebaseTarget, setRebaseTarget] = useState<RebaseRequestTarget | null>(null)
+  const [pendingSkipRebase, setPendingSkipRebase] = useState(false)
   const [commitDraftSeed, setCommitDraftSeed] = useState<{ text: string; seq: number } | null>(
     null,
   )
@@ -500,15 +517,18 @@ function MonoGitWorkspace() {
 
   const loadRepos = useCallback(async () => {
     try {
-      const [groupItems, list, storedTabs, storedPushRemotes] = await Promise.all([
-        repoGroupList(),
-        repoList(),
-        kvGet(REPO_TABS_KV_KEY).catch(() => null),
-        kvGet(PUSH_REMOTES_KV_KEY).catch(() => null),
-      ])
+      const [groupItems, list, storedTabs, storedPushRemotes, storedPullStrategies] =
+        await Promise.all([
+          repoGroupList(),
+          repoList(),
+          kvGet(REPO_TABS_KV_KEY).catch(() => null),
+          kvGet(PUSH_REMOTES_KV_KEY).catch(() => null),
+          kvGet(PULL_STRATEGY_KV_KEY).catch(() => null),
+        ])
       setGroups(groupItems)
       setRepos(list)
       setPushRemotesByRepo(parsePushRemotesMap(storedPushRemotes?.value))
+      setPullStrategyByRepo(parsePullStrategyMap(storedPullStrategies?.value))
       setRecentRepoIds((prev) => {
         const known = new Set(list.map((item) => item.id))
         const kept = prev.filter((id) => known.has(id))
@@ -581,14 +601,14 @@ function MonoGitWorkspace() {
         setSelectedFile(null)
         setActiveDiff(null)
         setLoadingStatus(false)
-        return
+        return null
       }
       if (!silent) {
         setLoadingStatus(true)
       }
       try {
         const nextStatus = await repoStatus(repoPath)
-        if (statusReqSeq.current !== seq) return
+        if (statusReqSeq.current !== seq) return null
 
         setStatus(nextStatus)
         if (nextStatus.branch) {
@@ -609,6 +629,7 @@ function MonoGitWorkspace() {
         if (!changesReviewOpenRef.current) {
           await loadDiffFor(repoPath, nextSelected)
         }
+        return nextStatus
       } catch (err) {
         if (statusReqSeq.current === seq) {
           toast({
@@ -617,6 +638,7 @@ function MonoGitWorkspace() {
             variant: 'danger',
           })
         }
+        return null
       } finally {
         if (statusReqSeq.current === seq && !silent) {
           setLoadingStatus(false)
@@ -751,6 +773,19 @@ function MonoGitWorkspace() {
         }
         const next = { ...prev, [repoKey]: normalized }
         void kvSet(PUSH_REMOTES_KV_KEY, serializePushRemotesMap(next), true).catch(() => {})
+        return next
+      })
+    },
+    [],
+  )
+
+  const saveRepoPullStrategy = useCallback(
+    (repoKey: string | null, strategy: PullStrategy) => {
+      if (!repoKey) return
+      setPullStrategyByRepo((prev) => {
+        if (prev[repoKey] === strategy) return prev
+        const next = { ...prev, [repoKey]: strategy }
+        void kvSet(PULL_STRATEGY_KV_KEY, serializePullStrategyMap(next), true).catch(() => {})
         return next
       })
     },
@@ -2364,7 +2399,9 @@ function MonoGitWorkspace() {
     const opKind = pendingAbortOp
     setMutating(true)
     try {
-      if (opKind === 'cherry-pick') {
+      if (opKind === 'rebase') {
+        await repoRebaseAbort(effectiveRepoPath)
+      } else if (opKind === 'cherry-pick') {
         await repoCherryPickAbort(effectiveRepoPath)
       } else if (opKind === 'revert') {
         await repoRevertAbort(effectiveRepoPath)
@@ -2374,11 +2411,13 @@ function MonoGitWorkspace() {
       setPendingAbortOp(null)
       toast({
         title:
-          opKind === 'cherry-pick'
-            ? t('workspace.cherryPick.abortedToast')
-            : opKind === 'revert'
-              ? t('workspace.revert.abortedToast')
-              : t('branch.mergeAbortedToast'),
+          opKind === 'rebase'
+            ? t('workspace.rebase.abortedToast')
+            : opKind === 'cherry-pick'
+              ? t('workspace.cherryPick.abortedToast')
+              : opKind === 'revert'
+                ? t('workspace.revert.abortedToast')
+                : t('branch.mergeAbortedToast'),
         variant: 'neutral',
         duration: 2200,
       })
@@ -2398,6 +2437,153 @@ function MonoGitWorkspace() {
       setMutating(false)
     }
   }, [effectiveRepoPath, loadBranches, loadWorktrees, pendingAbortOp, refreshHistory, refreshRepoStatus, t, toast])
+
+  const applyRebaseOutcome = useCallback(
+    async (
+      repoPath: string,
+      res: CommitOpResult,
+      successTitle: string,
+      conflictTitle: string,
+    ) => {
+      const currentBranch = status?.branch?.trim() || ''
+      const isDetachedNow = Boolean(status?.isDetached)
+      let preferredConflictFile: StatusFile | null = null
+
+      if (res.hasConflicts) {
+        toast({
+          title: conflictTitle,
+          description: res.summary || undefined,
+          variant: 'warning',
+          duration: 3600,
+        })
+        setHistoryReview(null)
+        setActiveView('changes')
+        if (res.conflictedFiles.length > 0) {
+          preferredConflictFile = {
+            path: res.conflictedFiles[0],
+            origPath: null,
+            status: 'U',
+            staged: false,
+            headOid: null,
+            indexOid: null,
+            worktreeStamp: null,
+          }
+        }
+      } else {
+        toast({
+          title: successTitle,
+          description: res.summary || undefined,
+          variant: 'success',
+          duration: 2600,
+        })
+        setHistoryReview(null)
+      }
+
+      await Promise.all([
+        refreshRepoStatus(repoPath, preferredConflictFile),
+        loadBranches(repoPath),
+        loadTags(repoPath, true),
+        loadWorktrees(repoPath, true),
+        refreshHistory(
+          repoPath,
+          false,
+          undefined,
+          res.hasConflicts
+            ? undefined
+            : {
+                target: {
+                  branchName: isDetachedNow ? null : currentBranch || null,
+                  isDetached: isDetachedNow,
+                },
+                scrollToTarget: true,
+              },
+        ),
+      ])
+    },
+    [
+      loadBranches,
+      loadTags,
+      loadWorktrees,
+      refreshHistory,
+      refreshRepoStatus,
+      status?.branch,
+      status?.isDetached,
+      toast,
+    ],
+  )
+
+  const handleExecuteRebase = useCallback(
+    async (onto: string, autostash: boolean): Promise<boolean> => {
+      if (!effectiveRepoPath) return false
+      const targetLabel = rebaseTarget?.displayName ?? onto
+      setMutating(true)
+      try {
+        const res = await repoRebase(effectiveRepoPath, onto, autostash)
+        await applyRebaseOutcome(
+          effectiveRepoPath,
+          res,
+          t('rebase.dialog.toastSuccess', { target: targetLabel }),
+          t('rebase.dialog.toastConflict', { target: targetLabel }),
+        )
+        return true
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [applyRebaseOutcome, effectiveRepoPath, rebaseTarget?.displayName, t, toast],
+  )
+
+  const handleContinueRebase = useCallback(async () => {
+    if (!effectiveRepoPath || mutating) return
+    setMutating(true)
+    try {
+      const res = await repoRebaseContinue(effectiveRepoPath)
+      await applyRebaseOutcome(
+        effectiveRepoPath,
+        res,
+        t('workspace.rebase.completedToast'),
+        t('workspace.rebase.conflictToast'),
+      )
+    } catch (err) {
+      toast({
+        title: t('workspace.toast.operationFailed'),
+        description: formatInvokeError(err),
+        variant: 'danger',
+      })
+    } finally {
+      setMutating(false)
+    }
+  }, [applyRebaseOutcome, effectiveRepoPath, mutating, t, toast])
+
+  const handleConfirmSkipRebase = useCallback(async () => {
+    if (!effectiveRepoPath) return
+    setMutating(true)
+    try {
+      const res = await repoRebaseSkip(effectiveRepoPath)
+      setPendingSkipRebase(false)
+      await applyRebaseOutcome(
+        effectiveRepoPath,
+        res,
+        t('workspace.rebase.skippedToast'),
+        t('workspace.rebase.conflictToast'),
+      )
+    } catch (err) {
+      toast({
+        title: t('workspace.toast.operationFailed'),
+        description: formatInvokeError(err),
+        variant: 'danger',
+      })
+    } finally {
+      setMutating(false)
+    }
+  }, [applyRebaseOutcome, effectiveRepoPath, t, toast])
 
   const executeCommitTransfer = useCallback(
     async (
@@ -2593,6 +2779,7 @@ function MonoGitWorkspace() {
       selectedBranches?: string[],
       pushTags?: boolean,
       targetRemotes?: string[],
+      options?: SyncConfirmOptions,
     ) => Promise<void>
   >(async () => {})
 
@@ -2602,10 +2789,12 @@ function MonoGitWorkspace() {
       selectedBranches?: string[],
       pushTags = false,
       targetRemotes?: string[],
+      options?: SyncConfirmOptions,
     ) => {
       if (!effectiveRepoPath || syncingAction) return
       const repoPath = effectiveRepoPath
       setSyncingAction(action)
+      const forceWithLease = Boolean(options?.forceWithLease)
       const actionLabel =
         action === 'fetch'
           ? t('topbar.fetch')
@@ -2642,6 +2831,7 @@ function MonoGitWorkspace() {
                 repoPushBranches(repoPath, selectedBranches, {
                   remote: remoteName,
                   setUpstream: isPrimary,
+                  forceWithLease,
                   auth,
                 }),
               )
@@ -2652,6 +2842,7 @@ function MonoGitWorkspace() {
                 repoPush(repoPath, {
                   remote: remoteName,
                   setUpstream: isPrimary,
+                  forceWithLease,
                   auth,
                 }),
               )
@@ -2741,7 +2932,13 @@ function MonoGitWorkspace() {
                     : t('topbar.pushRetryFailed'),
                 onClick: () => {
                   if (effectiveRepoPathRef.current !== repoPath) return
-                  void handleSyncRef.current('push', selectedBranches, pushTags, retryNames)
+                  void handleSyncRef.current(
+                    'push',
+                    selectedBranches,
+                    pushTags,
+                    retryNames,
+                    options,
+                  )
                 },
               },
             })
@@ -2756,7 +2953,7 @@ function MonoGitWorkspace() {
       try {
         if (action === 'push' && selectedBranches && selectedBranches.length > 0) {
           const res = await runWithRemoteAuth(hostHint, (auth) =>
-            repoPushBranches(repoPath, selectedBranches, { auth }),
+            repoPushBranches(repoPath, selectedBranches, { forceWithLease, auth }),
           )
           if (pushTags) {
             try {
@@ -2824,10 +3021,14 @@ function MonoGitWorkspace() {
                 )
               : action === 'pull'
                 ? await runWithRemoteAuth(hostHint, (auth) =>
-                    repoPull(repoPath, auth),
+                    repoPull(repoPath, {
+                      strategy: options?.pullStrategy,
+                      autostash: options?.pullAutostash,
+                      auth,
+                    }),
                   )
                 : await runWithRemoteAuth(hostHint, (auth) =>
-                    repoPush(repoPath, { auth }),
+                    repoPush(repoPath, { forceWithLease, auth }),
                   )
           toast({
             title: t('topbar.syncDone', { action: actionLabel }),
@@ -2844,6 +3045,29 @@ function MonoGitWorkspace() {
           refreshHistory(repoPath),
         ])
       } catch (err) {
+        if (action === 'pull') {
+          const latestStatus = await refreshRepoStatus(repoPath).catch(() => null)
+          void Promise.all([
+            loadBranches(repoPath),
+            loadWorktrees(repoPath, true),
+            refreshHistory(repoPath),
+          ])
+          const latestOp = resolveInProgressOp(latestStatus)
+          if (latestOp) {
+            setHistoryReview(null)
+            setActiveView('changes')
+            toast({
+              title:
+                latestOp.kind === 'rebase'
+                  ? t('workspace.rebase.conflictToast')
+                  : t('topbar.syncFailed', { action: actionLabel }),
+              description: formatRemoteErrorDescription(err),
+              variant: 'warning',
+              duration: 4200,
+            })
+            return
+          }
+        }
         toast({
           title: t('topbar.syncFailed', { action: actionLabel }),
           description: formatRemoteErrorDescription(err),
@@ -2878,14 +3102,18 @@ function MonoGitWorkspace() {
       selectedBranches?: string[],
       pushTags = false,
       targetRemotes?: string[],
+      options?: SyncConfirmOptions,
     ) => {
       setPendingSyncAction(null)
       if (action === 'push' && targetRemotes && targetRemotes.length > 0) {
         saveRepoPushRemotes(pushRemotesRepoKey, targetRemotes)
       }
-      void handleSync(action, selectedBranches, pushTags, targetRemotes)
+      if (action === 'pull' && options?.rememberPullStrategy && options.pullStrategy) {
+        saveRepoPullStrategy(pushRemotesRepoKey, options.pullStrategy)
+      }
+      void handleSync(action, selectedBranches, pushTags, targetRemotes, options)
     },
-    [handleSync, pushRemotesRepoKey, saveRepoPushRemotes],
+    [handleSync, pushRemotesRepoKey, saveRepoPullStrategy, saveRepoPushRemotes],
   )
 
   const handleFocusTag = useCallback(
@@ -3722,6 +3950,13 @@ function MonoGitWorkspace() {
         const next = { ...prev }
         delete next[target.path]
         void kvSet(PUSH_REMOTES_KV_KEY, serializePushRemotesMap(next), true).catch(() => {})
+        return next
+      })
+      setPullStrategyByRepo((prev) => {
+        if (!(target.path in prev)) return prev
+        const next = { ...prev }
+        delete next[target.path]
+        void kvSet(PULL_STRATEGY_KV_KEY, serializePullStrategyMap(next), true).catch(() => {})
         return next
       })
       setTabs((prev) => closeRepoTab(prev, target.id))
@@ -4935,11 +5170,18 @@ function MonoGitWorkspace() {
           className="focus-ring shrink-0 cursor-pointer rounded-[var(--radius-pill)]"
         >
           <CapsuleBadge variant="warning" dot>
-            {inProgressOp.kind === 'cherry-pick'
-              ? t('workspace.cherryPick.badge')
-              : inProgressOp.kind === 'revert'
-                ? t('workspace.revert.badge')
-                : t('workspace.merge.mergingBadge')}
+            {inProgressOp.kind === 'rebase'
+              ? (() => {
+                  const step = formatRebaseStepBadge(inProgressOp.rebaseProgress)
+                  return step
+                    ? `${t('workspace.rebase.badge')} · ${step}`
+                    : t('workspace.rebase.badge')
+                })()
+              : inProgressOp.kind === 'cherry-pick'
+                ? t('workspace.cherryPick.badge')
+                : inProgressOp.kind === 'revert'
+                  ? t('workspace.revert.badge')
+                  : t('workspace.merge.mergingBadge')}
           </CapsuleBadge>
         </button>
       )}
@@ -5350,6 +5592,8 @@ function MonoGitWorkspace() {
           onConfirmDropStash={handleConfirmDropStash}
           onCancelDropStash={() => setPendingDropStash(null)}
           onRequestAbortOperation={(kind) => setPendingAbortOp(kind)}
+          onContinueRebase={() => void handleContinueRebase()}
+          onRequestSkipRebase={() => setPendingSkipRebase(true)}
           onRefreshWorktrees={() => effectiveRepoPath && void loadWorktrees(effectiveRepoPath)}
           onSelectWorktree={(wtPath) => handleSwitchWorktree(wtPath, true)}
           onCreateWorktree={handleCreateWorktree}
@@ -5400,6 +5644,7 @@ function MonoGitWorkspace() {
         }}
         onRequestSwitchBranch={handleRequestSwitchBranch}
         onRequestMerge={(target) => openMergeDialog(target)}
+        onRequestRebase={setRebaseTarget}
         onRequestCherryPick={(commit) => setCherryPickDialogCommit(commit)}
         onRequestRevertCommit={(commit) => setRevertDialogCommit(commit)}
         onRequestResetToCommit={(commit) => setResetDialogCommit(commit)}
@@ -5577,29 +5822,60 @@ function MonoGitWorkspace() {
           if (!open && !mutating) setPendingAbortOp(null)
         }}
         title={
-          (pendingAbortOp ?? lastAbortOpRef.current) === 'cherry-pick'
-            ? t('workspace.cherryPick.abortConfirmTitle')
-            : (pendingAbortOp ?? lastAbortOpRef.current) === 'revert'
-              ? t('workspace.revert.abortConfirmTitle')
-              : t('workspace.merge.abortConfirmTitle')
+          (pendingAbortOp ?? lastAbortOpRef.current) === 'rebase'
+            ? t('workspace.rebase.abortConfirmTitle')
+            : (pendingAbortOp ?? lastAbortOpRef.current) === 'cherry-pick'
+              ? t('workspace.cherryPick.abortConfirmTitle')
+              : (pendingAbortOp ?? lastAbortOpRef.current) === 'revert'
+                ? t('workspace.revert.abortConfirmTitle')
+                : t('workspace.merge.abortConfirmTitle')
         }
         description={
-          (pendingAbortOp ?? lastAbortOpRef.current) === 'cherry-pick'
-            ? t('workspace.cherryPick.abortConfirmDesc')
-            : (pendingAbortOp ?? lastAbortOpRef.current) === 'revert'
-              ? t('workspace.revert.abortConfirmDesc')
-              : t('workspace.merge.abortConfirmDesc')
+          (pendingAbortOp ?? lastAbortOpRef.current) === 'rebase'
+            ? t('workspace.rebase.abortConfirmDesc')
+            : (pendingAbortOp ?? lastAbortOpRef.current) === 'cherry-pick'
+              ? t('workspace.cherryPick.abortConfirmDesc')
+              : (pendingAbortOp ?? lastAbortOpRef.current) === 'revert'
+                ? t('workspace.revert.abortConfirmDesc')
+                : t('workspace.merge.abortConfirmDesc')
         }
         confirmText={
-          (pendingAbortOp ?? lastAbortOpRef.current) === 'cherry-pick'
-            ? t('workspace.cherryPick.abortAction')
-            : (pendingAbortOp ?? lastAbortOpRef.current) === 'revert'
-              ? t('workspace.revert.abortAction')
-              : t('workspace.merge.abortAction')
+          (pendingAbortOp ?? lastAbortOpRef.current) === 'rebase'
+            ? t('workspace.rebase.abortAction')
+            : (pendingAbortOp ?? lastAbortOpRef.current) === 'cherry-pick'
+              ? t('workspace.cherryPick.abortAction')
+              : (pendingAbortOp ?? lastAbortOpRef.current) === 'revert'
+                ? t('workspace.revert.abortAction')
+                : t('workspace.merge.abortAction')
         }
         destructive
         isLoading={mutating}
         onConfirm={handleConfirmAbortOperation}
+      />
+
+      <ConfirmDialog
+        open={pendingSkipRebase}
+        onOpenChange={(open) => {
+          if (!open && !mutating) setPendingSkipRebase(false)
+        }}
+        title={t('workspace.rebase.skipConfirmTitle')}
+        description={t('workspace.rebase.skipConfirmDesc')}
+        confirmText={t('workspace.rebase.skipAction')}
+        destructive
+        isLoading={mutating}
+        onConfirm={handleConfirmSkipRebase}
+      />
+
+      <RebaseDialog
+        open={rebaseTarget !== null}
+        repoPath={effectiveRepoPath}
+        target={rebaseTarget}
+        currentBranchLabel={branchLabel ?? 'HEAD'}
+        isDetached={Boolean(status?.isDetached)}
+        hasInProgressOp={hasInProgressOp}
+        mutating={mutating}
+        onClose={() => setRebaseTarget(null)}
+        onSubmit={handleExecuteRebase}
       />
 
       <UndoCommitDialog
@@ -5687,6 +5963,9 @@ function MonoGitWorkspace() {
         remotes={remotesLoadedPath === effectiveRepoPath ? remotes : undefined}
         defaultPushRemotes={
           pushRemotesRepoKey ? pushRemotesByRepo[pushRemotesRepoKey] : undefined
+        }
+        defaultPullStrategy={
+          pushRemotesRepoKey ? pullStrategyByRepo[pushRemotesRepoKey] : undefined
         }
         onCancel={() => setPendingSyncAction(null)}
         onConfirm={handleConfirmSync}

@@ -43,8 +43,14 @@ import {
   buildDefaultInProgressCommitMessage,
   checkHeadRewriteAllowed,
   composeHeadCommitMessage,
+  isRebaseInProgress,
   resolveInProgressOp,
 } from './commit-ops-helpers'
+import {
+  canContinueRebase,
+  formatRebaseCommitLine,
+  formatRebaseStepBadge,
+} from './rebase-helpers'
 import {
   resolveChangeFileStats,
   sumStatusStats,
@@ -75,6 +81,8 @@ export interface ChangesListPaneProps {
   onUnstagePaths: (paths: string[]) => void
   onRequestDiscardFile: (file: StatusFile) => void
   onRequestAbortOperation?: (kind: InProgressOpKind) => void
+  onContinueRebase?: () => void
+  onRequestSkipRebase?: () => void
   onOpenFileMenu?: (
     file: StatusFile,
     clientX: number,
@@ -153,6 +161,8 @@ export function ChangesListPane({
   onUnstagePaths,
   onRequestDiscardFile,
   onRequestAbortOperation,
+  onContinueRebase,
+  onRequestSkipRebase,
   onOpenFileMenu,
   onCommit,
   onAmendCommit,
@@ -180,7 +190,14 @@ export function ChangesListPane({
   const autoInProgressMessageRef = useRef<string | null>(null)
 
   const inProgressOp = resolveInProgressOp(status)
+  const isRebase = isRebaseInProgress(inProgressOp)
   const isMerging = Boolean(inProgressOp)
+  const rebaseStepBadge = isRebase
+    ? formatRebaseStepBadge(inProgressOp?.rebaseProgress)
+    : null
+  const rebaseCommitLine = isRebase
+    ? formatRebaseCommitLine(inProgressOp?.rebaseProgress, inProgressOp?.head)
+    : null
   const headCommit = status?.headCommit ?? null
   const rewriteGuard = checkHeadRewriteAllowed(status)
 
@@ -267,10 +284,12 @@ export function ChangesListPane({
   useEffect(() => {
     if (isMerging && !prevInProgressRef.current && status) {
       setAmendMode(false)
-      if (commitMessage.trim().length === 0) {
+      if (!isRebase && commitMessage.trim().length === 0) {
         const defaultMsg = buildDefaultInProgressCommitMessage(status)
-        autoInProgressMessageRef.current = defaultMsg
-        setCommitMessage(defaultMsg)
+        if (defaultMsg) {
+          autoInProgressMessageRef.current = defaultMsg
+          setCommitMessage(defaultMsg)
+        }
       }
     } else if (!isMerging && prevInProgressRef.current) {
       if (
@@ -282,7 +301,7 @@ export function ChangesListPane({
       autoInProgressMessageRef.current = null
     }
     prevInProgressRef.current = isMerging
-  }, [commitMessage, isMerging, status])
+  }, [commitMessage, isMerging, isRebase, status])
 
   const staged = useMemo(() => status?.staged ?? [], [status])
   const unstaged = useMemo(
@@ -664,55 +683,129 @@ export function ChangesListPane({
         )
       })()}
 
-      {/* 进行中操作状态横幅（MERGE_HEAD / CHERRY_PICK_HEAD / REVERT_HEAD） */}
-      {inProgressOp && (
-        <div className="mx-3 mt-3 shrink-0 space-y-2 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <Eyebrow className="text-[var(--warning)]">
+      {/* 进行中操作状态横幅（MERGE / CHERRY-PICK / REVERT / REBASE 四态统一） */}
+      {inProgressOp &&
+        (isRebase ? (
+          <div
+            className={cn(
+              'mx-3 mt-3 shrink-0 space-y-2 rounded-[var(--radius-control)] border px-3 py-2.5',
+              unresolvedCount > 0
+                ? 'border-[var(--warning-border)] bg-[var(--warning-soft)]'
+                : 'border-[var(--success-border)] bg-[var(--success-soft)]',
+            )}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <Eyebrow
+                className={
+                  unresolvedCount > 0
+                    ? 'text-[var(--warning)]'
+                    : 'text-[var(--success)]'
+                }
+              >
+                REBASE IN PROGRESS
+              </Eyebrow>
+              {rebaseStepBadge && (
+                <CapsuleBadge variant="subtle" mono>
+                  {rebaseStepBadge}
+                </CapsuleBadge>
+              )}
+            </div>
+            {rebaseCommitLine && (
+              <p
+                title={rebaseCommitLine}
+                className="type-meta-mono truncate text-[var(--text-secondary)]"
+              >
+                {rebaseCommitLine}
+              </p>
+            )}
+            <p className="type-compact text-[var(--text-primary)]">
+              {unresolvedCount > 0
+                ? t('workspace.rebase.inProgressDesc', { count: unresolvedCount })
+                : t('workspace.rebase.readyToContinueDesc')}
+            </p>
+            <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
+              {onRequestAbortOperation && (
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={mutating || committing}
+                  onClick={() => onRequestAbortOperation('rebase')}
+                >
+                  {t('workspace.rebase.abortAction')}
+                </Button>
+              )}
+              {onRequestSkipRebase && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={mutating || committing}
+                  onClick={onRequestSkipRebase}
+                >
+                  {t('workspace.rebase.skipAction')}
+                </Button>
+              )}
+              {onContinueRebase && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={
+                    !canContinueRebase(unresolvedCount, mutating || committing)
+                  }
+                  onClick={onContinueRebase}
+                >
+                  {t('workspace.rebase.continueAction')}
+                </Button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="mx-3 mt-3 shrink-0 space-y-2 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <Eyebrow className="text-[var(--warning)]">
+                {inProgressOp.kind === 'cherry-pick'
+                  ? 'CHERRY-PICK IN PROGRESS'
+                  : inProgressOp.kind === 'revert'
+                    ? 'REVERT IN PROGRESS'
+                    : 'MERGE IN PROGRESS'}
+              </Eyebrow>
+              {inProgressOp.head && (
+                <span className="type-meta-mono text-[var(--text-tertiary)]">
+                  {inProgressOp.head.slice(0, 7)}
+                </span>
+              )}
+            </div>
+            <p className="type-compact text-[var(--text-primary)]">
               {inProgressOp.kind === 'cherry-pick'
-                ? 'CHERRY-PICK IN PROGRESS'
+                ? unresolvedCount > 0
+                  ? t('workspace.cherryPick.inProgressDesc', { count: unresolvedCount })
+                  : t('workspace.cherryPick.readyToCommitDesc')
                 : inProgressOp.kind === 'revert'
-                  ? 'REVERT IN PROGRESS'
-                  : 'MERGE IN PROGRESS'}
-            </Eyebrow>
-            {inProgressOp.head && (
-              <span className="type-meta-mono text-[var(--text-tertiary)]">
-                {inProgressOp.head.slice(0, 7)}
-              </span>
+                  ? unresolvedCount > 0
+                    ? t('workspace.revert.inProgressDesc', { count: unresolvedCount })
+                    : t('workspace.revert.readyToCommitDesc')
+                  : unresolvedCount > 0
+                    ? t('workspace.merge.inProgressDesc', { count: unresolvedCount })
+                    : t('workspace.merge.readyToCommitDesc')}
+            </p>
+            {onRequestAbortOperation && (
+              <div className="flex justify-end">
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={mutating || committing}
+                  leftIcon={<Undo2 className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                  onClick={() => onRequestAbortOperation(inProgressOp.kind)}
+                >
+                  {inProgressOp.kind === 'cherry-pick'
+                    ? t('workspace.cherryPick.abortAction')
+                    : inProgressOp.kind === 'revert'
+                      ? t('workspace.revert.abortAction')
+                      : t('workspace.merge.abortAction')}
+                </Button>
+              </div>
             )}
           </div>
-          <p className="type-compact text-[var(--text-primary)]">
-            {inProgressOp.kind === 'cherry-pick'
-              ? unresolvedCount > 0
-                ? t('workspace.cherryPick.inProgressDesc', { count: unresolvedCount })
-                : t('workspace.cherryPick.readyToCommitDesc')
-              : inProgressOp.kind === 'revert'
-                ? unresolvedCount > 0
-                  ? t('workspace.revert.inProgressDesc', { count: unresolvedCount })
-                  : t('workspace.revert.readyToCommitDesc')
-                : unresolvedCount > 0
-                  ? t('workspace.merge.inProgressDesc', { count: unresolvedCount })
-                  : t('workspace.merge.readyToCommitDesc')}
-          </p>
-          {onRequestAbortOperation && (
-            <div className="flex justify-end">
-              <Button
-                variant="destructive"
-                size="sm"
-                disabled={mutating || committing}
-                leftIcon={<Undo2 className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                onClick={() => onRequestAbortOperation(inProgressOp.kind)}
-              >
-                {inProgressOp.kind === 'cherry-pick'
-                  ? t('workspace.cherryPick.abortAction')
-                  : inProgressOp.kind === 'revert'
-                    ? t('workspace.revert.abortAction')
-                    : t('workspace.merge.abortAction')}
-              </Button>
-            </div>
-          )}
-        </div>
-      )}
+        ))}
 
       {/* 虚拟滚动变更列表 */}
       <div
@@ -993,8 +1086,9 @@ export function ChangesListPane({
         )}
       </div>
 
-      {/* 底部提交区：无变更且无草稿且非进行中/Amend态时不占位，保留居中空白态呼吸感 */}
-      {totalCount === 0 && !isMerging && !amendMode && commitMessage.trim().length === 0 ? null : (
+      {/* 底部提交区：变基态隐藏普通提交框；无变更且无草稿且非进行中/Amend态时不占位 */}
+      {isRebase ||
+      (totalCount === 0 && !isMerging && !amendMode && commitMessage.trim().length === 0) ? null : (
         <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-3">
           {amendMode && headCommit && (
             <div className="space-y-1 rounded-[var(--radius-control)] border border-[var(--info-border)] bg-[var(--info-soft)] px-3 py-2">

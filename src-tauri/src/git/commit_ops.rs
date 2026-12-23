@@ -1,14 +1,19 @@
 use serde::Serialize;
 
+use crate::git::rebase::RebaseProgress;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InProgressOperation {
-    /// 进行中的操作类型：`"merge"` | `"cherry-pick"` | `"revert"`
+    /// 进行中的操作类型：`"merge"` | `"cherry-pick"` | `"revert"` | `"rebase"`
     pub kind: String,
-    /// 对应 `MERGE_HEAD` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` 的提交哈希
+    /// 对应 `MERGE_HEAD` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `REBASE_HEAD` 的提交哈希
     pub head: String,
-    /// 预设提交说明（通常来自 `.git/MERGE_MSG`）
+    /// 预设提交说明（通常来自 `.git/MERGE_MSG` 或变基当前提交说明）
     pub message: Option<String>,
+    /// 变基进度元数据（仅 `kind == "rebase"` 时存在）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebase_progress: Option<RebaseProgress>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

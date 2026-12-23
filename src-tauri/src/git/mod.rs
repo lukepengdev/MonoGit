@@ -4,6 +4,7 @@ pub mod commit_ops;
 pub mod diff;
 pub mod init_ignore;
 pub mod log;
+pub mod rebase;
 pub mod remote;
 pub mod stash;
 pub mod status;
@@ -42,6 +43,9 @@ use diff::{
 use log::{
     merge_numstat, parse_commit_files_z, parse_log_output, parse_numstat_z, validate_commit_hash,
     CommitFileChange, CommitLogPage, CommitSummary,
+};
+use rebase::{
+    is_protected_branch_name, read_rebase_progress_from_git_dir, PullStrategy, RebasePreview,
 };
 use remote::{
     classify_remote_error, encode_tagged_error, extract_http_credential_target,
@@ -1186,6 +1190,496 @@ impl GitService {
     pub async fn cherry_pick_abort(&self, repo_path: &Path) -> Result<(), String> {
         self.ensure_repo_dir(repo_path)?;
         self.run_git(Some(repo_path), &["cherry-pick", "--abort"], GIT_IO_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    /// 预检将当前分支变基到目标分支/提交的影响范围（待重放提交数、其中已推送提交数、目标 ahead、是否已祖先、脏文件数、当前分支是否受保护）。
+    pub async fn rebase_preview(
+        &self,
+        repo_path: &Path,
+        onto: &str,
+    ) -> Result<RebasePreview, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = onto.trim();
+        if !validate_git_ref(trimmed) {
+            return Err(
+                pick(locale, "无效的变基目标引用", "Invalid rebase target reference").to_string(),
+            );
+        }
+
+        let onto_arg = format!("{trimmed}^{{commit}}");
+        let head_args = ["log", "-1", "--format=%H%x1f%h", "HEAD"];
+        let onto_args = ["log", "-1", "--format=%H%x1f%h%x1f%s", onto_arg.as_str()];
+        let remote_args = [
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "refs/remotes",
+        ];
+        let (head_res, onto_res, status_res, remotes_res) = tokio::join!(
+            self.run_git_raw_no_locks(Some(repo_path), &head_args, GIT_PROBE_TIMEOUT),
+            self.run_git_raw_no_locks(Some(repo_path), &onto_args, GIT_PROBE_TIMEOUT),
+            self.status(repo_path),
+            self.run_git_raw_no_locks(Some(repo_path), &remote_args, GIT_PROBE_TIMEOUT),
+        );
+
+        let head_raw = head_res.map_err(|_| {
+            pick(
+                locale,
+                "当前分支尚无提交记录",
+                "Current branch has no commits yet",
+            )
+            .to_string()
+        })?;
+        let head_line = String::from_utf8_lossy(&head_raw);
+        let mut head_parts = head_line.trim().splitn(2, '\x1f');
+        let head_full_hash = head_parts.next().unwrap_or("").trim().to_string();
+        let current_head_short_hash = head_parts.next().unwrap_or("").trim().to_string();
+        if head_full_hash.is_empty() {
+            return Err(pick(
+                locale,
+                "无法定位当前 HEAD 提交",
+                "Failed to resolve current HEAD commit",
+            )
+            .to_string());
+        }
+
+        let onto_raw = onto_res.map_err(|_| {
+            pick(
+                locale,
+                "未找到指定的目标分支或提交",
+                "Target branch or commit not found",
+            )
+            .to_string()
+        })?;
+        let onto_line = String::from_utf8_lossy(&onto_raw);
+        let mut onto_parts = onto_line.trim().splitn(3, '\x1f');
+        let onto_hash = onto_parts.next().unwrap_or("").trim().to_string();
+        let onto_short_hash = onto_parts.next().unwrap_or("").trim().to_string();
+        let onto_subject = onto_parts.next().unwrap_or("").trim().to_string();
+        if onto_hash.is_empty() {
+            return Err(pick(
+                locale,
+                "未找到指定的目标分支或提交",
+                "Target branch or commit not found",
+            )
+            .to_string());
+        }
+
+        let status = status_res?;
+        let dirty_count = count_changed_paths(&status);
+        let is_detached = status.is_detached;
+        let current_branch = status.branch;
+        let is_protected_branch = !is_detached && is_protected_branch_name(&current_branch);
+        let has_remote_refs = remotes_res
+            .map(|bytes| !String::from_utf8_lossy(&bytes).trim().is_empty())
+            .unwrap_or(false);
+
+        let is_same_as_head = onto_hash == head_full_hash;
+        let lr_spec = format!("{onto_hash}...HEAD");
+        let ancestor_args = ["merge-base", "--is-ancestor", onto_hash.as_str(), "HEAD"];
+        let lr_args = ["rev-list", "--left-right", "--count", lr_spec.as_str()];
+        let (ancestor_res, lr_res) = tokio::join!(
+            self.run_git_raw_no_locks(Some(repo_path), &ancestor_args, GIT_PROBE_TIMEOUT),
+            self.run_git_raw_no_locks(Some(repo_path), &lr_args, GIT_PROBE_TIMEOUT),
+        );
+
+        let is_already_ancestor = is_same_as_head || ancestor_res.is_ok();
+        let (onto_ahead_count, commits_to_replay) = if is_already_ancestor {
+            (0, 0)
+        } else {
+            lr_res
+                .ok()
+                .and_then(|bytes| parse_rev_list_left_right_count(&String::from_utf8_lossy(&bytes)))
+                .unwrap_or((0, 0))
+        };
+
+        let pushed_commits_count = if commits_to_replay > 0 && has_remote_refs {
+            let range = format!("{onto_hash}..HEAD");
+            let unpushed = self
+                .run_git_raw_no_locks(
+                    Some(repo_path),
+                    &["rev-list", "--count", &range, "--not", "--remotes"],
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await
+                .ok()
+                .and_then(|bytes| String::from_utf8_lossy(&bytes).trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            commits_to_replay.saturating_sub(unpushed)
+        } else {
+            0
+        };
+
+        Ok(RebasePreview {
+            onto_ref: trimmed.to_string(),
+            onto_hash,
+            onto_short_hash,
+            onto_subject,
+            current_branch,
+            current_head_short_hash,
+            is_detached,
+            is_same_as_head,
+            is_already_ancestor,
+            commits_to_replay,
+            pushed_commits_count,
+            onto_ahead_count,
+            dirty_count,
+            is_protected_branch,
+        })
+    }
+
+    async fn run_git_rebase_non_interactive(
+        &self,
+        repo_path: &Path,
+        args: &[&str],
+    ) -> Result<String, String> {
+        let locale = self.locale.current();
+        let envs = [
+            ("GIT_EDITOR".to_string(), "true".to_string()),
+            ("GIT_SEQUENCE_EDITOR".to_string(), "true".to_string()),
+            ("LC_MESSAGES".to_string(), "C".to_string()),
+        ];
+        let output = self
+            .run_git_output_with_options(
+                args,
+                GitExecOptions {
+                    cwd: Some(repo_path),
+                    extra_env: &envs,
+                    limit: GIT_IO_TIMEOUT,
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(if detail.is_empty() {
+                pick(locale, "Git 变基命令执行失败", "Git rebase command failed").to_string()
+            } else {
+                detail
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn format_rebase_conflict_summary(
+        locale: AppLocale,
+        status: &RepoStatus,
+        conflict_count: usize,
+    ) -> String {
+        let step_text = status
+            .in_progress_op
+            .as_ref()
+            .and_then(|op| op.rebase_progress.as_ref())
+            .filter(|p| p.total_steps > 0)
+            .map(|p| format!("{}/{}", p.current_step, p.total_steps));
+
+        match (locale, step_text) {
+            (AppLocale::ZhCn, Some(step)) => format!(
+                "变基在第 {step} 步产生 {conflict_count} 处冲突，请在变更视图解决后继续变基、跳过或中止"
+            ),
+            (AppLocale::ZhCn, None) => format!(
+                "变基产生 {conflict_count} 处冲突，请在变更视图解决后继续变基、跳过或中止"
+            ),
+            (AppLocale::En, Some(step)) => format!(
+                "Rebase hit {conflict_count} conflict(s) at step {step}. Resolve and continue, skip, or abort."
+            ),
+            (AppLocale::En, None) => format!(
+                "Rebase hit {conflict_count} conflict(s). Resolve and continue, skip, or abort."
+            ),
+        }
+    }
+
+    /// 执行变基（`git rebase [--autostash] <onto>`）；未开启 `--autostash` 且脏工作区时显式阻断，遇到冲突返回冲突清单并进入变基进行中状态。
+    pub async fn rebase(
+        &self,
+        repo_path: &Path,
+        onto: &str,
+        autostash: bool,
+    ) -> Result<CommitOpResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = onto.trim();
+        if !validate_git_ref(trimmed) {
+            return Err(
+                pick(locale, "无效的变基目标引用", "Invalid rebase target reference").to_string(),
+            );
+        }
+
+        let status = self.status(repo_path).await?;
+        if status.in_progress_op.is_some() {
+            return Err(pick(
+                locale,
+                "当前存在未完成的合并、变基、拣选或还原操作，请先完成或中止",
+                "Another merge, rebase, cherry-pick, or revert operation is in progress",
+            )
+            .to_string());
+        }
+        if status.is_initial_commit {
+            return Err(pick(
+                locale,
+                "当前分支尚无提交记录，无法执行变基",
+                "Current branch has no commits yet",
+            )
+            .to_string());
+        }
+        if status.is_detached {
+            return Err(pick(
+                locale,
+                "当前处于分离头指针状态，请先切回本地分支再执行变基",
+                "HEAD is detached; switch to a local branch before rebasing",
+            )
+            .to_string());
+        }
+
+        let dirty_count = count_changed_paths(&status);
+        if dirty_count > 0 && !autostash {
+            return Err(match locale {
+                AppLocale::ZhCn => format!(
+                    "工作区存在 {dirty_count} 处未提交改动，请先储藏变更或勾选自动储藏（--autostash）后再变基"
+                ),
+                AppLocale::En => format!(
+                    "Working tree has {dirty_count} uncommitted change(s); stash them or enable --autostash before rebasing"
+                ),
+            });
+        }
+
+        let mut args: Vec<&str> = vec!["rebase"];
+        if autostash {
+            args.push("--autostash");
+        }
+        args.push(trimmed);
+
+        match self.run_git_rebase_non_interactive(repo_path, &args).await {
+            Ok(output) => {
+                let summary = summarize_sync_output(&output, || match locale {
+                    AppLocale::ZhCn => format!("已将当前分支变基至 {trimmed}"),
+                    AppLocale::En => format!("Rebased current branch onto {trimmed}"),
+                });
+                Ok(CommitOpResult {
+                    action: "rebase".to_string(),
+                    summary,
+                    has_conflicts: false,
+                    conflicted_files: Vec::new(),
+                    pending_commit: false,
+                })
+            }
+            Err(err) => {
+                if let Ok(st) = self.status(repo_path).await {
+                    let is_rebasing = st
+                        .in_progress_op
+                        .as_ref()
+                        .map(|op| op.kind == "rebase")
+                        .unwrap_or(false);
+                    if is_rebasing {
+                        let conflicted_files: Vec<String> = st
+                            .unstaged
+                            .iter()
+                            .filter(|f| f.status == "U")
+                            .map(|f| f.path.clone())
+                            .collect();
+                        let summary = Self::format_rebase_conflict_summary(
+                            locale,
+                            &st,
+                            conflicted_files.len(),
+                        );
+                        return Ok(CommitOpResult {
+                            action: "rebase".to_string(),
+                            summary,
+                            has_conflicts: true,
+                            conflicted_files,
+                            pending_commit: true,
+                        });
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// 继续当前进行中的变基（强制注入 `GIT_EDITOR=true` 防止弹出编辑器挂死）。
+    pub async fn rebase_continue(&self, repo_path: &Path) -> Result<CommitOpResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+
+        let pre_status = self.status(repo_path).await?;
+        let is_rebasing = pre_status
+            .in_progress_op
+            .as_ref()
+            .map(|op| op.kind == "rebase")
+            .unwrap_or(false);
+        if !is_rebasing {
+            return Err(pick(
+                locale,
+                "当前没有进行中的变基操作",
+                "No rebase is currently in progress",
+            )
+            .to_string());
+        }
+
+        let unresolved: Vec<String> = pre_status
+            .unstaged
+            .iter()
+            .filter(|f| f.status == "U")
+            .map(|f| f.path.clone())
+            .collect();
+        if !unresolved.is_empty() {
+            return Err(match locale {
+                AppLocale::ZhCn => format!(
+                    "仍有 {} 个冲突文件未解决，请全部解决并暂存后再继续变基",
+                    unresolved.len()
+                ),
+                AppLocale::En => format!(
+                    "{} conflicted file(s) remain unresolved; resolve and stage all conflicts before continuing",
+                    unresolved.len()
+                ),
+            });
+        }
+
+        match self
+            .run_git_rebase_non_interactive(repo_path, &["rebase", "--continue"])
+            .await
+        {
+            Ok(output) => {
+                let summary = summarize_sync_output(&output, || {
+                    pick(locale, "变基已完成", "Rebase completed").to_string()
+                });
+                Ok(CommitOpResult {
+                    action: "rebase-continue".to_string(),
+                    summary,
+                    has_conflicts: false,
+                    conflicted_files: Vec::new(),
+                    pending_commit: false,
+                })
+            }
+            Err(err) => {
+                if let Ok(st) = self.status(repo_path).await {
+                    let still_rebasing = st
+                        .in_progress_op
+                        .as_ref()
+                        .map(|op| op.kind == "rebase")
+                        .unwrap_or(false);
+                    if still_rebasing {
+                        let conflicted_files: Vec<String> = st
+                            .unstaged
+                            .iter()
+                            .filter(|f| f.status == "U")
+                            .map(|f| f.path.clone())
+                            .collect();
+                        if !conflicted_files.is_empty() {
+                            let summary = Self::format_rebase_conflict_summary(
+                                locale,
+                                &st,
+                                conflicted_files.len(),
+                            );
+                            return Ok(CommitOpResult {
+                                action: "rebase-continue".to_string(),
+                                summary,
+                                has_conflicts: true,
+                                conflicted_files,
+                                pending_commit: true,
+                            });
+                        }
+                        let lower = err.to_ascii_lowercase();
+                        if lower.contains("now empty")
+                            || lower.contains("no changes")
+                            || lower.contains("nothing to commit")
+                        {
+                            return Err(pick(
+                                locale,
+                                "冲突解决后当前提交已无改动（空提交），请点击「跳过此提交」继续变基",
+                                "This commit is now empty after conflict resolution. Click \"Skip Commit\" to continue rebasing.",
+                            )
+                            .to_string());
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// 跳过当前冲突提交并继续变基（`git rebase --skip`）。
+    pub async fn rebase_skip(&self, repo_path: &Path) -> Result<CommitOpResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+
+        let pre_status = self.status(repo_path).await?;
+        let is_rebasing = pre_status
+            .in_progress_op
+            .as_ref()
+            .map(|op| op.kind == "rebase")
+            .unwrap_or(false);
+        if !is_rebasing {
+            return Err(pick(
+                locale,
+                "当前没有进行中的变基操作",
+                "No rebase is currently in progress",
+            )
+            .to_string());
+        }
+
+        match self
+            .run_git_rebase_non_interactive(repo_path, &["rebase", "--skip"])
+            .await
+        {
+            Ok(output) => {
+                let summary = summarize_sync_output(&output, || {
+                    pick(locale, "已跳过当前提交并完成变基", "Skipped commit and completed rebase")
+                        .to_string()
+                });
+                Ok(CommitOpResult {
+                    action: "rebase-skip".to_string(),
+                    summary,
+                    has_conflicts: false,
+                    conflicted_files: Vec::new(),
+                    pending_commit: false,
+                })
+            }
+            Err(err) => {
+                if let Ok(st) = self.status(repo_path).await {
+                    let still_rebasing = st
+                        .in_progress_op
+                        .as_ref()
+                        .map(|op| op.kind == "rebase")
+                        .unwrap_or(false);
+                    if still_rebasing {
+                        let conflicted_files: Vec<String> = st
+                            .unstaged
+                            .iter()
+                            .filter(|f| f.status == "U")
+                            .map(|f| f.path.clone())
+                            .collect();
+                        if !conflicted_files.is_empty() {
+                            let summary = Self::format_rebase_conflict_summary(
+                                locale,
+                                &st,
+                                conflicted_files.len(),
+                            );
+                            return Ok(CommitOpResult {
+                                action: "rebase-skip".to_string(),
+                                summary,
+                                has_conflicts: true,
+                                conflicted_files,
+                                pending_commit: true,
+                            });
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// 中止当前变基并无损恢复变基前分支指针（`git rebase --abort`）。
+    pub async fn rebase_abort(&self, repo_path: &Path) -> Result<(), String> {
+        self.ensure_repo_dir(repo_path)?;
+        self.run_git(Some(repo_path), &["rebase", "--abort"], GIT_IO_TIMEOUT)
             .await?;
         Ok(())
     }
@@ -2383,12 +2877,24 @@ impl GitService {
     }
 
     pub async fn pull(&self, repo_path: &Path) -> Result<SyncResult, String> {
-        self.pull_with_auth(repo_path, None).await
+        self.pull_with_options(repo_path, PullStrategy::Merge, false, None)
+            .await
     }
 
     pub async fn pull_with_auth(
         &self,
         repo_path: &Path,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<SyncResult, String> {
+        self.pull_with_options(repo_path, PullStrategy::Merge, false, auth)
+            .await
+    }
+
+    pub async fn pull_with_options(
+        &self,
+        repo_path: &Path,
+        strategy: PullStrategy,
+        autostash: bool,
         auth: Option<&RemoteAuthInput>,
     ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
@@ -2413,8 +2919,9 @@ impl GitService {
                 }
             });
 
+        let args = strategy.as_git_args(autostash);
         let output = self
-            .run_git_remote_text(Some(repo_path), &["pull"], auth, GIT_NETWORK_TIMEOUT)
+            .run_git_remote_text(Some(repo_path), &args, auth, GIT_NETWORK_TIMEOUT)
             .await?;
 
         if let Some(ref r) = upstream_remote {
@@ -2431,7 +2938,8 @@ impl GitService {
     }
 
     pub async fn push(&self, repo_path: &Path) -> Result<SyncResult, String> {
-        self.push_with_options(repo_path, None, None, None).await
+        self.push_with_force_options(repo_path, None, None, false, None)
+            .await
     }
 
     pub async fn push_with_options(
@@ -2439,6 +2947,18 @@ impl GitService {
         repo_path: &Path,
         target_remote: Option<&str>,
         set_upstream: Option<bool>,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<SyncResult, String> {
+        self.push_with_force_options(repo_path, target_remote, set_upstream, false, auth)
+            .await
+    }
+
+    pub async fn push_with_force_options(
+        &self,
+        repo_path: &Path,
+        target_remote: Option<&str>,
+        set_upstream: Option<bool>,
+        force_with_lease: bool,
         auth: Option<&RemoteAuthInput>,
     ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
@@ -2481,6 +3001,42 @@ impl GitService {
             .await
             .ok();
 
+        if force_with_lease {
+            let current_branch = self
+                .run_git(
+                    Some(repo_path),
+                    &["symbolic-ref", "--quiet", "--short", "HEAD"],
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let upstream_branch = upstream
+                .as_deref()
+                .and_then(|u| split_remote_branch_name(u.trim(), &remotes))
+                .map(|(_, rb)| rb);
+
+            let blocked_branch = current_branch
+                .as_deref()
+                .filter(|b| is_protected_branch_name(b))
+                .or_else(|| {
+                    upstream_branch
+                        .as_deref()
+                        .filter(|b| is_protected_branch_name(b))
+                });
+            if let Some(protected) = blocked_branch {
+                return Err(match locale {
+                    AppLocale::ZhCn => format!(
+                        "禁止对受保护主分支「{protected}」执行安全强推（--force-with-lease），请先拉取合并或切换至功能分支"
+                    ),
+                    AppLocale::En => format!(
+                        "Force push (--force-with-lease) is blocked on protected branch '{protected}'. Pull and merge, or push a feature branch instead."
+                    ),
+                });
+            }
+        }
+
         let (used_remote, output) = if let Some(remote_name) = explicit_remote {
             let is_detached = self
                 .run_git(
@@ -2494,40 +3050,44 @@ impl GitService {
                 .unwrap_or(remote_name == default_remote.as_str())
                 && !is_detached
                 && upstream.is_none();
-            let out = if should_set_upstream {
-                self.run_git_remote_text(
-                    Some(repo_path),
-                    &["push", "-u", "--", remote_name, "HEAD"],
-                    auth,
-                    GIT_NETWORK_TIMEOUT,
-                )
-                .await?
-            } else {
-                self.run_git_remote_text(
-                    Some(repo_path),
-                    &["push", "--", remote_name, "HEAD"],
-                    auth,
-                    GIT_NETWORK_TIMEOUT,
-                )
-                .await?
-            };
+            let mut args: Vec<&str> = vec!["push"];
+            if force_with_lease {
+                args.push("--force-with-lease");
+            }
+            if should_set_upstream {
+                args.push("-u");
+            }
+            args.push("--");
+            args.push(remote_name);
+            args.push("HEAD");
+            let out = self
+                .run_git_remote_text(Some(repo_path), &args, auth, GIT_NETWORK_TIMEOUT)
+                .await?;
             (remote_name.to_string(), out)
         } else if let Some(up) = upstream.as_deref() {
+            let args: &[&str] = if force_with_lease {
+                &["push", "--force-with-lease"]
+            } else {
+                &["push"]
+            };
             let out = self
-                .run_git_remote_text(Some(repo_path), &["push"], auth, GIT_NETWORK_TIMEOUT)
+                .run_git_remote_text(Some(repo_path), args, auth, GIT_NETWORK_TIMEOUT)
                 .await?;
             let remote = split_remote_branch_name(up.trim(), &remotes)
                 .map(|(r, _)| r)
                 .unwrap_or_else(|| default_remote.clone());
             (remote, out)
         } else {
+            let mut args: Vec<&str> = vec!["push"];
+            if force_with_lease {
+                args.push("--force-with-lease");
+            }
+            args.push("-u");
+            args.push("--");
+            args.push(&default_remote);
+            args.push("HEAD");
             let out = self
-                .run_git_remote_text(
-                    Some(repo_path),
-                    &["push", "-u", "--", &default_remote, "HEAD"],
-                    auth,
-                    GIT_NETWORK_TIMEOUT,
-                )
+                .run_git_remote_text(Some(repo_path), &args, auth, GIT_NETWORK_TIMEOUT)
                 .await?;
             (default_remote, out)
         };
@@ -2536,7 +3096,16 @@ impl GitService {
             .await;
 
         let summary = summarize_sync_output(&output, || {
-            pick(locale, "已推送提交至远端", "Pushed commits to remote").to_string()
+            if force_with_lease {
+                pick(
+                    locale,
+                    "已通过安全强推同步至远端",
+                    "Force-pushed with lease to remote",
+                )
+                .to_string()
+            } else {
+                pick(locale, "已推送提交至远端", "Pushed commits to remote").to_string()
+            }
         });
         Ok(SyncResult {
             action: "push".to_string(),
@@ -2549,7 +3118,7 @@ impl GitService {
         repo_path: &Path,
         branches: &[String],
     ) -> Result<PushBranchesResult, String> {
-        self.push_branches_with_options(repo_path, branches, None, None, None)
+        self.push_branches_with_force_options(repo_path, branches, None, None, false, None)
             .await
     }
 
@@ -2559,6 +3128,26 @@ impl GitService {
         branches: &[String],
         target_remote: Option<&str>,
         set_upstream: Option<bool>,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<PushBranchesResult, String> {
+        self.push_branches_with_force_options(
+            repo_path,
+            branches,
+            target_remote,
+            set_upstream,
+            false,
+            auth,
+        )
+        .await
+    }
+
+    pub async fn push_branches_with_force_options(
+        &self,
+        repo_path: &Path,
+        branches: &[String],
+        target_remote: Option<&str>,
+        set_upstream: Option<bool>,
+        force_with_lease: bool,
         auth: Option<&RemoteAuthInput>,
     ) -> Result<PushBranchesResult, String> {
         let locale = self.locale.current();
@@ -2725,6 +3314,35 @@ impl GitService {
             });
         }
 
+        if force_with_lease {
+            let mut protected_names: Vec<String> = Vec::new();
+            for branch in &unique_branches {
+                if is_protected_branch_name(branch) && !protected_names.contains(branch) {
+                    protected_names.push(branch.clone());
+                }
+            }
+            for batch in &batches {
+                for item in &batch.items {
+                    if is_protected_branch_name(&item.remote_branch)
+                        && !protected_names.contains(&item.remote_branch)
+                    {
+                        protected_names.push(item.remote_branch.clone());
+                    }
+                }
+            }
+            if !protected_names.is_empty() {
+                let joined = protected_names.join(", ");
+                return Err(match locale {
+                    AppLocale::ZhCn => format!(
+                        "禁止对受保护主分支「{joined}」执行安全强推（--force-with-lease），请取消勾选主分支或改为常规推送"
+                    ),
+                    AppLocale::En => format!(
+                        "Force push (--force-with-lease) is blocked on protected branch(es): {joined}. Deselect protected branches or push normally."
+                    ),
+                });
+            }
+        }
+
         let askpass_guard = match auth {
             Some(a) => Some(AskpassGuard::create(a)?),
             None => None,
@@ -2745,6 +3363,9 @@ impl GitService {
                     })
                     .collect();
                 let mut args: Vec<&str> = vec!["push", "--porcelain"];
+                if force_with_lease {
+                    args.push("--force-with-lease");
+                }
                 if batch.set_upstream {
                     args.push("-u");
                 }
@@ -4728,6 +5349,8 @@ impl GitService {
         };
         let mut envs = guard.as_ref().map(AskpassGuard::env_vars).unwrap_or_default();
         envs.push(("LC_MESSAGES".to_string(), "C".to_string()));
+        envs.push(("GIT_EDITOR".to_string(), "true".to_string()));
+        envs.push(("GIT_SEQUENCE_EDITOR".to_string(), "true".to_string()));
 
         let output = self
             .run_git_output_with_options(
@@ -4845,12 +5468,70 @@ impl GitService {
             .and_then(|text| clean_git_commit_msg_text(&text))
     }
 
+    async fn read_git_dir_path(&self, repo_path: &Path) -> Option<PathBuf> {
+        let bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-parse", "--git-dir"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .ok()?;
+        let raw = String::from_utf8_lossy(&bytes).trim().to_string();
+        if raw.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(&raw);
+        Some(if path.is_absolute() {
+            path
+        } else {
+            repo_path.join(path)
+        })
+    }
+
     async fn read_in_progress_operation(&self, repo_path: &Path) -> Option<InProgressOperation> {
-        let (merge_head, cherry_head, revert_head) = tokio::join!(
+        let (git_dir, rebase_head, merge_head, cherry_head, revert_head) = tokio::join!(
+            self.read_git_dir_path(repo_path),
+            self.read_head_file(repo_path, "REBASE_HEAD"),
             self.read_head_file(repo_path, "MERGE_HEAD"),
             self.read_head_file(repo_path, "CHERRY_PICK_HEAD"),
             self.read_head_file(repo_path, "REVERT_HEAD"),
         );
+
+        if let Some(dir) = git_dir {
+            if let Some((mut progress, msg)) =
+                read_rebase_progress_from_git_dir(&dir, rebase_head.as_deref())
+            {
+                if progress.current_subject.is_none() {
+                    if let Some(ref sha) = progress.current_commit {
+                        if let Ok(bytes) = self
+                            .run_git_raw_no_locks(
+                                Some(repo_path),
+                                &["log", "-1", "--format=%s", sha],
+                                GIT_PROBE_TIMEOUT,
+                            )
+                            .await
+                        {
+                            let subject = String::from_utf8_lossy(&bytes).trim().to_string();
+                            if !subject.is_empty() {
+                                progress.current_subject = Some(subject);
+                            }
+                        }
+                    }
+                }
+                let head = progress
+                    .current_commit
+                    .clone()
+                    .unwrap_or_else(|| progress.onto.clone());
+                let message = msg.or_else(|| progress.current_subject.clone());
+                return Some(InProgressOperation {
+                    kind: "rebase".to_string(),
+                    head,
+                    message,
+                    rebase_progress: Some(progress),
+                });
+            }
+        }
 
         let (kind, head) = if let Some(h) = merge_head {
             ("merge".to_string(), h)
@@ -4865,6 +5546,7 @@ impl GitService {
             kind,
             head,
             message,
+            rebase_progress: None,
         })
     }
 
@@ -4908,8 +5590,8 @@ impl GitService {
         if self.read_in_progress_operation(repo_path).await.is_some() {
             return Err(pick(
                 locale,
-                "当前存在未完成的合并、拣选或还原操作，请先完成或中止",
-                "Another merge, cherry-pick, or revert operation is in progress",
+                "当前存在未完成的合并、变基、拣选或还原操作，请先完成或中止",
+                "Another merge, rebase, cherry-pick, or revert operation is in progress",
             )
             .to_string());
         }
@@ -4954,8 +5636,8 @@ impl GitService {
         if status.in_progress_op.is_some() {
             return Err(pick(
                 locale,
-                "当前存在未完成的合并、拣选或还原操作，请先完成或中止",
-                "Another merge, cherry-pick, or revert operation is in progress",
+                "当前存在未完成的合并、变基、拣选或还原操作，请先完成或中止",
+                "Another merge, rebase, cherry-pick, or revert operation is in progress",
             )
             .to_string());
         }
@@ -8096,5 +8778,419 @@ export function build(items: Item[]) {
         assert_eq!(rev_st.in_progress_op.unwrap().kind, "revert");
         git.revert_abort(dir.path()).await.unwrap();
         assert!(git.status(dir.path()).await.unwrap().in_progress_op.is_none());
+    }
+
+    #[tokio::test]
+    async fn rebase_preview_and_clean_rebase_with_autostash_and_dirty_guardrail() {
+        let remote_dir = tempdir().expect("create bare remote dir");
+        assert!(StdCommand::new("git")
+            .args(["init", "--bare"])
+            .current_dir(remote_dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let dir = init_temp_repo();
+        let remote_url = remote_dir.path().to_string_lossy().into_owned();
+        assert!(StdCommand::new("git")
+            .args(["remote", "add", "origin", &remote_url])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::ZhCn)));
+
+        // Base commit on main
+        std::fs::write(dir.path().join("base.txt"), "base\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "chore: base").await.unwrap();
+        git.push_branch(dir.path(), "main").await.unwrap();
+
+        // Protected-branch check when previewing while on main
+        git.create_branch(dir.path(), "feat/work", None, true)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("feat1.txt"), "f1\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: first pushed").await.unwrap();
+        git.push_branch(dir.path(), "feat/work").await.unwrap();
+
+        std::fs::write(dir.path().join("feat2.txt"), "f2\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: second local").await.unwrap();
+
+        // Advance main by 1 commit
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+        std::fs::write(dir.path().join("main_extra.txt"), "m1\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "chore: main advance").await.unwrap();
+
+        let main_preview = git.rebase_preview(dir.path(), "feat/work").await.unwrap();
+        assert!(main_preview.is_protected_branch);
+        assert_eq!(main_preview.commits_to_replay, 1);
+        assert_eq!(main_preview.onto_ahead_count, 2);
+
+        // Switch back to feat/work and create a dirty modification
+        git.checkout_branch(dir.path(), "feat/work").await.unwrap();
+        std::fs::write(dir.path().join("feat2.txt"), "f2-dirty\n").unwrap();
+
+        let preview = git.rebase_preview(dir.path(), "main").await.unwrap();
+        assert!(!preview.is_protected_branch);
+        assert!(!preview.is_already_ancestor);
+        assert!(!preview.is_same_as_head);
+        assert_eq!(preview.commits_to_replay, 2);
+        assert_eq!(preview.pushed_commits_count, 1);
+        assert_eq!(preview.onto_ahead_count, 1);
+        assert_eq!(preview.dirty_count, 1);
+
+        // Dirty worktree blocked without --autostash
+        let blocked = git.rebase(dir.path(), "main", false).await;
+        assert!(blocked.is_err());
+
+        // Succeeds with --autostash and preserves dirty worktree edit
+        let ok = git.rebase(dir.path(), "main", true).await.unwrap();
+        assert!(!ok.has_conflicts);
+        assert!(!ok.pending_commit);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("feat2.txt")).unwrap(),
+            "f2-dirty\n"
+        );
+        assert!(dir.path().join("main_extra.txt").exists());
+
+        // Now main is an ancestor of feat/work
+        let after_preview = git.rebase_preview(dir.path(), "main").await.unwrap();
+        assert!(after_preview.is_already_ancestor);
+        assert_eq!(after_preview.commits_to_replay, 0);
+        assert_eq!(after_preview.onto_ahead_count, 0);
+    }
+
+    #[tokio::test]
+    async fn rebase_conflict_continue_skip_abort_and_worktree_progress() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+
+        std::fs::write(dir.path().join("shared.txt"), "base\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "chore: init").await.unwrap();
+
+        git.create_branch(dir.path(), "feat/conflict", None, true)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("shared.txt"), "from feat\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: conflict step one").await.unwrap();
+        std::fs::write(dir.path().join("extra.txt"), "step two\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: clean step two").await.unwrap();
+        let orig_feat_head = git.status(dir.path()).await.unwrap().head_commit.unwrap().hash;
+
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+        std::fs::write(dir.path().join("shared.txt"), "from main\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "main: update shared").await.unwrap();
+
+        // 1. Trigger conflict on feat/conflict and verify RebaseProgress
+        git.checkout_branch(dir.path(), "feat/conflict").await.unwrap();
+        let conflict_res = git.rebase(dir.path(), "main", false).await.unwrap();
+        assert!(conflict_res.has_conflicts);
+        assert_eq!(conflict_res.conflicted_files, vec!["shared.txt".to_string()]);
+
+        let st = git.status(dir.path()).await.unwrap();
+        let op = st.in_progress_op.expect("rebase in progress");
+        assert_eq!(op.kind, "rebase");
+        let prog = op.rebase_progress.expect("rebase progress metadata");
+        assert_eq!(prog.current_step, 1);
+        assert_eq!(prog.total_steps, 2);
+        assert_eq!(prog.branch_name.as_deref(), Some("feat/conflict"));
+        assert!(prog.current_commit.is_some());
+        assert_eq!(prog.current_subject.as_deref(), Some("feat: conflict step one"));
+
+        // Continue blocked while conflict remains unresolved
+        assert!(git.rebase_continue(dir.path()).await.is_err());
+
+        // 2. Abort restores original branch and HEAD
+        git.rebase_abort(dir.path()).await.unwrap();
+        let after_abort = git.status(dir.path()).await.unwrap();
+        assert!(after_abort.in_progress_op.is_none());
+        assert_eq!(after_abort.branch, "feat/conflict");
+        assert_eq!(after_abort.head_commit.unwrap().hash, orig_feat_head);
+
+        // 3. Rebase again -> resolve -> continue (non-interactive GIT_EDITOR=true)
+        let conflict_res2 = git.rebase(dir.path(), "main", false).await.unwrap();
+        assert!(conflict_res2.has_conflicts);
+        std::fs::write(dir.path().join("shared.txt"), "resolved both\n").unwrap();
+        git.stage_paths(dir.path(), &["shared.txt".to_string()])
+            .await
+            .unwrap();
+        let cont_res = git.rebase_continue(dir.path()).await.unwrap();
+        assert!(!cont_res.has_conflicts);
+        assert!(!cont_res.pending_commit);
+
+        let after_cont = git.status(dir.path()).await.unwrap();
+        assert!(after_cont.in_progress_op.is_none());
+        assert_eq!(after_cont.branch, "feat/conflict");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+            "resolved both\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("extra.txt")).unwrap(),
+            "step two\n"
+        );
+
+        // 4. Test rebase_skip on a new branch that conflicts on step 1
+        git.create_branch(dir.path(), "feat/skip", Some(&orig_feat_head), true)
+            .await
+            .unwrap();
+        let skip_conflict = git.rebase(dir.path(), "main", false).await.unwrap();
+        assert!(skip_conflict.has_conflicts);
+        let skip_res = git.rebase_skip(dir.path()).await.unwrap();
+        assert!(!skip_res.has_conflicts);
+        assert!(git.status(dir.path()).await.unwrap().in_progress_op.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+            "from main\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("extra.txt")).unwrap(),
+            "step two\n"
+        );
+
+        // 5. Verify rebase_progress detection inside a linked worktree via `git rev-parse --git-dir`
+        let wt_parent = tempdir().expect("create worktree parent");
+        let wt_path = wt_parent.path().join("wt-rebase");
+        git.create_branch(dir.path(), "feat/wt", Some(&orig_feat_head), false)
+            .await
+            .unwrap();
+        assert!(StdCommand::new("git")
+            .args([
+                "worktree",
+                "add",
+                wt_path.to_str().unwrap(),
+                "feat/wt",
+            ])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let wt_conflict = git.rebase(&wt_path, "main", false).await.unwrap();
+        assert!(wt_conflict.has_conflicts);
+        let wt_status = git.status(&wt_path).await.unwrap();
+        let wt_op = wt_status.in_progress_op.expect("worktree rebase in progress");
+        assert_eq!(wt_op.kind, "rebase");
+        let wt_prog = wt_op.rebase_progress.expect("worktree rebase progress");
+        assert_eq!(wt_prog.current_step, 1);
+        assert_eq!(wt_prog.total_steps, 2);
+        assert_eq!(wt_prog.branch_name.as_deref(), Some("feat/wt"));
+        git.rebase_abort(&wt_path).await.unwrap();
+        assert!(git.status(&wt_path).await.unwrap().in_progress_op.is_none());
+    }
+
+    #[tokio::test]
+    async fn pull_strategies_merge_rebase_ff_only_and_autostash() {
+        let remote_dir = tempdir().expect("create bare remote");
+        assert!(StdCommand::new("git")
+            .args(["init", "--bare"])
+            .current_dir(remote_dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let local_a = init_temp_repo();
+        let local_b = init_temp_repo();
+        let remote_url = remote_dir.path().to_string_lossy().into_owned();
+        for repo in [local_a.path(), local_b.path()] {
+            assert!(StdCommand::new("git")
+                .args(["remote", "add", "origin", &remote_url])
+                .current_dir(repo)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+
+        std::fs::write(local_a.path().join("a.txt"), "v1\n").unwrap();
+        git.stage_paths(local_a.path(), &[]).await.unwrap();
+        git.commit(local_a.path(), "chore: init").await.unwrap();
+        git.push(local_a.path()).await.unwrap();
+
+        git.fetch(local_b.path()).await.unwrap();
+        assert!(StdCommand::new("git")
+            .args(["checkout", "-b", "main", "origin/main"])
+            .current_dir(local_b.path())
+            .status()
+            .unwrap()
+            .success());
+
+        // 1. FF-only succeeds when remote is strictly ahead
+        std::fs::write(local_a.path().join("a.txt"), "v2\n").unwrap();
+        git.stage_paths(local_a.path(), &[]).await.unwrap();
+        git.commit(local_a.path(), "feat: remote v2").await.unwrap();
+        git.push(local_a.path()).await.unwrap();
+
+        let ff_ok = git
+            .pull_with_options(local_b.path(), PullStrategy::FfOnly, false, None)
+            .await
+            .unwrap();
+        assert_eq!(ff_ok.action, "pull");
+        assert_eq!(
+            std::fs::read_to_string(local_b.path().join("a.txt")).unwrap(),
+            "v2\n"
+        );
+
+        // 2. Diverge local_a and local_b -> FF-only must fail
+        std::fs::write(local_a.path().join("remote_only.txt"), "r1\n").unwrap();
+        git.stage_paths(local_a.path(), &[]).await.unwrap();
+        git.commit(local_a.path(), "feat: remote diverge")
+            .await
+            .unwrap();
+        git.push(local_a.path()).await.unwrap();
+
+        std::fs::write(local_b.path().join("local_only.txt"), "l1\n").unwrap();
+        git.stage_paths(local_b.path(), &[]).await.unwrap();
+        git.commit(local_b.path(), "feat: local diverge")
+            .await
+            .unwrap();
+
+        assert!(git
+            .pull_with_options(local_b.path(), PullStrategy::FfOnly, false, None)
+            .await
+            .is_err());
+
+        // 3. Pull --rebase --autostash succeeds with dirty tree and keeps linear history (1 parent)
+        std::fs::write(local_b.path().join("local_only.txt"), "l1-dirty\n").unwrap();
+        let rebase_pull = git
+            .pull_with_options(local_b.path(), PullStrategy::Rebase, true, None)
+            .await
+            .unwrap();
+        assert_eq!(rebase_pull.action, "pull");
+        let head_after_rebase = git.status(local_b.path()).await.unwrap().head_commit.unwrap();
+        assert!(!head_after_rebase.is_merge);
+        assert_eq!(head_after_rebase.parent_count, 1);
+        assert_eq!(
+            std::fs::read_to_string(local_b.path().join("local_only.txt")).unwrap(),
+            "l1-dirty\n"
+        );
+        assert!(local_b.path().join("remote_only.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn force_with_lease_allows_diverged_feature_and_blocks_protected_branches() {
+        let remote_dir = tempdir().expect("create bare remote");
+        assert!(StdCommand::new("git")
+            .args(["init", "--bare"])
+            .current_dir(remote_dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let local = init_temp_repo();
+        let remote_url = remote_dir.path().to_string_lossy().into_owned();
+        assert!(StdCommand::new("git")
+            .args(["remote", "add", "origin", &remote_url])
+            .current_dir(local.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::ZhCn)));
+
+        std::fs::write(local.path().join("base.txt"), "v1\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "chore: init").await.unwrap();
+        git.push_branch(local.path(), "main").await.unwrap();
+
+        // Create and push feature branch
+        git.create_branch(local.path(), "feat/rebased", None, true)
+            .await
+            .unwrap();
+        std::fs::write(local.path().join("feat.txt"), "f1\n").unwrap();
+        git.stage_paths(local.path(), &[]).await.unwrap();
+        git.commit(local.path(), "feat: initial").await.unwrap();
+        git.push_branch(local.path(), "feat/rebased").await.unwrap();
+
+        // Rewrite feat/rebased so it diverges from origin/feat/rebased
+        assert!(StdCommand::new("git")
+            .args(["commit", "--amend", "-m", "feat: rewritten"])
+            .current_dir(local.path())
+            .status()
+            .unwrap()
+            .success());
+
+        // Normal push fails (non-fast-forward)
+        assert!(git
+            .push_branches_with_force_options(
+                local.path(),
+                &["feat/rebased".to_string()],
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .is_err());
+
+        // Safe force-with-lease succeeds on feature branch via push_branches
+        let fwl_branches = git
+            .push_branches_with_force_options(
+                local.path(),
+                &["feat/rebased".to_string()],
+                None,
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fwl_branches.pushed, vec!["feat/rebased".to_string()]);
+        assert!(fwl_branches.failed.is_empty());
+
+        // Rewrite again and verify repo_push (push_with_force_options) also succeeds on feature branch
+        assert!(StdCommand::new("git")
+            .args(["commit", "--amend", "-m", "feat: rewritten twice"])
+            .current_dir(local.path())
+            .status()
+            .unwrap()
+            .success());
+        let fwl_single = git
+            .push_with_force_options(local.path(), None, None, true, None)
+            .await
+            .unwrap();
+        assert_eq!(fwl_single.action, "push");
+
+        // Hard guardrail: push_branches rejects when ANY branch is protected (main / master)
+        let mixed_err = git
+            .push_branches_with_force_options(
+                local.path(),
+                &["feat/rebased".to_string(), "main".to_string()],
+                None,
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(mixed_err.contains("main"));
+
+        // Hard guardrail: single push on protected main branch is rejected
+        git.checkout_branch(local.path(), "main").await.unwrap();
+        let main_err = git
+            .push_with_force_options(local.path(), None, None, true, None)
+            .await
+            .unwrap_err();
+        assert!(main_err.contains("main"));
+
+        // Hard guardrail: master is also protected
+        git.create_branch(local.path(), "master", None, true)
+            .await
+            .unwrap();
+        let master_err = git
+            .push_with_force_options(local.path(), None, None, true, None)
+            .await
+            .unwrap_err();
+        assert!(master_err.contains("master"));
     }
 }

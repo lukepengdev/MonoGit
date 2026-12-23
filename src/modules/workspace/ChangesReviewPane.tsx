@@ -1218,11 +1218,13 @@ export function ChangesReviewPane({
 
           {(inProgressKind || isMerging) && (
             <CapsuleBadge variant="warning" dot>
-              {inProgressKind === 'cherry-pick'
-                ? t('workspace.cherryPick.badge')
-                : inProgressKind === 'revert'
-                  ? t('workspace.revert.badge')
-                  : t('workspace.merge.mergingBadge')}
+              {inProgressKind === 'rebase'
+                ? t('workspace.rebase.badge')
+                : inProgressKind === 'cherry-pick'
+                  ? t('workspace.cherryPick.badge')
+                  : inProgressKind === 'revert'
+                    ? t('workspace.revert.badge')
+                    : t('workspace.merge.mergingBadge')}
             </CapsuleBadge>
           )}
 

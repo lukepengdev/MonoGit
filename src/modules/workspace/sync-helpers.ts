@@ -1,7 +1,15 @@
 import type { MessageKey, TranslationParams } from '@/lib/i18n'
-import type { BranchInfo, RemoteInfo } from '@/lib/tauri'
+import type { BranchInfo, PullStrategy, RemoteInfo } from '@/lib/tauri'
+import { isProtectedBranchName, isProtectedPushBranch } from './rebase-helpers'
 
 export type SyncAction = 'fetch' | 'pull' | 'push'
+
+export interface SyncConfirmOptions {
+  pullStrategy?: PullStrategy
+  pullAutostash?: boolean
+  rememberPullStrategy?: boolean
+  forceWithLease?: boolean
+}
 
 export interface SyncContext {
   repoName: string
@@ -44,6 +52,137 @@ export interface PushSelectionSummary {
 }
 
 export const PUSH_REMOTES_KV_KEY = 'workspace.pushRemotesByRepo'
+export const PULL_STRATEGY_KV_KEY = 'workspace.pullStrategyByRepo'
+
+function isPullStrategy(value: unknown): value is PullStrategy {
+  return value === 'merge' || value === 'rebase' || value === 'ff-only'
+}
+
+export function parsePullStrategyMap(
+  raw: string | null | undefined,
+): Record<string, PullStrategy> {
+  if (!raw) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+    const result: Record<string, PullStrategy> = {}
+    for (const [repoKey, value] of Object.entries(
+      parsed as Readonly<Record<string, unknown>>,
+    )) {
+      const cleanKey = repoKey.trim()
+      if (cleanKey && isPullStrategy(value)) {
+        result[cleanKey] = value
+      }
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+export function serializePullStrategyMap(
+  map: Readonly<Record<string, PullStrategy>>,
+): string {
+  const normalized: Record<string, PullStrategy> = {}
+  for (const [repoKey, value] of Object.entries(map)) {
+    const cleanKey = repoKey.trim()
+    if (cleanKey && isPullStrategy(value)) {
+      normalized[cleanKey] = value
+    }
+  }
+  return JSON.stringify(normalized)
+}
+
+export function buildPullCommandPreview(
+  strategy: PullStrategy,
+  autostash: boolean,
+): string {
+  const base =
+    strategy === 'rebase'
+      ? 'git pull --rebase'
+      : strategy === 'ff-only'
+        ? 'git pull --ff-only'
+        : 'git pull'
+  return autostash ? `${base} --autostash` : base
+}
+
+/** 判断本地分支与上游是否已分叉（同时存在领先与落后提交）。 */
+export function isBranchDiverged(
+  branch: Pick<BranchInfo, 'ahead' | 'behind'>,
+): boolean {
+  return branch.ahead > 0 && branch.behind > 0
+}
+
+export interface ForcePushGuardState {
+  divergedBranches: BranchInfo[]
+  protectedBranches: BranchInfo[]
+  hasDiverged: boolean
+  showForceOption: boolean
+  effectiveForceWithLease: boolean
+  blockedByProtected: boolean
+}
+
+/** 计算多分支推送场景下的安全强推（--force-with-lease）展示与受保护主分支阻断状态。 */
+export function getForcePushGuardState(params: {
+  selectedBranches: readonly BranchInfo[]
+  forceWithLease: boolean
+}): ForcePushGuardState {
+  const divergedBranches = params.selectedBranches.filter(isBranchDiverged)
+  const hasDiverged = divergedBranches.length > 0
+  const showForceOption = hasDiverged
+  const effectiveForceWithLease = showForceOption && params.forceWithLease
+  const protectedBranches = params.selectedBranches.filter(isProtectedPushBranch)
+  const blockedByProtected = effectiveForceWithLease && protectedBranches.length > 0
+  return {
+    divergedBranches,
+    protectedBranches,
+    hasDiverged,
+    showForceOption,
+    effectiveForceWithLease,
+    blockedByProtected,
+  }
+}
+
+/** 计算单分支回退推送模式下的安全强推状态（当本地分支列表不可用时使用）。 */
+export function getSinglePushForceGuardState(params: {
+  context: Pick<SyncContext, 'branch' | 'upstream' | 'ahead' | 'behind' | 'isDetached'> | null
+  forceWithLease: boolean
+}): {
+  showForceOption: boolean
+  effectiveForceWithLease: boolean
+  blockedByProtected: boolean
+  protectedName: string | null
+} {
+  const ctx = params.context
+  if (!ctx) {
+    return {
+      showForceOption: false,
+      effectiveForceWithLease: false,
+      blockedByProtected: false,
+      protectedName: null,
+    }
+  }
+  const showForceOption = ctx.ahead > 0 && ctx.behind > 0
+  const effectiveForceWithLease = showForceOption && params.forceWithLease
+  const upstreamRemoteBranch =
+    ctx.upstream && ctx.upstream.includes('/')
+      ? ctx.upstream.slice(ctx.upstream.indexOf('/') + 1)
+      : null
+  const protectedName =
+    !ctx.isDetached && isProtectedBranchName(ctx.branch)
+      ? ctx.branch.trim()
+      : isProtectedBranchName(upstreamRemoteBranch)
+        ? (upstreamRemoteBranch ?? '').trim()
+        : null
+  return {
+    showForceOption,
+    effectiveForceWithLease,
+    blockedByProtected: effectiveForceWithLease && protectedName !== null,
+    protectedName,
+  }
+}
 
 function normalizePushRemotesMap(
   input: Readonly<Record<string, unknown>>,
