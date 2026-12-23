@@ -59,6 +59,7 @@ export interface CommitDedicatedReviewViewProps {
   onClose: () => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
+  onCopyEmail?: (email: string) => void
 }
 
 const REF_PRIORITY: Record<CommitRef['kind'], number> = {
@@ -119,6 +120,7 @@ export function CommitDedicatedReviewView({
   onClose,
   onCopyPath,
   onRevealPath,
+  onCopyEmail,
 }: CommitDedicatedReviewViewProps) {
   const { t } = useI18n()
   const { codeFontSize } = useTheme()
@@ -932,6 +934,7 @@ export function CommitDedicatedReviewView({
             diffMode={diffMode}
             onCopyPath={onCopyPath}
             onRevealPath={onRevealPath}
+            onCopyEmail={onCopyEmail}
             hideOutline={drawerOpen}
             jumpFileRequest={jumpFileRequest}
             onActiveFileChange={setAllModeActiveFileIndex}

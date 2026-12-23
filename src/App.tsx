@@ -112,8 +112,10 @@ import {
   DeleteBranchDialog,
   MergeDialog,
   RenameBranchDialog,
+  SwitchBranchDialog,
   type CreateBranchDialogRequest,
   type MergeRequestTarget,
+  type SwitchBranchDialogRequest,
 } from '@/modules/workspace/BranchDialogs'
 import { BranchPopover } from '@/modules/workspace/BranchPopover'
 import {
@@ -213,6 +215,10 @@ function MonoGitWorkspace() {
   const [pendingRenameBranch, setPendingRenameBranch] = useState<BranchInfo | null>(null)
   const [pendingDeleteBranch, setPendingDeleteBranch] = useState<BranchInfo | null>(null)
   const [pendingMergeTarget, setPendingMergeTarget] = useState<MergeRequestTarget | null>(null)
+  const [pendingSwitchBranch, setPendingSwitchBranch] = useState<SwitchBranchDialogRequest | null>(
+    null,
+  )
+  const [focusedBranchKey, setFocusedBranchKey] = useState<string | null>(null)
   const [pendingAbortMerge, setPendingAbortMerge] = useState(false)
   const [stashes, setStashes] = useState<StashEntry[]>([])
   const [loadingStashes, setLoadingStashes] = useState(false)
@@ -769,6 +775,8 @@ function MonoGitWorkspace() {
     setPendingRenameBranch(null)
     setPendingDeleteBranch(null)
     setPendingMergeTarget(null)
+    setPendingSwitchBranch(null)
+    setFocusedBranchKey(null)
     setPendingAbortMerge(false)
     commitsCountRef.current = 0
     setCommits([])
@@ -878,6 +886,7 @@ function MonoGitWorkspace() {
   const handleSelectCommit = useCallback(
     (commit: CommitSummary) => {
       if (!effectiveRepoPath) return
+      setFocusedBranchKey(null)
       void selectCommitAndInspect(effectiveRepoPath, commit)
     },
     [effectiveRepoPath, selectCommitAndInspect],
@@ -1181,6 +1190,26 @@ function MonoGitWorkspace() {
         isRemote: branch.isRemote,
         commitHash: branch.commitHash,
       }
+      setFocusedBranchKey(`${branch.isRemote ? 'r' : 'l'}:${branch.name}`)
+      setHistoryReview(null)
+      setActiveView('history')
+
+      const needsAllScope =
+        historyCurrentOnlyRef.current &&
+        (branch.isRemote || !branch.isCurrent || Boolean(status?.isDetached))
+
+      if (needsAllScope) {
+        setHistoryCurrentOnly(false)
+        historyCurrentOnlyRef.current = false
+        if (effectiveRepoPath) {
+          void refreshHistory(effectiveRepoPath, false, false, {
+            target,
+            scrollToTarget: true,
+          })
+        }
+        return
+      }
+
       const loaded = resolveBranchTargetCommit(commits, target)
       if (loaded) {
         if (effectiveRepoPath && selectedCommitRef.current?.hash !== loaded.hash) {
@@ -1194,7 +1223,14 @@ function MonoGitWorkspace() {
         })
       }
     },
-    [commits, effectiveRepoPath, refreshHistory, requestHistoryScroll, selectCommitAndInspect],
+    [
+      commits,
+      effectiveRepoPath,
+      refreshHistory,
+      requestHistoryScroll,
+      selectCommitAndInspect,
+      status?.isDetached,
+    ],
   )
 
   const handleSwitchBranch = useCallback(
@@ -1232,6 +1268,57 @@ function MonoGitWorkspace() {
     [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
   )
 
+  const handleRequestSwitchBranch = useCallback(
+    (branch: BranchInfo) => {
+      if (branch.isRemote) {
+        setCreateBranchRequest({ trackingRemoteBranch: branch.name })
+        return
+      }
+      if (branch.isCurrent && !status?.isDetached) {
+        return
+      }
+      if (
+        branch.worktreePath &&
+        effectiveRepoPath &&
+        branch.worktreePath !== effectiveRepoPath
+      ) {
+        setPendingSwitchBranch({
+          kind: 'worktree',
+          branch,
+          worktreePath: branch.worktreePath,
+        })
+        return
+      }
+      setPendingSwitchBranch({ kind: 'checkout', branch })
+    },
+    [effectiveRepoPath, status?.isDetached],
+  )
+
+  const handleConfirmSwitchBranch = useCallback(
+    async (req: SwitchBranchDialogRequest): Promise<boolean> => {
+      if (req.kind === 'worktree') {
+        const targetWt = worktrees.find((wt) => wt.path === req.worktreePath)
+        toast({
+          title: t('branch.jumpedToWorktreeToast', {
+            name: targetWt ? formatWorktreeShortLabel(targetWt) : req.worktreePath,
+            branch: targetWt?.branch ?? req.branch.name,
+          }),
+          variant: 'info',
+          duration: 2400,
+        })
+        setFocusedBranchKey(null)
+        setActiveWorktreePath(req.worktreePath)
+        return true
+      }
+      const ok = await handleSwitchBranch(req.branch.name)
+      if (ok) {
+        setFocusedBranchKey(null)
+      }
+      return ok
+    },
+    [handleSwitchBranch, t, toast, worktrees],
+  )
+
   const handleCreateBranch = useCallback(
     async (
       name: string,
@@ -1267,6 +1354,9 @@ function MonoGitWorkspace() {
             variant: 'success',
             duration: 2200,
           })
+        }
+        if (checkedOutBranchName) {
+          setFocusedBranchKey(null)
         }
         await Promise.all([
           refreshRepoStatus(effectiveRepoPath, checkout ? null : undefined),
@@ -1402,6 +1492,7 @@ function MonoGitWorkspace() {
       setMutating(true)
       try {
         const shortHash = await repoCheckoutCommit(effectiveRepoPath, commit.hash)
+        setFocusedBranchKey(null)
         toast({
           title: t('workspace.history.detachedToast', { hash: shortHash }),
           variant: 'info',
@@ -1725,7 +1816,8 @@ function MonoGitWorkspace() {
   )
 
   const handleOpenRepo = useCallback(
-    async (groupId?: string | null) => {
+    async (groupId?: string | null, options?: { openTab?: boolean }) => {
+      const shouldOpenTab = options?.openTab ?? true
       if (!isTauriRuntime()) {
         toast({
           title: t('workspace.toast.browserDialogHint'),
@@ -1738,7 +1830,9 @@ function MonoGitWorkspace() {
         if (!selected) return
         const added = await repoAdd(selected, groupId ?? null)
         setRepos((prev) => [added, ...prev.filter((item) => item.id !== added.id)])
-        setTabs((prev) => openRepoTab(prev, added.id))
+        if (shouldOpenTab) {
+          setTabs((prev) => openRepoTab(prev, added.id))
+        }
         if (groupId) {
           const targetGroup = groups.find((g) => g.id === groupId)
           if (targetGroup?.collapsed) {
@@ -1989,6 +2083,26 @@ function MonoGitWorkspace() {
         await copyText(hash)
         toast({
           title: t('workspace.history.hashCopied', { hash: hash.slice(0, 7) }),
+          variant: 'success',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
+  )
+
+  const handleCopyEmail = useCallback(
+    async (email: string) => {
+      try {
+        await copyText(email)
+        toast({
+          title: t('workspace.history.emailCopied', { email }),
           variant: 'success',
           duration: 2000,
         })
@@ -2272,7 +2386,7 @@ function MonoGitWorkspace() {
         handleNewTab()
       } else if (key === 'o') {
         event.preventDefault()
-        void handleOpenRepo()
+        void handleOpenRepo(undefined, { openTab: !showOverview })
       } else if (key === 'r' && showOverview) {
         event.preventDefault()
         void refreshSummaries(allRepoPaths)
@@ -2394,19 +2508,7 @@ function MonoGitWorkspace() {
           loading={loadingBranches}
           mutating={mutating}
           onOpenPopover={() => void loadBranches(effectiveRepoPath)}
-          onSwitchBranch={handleSwitchBranch}
-          onSwitchWorktree={(wtPath) => {
-            const targetWt = worktrees.find((wt) => wt.path === wtPath)
-            toast({
-              title: t('branch.jumpedToWorktreeToast', {
-                name: targetWt ? formatWorktreeShortLabel(targetWt) : wtPath,
-                branch: targetWt?.branch ?? '',
-              }),
-              variant: 'info',
-              duration: 2400,
-            })
-            setActiveWorktreePath(wtPath)
-          }}
+          onRequestSwitchBranch={handleRequestSwitchBranch}
           onCreateBranch={(name) => handleCreateBranch(name)}
           onRequestCreateBranch={(req) => setCreateBranchRequest(req ?? {})}
           onRequestCheckoutRemote={(branch) =>
@@ -2529,7 +2631,7 @@ function MonoGitWorkspace() {
             focusSearchToken={focusSearchToken}
             fetchingAll={fetchingAll}
             onOpenRepo={handleOpenRepoTab}
-            onAddRepo={(groupId) => void handleOpenRepo(groupId)}
+            onAddRepo={(groupId) => void handleOpenRepo(groupId, { openTab: false })}
             onRemoveRepo={setPendingRemoveRepo}
             onTogglePinRepo={(repo) => void handleTogglePinRepo(repo)}
             onCopyRepoPath={(path) => void handleCopyPath(path)}
@@ -2550,10 +2652,10 @@ function MonoGitWorkspace() {
           branches: activeRepo ? branches : [],
           isDetached: Boolean(status?.isDetached),
           activeWorktreePath: effectiveRepoPath,
+          focusedBranchKey: activeView === 'history' ? focusedBranchKey : null,
           onSelectView: setActiveView,
-          onSwitchBranch: (name) => void handleSwitchBranch(name),
-          onSwitchWorktree: (wtPath) => handleSwitchWorktree(wtPath),
           onFocusBranch: handleFocusBranch,
+          onRequestSwitchBranch: handleRequestSwitchBranch,
           onRequestCreateBranch: () => setCreateBranchRequest({}),
           onRequestCheckoutRemote: (branch) =>
             setCreateBranchRequest({ trackingRemoteBranch: branch.name }),
@@ -2593,6 +2695,7 @@ function MonoGitWorkspace() {
               onClose={() => setHistoryReview(null)}
               onCopyPath={(path) => void handleCopyPath(path)}
               onRevealPath={(path) => void handleRevealPath(path)}
+              onCopyEmail={(email) => void handleCopyEmail(email)}
             />
           ) : undefined
         }
@@ -2672,6 +2775,7 @@ function MonoGitWorkspace() {
           onOpenCommitMenu={openCommitContextMenu}
           onOpenBranchMenu={openBranchContextMenu}
           onCopyHash={(hash) => void handleCopyHash(hash)}
+          onCopyEmail={(email) => void handleCopyEmail(email)}
           onCopyPath={(path) => void handleCopyPath(path)}
           onRevealPath={(path) => void handleRevealPath(path)}
         />
@@ -2692,8 +2796,7 @@ function MonoGitWorkspace() {
             trigger?.focus()
           }
         }}
-        onSwitchBranch={(name) => void handleSwitchBranch(name)}
-        onSwitchWorktree={(wtPath) => handleSwitchWorktree(wtPath)}
+        onRequestSwitchBranch={handleRequestSwitchBranch}
         onRequestMerge={setPendingMergeTarget}
         onRequestCreateBranch={setCreateBranchRequest}
         onRequestRenameBranch={setPendingRenameBranch}
@@ -2742,6 +2845,17 @@ function MonoGitWorkspace() {
         mutating={mutating}
         onClose={() => setPendingMergeTarget(null)}
         onSubmit={handleExecuteMerge}
+      />
+
+      <SwitchBranchDialog
+        request={pendingSwitchBranch}
+        currentBranchLabel={branchLabel ?? 'HEAD'}
+        isDetached={Boolean(status?.isDetached)}
+        dirtyCount={(status?.staged.length ?? 0) + (status?.unstaged.length ?? 0)}
+        isMerging={Boolean(status?.isMerging)}
+        mutating={mutating}
+        onClose={() => setPendingSwitchBranch(null)}
+        onConfirm={handleConfirmSwitchBranch}
       />
 
       <ConfirmDialog

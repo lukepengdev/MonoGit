@@ -16,8 +16,10 @@ const scrollToIndexMock = vi.fn()
 let lastVirtualizerCount = 0
 
 vi.mock('@tanstack/react-virtual', () => ({
-  useVirtualizer: (opts: { count: number }) => {
-    lastVirtualizerCount = opts.count
+  useVirtualizer: (opts: { count: number; getItemKey?: unknown }) => {
+    if (opts.getItemKey) {
+      lastVirtualizerCount = opts.count
+    }
     return {
       getVirtualItems: () => [],
       getTotalSize: () => opts.count * 54,
@@ -52,6 +54,8 @@ const tauriMocks = vi.hoisted(() => ({
   })),
   repoGroupList: vi.fn(async () => []),
   repoList: vi.fn<() => Promise<RepoRecord[]>>(async () => []),
+  repoAdd: vi.fn<(path: string, groupId?: string | null) => Promise<RepoRecord>>(),
+  openDirectoryDialog: vi.fn<() => Promise<string | null>>(async () => null),
   repoStatus: vi.fn<(path: string) => Promise<RepoStatus>>(),
   repoStatusSummary: vi.fn(async () => []),
   repoBranches: vi.fn<(path: string) => Promise<BranchInfo[]>>(async () => []),
@@ -70,7 +74,7 @@ const tauriMocks = vi.hoisted(() => ({
   onRepoChanged: vi.fn<(handler: (payload: RepoChangedEvent) => void) => Promise<() => void>>(
     async () => () => {},
   ),
-  kvGet: vi.fn(async () => null),
+  kvGet: vi.fn<() => Promise<{ value: string; isRaw: boolean } | null>>(async () => null),
   kvSet: vi.fn(async () => {}),
   setAppLocale: vi.fn(async () => {}),
   formatInvokeError: (err: unknown) => String(err),
@@ -179,6 +183,15 @@ function installMinimalDom(): MinimalDomHandle {
     removeEventListener(): void {}
     dispatchEvent(): boolean {
       return true
+    }
+
+    contains(target: MockNode | null): boolean {
+      let cur: MockNode | null = target
+      while (cur) {
+        if (cur === this) return true
+        cur = cur.parentNode
+      }
+      return false
     }
 
     get textContent(): string {
@@ -610,10 +623,50 @@ function makeWorktree(overrides: Partial<WorktreeInfo> = {}): WorktreeInfo {
   }
 }
 
-function getReactButtonProps(btn: HTMLElement): { onClick?: () => void } {
+function getReactButtonProps(btn: Element): {
+  onClick?: (event?: { detail?: number; stopPropagation?: () => void }) => void
+  onDoubleClick?: (event?: { preventDefault?: () => void }) => void
+} {
   const key = Object.keys(btn).find((k) => k.startsWith('__reactProps$'))
   if (!key) throw new Error('React props not found on button')
-  return Reflect.get(btn, key) as { onClick?: () => void }
+  return Reflect.get(btn, key) as {
+    onClick?: (event?: { detail?: number; stopPropagation?: () => void }) => void
+    onDoubleClick?: (event?: { preventDefault?: () => void }) => void
+  }
+}
+
+function getInspectorSubject(container: HTMLElement): string | null {
+  const main = container.querySelector('main')
+  const inspectorAside = main?.querySelector('aside')
+  return inspectorAside?.querySelector('h2')?.textContent ?? null
+}
+
+function findButtonByText(root: Element, text: string): Element | null {
+  const buttons = Array.from(root.querySelectorAll('button'))
+  return buttons.find((btn) => (btn.textContent ?? '').includes(text)) ?? null
+}
+
+function findDialogByTitle(titleSubstring: string): Element | null {
+  const dialogs = Array.from(document.body.querySelectorAll('[role="dialog"]'))
+  return (
+    dialogs.find((dlg) => {
+      const title = dlg.querySelector('h2')?.textContent ?? ''
+      return title.includes(titleSubstring)
+    }) ?? null
+  )
+}
+
+function clickButton(btn: Element, detail = 1): void {
+  getReactButtonProps(btn).onClick?.({
+    detail,
+    stopPropagation: () => {},
+  })
+}
+
+function doubleClickButton(btn: Element): void {
+  getReactButtonProps(btn).onDoubleClick?.({
+    preventDefault: () => {},
+  })
 }
 
 function findSidebarBranchButton(container: HTMLElement, branchName: string): HTMLElement {
@@ -651,6 +704,7 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     vi.clearAllMocks()
     lastVirtualizerCount = 0
     tauriMocks.isTauriRuntime.mockReturnValue(false)
+    tauriMocks.kvGet.mockResolvedValue(null)
     dom = installMinimalDom()
     container = document.createElement('div')
     document.body.appendChild(container)
@@ -668,7 +722,7 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     dom.teardown()
   })
 
-  it('auto-paginates across pages on branch switch, selects the branch HEAD commit, and scrolls HistoryView to its index', async () => {
+  it('single-clicks branch to inspect history read-only across pages, and double-clicks to confirm before git switch', async () => {
     let activeBranch = 'main'
     const mainHash = makeHash(2)
     const deepBranchHash = makeHash(205)
@@ -703,11 +757,13 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
         name: 'main',
         isCurrent: activeBranch === 'main',
         commitHash: mainHash.slice(-7),
+        commitSubject: 'chore: main head',
       }),
       makeBranch({
         name: 'feat/deep',
         isCurrent: activeBranch === 'feat/deep',
         commitHash: deepBranchHash.slice(-7),
+        commitSubject: 'feat: deep branch head',
       }),
     ])
     tauriMocks.repoWorktrees.mockResolvedValue([
@@ -737,39 +793,89 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
       await flushAsync()
     })
 
-    // Switch to History view (⌘2) -> handles initial repo scroll request to `main` at index 2
+    // Start on Changes view, then switch to History (⌘2) -> index 3 (1 day-header + commit index 2)
     await act(async () => {
       dom.dispatchWindowKeyDown({ key: '2', metaKey: true })
       await flushAsync()
     })
 
-    expect(container.querySelector('[data-selected-commit]')?.getAttribute('data-selected-commit')).toBe(
-      mainHash,
-    )
-    expect(scrollToIndexMock).toHaveBeenCalledWith(2, { align: 'center' })
+    expect(getInspectorSubject(container)).toBe('chore: main head')
+    expect(scrollToIndexMock).toHaveBeenCalledWith(3, { align: 'center' })
+
+    // Switch back to Changes view and enable `currentOnly` simulation by going to History -> Scope Current -> back to Changes
+    await act(async () => {
+      const currentScopeBtn = findButtonByText(container, '当前分支')
+      expect(currentScopeBtn).not.toBeNull()
+      clickButton(currentScopeBtn!)
+      await flushAsync()
+    })
+    await act(async () => {
+      dom.dispatchWindowKeyDown({ key: '1', metaKey: true })
+      await flushAsync()
+    })
 
     scrollToIndexMock.mockClear()
     tauriMocks.repoLogPage.mockClear()
+    tauriMocks.repoCheckout.mockClear()
 
-    // Click `feat/deep` in the left Sidebar -> checks out `feat/deep` and paginates 3 pages (index 205)
+    // 1) Single-click `feat/deep` in left Sidebar -> switches to History, restores All scope, paginates 3 pages (virtual index 206), and does NOT call repoCheckout
     const deepBtn = findSidebarBranchButton(container, 'feat/deep')
     await act(async () => {
-      getReactButtonProps(deepBtn).onClick?.()
+      clickButton(deepBtn)
+      await flushAsync()
+    })
+
+    expect(tauriMocks.repoCheckout).not.toHaveBeenCalled()
+    expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(3)
+    expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(1, '/repos/MonoGit', 0, 100, false)
+    expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(2, '/repos/MonoGit', 100, 100, false)
+    expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(3, '/repos/MonoGit', 200, 100, false)
+    expect(getInspectorSubject(container)).toBe('feat: deep branch head')
+    expect(scrollToIndexMock).toHaveBeenCalledWith(206, { align: 'center' })
+
+    // 2) Double-click `feat/deep` -> opens SwitchBranchDialog confirmation; cancelling leaves repoCheckout uncalled
+    await act(async () => {
+      doubleClickButton(findSidebarBranchButton(container, 'feat/deep'))
+      await flushAsync()
+    })
+
+    const dialogAfterDblClick = findDialogByTitle('feat/deep')
+    expect(dialogAfterDblClick).not.toBeNull()
+    expect(tauriMocks.repoCheckout).not.toHaveBeenCalled()
+
+    const cancelBtn = findButtonByText(dialogAfterDblClick!, '取消')
+    expect(cancelBtn).not.toBeNull()
+    await act(async () => {
+      clickButton(cancelBtn!)
+      await flushAsync()
+    })
+    expect(tauriMocks.repoCheckout).not.toHaveBeenCalled()
+
+    // 3) Double-click `feat/deep` again and confirm -> runs repoCheckout and scrolls to virtual index 206
+    scrollToIndexMock.mockClear()
+    tauriMocks.repoLogPage.mockClear()
+
+    await act(async () => {
+      doubleClickButton(findSidebarBranchButton(container, 'feat/deep'))
+      await flushAsync()
+    })
+
+    const confirmDialog = findDialogByTitle('feat/deep')
+    expect(confirmDialog).not.toBeNull()
+    const confirmBtn = findButtonByText(confirmDialog!, '确认切换')
+    expect(confirmBtn).not.toBeNull()
+
+    await act(async () => {
+      clickButton(confirmBtn!)
       await flushAsync()
     })
 
     expect(tauriMocks.repoCheckout).toHaveBeenCalledWith('/repos/MonoGit', 'feat/deep')
     expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(3)
-    expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(1, '/repos/MonoGit', 0, 100, false)
-    expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(2, '/repos/MonoGit', 100, 100, false)
-    expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(3, '/repos/MonoGit', 200, 100, false)
+    expect(getInspectorSubject(container)).toBe('feat: deep branch head')
+    expect(scrollToIndexMock).toHaveBeenCalledWith(206, { align: 'center' })
 
-    expect(container.querySelector('[data-selected-commit]')?.getAttribute('data-selected-commit')).toBe(
-      deepBranchHash,
-    )
-    expect(scrollToIndexMock).toHaveBeenCalledWith(205, { align: 'center' })
-
-    // Re-clicking ALREADY-current `feat/deep` in left Sidebar re-scrolls to index 205 without checkout
+    // Re-clicking ALREADY-current `feat/deep` in left Sidebar re-scrolls to virtual index 206 without checkout
     act(() => {
       dom.flushRaf()
     })
@@ -779,16 +885,16 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
 
     const activeDeepBtn = findSidebarBranchButton(container, 'feat/deep')
     await act(async () => {
-      getReactButtonProps(activeDeepBtn).onClick?.()
+      clickButton(activeDeepBtn)
       await flushAsync()
     })
 
     expect(tauriMocks.repoCheckout).not.toHaveBeenCalled()
     expect(tauriMocks.repoLogPage).not.toHaveBeenCalled()
-    expect(scrollToIndexMock).toHaveBeenCalledWith(205, { align: 'center' })
+    expect(scrollToIndexMock).toHaveBeenCalledWith(206, { align: 'center' })
   })
 
-  it('switches to a WT worktree branch and scrolls HistoryView to that worktree HEAD commit', async () => {
+  it('single-clicks WT branch read-only and double-clicks WT branch to confirm before switching worktree context', async () => {
     const mainHash = makeHash(1)
     const wtHash = makeHash(4)
 
@@ -857,18 +963,198 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     })
     scrollToIndexMock.mockClear()
 
-    // Click the WT-occupied branch in left Sidebar
+    // Single-click WT branch -> inspects commit read-only without switching active worktree
     const wtBranchBtn = findSidebarBranchButton(container, 'agent/wt')
     await act(async () => {
-      getReactButtonProps(wtBranchBtn).onClick?.()
+      clickButton(wtBranchBtn)
       await flushAsync()
     })
 
     expect(tauriMocks.repoCheckout).not.toHaveBeenCalled()
-    expect(container.querySelector('[data-selected-commit]')?.getAttribute('data-selected-commit')).toBe(
-      wtHash,
+    expect(tauriMocks.repoStatus).toHaveBeenCalledTimes(1)
+    expect(tauriMocks.repoStatus).toHaveBeenCalledWith('/repos/MonoGit')
+    expect(getInspectorSubject(container)).toBe('feat: wt head')
+    expect(scrollToIndexMock).toHaveBeenCalledWith(5, { align: 'center' })
+
+    // Double-click WT branch -> opens SwitchBranchDialog (worktree variant), confirms -> switches activeWorktreePath
+    await act(async () => {
+      doubleClickButton(findSidebarBranchButton(container, 'agent/wt'))
+      await flushAsync()
+    })
+
+    const wtDialog = findDialogByTitle('agent/wt')
+    expect(wtDialog).not.toBeNull()
+    const confirmWtBtn = findButtonByText(wtDialog!, '切换工作树')
+    expect(confirmWtBtn).not.toBeNull()
+
+    await act(async () => {
+      clickButton(confirmWtBtn!)
+      await flushAsync()
+    })
+
+    expect(tauriMocks.repoCheckout).not.toHaveBeenCalled()
+    expect(tauriMocks.repoStatus).toHaveBeenLastCalledWith('/repos/MonoGit-wt')
+    expect(getInspectorSubject(container)).toBe('feat: wt head')
+  })
+
+  it('requires confirmation dialog when switching branch from TopBar BranchPopover', async () => {
+    let activeBranch = 'main'
+    const mainHash = makeHash(1)
+    const featHash = makeHash(2)
+
+    tauriMocks.repoList.mockResolvedValue([makeRepo()])
+    tauriMocks.repoStatus.mockImplementation(async () => makeStatus(activeBranch))
+    tauriMocks.repoBranches.mockImplementation(async () => [
+      makeBranch({
+        name: 'main',
+        isCurrent: activeBranch === 'main',
+        commitHash: mainHash.slice(-7),
+      }),
+      makeBranch({
+        name: 'feat/popover',
+        isCurrent: activeBranch === 'feat/popover',
+        commitHash: featHash.slice(-7),
+        commitSubject: 'feat: popover commit',
+      }),
+    ])
+    tauriMocks.repoWorktrees.mockResolvedValue([])
+    tauriMocks.repoCheckout.mockImplementation(async (_path, branch) => {
+      activeBranch = branch
+    })
+    tauriMocks.repoLogPage.mockImplementation(async () => ({
+      commits: [
+        makeCommit(mainHash, 'chore: main', [
+          { name: 'main', kind: activeBranch === 'main' ? 'head' : 'local' },
+        ]),
+        makeCommit(featHash, 'feat: popover commit', [
+          { name: 'feat/popover', kind: activeBranch === 'feat/popover' ? 'head' : 'local' },
+        ]),
+      ],
+      hasMore: false,
+      nextSkip: 2,
+    }))
+
+    await act(async () => {
+      root!.render(createElement(App))
+      await flushAsync()
+    })
+
+    const popoverTrigger = container.querySelector('[aria-label="切换或创建分支"]')
+    expect(popoverTrigger).not.toBeNull()
+
+    await act(async () => {
+      clickButton(popoverTrigger!)
+      await flushAsync()
+    })
+
+    const popoverDialog = Array.from(document.body.querySelectorAll('[role="dialog"]')).find(
+      (dlg) => dlg.getAttribute('aria-label') === '切换或创建分支',
     )
-    expect(scrollToIndexMock).toHaveBeenCalledWith(4, { align: 'center' })
+    expect(popoverDialog).toBeDefined()
+    const targetOption = findButtonByText(popoverDialog!, 'feat/popover')
+    expect(targetOption).not.toBeNull()
+
+    await act(async () => {
+      clickButton(targetOption!)
+      await flushAsync()
+    })
+
+    expect(tauriMocks.repoCheckout).not.toHaveBeenCalled()
+    const confirmDialog = findDialogByTitle('feat/popover')
+    expect(confirmDialog).not.toBeNull()
+
+    const confirmBtn = findButtonByText(confirmDialog!, '确认切换')
+    expect(confirmBtn).not.toBeNull()
+
+    await act(async () => {
+      clickButton(confirmBtn!)
+      await flushAsync()
+    })
+
+    expect(tauriMocks.repoCheckout).toHaveBeenCalledWith('/repos/MonoGit', 'feat/popover')
+  })
+
+  it('keeps user on Overview when adding a repository from Overview, while opening a tab when added via ⌘O inside a workspace', async () => {
+    const existingRepo = makeRepo()
+    const addedFromOverview: RepoRecord = {
+      ...makeRepo(),
+      id: 'repo-2',
+      path: '/repos/OverviewAdded',
+      name: 'OverviewAdded',
+      headLabel: 'main',
+    }
+    const addedFromWorkspace: RepoRecord = {
+      ...makeRepo(),
+      id: 'repo-3',
+      path: '/repos/WorkspaceAdded',
+      name: 'WorkspaceAdded',
+      headLabel: 'main',
+    }
+
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    tauriMocks.kvGet.mockResolvedValue({
+      value: JSON.stringify({ openIds: ['repo-1'], activeId: null }),
+      isRaw: true,
+    })
+    tauriMocks.repoList.mockResolvedValue([existingRepo])
+    tauriMocks.repoStatus.mockResolvedValue(makeStatus('main'))
+    tauriMocks.repoBranches.mockResolvedValue([makeBranch({ name: 'main', isCurrent: true })])
+    tauriMocks.repoWorktrees.mockResolvedValue([])
+    tauriMocks.repoLogPage.mockResolvedValue({ commits: [], hasMore: false, nextSkip: 0 })
+
+    await act(async () => {
+      root!.render(createElement(App))
+      await flushAsync()
+    })
+
+    // Add repo from Overview -> stays on Overview, renders new card, does NOT open tab
+    tauriMocks.openDirectoryDialog.mockResolvedValueOnce('/repos/OverviewAdded')
+    tauriMocks.repoAdd.mockResolvedValueOnce(addedFromOverview)
+    tauriMocks.repoStatusSummary.mockClear()
+
+    const addInOverviewBtn = findButtonByText(container, '添加仓库')
+    expect(addInOverviewBtn).not.toBeNull()
+
+    await act(async () => {
+      clickButton(addInOverviewBtn!)
+      await flushAsync()
+    })
+
+    expect(tauriMocks.repoAdd).toHaveBeenCalledWith('/repos/OverviewAdded', null)
+    const overviewBtn = findButtonByText(container, '总览')
+    expect(overviewBtn?.getAttribute('aria-selected')).toBe('true')
+    expect(findButtonByText(container, 'OverviewAdded')).not.toBeNull()
+    expect(tauriMocks.repoStatusSummary).toHaveBeenCalledWith([
+      '/repos/OverviewAdded',
+      '/repos/MonoGit',
+    ])
+
+    // Open `MonoGit` tab -> now inside workspace; ⌘O adds `WorkspaceAdded` and DOES open its tab
+    const existingCard = Array.from(container.querySelectorAll('button')).find(
+      (btn) => btn.getAttribute('data-dnd-repo-id') === 'repo-1',
+    )
+    expect(existingCard).toBeDefined()
+    await act(async () => {
+      clickButton(existingCard!)
+      await flushAsync()
+    })
+
+    tauriMocks.openDirectoryDialog.mockResolvedValueOnce('/repos/WorkspaceAdded')
+    tauriMocks.repoAdd.mockResolvedValueOnce(addedFromWorkspace)
+
+    await act(async () => {
+      dom.dispatchWindowKeyDown({ key: 'o', metaKey: true })
+      await flushAsync()
+    })
+
+    expect(tauriMocks.repoAdd).toHaveBeenCalledWith('/repos/WorkspaceAdded', null)
+    const workspaceAddedTab = Array.from(container.querySelectorAll('button')).find(
+      (btn) =>
+        btn.getAttribute('role') === 'tab' &&
+        btn.getAttribute('aria-selected') === 'true' &&
+        (btn.textContent ?? '').includes('WorkspaceAdded'),
+    )
+    expect(workspaceAddedTab).toBeDefined()
   })
 
   it('caps auto-pagination at MAX_BRANCH_LOCATE_PAGES and never hijacks scroll on silent watcher refreshes', async () => {
@@ -926,17 +1212,17 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(1)
     expect(scrollToIndexMock).not.toHaveBeenCalled()
 
-    // 2) Switching to a branch beyond 1000 commits stops strictly at MAX_BRANCH_LOCATE_PAGES (10 pages)
+    // 2) Focusing a branch beyond 1000 commits stops strictly at MAX_BRANCH_LOCATE_PAGES (10 pages)
     tauriMocks.repoLogPage.mockClear()
     const beyondCapBtn = findSidebarBranchButton(container, 'feat/beyond-cap')
     await act(async () => {
-      getReactButtonProps(beyondCapBtn).onClick?.()
+      clickButton(beyondCapBtn)
       await flushAsync()
     })
 
     expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(MAX_BRANCH_LOCATE_PAGES)
-    // Falls back gracefully to HEAD (index 3) and scrolls there
-    expect(scrollToIndexMock).toHaveBeenCalledWith(3, { align: 'center' })
+    // Falls back gracefully to HEAD (virtual index 4 = 1 day-header + index 3) and scrolls there
+    expect(scrollToIndexMock).toHaveBeenCalledWith(4, { align: 'center' })
   })
 
   it('preserves multi-page history depth and selected branch commit without yanking scroll on post-checkout onRepoChanged event', async () => {
@@ -1014,20 +1300,23 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
       await flushAsync()
     })
 
-    // Switch to `feat/deep` on page 3 (index 205, 250 commits across 3 pages)
-    const deepBtn = findSidebarBranchButton(container, 'feat/deep')
+    // Double-click `feat/deep` and confirm switch -> loads 3 pages (index 205, 250 commits + 1 day-header = 251 items)
     await act(async () => {
-      getReactButtonProps(deepBtn).onClick?.()
+      doubleClickButton(findSidebarBranchButton(container, 'feat/deep'))
+      await flushAsync()
+    })
+    const confirmDialog = findDialogByTitle('feat/deep')
+    expect(confirmDialog).not.toBeNull()
+    await act(async () => {
+      clickButton(findButtonByText(confirmDialog!, '确认切换')!)
       await flushAsync()
     })
     act(() => {
       dom.flushRaf()
     })
 
-    expect(container.querySelector('[data-selected-commit]')?.getAttribute('data-selected-commit')).toBe(
-      deepBranchHash,
-    )
-    expect(lastVirtualizerCount).toBe(250)
+    expect(getInspectorSubject(container)).toBe('feat: deep branch head')
+    expect(lastVirtualizerCount).toBe(251)
 
     scrollToIndexMock.mockClear()
     tauriMocks.repoLogPage.mockClear()
@@ -1043,15 +1332,13 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
       dom.flushRaf()
     })
 
-    // Preserves all 3 pages (250 commits), keeps `feat/deep` selected, and does NOT hijack scroll
+    // Preserves all 3 pages (250 commits + 1 day-header = 251), keeps `feat/deep` selected, and does NOT hijack scroll
     expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(3)
     expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(1, '/repos/MonoGit', 0, 100, false)
     expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(2, '/repos/MonoGit', 100, 100, false)
     expect(tauriMocks.repoLogPage).toHaveBeenNthCalledWith(3, '/repos/MonoGit', 200, 100, false)
-    expect(lastVirtualizerCount).toBe(250)
-    expect(container.querySelector('[data-selected-commit]')?.getAttribute('data-selected-commit')).toBe(
-      deepBranchHash,
-    )
+    expect(lastVirtualizerCount).toBe(251)
+    expect(getInspectorSubject(container)).toBe('feat: deep branch head')
     expect(tauriMocks.repoCommitFiles).not.toHaveBeenCalled()
     expect(scrollToIndexMock).not.toHaveBeenCalled()
   })

@@ -46,8 +46,7 @@ export interface GitContextMenuProps {
   headAncestors: ReadonlySet<string>
   mutating: boolean
   onClose: (restoreFocus: boolean) => void
-  onSwitchBranch: (branchName: string) => void
-  onSwitchWorktree: (worktreePath: string) => void
+  onRequestSwitchBranch: (branch: BranchInfo) => void
   onRequestMerge: (target: MergeRequestTarget) => void
   onRequestCreateBranch: (req: CreateBranchDialogRequest) => void
   onRequestRenameBranch: (branch: BranchInfo) => void
@@ -75,8 +74,7 @@ export function GitContextMenu({
   headAncestors,
   mutating,
   onClose,
-  onSwitchBranch,
-  onSwitchWorktree,
+  onRequestSwitchBranch,
   onRequestMerge,
   onRequestCreateBranch,
   onRequestRenameBranch,
@@ -373,14 +371,10 @@ export function GitContextMenu({
                     <button
                       type="button"
                       role="menuitem"
-                      disabled={mutating || liveBranch.isCurrent}
+                      disabled={mutating || (liveBranch.isCurrent && !isDetached)}
                       onClick={() => {
                         onClose(false)
-                        if (occupiedElsewhere && liveBranch.worktreePath) {
-                          onSwitchWorktree(liveBranch.worktreePath)
-                        } else {
-                          onSwitchBranch(liveBranch.name)
-                        }
+                        onRequestSwitchBranch(liveBranch)
                       }}
                       className={itemClass}
                     >
@@ -396,7 +390,7 @@ export function GitContextMenu({
                             : t('branch.menu.switch')}
                         </span>
                       </span>
-                      {liveBranch.isCurrent && (
+                      {liveBranch.isCurrent && !isDetached && (
                         <span className="type-meta shrink-0 text-[var(--text-quaternary)]">
                           {t('branch.menu.currentHint')}
                         </span>
@@ -548,10 +542,6 @@ export function GitContextMenu({
               const primaryDeleteGuard = primaryCommitBranch
                 ? canDeleteLocalBranch(primaryCommitBranch, activeWorktreePath)
                 : { allowed: false, reason: null }
-              const primaryOccupiedElsewhere = Boolean(
-                primaryCommitBranch?.worktreePath &&
-                  (!activeWorktreePath || primaryCommitBranch.worktreePath !== activeWorktreePath),
-              )
 
               return (
                 <>
@@ -634,11 +624,7 @@ export function GitContextMenu({
                         disabled={mutating || (primaryCommitBranch.isCurrent && !isDetached)}
                         onClick={() => {
                           onClose(false)
-                          if (primaryOccupiedElsewhere && primaryCommitBranch.worktreePath) {
-                            onSwitchWorktree(primaryCommitBranch.worktreePath)
-                          } else {
-                            onSwitchBranch(primaryCommitBranch.name)
-                          }
+                          onRequestSwitchBranch(primaryCommitBranch)
                         }}
                         className={itemClass}
                       >
