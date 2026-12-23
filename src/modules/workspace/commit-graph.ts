@@ -288,6 +288,21 @@ export function refPillClasses(kind: CommitRef['kind']): string {
   }
 }
 
+const DISPLAY_REF_PRIORITY: Record<CommitRef['kind'], number> = {
+  head: 0,
+  tag: 1,
+  local: 2,
+  remote: 3,
+}
+
+/** 按 `head → tag → local → remote` 稳定排序时间轴引用胶囊，避免标签被远程引用挤出可见槽位。 */
+export function sortCommitRefsForDisplay(refs: readonly CommitRef[]): CommitRef[] {
+  if (refs.length <= 1) return [...refs]
+  return [...refs].sort(
+    (a, b) => (DISPLAY_REF_PRIORITY[a.kind] ?? 9) - (DISPLAY_REF_PRIORITY[b.kind] ?? 9),
+  )
+}
+
 export type CommitDayBucket = 'today' | 'yesterday' | 'earlier'
 
 /** 按本地自然日归类提交时间（今天 / 昨天 / 更早）。 */

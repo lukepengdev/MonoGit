@@ -11,15 +11,19 @@ import {
   GitMerge,
   Pencil,
   Plus,
+  Search,
+  Tag,
   Trash2,
 } from 'lucide-react'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
-import type { BranchInfo, CommitSummary } from '@/lib/tauri'
+import type { BranchInfo, CommitSummary, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { canDeleteLocalBranch } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
+import type { CreateTagDialogRequest } from './TagDialogs'
+import { buildTagStartPointRef } from './tag-helpers'
 
 export type GitContextMenuState =
   | {
@@ -36,10 +40,18 @@ export type GitContextMenuState =
       top: number
       triggerEl: HTMLElement | null
     }
+  | {
+      kind: 'tag'
+      tag: TagInfo
+      left: number
+      top: number
+      triggerEl: HTMLElement | null
+    }
 
 export interface GitContextMenuProps {
   menu: GitContextMenuState | null
   branches: readonly BranchInfo[]
+  tags?: readonly TagInfo[]
   currentBranch: string
   isDetached: boolean
   activeWorktreePath: string | null
@@ -57,6 +69,12 @@ export interface GitContextMenuProps {
   onCheckoutCommit: (commit: CommitSummary) => void
   onCopyHash: (hash: string) => void
   onCopySubject: (subject: string) => void
+  onFocusTag?: (tag: TagInfo) => void
+  onPushTag?: (tagName: string) => void
+  onRequestDeleteTag?: (tag: TagInfo) => void
+  onCheckoutTag?: (tag: TagInfo) => void
+  onCopyTagName?: (tagName: string) => void
+  onRequestCreateTag?: (req: CreateTagDialogRequest) => void
 }
 
 /**
@@ -68,6 +86,7 @@ export interface GitContextMenuProps {
 export function GitContextMenu({
   menu,
   branches,
+  tags = [],
   currentBranch,
   isDetached,
   activeWorktreePath,
@@ -85,6 +104,12 @@ export function GitContextMenu({
   onCheckoutCommit,
   onCopyHash,
   onCopySubject,
+  onFocusTag,
+  onPushTag,
+  onRequestDeleteTag,
+  onCheckoutTag,
+  onCopyTagName,
+  onRequestCreateTag,
 }: GitContextMenuProps) {
   const { t } = useI18n()
   const reducedMotion = useReducedMotion()
@@ -197,6 +222,11 @@ export function GitContextMenu({
     )
   }, [branches, menu])
 
+  const liveTag = useMemo(() => {
+    if (!menu || menu.kind !== 'tag') return null
+    return tags.find((tag) => tag.name === menu.tag.name) ?? menu.tag
+  }, [menu, tags])
+
   const primaryCommitBranch = useMemo(() => {
     if (!menu || menu.kind !== 'commit') return null
     for (const ref of menu.commit.refs) {
@@ -218,7 +248,9 @@ export function GitContextMenu({
   const ariaLabel = menu
     ? menu.kind === 'branch'
       ? t('branch.menu.ariaLabel', { name: menu.branch.name })
-      : t('history.menu.ariaLabel', { hash: menu.commit.shortHash })
+      : menu.kind === 'tag'
+        ? t('tag.menu.ariaLabel', { name: menu.tag.name })
+        : t('history.menu.ariaLabel', { hash: menu.commit.shortHash })
     : ''
 
   const menuTree = (
@@ -612,6 +644,34 @@ export function GitContextMenu({
                     </span>
                   </button>
 
+                  {onRequestCreateTag && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestCreateTag({
+                          target: commit.hash,
+                          targetLabel: t('branch.create.startCommitOption', {
+                            hash: commit.shortHash,
+                            subject: commit.subject,
+                          }),
+                        })
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Tag
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('history.menu.createTagFromCommit')}</span>
+                      </span>
+                    </button>
+                  )}
+
                   {primaryCommitBranch && (
                     <>
                       <div className="my-1 border-t border-[var(--border-subtle)]" />
@@ -725,6 +785,187 @@ export function GitContextMenu({
                       <span className="truncate">{t('history.menu.copySubject')}</span>
                     </span>
                   </button>
+                </>
+              )
+            })()
+          ) : menu.kind === 'tag' && liveTag ? (
+            (() => {
+              const subtitle =
+                liveTag.isAnnotated && liveTag.message
+                  ? liveTag.message.split(/\r?\n/)[0]
+                  : liveTag.shortHash
+
+              return (
+                <>
+                  <div className="mb-1 space-y-0.5 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
+                    <div className="type-meta-mono truncate font-medium text-[var(--text-primary)]">
+                      {t('tag.menu.header', { name: liveTag.name })}
+                    </div>
+                    {subtitle && (
+                      <div className="type-meta truncate text-[var(--text-tertiary)]">
+                        {subtitle}
+                      </div>
+                    )}
+                  </div>
+
+                  {onFocusTag && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onClose(false)
+                        onFocusTag(liveTag)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Search
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('tag.menu.locateInHistory')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating}
+                    onClick={() => {
+                      onClose(false)
+                      onRequestCreateBranch({
+                        startPoint: buildTagStartPointRef(liveTag.name),
+                        startPointLabel: t('tag.create.startTagOption', {
+                          name: liveTag.name,
+                        }),
+                      })
+                    }}
+                    className={itemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <GitBranch
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('tag.menu.createBranchFromTag')}</span>
+                    </span>
+                  </button>
+
+                  {onCheckoutTag && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating || !liveTag.commitHash}
+                      onClick={() => {
+                        onClose(false)
+                        onCheckoutTag(liveTag)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <GitCommitHorizontal
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('tag.menu.checkoutDetached')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+                  {onPushTag && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onPushTag(liveTag.name)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <ArrowUp
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('tag.menu.pushTag')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {onCopyTagName && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onClose(false)
+                        onCopyTagName(liveTag.name)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Copy
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('tag.menu.copyName')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {liveTag.commitHash && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onClose(false)
+                        onCopyHash(liveTag.commitHash)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Copy
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('tag.menu.copyCommitHash')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {onRequestDeleteTag && (
+                    <>
+                      <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating}
+                        onClick={() => {
+                          onClose(false)
+                          onRequestDeleteTag(liveTag)
+                        }}
+                        className={dangerItemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Trash2
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">{t('tag.menu.deleteTag')}</span>
+                        </span>
+                      </button>
+                    </>
+                  )}
                 </>
               )
             })()

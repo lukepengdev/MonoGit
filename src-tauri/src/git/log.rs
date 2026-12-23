@@ -100,6 +100,16 @@ pub fn parse_decorate_refs(raw: &str) -> Vec<CommitRef> {
             continue;
         }
 
+        if let Some(tag_name) = token.strip_prefix("refs/tags/") {
+            if !tag_name.is_empty() {
+                refs.push(CommitRef {
+                    name: tag_name.to_string(),
+                    kind: "tag".to_string(),
+                });
+            }
+            continue;
+        }
+
         if token == "refs/stash" {
             continue;
         }

@@ -284,5 +284,34 @@ describe('branch-helpers', () => {
 
       expect(resolveBranchTargetCommit([], {})).toBeNull()
     })
+
+    it('matches tags by tagName ref first and falls back to commitHash', () => {
+      const commits: CommitSummary[] = [
+        makeCommit(HASH_MAIN, [HASH_FEAT], [{ name: 'main', kind: 'head' }]),
+        makeCommit(HASH_FEAT, [HASH_PLAIN], [{ name: 'v1.0.0', kind: 'tag' }]),
+        makeCommit(HASH_PLAIN, []),
+      ]
+
+      expect(
+        resolveBranchTargetCommit(commits, {
+          tagName: 'v1.0.0',
+          commitHash: HASH_PLAIN,
+        })?.hash,
+      ).toBe(HASH_FEAT)
+
+      expect(
+        resolveBranchTargetCommit(commits, {
+          tagName: 'v0.9.0',
+          commitHash: HASH_PLAIN,
+        })?.hash,
+      ).toBe(HASH_PLAIN)
+
+      expect(
+        resolveBranchTargetCommit(commits, {
+          tagName: 'v0.9.0',
+          commitHash: '9999999',
+        }),
+      ).toBeNull()
+    })
   })
 })

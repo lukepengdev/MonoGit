@@ -156,6 +156,10 @@ export function CommitDedicatedReviewView({
 
   const activeFile = commitFiles[safeSingleIndex] ?? null
   const primaryRef = useMemo(() => pickPrimaryRef(commit.refs), [commit.refs])
+  const firstTagRef = useMemo(
+    () => commit.refs.find((ref) => ref.kind === 'tag') ?? null,
+    [commit.refs],
+  )
   const totalStats = useMemo(() => sumCommitStats(commitFiles), [commitFiles])
   const commitPos = useMemo(
     () => commits.findIndex((item) => item.hash === commit.hash),
@@ -694,6 +698,12 @@ export function CommitDedicatedReviewView({
             <CommitRefPill
               refItem={primaryRef}
               maxWidthClass="hidden md:inline-flex max-w-[140px]"
+            />
+          )}
+          {firstTagRef && primaryRef?.kind !== 'tag' && (
+            <CommitRefPill
+              refItem={firstTagRef}
+              maxWidthClass="hidden md:inline-flex max-w-[120px]"
             />
           )}
         </div>

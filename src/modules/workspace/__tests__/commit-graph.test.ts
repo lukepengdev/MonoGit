@@ -8,6 +8,7 @@ import {
   formatRelativeTime,
   laneColorVar,
   refPillClasses,
+  sortCommitRefsForDisplay,
   splitCommitSubject,
 } from '../commit-graph'
 
@@ -187,5 +188,21 @@ describe('timeline helpers & monochrome ref pills', () => {
     expect(refPillClasses('local')).toContain('bg-[var(--surface)]')
     expect(refPillClasses('tag')).toContain('bg-[var(--surface-raised)]')
     expect(refPillClasses('remote')).toContain('bg-transparent')
+
+    expect(
+      sortCommitRefsForDisplay([
+        { name: 'origin/main', kind: 'remote' },
+        { name: 'feat/x', kind: 'local' },
+        { name: 'v1.0.0', kind: 'tag' },
+        { name: 'main', kind: 'head' },
+        { name: 'v0.9.0', kind: 'tag' },
+      ]).map((r) => `${r.kind}:${r.name}`),
+    ).toEqual([
+      'head:main',
+      'tag:v1.0.0',
+      'tag:v0.9.0',
+      'local:feat/x',
+      'remote:origin/main',
+    ])
   })
 })

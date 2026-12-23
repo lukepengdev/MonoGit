@@ -10,9 +10,10 @@ use crate::git::branch::{
     BranchInfo, MergeResult, MergeStrategy, PushBranchesResult, SyncResult,
 };
 use crate::git::diff::FileDiff;
-use crate::git::log::{CommitFileChange, CommitLogPage};
+use crate::git::log::{CommitFileChange, CommitLogPage, CommitSummary};
 use crate::git::stash::StashEntry;
 use crate::git::status::{RepoStatus, RepoStatusSummary};
+use crate::git::tag::TagInfo;
 use crate::git::worktree::WorktreeInfo;
 use crate::git::{CommitResult, GitEnvironment, HunkAction, MAX_STATUS_SUMMARY_PATHS};
 use crate::i18n::{pick, LocaleState, KEY_LOCALE};
@@ -745,4 +746,83 @@ pub async fn repo_worktree_prune(
     path: String,
 ) -> Result<(), String> {
     state.git.prune_worktrees(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_tags(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<TagInfo>, String> {
+    state.git.list_tags(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_create_tag(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+    target: Option<String>,
+    message: Option<String>,
+    force: Option<bool>,
+) -> Result<(), String> {
+    state
+        .git
+        .create_tag(
+            Path::new(path.trim()),
+            &name,
+            target.as_deref(),
+            message.as_deref(),
+            force.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_delete_tag(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+) -> Result<(), String> {
+    state.git.delete_tag(Path::new(path.trim()), &name).await
+}
+
+#[tauri::command]
+pub async fn repo_push_tag(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+) -> Result<SyncResult, String> {
+    state.git.push_tag(Path::new(path.trim()), &name).await
+}
+
+#[tauri::command]
+pub async fn repo_push_tags(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<SyncResult, String> {
+    state.git.push_tags(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_delete_remote_tag(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+) -> Result<SyncResult, String> {
+    state
+        .git
+        .delete_remote_tag(Path::new(path.trim()), &name)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_commit_detail(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+) -> Result<Option<CommitSummary>, String> {
+    state
+        .git
+        .commit_detail(Path::new(path.trim()), &hash)
+        .await
 }

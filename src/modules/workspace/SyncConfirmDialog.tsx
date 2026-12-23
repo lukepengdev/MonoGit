@@ -3,7 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { Check, Minus, Search, X } from 'lucide-react'
 import { Button, CapsuleBadge, Dialog, Eyebrow } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import type { BranchInfo } from '@/lib/tauri'
+import type { BranchInfo, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import {
   buildPushSelectionSummary,
@@ -29,8 +29,9 @@ export interface SyncConfirmDialogProps {
   action: SyncAction | null
   context: SyncContext | null
   branches?: readonly BranchInfo[]
+  tags?: readonly TagInfo[]
   onCancel: () => void
-  onConfirm: (action: SyncAction, selectedBranches?: string[]) => void
+  onConfirm: (action: SyncAction, selectedBranches?: string[], pushTags?: boolean) => void
 }
 
 function MonoCheckbox({ state }: { state: 'none' | 'partial' | 'all' }) {
@@ -63,6 +64,7 @@ export function SyncConfirmDialog({
   action,
   context,
   branches = [],
+  tags = [],
   onCancel,
   onConfirm,
 }: SyncConfirmDialogProps) {
@@ -89,6 +91,7 @@ export function SyncConfirmDialog({
 
   const [selectedNames, setSelectedNames] = useState<Set<string>>(() => new Set())
   const [query, setQuery] = useState('')
+  const [pushTags, setPushTags] = useState(false)
   const hasUserInteractedRef = useRef(false)
   const lastClickedIndexRef = useRef<number | null>(null)
   const wasOpenRef = useRef(false)
@@ -112,6 +115,7 @@ export function SyncConfirmDialog({
 
     if (becameOpen) {
       setQuery('')
+      setPushTags(false)
       hasUserInteractedRef.current = false
       lastClickedIndexRef.current = null
       if (action === 'push') {
@@ -239,11 +243,16 @@ export function SyncConfirmDialog({
     setSelectedNames(new Set())
   }
 
-  const confirmDisabled = isMultiPushMode && orderedSelectedNames.length === 0
+  const canPushTags = isMultiPushMode && tags.length > 0
+  const effectivePushTags = canPushTags && pushTags
+  const confirmDisabled =
+    isMultiPushMode && orderedSelectedNames.length === 0 && !effectivePushTags
   const confirmLabel = isMultiPushMode
-    ? orderedSelectedNames.length > 1
-      ? t('sync.push.confirmCount', { count: orderedSelectedNames.length })
-      : t('topbar.push')
+    ? orderedSelectedNames.length === 0 && effectivePushTags
+      ? t('sync.push.confirmTagsOnly')
+      : orderedSelectedNames.length > 1
+        ? t('sync.push.confirmCount', { count: orderedSelectedNames.length })
+        : t('topbar.push')
     : (content?.confirmLabel ?? t('ui.confirm'))
 
   return (
@@ -275,8 +284,8 @@ export function SyncConfirmDialog({
             onClick={() => {
               if (!action) return
               if (isMultiPushMode) {
-                if (orderedSelectedNames.length === 0) return
-                onConfirm('push', orderedSelectedNames)
+                if (orderedSelectedNames.length === 0 && !effectivePushTags) return
+                onConfirm('push', orderedSelectedNames, effectivePushTags)
               } else {
                 onConfirm(action)
               }
@@ -479,10 +488,39 @@ export function SyncConfirmDialog({
             )}
           </div>
 
+          {canPushTags && (
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={pushTags}
+              onClick={() => setPushTags((prev) => !prev)}
+              className={cn(
+                'focus-ring flex h-9 w-full items-center gap-2.5 rounded-[var(--radius-control)] border px-3 text-left cursor-pointer',
+                'transition-[background-color,border-color,color] duration-150',
+                pushTags
+                  ? 'border-[var(--border-hover)] bg-[var(--selected)] text-[var(--text-primary)]'
+                  : 'border-[var(--border)] bg-[var(--surface-raised)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              <MonoCheckbox state={pushTags ? 'all' : 'none'} />
+              <span className="type-compact-medium truncate">
+                {t('sync.push.alsoPushTags', { count: tags.length })}
+              </span>
+            </button>
+          )}
+
           {selectedBranchInfos.length === 0 ? (
-            <p className="type-compact px-1 text-[var(--text-tertiary)]">
-              {selectionSummary.primaryText}
-            </p>
+            effectivePushTags ? (
+              <div className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3.5 py-2.5">
+                <span className="type-compact-medium min-w-0 truncate text-[var(--text-primary)]">
+                  {t('sync.push.tagsOnlySummary', { count: tags.length })}
+                </span>
+              </div>
+            ) : (
+              <p className="type-compact px-1 text-[var(--text-tertiary)]">
+                {selectionSummary.primaryText}
+              </p>
+            )
           ) : (
             <div className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3.5 py-2.5">
               <span
