@@ -9,6 +9,8 @@ import {
   FolderOpen,
   GitMerge,
   PanelLeft,
+  Search,
+  WrapText,
 } from 'lucide-react'
 import { Button, EmptyState, Kbd, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
@@ -25,8 +27,12 @@ import {
 } from './commit-review-helpers'
 import { CommitRefPill } from './CommitRefPill'
 import { CommitReviewPane } from './CommitReviewPane'
+import { resolveCommitContextSource } from './diff-context-expand'
+import { DiffFileMetaBadges } from './DiffDisplayOptions'
+import { DiffFindBar } from './DiffFindBar'
 import { buildSplitRows, buildUnifiedRows } from './diff-helpers'
 import {
+  ContextExpandRow,
   HunkHeaderText,
   SplitLineRow,
   STATUS_BADGE_CLASSES,
@@ -34,6 +40,7 @@ import {
   useSyncedCodeScroll,
 } from './diff-rows'
 import type { DiffViewMode } from './DiffViewerPane'
+import { useDiffContextExpand, useDiffFindController } from './useDiffEnhancements'
 import {
   imageFormatLabel,
   isImagePath,
@@ -54,12 +61,16 @@ export interface CommitDedicatedReviewViewProps {
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
   diffMode: DiffViewMode
+  ignoreWhitespace?: boolean
+  wordWrap?: boolean
   mode: CommitReviewDisplayMode
   fileIndex: number
   isVisible: boolean
   onModeChange: (mode: CommitReviewDisplayMode) => void
   onFileIndexChange: (index: number) => void
   onDiffModeChange: (mode: DiffViewMode) => void
+  onIgnoreWhitespaceChange?: (next: boolean) => void
+  onWordWrapChange?: (next: boolean) => void
   onSelectCommit: (commit: CommitSummary) => void
   onClose: () => void
   onCopyPath: (path: string) => void
@@ -120,12 +131,16 @@ export function CommitDedicatedReviewView({
   commitFiles,
   loadingCommitFiles,
   diffMode,
+  ignoreWhitespace: controlledIgnoreWhitespace,
+  wordWrap: controlledWordWrap,
   mode,
   fileIndex,
   isVisible,
   onModeChange,
   onFileIndexChange,
   onDiffModeChange,
+  onIgnoreWhitespaceChange,
+  onWordWrapChange,
   onSelectCommit,
   onClose,
   onCopyPath,
@@ -144,6 +159,14 @@ export function CommitDedicatedReviewView({
   const lineHeight = codeRowHeight(codeFontSize)
 
   const [drawerOpen, setDrawerOpen] = useState(true)
+  const [localIgnoreWhitespace, setLocalIgnoreWhitespace] = useState(false)
+  const [localWordWrap, setLocalWordWrap] = useState(false)
+  const ignoreWhitespace = controlledIgnoreWhitespace ?? localIgnoreWhitespace
+  const wordWrap = controlledWordWrap ?? localWordWrap
+  const handleIgnoreWhitespaceChange = onIgnoreWhitespaceChange ?? setLocalIgnoreWhitespace
+  const handleWordWrapChange = onWordWrapChange ?? setLocalWordWrap
+  const [allFindRequest, setAllFindRequest] = useState<{ seq: number } | null>(null)
+  const findReqSeqRef = useRef(0)
   const [compareMode, setCompareMode] = useImageCompareMode()
   const [svgSourceState, setSvgSourceState] = useState<{
     hash: string
@@ -191,7 +214,11 @@ export function CommitDedicatedReviewView({
     showImage && activeFile ? resolveCommitImageSources(activeFile, commit.hash) : null
   const canCompareImages = Boolean(imageSources?.before && imageSources?.after)
 
-  const { diffs, ensureLoaded, retryFile } = useCommitFileDiffs(repoPath, commit.hash)
+  const { diffs, ensureLoaded, retryFile } = useCommitFileDiffs(
+    repoPath,
+    commit.hash,
+    ignoreWhitespace,
+  )
 
   useEffect(() => {
     setAllModeActiveFileIndex(-1)
@@ -220,13 +247,41 @@ export function CommitDedicatedReviewView({
     [activeFile],
   )
 
+  const singleContextSource = useMemo(
+    () =>
+      activeFile && activeDiff
+        ? resolveCommitContextSource(commit.hash, commit.parents.length, activeFile, activeDiff)
+        : null,
+    [activeDiff, activeFile, commit.hash, commit.parents.length],
+  )
+  const expandResetKey = `${repoPath}\0${commit.hash}\0${ignoreWhitespace ? '1' : '0'}`
+  const { entries: singleExpandedEntries, expandGap: expandSingleGap } = useDiffContextExpand(
+    expandResetKey,
+    repoPath,
+  )
+  const singleExpandedContext = activeFile
+    ? (singleExpandedEntries.get(activeFile.path) ?? null)
+    : null
+
   const unifiedRows = useMemo(
-    () => (activeDiff && diffMode === 'unified' ? buildUnifiedRows(activeDiff) : []),
-    [activeDiff, diffMode],
+    () =>
+      activeDiff && diffMode === 'unified'
+        ? buildUnifiedRows(activeDiff, {
+            supportsContextExpand: Boolean(singleContextSource),
+            expandedContext: singleExpandedContext,
+          })
+        : [],
+    [activeDiff, diffMode, singleContextSource, singleExpandedContext],
   )
   const splitRows = useMemo(
-    () => (activeDiff && diffMode === 'split' ? buildSplitRows(activeDiff) : []),
-    [activeDiff, diffMode],
+    () =>
+      activeDiff && diffMode === 'split'
+        ? buildSplitRows(activeDiff, {
+            supportsContextExpand: Boolean(singleContextSource),
+            expandedContext: singleExpandedContext,
+          })
+        : [],
+    [activeDiff, diffMode, singleContextSource, singleExpandedContext],
   )
   const rowCount = diffMode === 'unified' ? unifiedRows.length : splitRows.length
 
@@ -235,14 +290,43 @@ export function CommitDedicatedReviewView({
     getScrollElement: () => singleScrollRef.current,
     estimateSize: (index) => {
       const row = diffMode === 'unified' ? unifiedRows[index] : splitRows[index]
-      return row?.type === 'hunk-header' ? 32 : lineHeight
+      if (!row) return lineHeight
+      if (row.type === 'hunk-header') return 32
+      if (row.type === 'context-expand') return 28
+      return lineHeight
     },
     overscan: 20,
   })
 
   useEffect(() => {
     singleVirtualizer.measure()
-  }, [singleVirtualizer, lineHeight])
+  }, [singleVirtualizer, lineHeight, wordWrap, diffMode, activeFile?.path, rowCount])
+
+  const canSearchSingleDiff = Boolean(
+    mode === 'single' &&
+      activeFile &&
+      activeDiff &&
+      !activeDiff.isBinary &&
+      !activeDiff.tooLarge &&
+      !showImage &&
+      rowCount > 0,
+  )
+  const singleFind = useDiffFindController({
+    diffMode,
+    unifiedRows,
+    splitRows,
+    resetKey: `${expandResetKey}\0${activeFile?.path ?? ''}`,
+    enabled: isVisible && canSearchSingleDiff,
+    scrollToRow: (rowIndex) => {
+      singleVirtualizer.scrollToIndex(rowIndex, { align: 'center' })
+    },
+  })
+
+  const findTooltip = appendShortcutHint(
+    t('diff.find.openTooltip'),
+    shortcuts.format('diffFind'),
+    locale,
+  )
 
   useEffect(() => {
     if (singleScrollRef.current) {
@@ -281,6 +365,10 @@ export function CommitDedicatedReviewView({
 
       if (event.key === 'Escape') {
         event.preventDefault()
+        if (mode === 'single' && singleFind.open) {
+          singleFind.closeFind()
+          return
+        }
         onClose()
         return
       }
@@ -343,6 +431,7 @@ export function CommitDedicatedReviewView({
     onSelectCommit,
     safeSingleIndex,
     shortcuts,
+    singleFind,
   ])
 
   const prevFileTooltip = appendShortcutHint(
@@ -451,6 +540,7 @@ export function CommitDedicatedReviewView({
                 </span>
               )
             )}
+            <DiffFileMetaBadges diff={activeDiff} />
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
@@ -541,7 +631,23 @@ export function CommitDedicatedReviewView({
 
         {/* 16px surface-raised Diff 审阅容器 */}
         <div className="flex min-h-0 flex-1 flex-col p-4">
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+          <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+            {singleFind.open && canSearchSingleDiff && (
+              <div className="absolute right-3 top-3 z-20">
+                <DiffFindBar
+                  query={singleFind.query}
+                  caseSensitive={singleFind.caseSensitive}
+                  activeIndex={singleFind.activeIndex}
+                  totalMatches={singleFind.totalMatches}
+                  focusToken={singleFind.focusToken}
+                  onQueryChange={singleFind.setQuery}
+                  onCaseSensitiveChange={singleFind.setCaseSensitive}
+                  onNext={singleFind.goNext}
+                  onPrev={singleFind.goPrev}
+                  onClose={singleFind.closeFind}
+                />
+              </div>
+            )}
             {showImage && imageSources ? (
               <ImageCompareCanvas
                 repoPath={repoPath}
@@ -609,12 +715,19 @@ export function CommitDedicatedReviewView({
             ) : (
               <div
                 ref={singleScrollRef}
-                className="min-h-0 flex-1 overflow-auto overscroll-contain"
+                className={cn(
+                  'min-h-0 flex-1 overscroll-contain',
+                  wordWrap ? 'overflow-x-hidden overflow-y-auto' : 'overflow-auto',
+                )}
               >
                 <div
                   className={cn(
                     'relative',
-                    diffMode === 'split' ? 'w-full min-w-[640px]' : 'min-w-full w-max',
+                    wordWrap
+                      ? 'w-full'
+                      : diffMode === 'split'
+                        ? 'w-full min-w-[640px]'
+                        : 'min-w-full w-max',
                   )}
                   style={{ height: `${singleVirtualizer.getTotalSize()}px` }}
                 >
@@ -622,6 +735,33 @@ export function CommitDedicatedReviewView({
                     if (diffMode === 'unified') {
                       const row = unifiedRows[vItem.index]
                       if (!row) return null
+                      if (row.type === 'context-expand') {
+                        return (
+                          <div
+                            key={row.key}
+                            style={{
+                              position: 'absolute',
+                              top: 0,
+                              left: 0,
+                              minWidth: '100%',
+                              height: `${vItem.size}px`,
+                              transform: `translateY(${vItem.start}px)`,
+                            }}
+                          >
+                            <ContextExpandRow
+                              gap={row.gap}
+                              onExpand={(gap, direction) =>
+                                void expandSingleGap({
+                                  fileKey: activeFile.path,
+                                  source: singleContextSource,
+                                  gap,
+                                  direction,
+                                })
+                              }
+                            />
+                          </div>
+                        )
+                      }
                       if (row.type === 'hunk-header') {
                         return (
                           <div
@@ -645,22 +785,58 @@ export function CommitDedicatedReviewView({
                       return (
                         <div
                           key={row.key}
+                          ref={wordWrap ? singleVirtualizer.measureElement : undefined}
+                          data-index={wordWrap ? vItem.index : undefined}
                           style={{
                             position: 'absolute',
                             top: 0,
                             left: 0,
+                            width: wordWrap ? '100%' : undefined,
                             minWidth: '100%',
-                            height: `${vItem.size}px`,
+                            height: wordWrap ? undefined : `${vItem.size}px`,
+                            minHeight: wordWrap ? `${lineHeight}px` : undefined,
                             transform: `translateY(${vItem.start}px)`,
                           }}
                         >
-                          <UnifiedLineRow row={row} language={language} />
+                          <UnifiedLineRow
+                            row={row}
+                            language={language}
+                            wordWrap={wordWrap}
+                            findHighlight={singleFind.getUnifiedHighlight(vItem.index)}
+                          />
                         </div>
                       )
                     }
 
                     const row = splitRows[vItem.index]
                     if (!row) return null
+                    if (row.type === 'context-expand') {
+                      return (
+                        <div
+                          key={row.key}
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            left: 0,
+                            width: '100%',
+                            height: `${vItem.size}px`,
+                            transform: `translateY(${vItem.start}px)`,
+                          }}
+                        >
+                          <ContextExpandRow
+                            gap={row.gap}
+                            onExpand={(gap, direction) =>
+                              void expandSingleGap({
+                                fileKey: activeFile.path,
+                                source: singleContextSource,
+                                gap,
+                                direction,
+                              })
+                            }
+                          />
+                        </div>
+                      )
+                    }
                     if (row.type === 'hunk-header') {
                       return (
                         <div
@@ -685,20 +861,30 @@ export function CommitDedicatedReviewView({
                     return (
                       <div
                         key={row.key}
-                        onWheel={(event) => handleCodeWheel(splitScrollKey, true, event)}
+                        ref={wordWrap ? singleVirtualizer.measureElement : undefined}
+                        data-index={wordWrap ? vItem.index : undefined}
+                        onWheel={
+                          wordWrap
+                            ? undefined
+                            : (event) => handleCodeWheel(splitScrollKey, true, event)
+                        }
                         style={{
                           position: 'absolute',
                           top: 0,
                           left: 0,
                           width: '100%',
-                          height: `${vItem.size}px`,
+                          height: wordWrap ? undefined : `${vItem.size}px`,
+                          minHeight: wordWrap ? `${lineHeight}px` : undefined,
                           transform: `translateY(${vItem.start}px)`,
                         }}
                       >
                         <SplitLineRow
                           row={row}
                           language={language}
-                          scrollInsideCell
+                          wordWrap={wordWrap}
+                          leftFindHighlight={singleFind.getSplitHighlight(vItem.index, 'left')}
+                          rightFindHighlight={singleFind.getSplitHighlight(vItem.index, 'right')}
+                          scrollInsideCell={!wordWrap}
                           codeScrollKey={splitScrollKey}
                           initialScrollLeft={getInitialScrollLeft(`${splitScrollKey}:L`)}
                           initialScrollLeftRight={getInitialScrollLeft(`${splitScrollKey}:R`)}
@@ -847,6 +1033,51 @@ export function CommitDedicatedReviewView({
               )
             })}
           </div>
+
+          <Tooltip content={t('diff.displayOptions.ignoreWhitespace')} side="bottom">
+            <Button
+              variant={ignoreWhitespace ? 'secondary' : 'ghost'}
+              size="sm"
+              aria-pressed={ignoreWhitespace}
+              aria-label={t('diff.displayOptions.ignoreWhitespace')}
+              onClick={() => handleIgnoreWhitespaceChange(!ignoreWhitespace)}
+              className="type-meta-mono h-7 px-2"
+            >
+              -w
+            </Button>
+          </Tooltip>
+
+          <Tooltip content={t('diff.displayOptions.wordWrap')} side="bottom">
+            <Button
+              variant={wordWrap ? 'secondary' : 'ghost'}
+              size="icon-sm"
+              aria-pressed={wordWrap}
+              aria-label={t('diff.displayOptions.wordWrap')}
+              onClick={() => handleWordWrapChange(!wordWrap)}
+              className="h-7 w-7"
+            >
+              <WrapText className="h-3.5 w-3.5" strokeWidth={1.65} />
+            </Button>
+          </Tooltip>
+
+          <Tooltip content={findTooltip} side="bottom">
+            <Button
+              variant={mode === 'single' && singleFind.open ? 'secondary' : 'ghost'}
+              size="icon-sm"
+              aria-label={findTooltip}
+              onClick={() => {
+                if (mode === 'single') {
+                  singleFind.openFind()
+                } else {
+                  findReqSeqRef.current += 1
+                  setAllFindRequest({ seq: findReqSeqRef.current })
+                }
+              }}
+              className="h-7 w-7"
+            >
+              <Search className="h-3.5 w-3.5" strokeWidth={1.65} />
+            </Button>
+          </Tooltip>
 
           <Tooltip content={toggleDrawerTooltip} side="bottom">
             <Button
@@ -1047,6 +1278,9 @@ export function CommitDedicatedReviewView({
             commitFiles={commitFiles}
             loadingCommitFiles={loadingCommitFiles}
             diffMode={diffMode}
+            ignoreWhitespace={ignoreWhitespace}
+            wordWrap={wordWrap}
+            findRequest={allFindRequest}
             isVisible={isVisible}
             onCopyPath={onCopyPath}
             onRevealPath={onRevealPath}

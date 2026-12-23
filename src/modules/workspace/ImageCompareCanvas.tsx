@@ -57,6 +57,7 @@ const SOURCE_LABELS: Record<FileBlobSource, string> = {
   worktree: 'WORKTREE',
   commit: 'COMMIT',
   parent: 'PARENT',
+  ref: 'REF',
   stash: 'STASH',
   'stash-parent': 'PARENT',
   'stash-untracked': 'UNTRACKED',

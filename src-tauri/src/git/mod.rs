@@ -2,6 +2,7 @@ pub mod blame;
 pub mod blob;
 pub mod branch;
 pub mod commit_ops;
+pub mod compare;
 pub mod conflict;
 pub mod diff;
 pub mod init_ignore;
@@ -28,7 +29,10 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::i18n::{pick, AppLocale, LocaleState};
-use blob::{BlobSource, MAX_BLOB_BYTES};
+use blob::{
+    slice_text_lines_range, BlobSource, ContextSliceError, FileLinesRangeResult, MAX_BLOB_BYTES,
+    MAX_CONTEXT_FILE_BYTES,
+};
 use branch::{
     parse_branches_output, parse_local_upstreams_output, parse_push_porcelain_output,
     parse_remote_branches_output, parse_rev_list_left_right_count, split_remote_branch_name,
@@ -46,6 +50,7 @@ use conflict::{
 use diff::{
     build_hunk_patch, build_untracked_file_diff, parse_unified_diff, FileDiff, MAX_DIFF_BYTES,
 };
+pub use compare::{CompareMode, CompareSummary};
 use log::{
     merge_numstat, parse_commit_files_z, parse_log_output, parse_numstat_z, validate_commit_hash,
     CommitFileChange, CommitLogPage, CommitSummary,
@@ -428,6 +433,18 @@ impl GitService {
         staged: bool,
         is_untracked: bool,
     ) -> Result<FileDiff, String> {
+        self.diff_file_with_options(repo_path, file_path, staged, is_untracked, false)
+            .await
+    }
+
+    pub async fn diff_file_with_options(
+        &self,
+        repo_path: &Path,
+        file_path: &str,
+        staged: bool,
+        is_untracked: bool,
+        ignore_whitespace: bool,
+    ) -> Result<FileDiff, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
 
@@ -451,6 +468,9 @@ impl GitService {
                     deletions: 0,
                     file_header: String::new(),
                     hunks: Vec::new(),
+                    old_mode: None,
+                    new_mode: None,
+                    eol_change: None,
                 });
             }
             let bytes = std::fs::read(&target).map_err(|err| match locale {
@@ -461,6 +481,9 @@ impl GitService {
         }
 
         let mut args = vec!["diff", "--no-ext-diff", "--no-color", "--unified=3"];
+        if ignore_whitespace {
+            args.push("-w");
+        }
         if staged {
             args.push("--cached");
         }
@@ -1822,6 +1845,17 @@ impl GitService {
         hash: &str,
         file_path: &str,
     ) -> Result<FileDiff, String> {
+        self.commit_diff_file_with_options(repo_path, hash, file_path, false)
+            .await
+    }
+
+    pub async fn commit_diff_file_with_options(
+        &self,
+        repo_path: &Path,
+        hash: &str,
+        file_path: &str,
+        ignore_whitespace: bool,
+    ) -> Result<FileDiff, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let trimmed_hash = hash.trim();
@@ -1832,27 +1866,97 @@ impl GitService {
             return Err(pick(locale, "文件路径不能为空", "File path cannot be empty").to_string());
         }
 
+        let mut args = vec![
+            "show",
+            "-m",
+            "--first-parent",
+            "--format=",
+            "--no-ext-diff",
+            "--no-color",
+            "--unified=3",
+        ];
+        if ignore_whitespace {
+            args.push("-w");
+        }
+        args.push(trimmed_hash);
+        args.push("--");
+        args.push(file_path);
+
         let raw_bytes = self
-            .run_git_raw(
-                Some(repo_path),
-                &[
-                    "show",
-                    "-m",
-                    "--first-parent",
-                    "--format=",
-                    "--no-ext-diff",
-                    "--no-color",
-                    "--unified=3",
-                    trimmed_hash,
-                    "--",
-                    file_path,
-                ],
-                None,
-                GIT_IO_TIMEOUT,
-            )
+            .run_git_raw(Some(repo_path), &args, None, GIT_IO_TIMEOUT)
             .await?;
         let raw_text = String::from_utf8_lossy(&raw_bytes);
         Ok(parse_unified_diff(&raw_text, file_path, false))
+    }
+
+    /// 按 1-indexed 闭区间读取只读上下文行（1 MB 与 200 行安全护栏）。
+    pub async fn read_file_lines_range(
+        &self,
+        repo_path: &Path,
+        file_path: &str,
+        source: &BlobSource,
+        start_line: u32,
+        end_line: u32,
+    ) -> Result<FileLinesRangeResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let target = self.resolve_safe_repo_subpath(repo_path, file_path)?;
+        let too_large = || {
+            pick(
+                locale,
+                "文件超过 1 MB，已跳过展开上下文",
+                "File exceeds 1 MB; context expansion skipped",
+            )
+            .to_string()
+        };
+
+        let bytes = match source.object_spec(file_path) {
+            None => {
+                let meta = std::fs::metadata(&target).map_err(|err| match locale {
+                    AppLocale::ZhCn => format!("读取文件信息失败: {err}"),
+                    AppLocale::En => format!("Failed to inspect file: {err}"),
+                })?;
+                if meta.len() > MAX_CONTEXT_FILE_BYTES as u64 {
+                    return Err(too_large());
+                }
+                std::fs::read(&target).map_err(|err| match locale {
+                    AppLocale::ZhCn => format!("读取文件内容失败: {err}"),
+                    AppLocale::En => format!("Failed to read file contents: {err}"),
+                })?
+            }
+            Some(spec) => {
+                let size_raw = self
+                    .run_git_raw_no_locks(
+                        Some(repo_path),
+                        &["cat-file", "-s", &spec],
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await?;
+                let size = String::from_utf8_lossy(&size_raw)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(u64::MAX);
+                if size > MAX_CONTEXT_FILE_BYTES as u64 {
+                    return Err(too_large());
+                }
+                self.run_git_raw_no_locks(
+                    Some(repo_path),
+                    &["cat-file", "blob", &spec],
+                    GIT_IO_TIMEOUT,
+                )
+                .await?
+            }
+        };
+
+        slice_text_lines_range(&bytes, start_line, end_line).map_err(|err| match err {
+            ContextSliceError::TooLarge => too_large(),
+            ContextSliceError::Binary => pick(
+                locale,
+                "二进制文件不支持展开上下文",
+                "Binary files do not support context expansion",
+            )
+            .to_string(),
+        })
     }
 
     /// 读取指定来源的文件原始字节（供图片预览），超过 32 MB 时拒绝读取。
@@ -4002,6 +4106,26 @@ impl GitService {
         is_untracked: bool,
         orig_path: Option<&str>,
     ) -> Result<FileDiff, String> {
+        self.stash_diff_file_with_options(
+            repo_path,
+            reference,
+            file_path,
+            is_untracked,
+            orig_path,
+            false,
+        )
+        .await
+    }
+
+    pub async fn stash_diff_file_with_options(
+        &self,
+        repo_path: &Path,
+        reference: &str,
+        file_path: &str,
+        is_untracked: bool,
+        orig_path: Option<&str>,
+        ignore_whitespace: bool,
+    ) -> Result<FileDiff, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let trimmed = reference.trim();
@@ -4043,6 +4167,9 @@ impl GitService {
                     deletions: 0,
                     file_header: String::new(),
                     hunks: Vec::new(),
+                    old_mode: None,
+                    new_mode: None,
+                    eol_change: None,
                 });
             }
             let bytes = self
@@ -4062,10 +4189,13 @@ impl GitService {
             "--no-color",
             "--unified=3",
             "-M",
-            base_ref.as_str(),
-            trimmed,
-            "--",
         ];
+        if ignore_whitespace {
+            args.push("-w");
+        }
+        args.push(base_ref.as_str());
+        args.push(trimmed);
+        args.push("--");
         if let Some(orig) = cleaned_orig {
             if orig != cleaned_path {
                 args.push(orig);
@@ -6847,6 +6977,65 @@ export function build(items: Item[]) {
             .unwrap();
         assert_eq!(root_diff.additions, 1);
         assert_eq!(root_diff.hunks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ignore_whitespace_diff_and_read_file_lines_range_work_together() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        let lines_content = (1..=30)
+            .map(|i| format!("let v_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(dir.path().join("code.rs"), &lines_content).unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let c1 = git.commit(dir.path(), "init code").await.unwrap();
+
+        let indented = lines_content.replace("let v_15 = 15;", "  let v_15 = 15;  ");
+        std::fs::write(dir.path().join("code.rs"), &indented).unwrap();
+
+        let full_diff = git
+            .diff_file_with_options(dir.path(), "code.rs", false, false, false)
+            .await
+            .unwrap();
+        assert_eq!(full_diff.hunks.len(), 1);
+
+        let no_ws_diff = git
+            .diff_file_with_options(dir.path(), "code.rs", false, false, true)
+            .await
+            .unwrap();
+        assert!(no_ws_diff.hunks.is_empty());
+
+        let range = git
+            .read_file_lines_range(
+                dir.path(),
+                "code.rs",
+                &BlobSource::Commit(c1.hash.clone()),
+                5,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(range.total_lines, 30);
+        assert_eq!(range.start_line, 5);
+        assert_eq!(range.end_line, 10);
+        assert_eq!(range.lines[0], "let v_5 = 5;");
+        assert_eq!(range.lines[5], "let v_10 = 10;");
+
+        let head_range = git
+            .read_file_lines_range(
+                dir.path(),
+                "code.rs",
+                &BlobSource::Ref("HEAD".to_string()),
+                1,
+                3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_range.lines.len(), 3);
     }
 
     #[tokio::test]

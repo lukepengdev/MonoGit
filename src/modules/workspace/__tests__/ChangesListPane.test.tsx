@@ -664,4 +664,175 @@ describe('ChangesListPane', () => {
     expect(continueBtnUnlocked?.hasAttribute('disabled')).toBe(false)
     expect(continueBtnUnlocked?.getAttribute('aria-disabled')).toBeNull()
   })
+
+  function getReactProps<T = Record<string, (...args: unknown[]) => unknown>>(
+    el: Element | null,
+  ): T | null {
+    if (!el) return null
+    const key = Object.keys(el).find((k) => k.startsWith('__reactProps$'))
+    return key ? (Reflect.get(el, key) as T) : null
+  }
+
+  it('filters files with search query, shows matched/total badge, and renders compressed directory tree with dir actions', () => {
+    const stageSpy = vi.fn()
+    const discardFilesSpy = vi.fn()
+    const toggleViewSpy = vi.fn()
+
+    renderPane({
+      viewMode: 'tree',
+      onViewModeChange: toggleViewSpy,
+      onStagePaths: stageSpy,
+      onRequestDiscardFiles: discardFilesSpy,
+      status: makeStatus({
+        unstaged: [
+          makeStatusFile('src/deep/nested/a.ts'),
+          makeStatusFile('src/deep/nested/b.ts'),
+          makeStatusFile('src/deep/nested/conflict.ts', { status: 'U' }),
+        ],
+      }),
+    })
+
+    // Compressed folder 'src/deep/nested' renders alongside directory stage/discard buttons
+    expect(container.textContent).toContain('src/deep/nested')
+
+    const findButtonByAria = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find(
+        (btn) => btn.getAttribute('aria-label') === label,
+      ) ?? null
+
+    const stageDirBtn = findButtonByAria('暂存目录')
+    expect(stageDirBtn).not.toBeNull()
+    act(() => {
+      getReactProps<{ onClick?: (e: { stopPropagation: () => void }) => void }>(
+        stageDirBtn,
+      )?.onClick?.({ stopPropagation: () => {} })
+    })
+    // Conflict file is excluded from directory stage
+    expect(stageSpy).toHaveBeenCalledWith(['src/deep/nested/a.ts', 'src/deep/nested/b.ts'])
+
+    const discardDirBtn = findButtonByAria('丢弃目录')
+    expect(discardDirBtn).not.toBeNull()
+    act(() => {
+      getReactProps<{ onClick?: (e: { stopPropagation: () => void }) => void }>(
+        discardDirBtn,
+      )?.onClick?.({ stopPropagation: () => {} })
+    })
+    expect(discardFilesSpy).toHaveBeenCalledTimes(1)
+    expect(discardFilesSpy.mock.calls[0]?.[0].map((f: StatusFile) => f.path)).toEqual([
+      'src/deep/nested/a.ts',
+      'src/deep/nested/b.ts',
+    ])
+
+    // Filter input updates matched/total ratio in header badge
+    const searchInput = container.querySelector('input')
+    expect(searchInput).not.toBeNull()
+    act(() => {
+      getReactProps<{ onChange?: (e: { target: { value: string } }) => void }>(
+        searchInput,
+      )?.onChange?.({ target: { value: 'a.ts' } })
+    })
+    expect(container.textContent).toContain('1/3')
+    expect(container.textContent).not.toContain('b.ts')
+
+    // Toggle flat mode callback
+    const flatToggle = findButtonByAria('切换至平铺列表')
+    expect(flatToggle).not.toBeNull()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(flatToggle)?.onClick?.()
+    })
+    expect(toggleViewSpy).toHaveBeenCalledWith('flat')
+  })
+
+  it('reveals multi-select batch bar at >= 2 selected items and clears cleanly', () => {
+    const stageSpy = vi.fn()
+    const stashPathsSpy = vi.fn()
+    const selectFileSpy = vi.fn()
+    const fileA = makeStatusFile('src/a.ts')
+    const fileB = makeStatusFile('src/b.ts')
+
+    renderPane({
+      selectedFile: fileA,
+      onSelectFile: selectFileSpy,
+      onStagePaths: stageSpy,
+      onRequestStashPaths: stashPathsSpy,
+      status: makeStatus({
+        unstaged: [fileA, fileB],
+      }),
+    })
+
+    // Single selection does not show batch bar
+    expect(container.textContent).not.toContain('已选')
+
+    const findButtonByAria = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find(
+        (btn) => btn.getAttribute('aria-label') === label,
+      ) ?? null
+
+    const buttons = Array.from(container.querySelectorAll('button'))
+    const fileBButton = buttons.find((btn) => (btn.textContent ?? '').includes('b.ts'))
+    expect(fileBButton).toBeDefined()
+
+    // Cmd/Ctrl + Click second item enters multi-select mode
+    act(() => {
+      getReactProps<{
+        onClick?: (e: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }) => void
+      }>(fileBButton ?? null)?.onClick?.({
+        metaKey: true,
+        ctrlKey: false,
+        shiftKey: false,
+      })
+    })
+
+    expect(container.textContent).toContain('已选 2 项')
+
+    const batchStageBtn = findButtonByAria('暂存')
+    expect(batchStageBtn).not.toBeNull()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(batchStageBtn)?.onClick?.()
+    })
+    expect(stageSpy).toHaveBeenCalledWith(['src/a.ts', 'src/b.ts'])
+
+    const clearBtn = findButtonByAria('清除')
+    expect(clearBtn).not.toBeNull()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(clearBtn)?.onClick?.()
+    })
+    expect(container.textContent).not.toContain('已选 2 项')
+  })
+
+  it('tracks initialDraft, calls onCommitDraftChange, and clears draft on normal commit', async () => {
+    const draftChangeSpy = vi.fn()
+    const commitSpy = vi.fn(async () => true)
+
+    renderPane({
+      repoPath: '/repos/MonoGit/wt-a',
+      initialDraft: 'wip: saved draft',
+      onCommitDraftChange: draftChangeSpy,
+      onCommit: commitSpy,
+      status: makeStatus({
+        staged: [makeStatusFile('src/staged.ts', { staged: true })],
+      }),
+    })
+
+    const textarea = container.querySelector('textarea')
+    expect(textarea).not.toBeNull()
+    expect((textarea as unknown as { value: string }).value).toBe('wip: saved draft')
+
+    act(() => {
+      getReactProps<{ onChange?: (e: { target: { value: string } }) => void }>(
+        textarea,
+      )?.onChange?.({ target: { value: 'feat: refined commit' } })
+    })
+    expect(draftChangeSpy).toHaveBeenCalledWith('/repos/MonoGit/wt-a', 'feat: refined commit')
+
+    const commitBtn = Array.from(container.querySelectorAll('button')).find((btn) =>
+      (btn.textContent ?? '').includes('提交到'),
+    )
+    expect(commitBtn).toBeDefined()
+    await act(async () => {
+      await getReactProps<{ onClick?: () => Promise<void> }>(commitBtn ?? null)?.onClick?.()
+    })
+    expect(commitSpy).toHaveBeenCalledWith('feat: refined commit')
+    expect(draftChangeSpy).toHaveBeenCalledWith('/repos/MonoGit/wt-a', '')
+  })
 })

@@ -11,8 +11,14 @@ const EMPTY_DIFF_MAP: ReadonlyMap<string, FileDiffState> = new Map()
  * - 切换提交时递增会话序号并清空缓存，丢弃过期返回
  * - 失败仅写入单文件错误态供原地重试，不弹全局 toast
  */
-export function useCommitFileDiffs(repoPath: string, commitHash: string | null) {
-  const commitKey = commitHash ? `${repoPath}\0${commitHash}` : ''
+export function useCommitFileDiffs(
+  repoPath: string,
+  commitHash: string | null,
+  ignoreWhitespace = false,
+) {
+  const commitKey = commitHash
+    ? `${repoPath}\0${commitHash}\0${ignoreWhitespace ? '1' : '0'}`
+    : ''
   const [store, setStore] = useState<{ key: string; map: Map<string, FileDiffState> }>(() => ({
     key: commitKey,
     map: new Map(),
@@ -51,7 +57,7 @@ export function useCommitFileDiffs(repoPath: string, commitHash: string | null) 
   }, [commitKey])
 
   const drainQueue = useCallback(
-    (seq: number, key: string, reqRepo: string, reqHash: string) => {
+    (seq: number, key: string, reqRepo: string, reqHash: string, noWs: boolean) => {
       while (inFlightRef.current < MAX_CONCURRENT_DIFFS && queueRef.current.length > 0) {
         if (sessionSeqRef.current !== seq) return
         const filePath = queueRef.current.shift()
@@ -59,7 +65,7 @@ export function useCommitFileDiffs(repoPath: string, commitHash: string | null) 
         queuedSetRef.current.delete(filePath)
         inFlightRef.current += 1
 
-        void repoCommitDiffFile(reqRepo, reqHash, filePath)
+        void repoCommitDiffFile(reqRepo, reqHash, filePath, noWs)
           .then((diff) => {
             if (sessionSeqRef.current !== seq) return
             const next = new Map(diffsRef.current)
@@ -77,7 +83,7 @@ export function useCommitFileDiffs(repoPath: string, commitHash: string | null) 
           .finally(() => {
             if (sessionSeqRef.current !== seq) return
             inFlightRef.current = Math.max(0, inFlightRef.current - 1)
-            drainQueue(seq, key, reqRepo, reqHash)
+            drainQueue(seq, key, reqRepo, reqHash, noWs)
           })
       }
     },
@@ -106,9 +112,9 @@ export function useCommitFileDiffs(repoPath: string, commitHash: string | null) 
       diffsRef.current = next
       setStore({ key: commitKey, map: next })
 
-      drainQueue(sessionSeqRef.current, commitKey, repoPath, commitHash)
+      drainQueue(sessionSeqRef.current, commitKey, repoPath, commitHash, ignoreWhitespace)
     },
-    [commitHash, commitKey, drainQueue, repoPath],
+    [commitHash, commitKey, drainQueue, ignoreWhitespace, repoPath],
   )
 
   const retryFile = useCallback(
@@ -125,9 +131,9 @@ export function useCommitFileDiffs(repoPath: string, commitHash: string | null) 
       diffsRef.current = next
       setStore({ key: commitKey, map: next })
 
-      drainQueue(sessionSeqRef.current, commitKey, repoPath, commitHash)
+      drainQueue(sessionSeqRef.current, commitKey, repoPath, commitHash, ignoreWhitespace)
     },
-    [commitHash, commitKey, drainQueue, repoPath],
+    [commitHash, commitKey, drainQueue, ignoreWhitespace, repoPath],
   )
 
   return {

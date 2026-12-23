@@ -701,7 +701,13 @@ describe('ChangesDedicatedReviewView', () => {
       await Promise.resolve()
     })
 
-    expect(mockedRepoDiffFile).toHaveBeenCalledWith('/repos/MonoGit', 'src/app.ts', false, false)
+    expect(mockedRepoDiffFile).toHaveBeenCalledWith(
+      '/repos/MonoGit',
+      'src/app.ts',
+      false,
+      false,
+      false,
+    )
   })
 
   it('displays StatusFile line stats immediately in header, drawer, group headers, and single bar before diff loads and updates by scope', () => {

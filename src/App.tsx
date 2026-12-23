@@ -44,6 +44,7 @@ import {
   isTauriRuntime,
   kvGet,
   kvSet,
+  onFlushDrafts,
   onOpenSettings,
   onRepoChanged,
   openDirectoryDialog,
@@ -130,6 +131,7 @@ import {
   type CommitOpResult,
   type CommitLogPage,
   type CommitSummary,
+  type CompareMode,
   type ConflictResolution,
   type DiffHunk,
   type FileDiff,
@@ -184,6 +186,27 @@ import {
   type CreateTagDialogRequest,
 } from '@/modules/workspace/TagDialogs'
 import { BranchPopover } from '@/modules/workspace/BranchPopover'
+import type { ChangeDirContextTarget } from '@/modules/workspace/ChangesListPane'
+import {
+  partitionDiscardFiles,
+  type ChangesViewMode,
+} from '@/modules/workspace/changes-tree-helpers'
+import {
+  CHANGES_VIEW_MODE_KV_KEY,
+  COMMIT_DRAFTS_KV_KEY,
+  flushCommitDraftsToKv,
+  getCommitDraftText,
+  mergeCommitDraftMaps,
+  parseChangesViewMode,
+  parseCommitDraftMap,
+  readInitialChangesViewMode,
+  readLocalCommitDrafts,
+  removeCommitDraft,
+  upsertCommitDraft,
+  writeLocalChangesViewMode,
+  writeLocalCommitDrafts,
+  type CommitDraftMap,
+} from '@/modules/workspace/commit-drafts'
 import { ChangesDedicatedReviewView } from '@/modules/workspace/ChangesDedicatedReviewView'
 import { markConflictFileOpenedExternally } from '@/modules/workspace/ConflictResolverCanvas'
 import {
@@ -203,6 +226,11 @@ import {
   CommitDedicatedReviewView,
   type CommitReviewDisplayMode,
 } from '@/modules/workspace/CommitDedicatedReviewView'
+import { CompareDedicatedReviewView } from '@/modules/workspace/CompareDedicatedReviewView'
+import {
+  resolveDefaultBaseBranch,
+  type CompareSessionState,
+} from '@/modules/workspace/compare-helpers'
 import type { DiffViewMode } from '@/modules/workspace/DiffViewerPane'
 import { FileHistoryDedicatedView } from '@/modules/workspace/FileHistoryDedicatedView'
 import {
@@ -252,7 +280,21 @@ import {
 import { formatWorktreeShortLabel } from '@/modules/workspace/worktree-helpers'
 
 const DIFF_MODE_STORAGE_KEY = 'monogit.diffMode'
+const DIFF_IGNORE_WS_STORAGE_KEY = 'monogit.diffIgnoreWhitespace'
+const DIFF_IGNORE_WS_KV_KEY = 'workspace.diffIgnoreWhitespace'
+const DIFF_WORD_WRAP_STORAGE_KEY = 'monogit.diffWordWrap'
+const DIFF_WORD_WRAP_KV_KEY = 'workspace.diffWordWrap'
 const HISTORY_PAGE_SIZE = 100
+
+function readInitialBoolStorage(key: string): boolean {
+  if (typeof window === 'undefined') return false
+  try {
+    const raw = localStorage.getItem(key)
+    return raw === '1' || raw === 'true'
+  } catch {
+    return false
+  }
+}
 
 function readInitialDiffMode(): DiffViewMode {
   if (typeof window === 'undefined') return 'unified'
@@ -317,6 +359,22 @@ function MonoGitWorkspace() {
   const [activeDiff, setActiveDiff] = useState<FileDiff | null>(null)
   const [loadingDiff, setLoadingDiff] = useState(false)
   const [diffMode, setDiffModeState] = useState<DiffViewMode>(readInitialDiffMode)
+  const [diffIgnoreWhitespace, setDiffIgnoreWhitespaceState] = useState<boolean>(() =>
+    readInitialBoolStorage(DIFF_IGNORE_WS_STORAGE_KEY),
+  )
+  const diffIgnoreWhitespaceRef = useRef<boolean>(diffIgnoreWhitespace)
+  diffIgnoreWhitespaceRef.current = diffIgnoreWhitespace
+  const [diffWordWrap, setDiffWordWrapState] = useState<boolean>(() =>
+    readInitialBoolStorage(DIFF_WORD_WRAP_STORAGE_KEY),
+  )
+  const [changesViewMode, setChangesViewModeState] = useState<ChangesViewMode>(
+    readInitialChangesViewMode,
+  )
+  const [commitDrafts, setCommitDrafts] = useState<CommitDraftMap>(readLocalCommitDrafts)
+  const commitDraftsRef = useRef<CommitDraftMap>(commitDrafts)
+  commitDraftsRef.current = commitDrafts
+  const draftLocalTimerRef = useRef<number | null>(null)
+  const draftKvTimerRef = useRef<number | null>(null)
   const [mutating, setMutating] = useState(false)
   const [committing, setCommitting] = useState(false)
   const [pendingDiscard, setPendingDiscard] = useState<PendingDiscard | null>(null)
@@ -445,6 +503,8 @@ function MonoGitWorkspace() {
     initialMode: FileHistoryDisplayMode
     initialRev: string | null
   } | null>(null)
+  const [compareSession, setCompareSession] = useState<CompareSessionState | null>(null)
+  const [compareBaseCommit, setCompareBaseCommit] = useState<CommitSummary | null>(null)
   const [changesReview, setChangesReview] = useState<{
     mode: ChangesReviewDisplayMode
     scope: ChangesReviewScope
@@ -530,6 +590,60 @@ function MonoGitWorkspace() {
     }
   }, [])
 
+  const handleChangesViewModeChange = useCallback((next: ChangesViewMode) => {
+    setChangesViewModeState(next)
+    writeLocalChangesViewMode(next)
+    void kvSet(CHANGES_VIEW_MODE_KV_KEY, next, true).catch(() => {})
+  }, [])
+
+  const flushDraftsNow = useCallback(() => {
+    if (draftLocalTimerRef.current !== null) {
+      window.clearTimeout(draftLocalTimerRef.current)
+      draftLocalTimerRef.current = null
+    }
+    if (draftKvTimerRef.current !== null) {
+      window.clearTimeout(draftKvTimerRef.current)
+      draftKvTimerRef.current = null
+    }
+    const pruned = writeLocalCommitDrafts(commitDraftsRef.current)
+    commitDraftsRef.current = pruned
+    void flushCommitDraftsToKv(pruned).catch(() => {})
+  }, [])
+
+  const handleCommitDraftChange = useCallback((repoPath: string, text: string) => {
+    const next =
+      text.trim().length > 0
+        ? upsertCommitDraft(commitDraftsRef.current, repoPath, text)
+        : removeCommitDraft(commitDraftsRef.current, repoPath)
+    if (next === commitDraftsRef.current) return
+    commitDraftsRef.current = next
+    setCommitDrafts(next)
+
+    if (draftLocalTimerRef.current === null) {
+      draftLocalTimerRef.current = window.setTimeout(() => {
+        draftLocalTimerRef.current = null
+        writeLocalCommitDrafts(commitDraftsRef.current)
+      }, 150)
+    }
+
+    if (draftKvTimerRef.current !== null) {
+      window.clearTimeout(draftKvTimerRef.current)
+    }
+    draftKvTimerRef.current = window.setTimeout(() => {
+      draftKvTimerRef.current = null
+      void flushCommitDraftsToKv(commitDraftsRef.current).catch(() => {})
+    }, 400)
+  }, [])
+
+  const clearCommitDraftFor = useCallback((repoPath: string) => {
+    const next = removeCommitDraft(commitDraftsRef.current, repoPath)
+    if (next === commitDraftsRef.current) return
+    commitDraftsRef.current = next
+    setCommitDrafts(next)
+    writeLocalCommitDrafts(next)
+    void flushCommitDraftsToKv(next).catch(() => {})
+  }, [])
+
   const refreshGitEnv = useCallback(async () => {
     setCheckingGit(true)
     try {
@@ -544,18 +658,62 @@ function MonoGitWorkspace() {
 
   const loadRepos = useCallback(async () => {
     try {
-      const [groupItems, list, storedTabs, storedPushRemotes, storedPullStrategies] =
-        await Promise.all([
-          repoGroupList(),
-          repoList(),
-          kvGet(REPO_TABS_KV_KEY).catch(() => null),
-          kvGet(PUSH_REMOTES_KV_KEY).catch(() => null),
-          kvGet(PULL_STRATEGY_KV_KEY).catch(() => null),
-        ])
+      const [
+        groupItems,
+        list,
+        storedTabs,
+        storedPushRemotes,
+        storedPullStrategies,
+        storedDrafts,
+        storedViewMode,
+        storedIgnoreWs,
+        storedWordWrap,
+      ] = await Promise.all([
+        repoGroupList(),
+        repoList(),
+        kvGet(REPO_TABS_KV_KEY).catch(() => null),
+        kvGet(PUSH_REMOTES_KV_KEY).catch(() => null),
+        kvGet(PULL_STRATEGY_KV_KEY).catch(() => null),
+        kvGet(COMMIT_DRAFTS_KV_KEY).catch(() => null),
+        kvGet(CHANGES_VIEW_MODE_KV_KEY).catch(() => null),
+        kvGet(DIFF_IGNORE_WS_KV_KEY).catch(() => null),
+        kvGet(DIFF_WORD_WRAP_KV_KEY).catch(() => null),
+      ])
       setGroups(groupItems)
       setRepos(list)
       setPushRemotesByRepo(parsePushRemotesMap(storedPushRemotes?.value))
       setPullStrategyByRepo(parsePullStrategyMap(storedPullStrategies?.value))
+      const mergedDrafts = mergeCommitDraftMaps(
+        mergeCommitDraftMaps(readLocalCommitDrafts(), commitDraftsRef.current),
+        parseCommitDraftMap(storedDrafts?.value),
+      )
+      commitDraftsRef.current = mergedDrafts
+      setCommitDrafts(mergedDrafts)
+      writeLocalCommitDrafts(mergedDrafts)
+      if (storedViewMode?.value) {
+        const nextMode = parseChangesViewMode(storedViewMode.value)
+        setChangesViewModeState(nextMode)
+        writeLocalChangesViewMode(nextMode)
+      }
+      if (storedIgnoreWs?.value !== undefined) {
+        const nextIgnoreWs = storedIgnoreWs.value === '1' || storedIgnoreWs.value === 'true'
+        diffIgnoreWhitespaceRef.current = nextIgnoreWs
+        setDiffIgnoreWhitespaceState(nextIgnoreWs)
+        try {
+          localStorage.setItem(DIFF_IGNORE_WS_STORAGE_KEY, nextIgnoreWs ? '1' : '0')
+        } catch {
+          // ignore storage errors
+        }
+      }
+      if (storedWordWrap?.value !== undefined) {
+        const nextWordWrap = storedWordWrap.value === '1' || storedWordWrap.value === 'true'
+        setDiffWordWrapState(nextWordWrap)
+        try {
+          localStorage.setItem(DIFF_WORD_WRAP_STORAGE_KEY, nextWordWrap ? '1' : '0')
+        } catch {
+          // ignore storage errors
+        }
+      }
       setRecentRepoIds((prev) => {
         const known = new Set(list.map((item) => item.id))
         const kept = prev.filter((id) => known.has(id))
@@ -580,7 +738,7 @@ function MonoGitWorkspace() {
   }, [])
 
   const loadDiffFor = useCallback(
-    async (repoPath: string, file: StatusFile | null) => {
+    async (repoPath: string, file: StatusFile | null, ignoreWhitespaceOverride?: boolean) => {
       const seq = ++diffReqSeq.current
       if (!file) {
         setActiveDiff(null)
@@ -594,6 +752,7 @@ function MonoGitWorkspace() {
           file.path,
           file.staged,
           !file.staged && file.status === '?',
+          ignoreWhitespaceOverride ?? diffIgnoreWhitespaceRef.current,
         )
         if (diffReqSeq.current === seq) {
           setActiveDiff(diff)
@@ -615,6 +774,37 @@ function MonoGitWorkspace() {
     },
     [t, toast],
   )
+
+  const handleDiffIgnoreWhitespaceChange = useCallback(
+    (next: boolean) => {
+      diffIgnoreWhitespaceRef.current = next
+      setDiffIgnoreWhitespaceState(next)
+      try {
+        localStorage.setItem(DIFF_IGNORE_WS_STORAGE_KEY, next ? '1' : '0')
+      } catch {
+        // ignore storage errors
+      }
+      void kvSet(DIFF_IGNORE_WS_KV_KEY, next ? '1' : '0', true).catch(() => {})
+      if (
+        effectiveRepoPathRef.current &&
+        selectedFileRef.current &&
+        !changesReviewOpenRef.current
+      ) {
+        void loadDiffFor(effectiveRepoPathRef.current, selectedFileRef.current, next)
+      }
+    },
+    [loadDiffFor],
+  )
+
+  const handleDiffWordWrapChange = useCallback((next: boolean) => {
+    setDiffWordWrapState(next)
+    try {
+      localStorage.setItem(DIFF_WORD_WRAP_STORAGE_KEY, next ? '1' : '0')
+    } catch {
+      // ignore storage errors
+    }
+    void kvSet(DIFF_WORD_WRAP_KV_KEY, next ? '1' : '0', true).catch(() => {})
+  }, [])
 
   const refreshRepoStatus = useCallback(
     async (
@@ -1294,6 +1484,8 @@ function MonoGitWorkspace() {
     setHistorySearchFilters(DEFAULT_HISTORY_SEARCH_FILTERS)
     historySearchFiltersRef.current = DEFAULT_HISTORY_SEARCH_FILTERS
     setFileHistoryView(null)
+    setCompareSession(null)
+    setCompareBaseCommit(null)
     setSelectedCommit(null)
     selectedCommitRef.current = null
     setHistoryScrollRequest(null)
@@ -1427,8 +1619,14 @@ function MonoGitWorkspace() {
         currentDiff &&
         currentDiff.path === targetFile.path &&
         currentDiff.staged === targetFile.staged
-          ? { file: targetFile, diff: currentDiff }
+          ? {
+              file: targetFile,
+              diff: currentDiff,
+              ignoreWhitespace: diffIgnoreWhitespaceRef.current,
+            }
           : null
+      setFileHistoryView(null)
+      setCompareSession(null)
       setStashReview(null)
       changesReviewOpenRef.current = true
       setChangesReview({
@@ -1815,6 +2013,11 @@ function MonoGitWorkspace() {
         } else {
           await repoDiscard(effectiveRepoPath, [file.path], [])
         }
+      } else if (pendingDiscard.type === 'files') {
+        const { trackedPaths, untrackedPaths } = partitionDiscardFiles(pendingDiscard.files)
+        if (trackedPaths.length > 0 || untrackedPaths.length > 0) {
+          await repoDiscard(effectiveRepoPath, trackedPaths, untrackedPaths)
+        }
       } else if (pendingDiscard.type === 'lines') {
         await repoApplyHunk(
           effectiveRepoPath,
@@ -1857,6 +2060,7 @@ function MonoGitWorkspace() {
       setCommitting(true)
       try {
         const result = await repoCommit(effectiveRepoPath, message)
+        clearCommitDraftFor(effectiveRepoPath)
         toast({
           title: t('workspace.toast.commitSuccess', { hash: result.hash }),
           variant: 'success',
@@ -1880,7 +2084,16 @@ function MonoGitWorkspace() {
         setCommitting(false)
       }
     },
-    [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
+    [
+      clearCommitDraftFor,
+      effectiveRepoPath,
+      loadBranches,
+      loadWorktrees,
+      refreshHistory,
+      refreshRepoStatus,
+      t,
+      toast,
+    ],
   )
 
   const handleCommitAmend = useCallback(
@@ -1889,6 +2102,7 @@ function MonoGitWorkspace() {
       setCommitting(true)
       try {
         const result = await repoCommitAmend(effectiveRepoPath, message)
+        clearCommitDraftFor(effectiveRepoPath)
         toast({
           title: t('workspace.toast.amendSuccess', { hash: result.hash }),
           variant: 'success',
@@ -1912,7 +2126,16 @@ function MonoGitWorkspace() {
         setCommitting(false)
       }
     },
-    [effectiveRepoPath, loadBranches, loadWorktrees, refreshHistory, refreshRepoStatus, t, toast],
+    [
+      clearCommitDraftFor,
+      effectiveRepoPath,
+      loadBranches,
+      loadWorktrees,
+      refreshHistory,
+      refreshRepoStatus,
+      t,
+      toast,
+    ],
   )
 
   const handleConfirmUndoLastCommit = useCallback(async (): Promise<boolean> => {
@@ -1976,6 +2199,7 @@ function MonoGitWorkspace() {
       setFocusedBranchKey(`${branch.isRemote ? 'r' : 'l'}:${branch.name}`)
       setHistoryReview(null)
       setFileHistoryView(null)
+      setCompareSession(null)
       setActiveView('history')
 
       const needsClearFilters = hasActiveHistoryFilters(historySearchFiltersRef.current)
@@ -2094,6 +2318,8 @@ function MonoGitWorkspace() {
 
   const handleInspectStash = useCallback((entry: StashEntry) => {
     setHistoryReview(null)
+    setFileHistoryView(null)
+    setCompareSession(null)
     changesReviewOpenRef.current = false
     setChangesReview(null)
     setStashReview({
@@ -3278,6 +3504,7 @@ function MonoGitWorkspace() {
     async (tag: TagInfo) => {
       setHistoryReview(null)
       setFileHistoryView(null)
+      setCompareSession(null)
       setActiveView('history')
       if (!effectiveRepoPath) return
       const repoPath = effectiveRepoPath
@@ -4371,6 +4598,7 @@ function MonoGitWorkspace() {
       clientX: number,
       clientY: number,
       triggerEl: HTMLElement | null,
+      selectedFiles?: StatusFile[],
     ) => {
       const pos = clampContextMenuPosition(
         clientX,
@@ -4383,6 +4611,33 @@ function MonoGitWorkspace() {
       setGitContextMenu({
         kind: 'change-file',
         file,
+        selectedFiles,
+        left: pos.left,
+        top: pos.top,
+        triggerEl,
+      })
+    },
+    [],
+  )
+
+  const openChangeDirContextMenu = useCallback(
+    (
+      dir: ChangeDirContextTarget,
+      clientX: number,
+      clientY: number,
+      triggerEl: HTMLElement | null,
+    ) => {
+      const pos = clampContextMenuPosition(
+        clientX,
+        clientY,
+        248,
+        280,
+        window.innerWidth,
+        window.innerHeight,
+      )
+      setGitContextMenu({
+        kind: 'change-dir',
+        dir,
         left: pos.left,
         top: pos.top,
         triggerEl,
@@ -4424,6 +4679,7 @@ function MonoGitWorkspace() {
   const handleOpenFileHistory = useCallback(
     (filePath: string, mode: FileHistoryDisplayMode, rev?: string | null) => {
       if (!effectiveRepoPath) return
+      setCompareSession(null)
       setStashReview(null)
       changesReviewOpenRef.current = false
       setChangesReview(null)
@@ -4441,6 +4697,7 @@ function MonoGitWorkspace() {
     async (hash: string) => {
       if (!effectiveRepoPath) return
       setFileHistoryView(null)
+      setCompareSession(null)
       setActiveView('history')
       let target = commitsRef.current.find((item) => item.hash === hash) ?? null
       if (!target) {
@@ -4455,6 +4712,48 @@ function MonoGitWorkspace() {
       setHistoryReview({ mode: 'single', fileIndex: 0 })
     },
     [effectiveRepoPath, selectCommitAndInspect],
+  )
+
+  const handleOpenCompareRefs = useCallback(
+    (baseRef: string, headRef: string, mode: CompareMode = 'three-dot') => {
+      if (!effectiveRepoPath) return
+      setFileHistoryView(null)
+      setStashReview(null)
+      changesReviewOpenRef.current = false
+      setChangesReview(null)
+      setHistoryReview(null)
+      setCompareSession({
+        baseRef,
+        headRef,
+        mode,
+        displayMode: 'single',
+      })
+    },
+    [effectiveRepoPath],
+  )
+
+  const handleCompareWorktree = useCallback(
+    (wt: WorktreeInfo) => {
+      const headRef = wt.branch || wt.head
+      const baseRef = resolveDefaultBaseBranch(branches, worktrees, headRef) ?? 'HEAD'
+      handleOpenCompareRefs(baseRef, headRef, 'three-dot')
+    },
+    [branches, handleOpenCompareRefs, worktrees],
+  )
+
+  const handleCompareCommits = useCallback(
+    (baseCommit: CommitSummary, headCommit: CommitSummary) => {
+      handleOpenCompareRefs(baseCommit.hash, headCommit.hash, 'two-dot')
+    },
+    [handleOpenCompareRefs],
+  )
+
+  const handleInspectCommitFromCompare = useCallback(
+    async (hash: string) => {
+      setCompareSession(null)
+      await handleInspectCommitFromFileHistory(hash)
+    },
+    [handleInspectCommitFromFileHistory],
   )
 
   const handleHistorySearchFiltersChange = useCallback(
@@ -5070,6 +5369,31 @@ function MonoGitWorkspace() {
     }
   }, [])
 
+  // 托盘退居后台、关闭窗口或退出前同步刷盘提交草稿
+  useEffect(() => {
+    let active = true
+    let unlisten: (() => void) | null = null
+    if (isTauriRuntime()) {
+      void onFlushDrafts(() => {
+        if (active) flushDraftsNow()
+      }).then((fn) => {
+        if (active) {
+          unlisten = fn
+        } else {
+          fn()
+        }
+      })
+    }
+    const handlePageHide = () => flushDraftsNow()
+    window.addEventListener('pagehide', handlePageHide)
+    return () => {
+      active = false
+      unlisten?.()
+      window.removeEventListener('pagehide', handlePageHide)
+      flushDraftsNow()
+    }
+  }, [flushDraftsNow])
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || isRecordingShortcut()) {
@@ -5115,6 +5439,7 @@ function MonoGitWorkspace() {
         setChangesReview(null)
         setStashReview(null)
         setFileHistoryView(null)
+        setCompareSession(null)
         setActiveView(view)
         if (showOverview && activeRepoId) {
           setTabs((prev) => openRepoTab(prev, activeRepoId))
@@ -5135,7 +5460,8 @@ function MonoGitWorkspace() {
         !stashReview &&
         !changesReview &&
         !historyReview &&
-        !fileHistoryView
+        !fileHistoryView &&
+        !compareSession
       ) {
         event.preventDefault()
         if (activeRepoChangeCount > 0) {
@@ -5187,6 +5513,7 @@ function MonoGitWorkspace() {
     activeRepoId,
     allRepoPaths,
     changesReview,
+    compareSession,
     effectiveRepoPath,
     fileHistoryView,
     handleInspectStash,
@@ -5617,7 +5944,10 @@ function MonoGitWorkspace() {
           isDetached: Boolean(status?.isDetached),
           activeWorktreePath: effectiveRepoPath,
           focusedBranchKey: activeView === 'history' ? focusedBranchKey : null,
-          onSelectView: setActiveView,
+          onSelectView: (view) => {
+            setCompareSession(null)
+            setActiveView(view)
+          },
           onFocusBranch: handleFocusBranch,
           onRequestSwitchBranch: handleRequestSwitchBranch,
           onRequestCreateBranch: () => setCreateBranchRequest({}),
@@ -5640,7 +5970,50 @@ function MonoGitWorkspace() {
         behind={status?.behind}
         headerActions={headerActions}
         dedicatedView={
-          fileHistoryView && effectiveRepoPath ? (
+          compareSession && effectiveRepoPath ? (
+            <CompareDedicatedReviewView
+              repoPath={effectiveRepoPath}
+              baseRef={compareSession.baseRef}
+              headRef={compareSession.headRef}
+              mode={compareSession.mode}
+              displayMode={compareSession.displayMode}
+              branches={branches}
+              currentBranchLabel={branchLabel ?? 'HEAD'}
+              isDetached={Boolean(status?.isDetached)}
+              hasInProgressOp={hasInProgressOp}
+              mutating={mutating}
+              diffMode={diffMode}
+              ignoreWhitespace={diffIgnoreWhitespace}
+              wordWrap={diffWordWrap}
+              viewMode={changesViewMode}
+              isVisible={!showOverview && !switcherOpen}
+              onRefsChange={(nextBase, nextHead, nextMode) =>
+                setCompareSession((prev) =>
+                  prev
+                    ? { ...prev, baseRef: nextBase, headRef: nextHead, mode: nextMode }
+                    : {
+                        baseRef: nextBase,
+                        headRef: nextHead,
+                        mode: nextMode,
+                        displayMode: 'single',
+                      },
+                )
+              }
+              onDisplayModeChange={(displayMode) =>
+                setCompareSession((prev) => (prev ? { ...prev, displayMode } : null))
+              }
+              onDiffModeChange={setDiffMode}
+              onIgnoreWhitespaceChange={handleDiffIgnoreWhitespaceChange}
+              onWordWrapChange={handleDiffWordWrapChange}
+              onViewModeChange={handleChangesViewModeChange}
+              onClose={() => setCompareSession(null)}
+              onInspectCommit={(hash) => void handleInspectCommitFromCompare(hash)}
+              onRequestMerge={(target) => openMergeDialog(target)}
+              onRequestRebase={setRebaseTarget}
+              onCopyPath={(path) => void handleCopyPath(path)}
+              onRevealPath={(path) => void handleRevealPath(path)}
+            />
+          ) : fileHistoryView && effectiveRepoPath ? (
             <FileHistoryDedicatedView
               repoPath={effectiveRepoPath}
               filePath={fileHistoryView.filePath}
@@ -5669,6 +6042,8 @@ function MonoGitWorkspace() {
               stashFiles={stashFiles}
               loadingStashFiles={loadingStashFiles}
               diffMode={diffMode}
+              ignoreWhitespace={diffIgnoreWhitespace}
+              wordWrap={diffWordWrap}
               fileIndex={stashReview?.fileIndex ?? 0}
               isVisible={!showOverview && !switcherOpen}
               mutating={mutating}
@@ -5684,6 +6059,8 @@ function MonoGitWorkspace() {
                 )
               }
               onDiffModeChange={setDiffMode}
+              onIgnoreWhitespaceChange={handleDiffIgnoreWhitespaceChange}
+              onWordWrapChange={handleDiffWordWrapChange}
               onSelectStash={(nextEntry) =>
                 setStashReview({
                   hash: nextEntry.hash,
@@ -5708,10 +6085,16 @@ function MonoGitWorkspace() {
               loadingStatus={loadingStatus}
               mutating={mutating}
               diffMode={diffMode}
+              ignoreWhitespace={diffIgnoreWhitespace}
+              wordWrap={diffWordWrap}
               mode={changesReview.mode}
               scope={changesReview.scope}
               activeFileKey={changesReview.fileKey}
               seedDiff={changesReview.seedDiff}
+              viewMode={changesViewMode}
+              onViewModeChange={handleChangesViewModeChange}
+              onIgnoreWhitespaceChange={handleDiffIgnoreWhitespaceChange}
+              onWordWrapChange={handleDiffWordWrapChange}
               isVisible={!showOverview && !switcherOpen}
               onModeChange={(mode) =>
                 setChangesReview((prev) =>
@@ -5773,6 +6156,8 @@ function MonoGitWorkspace() {
               commitFiles={commitFiles}
               loadingCommitFiles={loadingCommitFiles}
               diffMode={diffMode}
+              ignoreWhitespace={diffIgnoreWhitespace}
+              wordWrap={diffWordWrap}
               mode={historyReview.mode}
               fileIndex={historyReview.fileIndex}
               isVisible={!showOverview && !switcherOpen}
@@ -5785,6 +6170,8 @@ function MonoGitWorkspace() {
                 )
               }
               onDiffModeChange={setDiffMode}
+              onIgnoreWhitespaceChange={handleDiffIgnoreWhitespaceChange}
+              onWordWrapChange={handleDiffWordWrapChange}
               onSelectCommit={handleSelectCommit}
               onClose={() => setHistoryReview(null)}
               onCopyPath={(path) => void handleCopyPath(path)}
@@ -5814,6 +6201,8 @@ function MonoGitWorkspace() {
           activeDiff={activeDiff}
           loadingDiff={loadingDiff}
           diffMode={diffMode}
+          diffIgnoreWhitespace={diffIgnoreWhitespace}
+          diffWordWrap={diffWordWrap}
           pendingDiscard={pendingDiscard}
           stashes={stashes}
           pendingDropStash={pendingDropStash}
@@ -5837,6 +6226,7 @@ function MonoGitWorkspace() {
             !switcherOpen &&
             changesReview === null &&
             stashReview === null &&
+            compareSession === null &&
             activeView === 'changes'
           }
           historyShortcutsEnabled={
@@ -5844,12 +6234,14 @@ function MonoGitWorkspace() {
             !switcherOpen &&
             historyReview === null &&
             fileHistoryView === null &&
+            compareSession === null &&
             activeView === 'history'
           }
           historyVisible={
             !showOverview &&
             historyReview === null &&
             fileHistoryView === null &&
+            compareSession === null &&
             activeView === 'history'
           }
           onOpenRepo={() => void handleOpenRepo()}
@@ -5858,6 +6250,8 @@ function MonoGitWorkspace() {
           onRefreshStatus={() => effectiveRepoPath && void refreshRepoStatus(effectiveRepoPath)}
           onSelectFile={handleSelectFile}
           onDiffModeChange={setDiffMode}
+          onDiffIgnoreWhitespaceChange={handleDiffIgnoreWhitespaceChange}
+          onDiffWordWrapChange={handleDiffWordWrapChange}
           onOpenChangesReview={handleOpenChangesReview}
           onOpenHistoryReview={(mode, fileIndex) => {
             setStashReview(null)
@@ -5866,6 +6260,14 @@ function MonoGitWorkspace() {
           onStagePaths={(paths) => void handleStagePaths(paths)}
           onUnstagePaths={(paths) => void handleUnstagePaths(paths)}
           onRequestDiscardFile={(file) => setPendingDiscard({ type: 'file', file })}
+          onRequestDiscardFiles={(files, label) =>
+            setPendingDiscard({ type: 'files', files, label })
+          }
+          onRequestStashPaths={(paths) => setCreateStashRequest({ paths })}
+          changesViewMode={changesViewMode}
+          onChangesViewModeChange={handleChangesViewModeChange}
+          initialCommitDraft={getCommitDraftText(commitDrafts, effectiveRepoPath)}
+          onCommitDraftChange={handleCommitDraftChange}
           onStageHunk={(diff, hunk) => void handleStageHunk(diff, hunk)}
           onUnstageHunk={(diff, hunk) => void handleUnstageHunk(diff, hunk)}
           onRequestDiscardHunk={(diff, hunk) => setPendingDiscard({ type: 'hunk', diff, hunk })}
@@ -5888,6 +6290,7 @@ function MonoGitWorkspace() {
           onRequestCreateStash={() => setCreateStashRequest({})}
           onInspectLatestStash={handleInspectLatestStash}
           onOpenChangeFileMenu={openChangeFileContextMenu}
+          onOpenChangeDirMenu={openChangeDirContextMenu}
           onConfirmDropStash={handleConfirmDropStash}
           onCancelDropStash={() => setPendingDropStash(null)}
           onRequestAbortOperation={(kind) => setPendingAbortOp(kind)}
@@ -5922,6 +6325,8 @@ function MonoGitWorkspace() {
           onHistorySearchFiltersChange={handleHistorySearchFiltersChange}
           onOpenFileHistory={handleOpenFileHistory}
           onOpenCommitFileMenu={openCommitFileContextMenu}
+          onCompareCommits={handleCompareCommits}
+          onCompareWorktree={handleCompareWorktree}
         />
       </AppShell>
 
@@ -5987,6 +6392,8 @@ function MonoGitWorkspace() {
         onRequestClearStashes={() => setPendingClearStashes(true)}
         onStageFile={(path) => void handleStagePaths([path])}
         onUnstageFile={(path) => void handleUnstagePaths([path])}
+        onStagePaths={(paths) => void handleStagePaths(paths)}
+        onUnstagePaths={(paths) => void handleUnstagePaths(paths)}
         onRequestStashFile={(file) =>
           setCreateStashRequest({
             paths:
@@ -5995,12 +6402,17 @@ function MonoGitWorkspace() {
                 : [file.path],
           })
         }
+        onRequestStashPaths={(paths) => setCreateStashRequest({ paths })}
         onRequestIgnoreFile={(file) => setGitignoreTargetFile(file)}
         onRequestDiscardFile={(file) => setPendingDiscard({ type: 'file', file })}
+        onRequestDiscardFiles={(files, label) =>
+          setPendingDiscard({ type: 'files', files, label })
+        }
         onCopyFilePath={(path) => void handleCopyPath(path)}
         onRevealFilePath={(path) => void handleRevealPath(path)}
         onOpenFileHistory={handleOpenFileHistory}
         onOpenCommitFileReview={(fileIndex) => {
+          setCompareSession(null)
           setStashReview(null)
           setFileHistoryView(null)
           setHistoryReview({ mode: 'single', fileIndex })
@@ -6016,6 +6428,9 @@ function MonoGitWorkspace() {
           void handleOpenInEditor(absPath)
         }}
         onOpenInTerminal={(dirPath) => void handleOpenInTerminal(dirPath)}
+        onRequestCompareRefs={handleOpenCompareRefs}
+        compareBaseCommit={compareBaseCommit}
+        onSetCompareBaseCommit={setCompareBaseCommit}
       />
 
       <CreateStashDialog

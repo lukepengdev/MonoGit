@@ -11,6 +11,7 @@ export type ShortcutScope =
   | 'history'
   | 'history-review'
   | 'review'
+  | 'diff'
   | 'image'
   | 'settings'
 
@@ -34,6 +35,7 @@ export type ShortcutId =
   | 'reviewToggleDrawer'
   | 'reviewNextFile'
   | 'reviewPrevFile'
+  | 'diffFind'
   | 'imagePrev'
   | 'imageNext'
   | 'settingsSearch'
@@ -260,6 +262,14 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     requireModifier: true,
     defaultBinding: { mod: true, key: 'F' },
     labelKey: 'shortcuts.action.settingsSearch',
+  },
+  {
+    id: 'diffFind',
+    group: 'history',
+    scope: 'diff',
+    requireModifier: true,
+    defaultBinding: { mod: true, key: 'F' },
+    labelKey: 'shortcuts.action.diffFind',
   },
 ]
 
@@ -583,11 +593,12 @@ export function validateShortcutBinding(
 }
 
 const OVERLAPPING_SCOPES: Record<ShortcutScope, readonly ShortcutScope[]> = {
-  global: ['global', 'changes-input', 'history', 'history-review', 'review', 'image', 'settings'],
+  global: ['global', 'changes-input', 'history', 'history-review', 'review', 'diff', 'image', 'settings'],
   'changes-input': ['global', 'changes-input'],
   history: ['global', 'history', 'history-review'],
-  'history-review': ['global', 'history', 'history-review', 'review', 'image'],
-  review: ['global', 'history-review', 'review', 'image'],
+  'history-review': ['global', 'history', 'history-review', 'review', 'diff', 'image'],
+  review: ['global', 'history-review', 'review', 'diff', 'image'],
+  diff: ['global', 'history-review', 'review', 'diff'],
   image: ['global', 'history-review', 'review', 'image'],
   settings: ['global', 'settings'],
 }

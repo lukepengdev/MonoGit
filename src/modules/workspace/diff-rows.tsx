@@ -6,14 +6,26 @@ import {
   type RefObject,
   type WheelEvent,
 } from 'react'
-import { Check } from 'lucide-react'
+import { Check, ChevronDown, ChevronUp, ChevronsUpDown, Loader2 } from 'lucide-react'
 import { Button, CapsuleBadge, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type { DiffHunk, DiffLineKind, FileDiff, StatusFile } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import {
+  CONTEXT_EXPAND_ALL_THRESHOLD,
+  CONTEXT_EXPAND_STEP,
+  type ContextGapControl,
+} from './diff-context-expand'
 import type { SplitCell, SplitRow, UnifiedRow, WordSegment } from './diff-helpers'
 import type { HunkSelectionStats } from './diff-line-patch'
+import { findMatchesInText, type TextMatchRange } from './diff-search'
 import { highlightCodeLine } from './syntax'
+
+export interface DiffFindHighlightOptions {
+  query: string
+  caseSensitive: boolean
+  activeRange?: TextMatchRange | null
+}
 
 export interface DiffLineSelectionControl {
   /** 是否启用行级勾选（只读/未跟踪/冲突 Diff 保持 false，零布局变化） */
@@ -42,6 +54,7 @@ export interface WorkingHunkHeaderRowProps {
   hunk: DiffHunk
   file: Pick<StatusFile, 'path' | 'origPath' | 'status' | 'staged'>
   readOnly?: boolean
+  patchLocked?: boolean
   mutating: boolean
   borderTop?: boolean
   borderBottom?: boolean
@@ -72,13 +85,55 @@ export const STATUS_BADGE_CLASSES: Record<string, string> = {
   '?': 'text-[var(--text-tertiary)]',
 }
 
-/** 渲染单行代码内容，优先展示词级增删高亮，否则回退为轻量离线语法着色 */
+/** 渲染单行代码内容，优先高亮查找命中，其次展示词级增删高亮与轻量离线语法着色 */
 export function renderCodeContent(
   content: string,
   kind: DiffLineKind,
   language: string | null,
   segments?: readonly WordSegment[],
+  findHighlight?: DiffFindHighlightOptions | null,
 ) {
+  if (findHighlight?.query) {
+    const hits = findMatchesInText(
+      content,
+      findHighlight.query,
+      findHighlight.caseSensitive,
+    )
+    if (hits.length > 0) {
+      const nodes: ReactNode[] = []
+      let cursor = 0
+      for (let i = 0; i < hits.length; i += 1) {
+        const hit = hits[i]
+        if (hit.start > cursor) {
+          nodes.push(<span key={`t-${i}-${cursor}`}>{content.slice(cursor, hit.start)}</span>)
+        }
+        const isActive = Boolean(
+          findHighlight.activeRange &&
+            findHighlight.activeRange.start === hit.start &&
+            findHighlight.activeRange.end === hit.end,
+        )
+        nodes.push(
+          <mark
+            key={`m-${i}-${hit.start}`}
+            className={cn(
+              'rounded-[var(--radius-2xs)] text-inherit',
+              isActive
+                ? 'bg-[var(--diff-find-active)] font-medium'
+                : 'bg-[var(--diff-find-hit)]',
+            )}
+          >
+            {content.slice(hit.start, hit.end)}
+          </mark>,
+        )
+        cursor = hit.end
+      }
+      if (cursor < content.length) {
+        nodes.push(<span key={`tail-${cursor}`}>{content.slice(cursor)}</span>)
+      }
+      return <span className="mono-code">{nodes}</span>
+    }
+  }
+
   if (segments && segments.some((seg) => seg.emphasized)) {
     const wordClass =
       kind === 'add'
@@ -114,6 +169,7 @@ export function renderCodeContent(
 
 function SyncedCodeBox({
   className,
+  wordWrap = false,
   scrollInsideCell,
   codeScrollKey,
   initialScrollLeft = 0,
@@ -121,18 +177,27 @@ function SyncedCodeBox({
   children,
 }: CodeScrollSyncProps & {
   className: string
+  wordWrap?: boolean
   children: ReactNode
 }) {
   const ref = useRef<HTMLDivElement>(null)
 
   useLayoutEffect(() => {
     const el = ref.current
-    if (!scrollInsideCell || !el) return
+    if (!scrollInsideCell || wordWrap || !el) return
     const target = Math.min(initialScrollLeft, Math.max(0, el.scrollWidth - el.clientWidth))
     if (Math.abs(el.scrollLeft - target) >= 1) {
       el.scrollLeft = target
     }
-  }, [scrollInsideCell, codeScrollKey, initialScrollLeft])
+  }, [scrollInsideCell, wordWrap, codeScrollKey, initialScrollLeft])
+
+  if (wordWrap) {
+    return (
+      <div className="type-code min-w-0 flex-1 whitespace-pre-wrap break-words py-0.5 pr-4 text-[var(--text-primary)]">
+        {children}
+      </div>
+    )
+  }
 
   if (!scrollInsideCell) {
     return <div className={className}>{children}</div>
@@ -327,11 +392,83 @@ function LineSelectCheckbox({
   )
 }
 
+/** 上下文按需展开交互行（28px 高），支持 ↑ +20 / 展开全部 / ↓ +20 */
+export function ContextExpandRow({
+  gap,
+  onExpand,
+}: {
+  gap: ContextGapControl
+  onExpand: (gap: ContextGapControl, direction: 'up' | 'down' | 'all') => void
+}) {
+  const { t } = useI18n()
+  const stepCount =
+    gap.hiddenCount !== null ? Math.min(CONTEXT_EXPAND_STEP, gap.hiddenCount) : CONTEXT_EXPAND_STEP
+  const canExpandAll =
+    gap.hiddenCount !== null &&
+    gap.hiddenCount > 0 &&
+    gap.hiddenCount <= CONTEXT_EXPAND_ALL_THRESHOLD
+
+  const btnClass =
+    'type-meta focus-ring inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-[var(--radius-xs)] px-2 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50'
+
+  return (
+    <div className="flex h-7 items-center justify-between gap-2 border-y border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3">
+      <div className="flex items-center gap-1">
+        {gap.loading ? (
+          <span className="type-meta flex items-center gap-1.5 text-[var(--text-tertiary)]">
+            <Loader2 className="h-3 w-3 animate-spin" strokeWidth={1.75} />
+            <span>{t('diff.contextExpand.loading')}</span>
+          </span>
+        ) : (
+          <>
+            {gap.canExpandUp && (
+              <button
+                type="button"
+                onClick={() => onExpand(gap, 'up')}
+                className={btnClass}
+              >
+                <ChevronUp className="h-3 w-3" strokeWidth={1.75} />
+                <span>{t('diff.contextExpand.up', { count: stepCount })}</span>
+              </button>
+            )}
+            {canExpandAll && gap.hiddenCount !== null && (
+              <button
+                type="button"
+                onClick={() => onExpand(gap, 'all')}
+                className={btnClass}
+              >
+                <ChevronsUpDown className="h-3 w-3" strokeWidth={1.75} />
+                <span>{t('diff.contextExpand.all', { count: gap.hiddenCount })}</span>
+              </button>
+            )}
+            {gap.canExpandDown && (
+              <button
+                type="button"
+                onClick={() => onExpand(gap, 'down')}
+                className={btnClass}
+              >
+                <ChevronDown className="h-3 w-3" strokeWidth={1.75} />
+                <span>{t('diff.contextExpand.down', { count: stepCount })}</span>
+              </button>
+            )}
+          </>
+        )}
+      </div>
+
+      {gap.error && (
+        <span className="type-meta truncate text-[var(--danger)]">{gap.error}</span>
+      )}
+    </div>
+  )
+}
+
 /** 统一视图（Unified）单行渲染 */
 export function UnifiedLineRow({
   row,
   language,
   lineSelection,
+  wordWrap = false,
+  findHighlight,
   scrollInsideCell = false,
   codeScrollKey,
   initialScrollLeft,
@@ -340,10 +477,12 @@ export function UnifiedLineRow({
   row: Extract<UnifiedRow, { type: 'line' }>
   language: string | null
   lineSelection?: DiffLineSelectionControl
+  wordWrap?: boolean
+  findHighlight?: DiffFindHighlightOptions | null
 }) {
   const { t } = useI18n()
   const { rowBg, marker, markerColor } = lineVisuals(row.kind)
-  const selectionEnabled = Boolean(lineSelection?.enabled)
+  const selectionEnabled = Boolean(lineSelection?.enabled) && !row.isExpandedContext
   const isChangeLine = row.kind === 'add' || row.kind === 'delete'
   const isSelected = selectionEnabled && isChangeLine && Boolean(lineSelection?.selected)
   const showCheckbox =
@@ -353,30 +492,53 @@ export function UnifiedLineRow({
     lineNumberForAria !== null
       ? t('workspace.diff.selectLineAria', { line: lineNumberForAria })
       : t('workspace.diff.selectLineFallbackAria')
+  const gutterAlign = wordWrap ? 'items-start pt-[3px]' : 'items-center'
 
   if (!selectionEnabled) {
     return (
-      <div className={cn('flex h-full items-stretch', rowBg)}>
-        <span className="type-meta-mono flex w-[46px] shrink-0 select-none items-center justify-end bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
+      <div
+        className={cn(
+          'flex items-stretch',
+          wordWrap ? 'min-h-full' : 'h-full',
+          rowBg,
+          row.isExpandedContext && 'opacity-80',
+        )}
+      >
+        <span
+          className={cn(
+            'type-meta-mono flex w-[46px] shrink-0 select-none justify-end bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]',
+            gutterAlign,
+          )}
+        >
           {row.oldLine ?? ''}
         </span>
-        <span className="type-meta-mono flex w-[46px] shrink-0 select-none items-center justify-end border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
+        <span
+          className={cn(
+            'type-meta-mono flex w-[46px] shrink-0 select-none justify-end border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]',
+            gutterAlign,
+          )}
+        >
           {row.newLine ?? ''}
         </span>
         <span
           aria-hidden="true"
-          className={cn('type-code flex w-6 shrink-0 select-none items-center justify-center', markerColor)}
+          className={cn(
+            'type-code flex w-6 shrink-0 select-none justify-center',
+            gutterAlign,
+            markerColor,
+          )}
         >
           {marker}
         </span>
         <SyncedCodeBox
+          wordWrap={wordWrap}
           scrollInsideCell={scrollInsideCell}
           codeScrollKey={codeScrollKey}
           initialScrollLeft={initialScrollLeft}
           onCodeScroll={onCodeScroll}
           className="type-code flex min-w-0 flex-1 items-center whitespace-pre pr-4 text-[var(--text-primary)]"
         >
-          {renderCodeContent(row.content, row.kind, language, row.segments)}
+          {renderCodeContent(row.content, row.kind, language, row.segments, findHighlight)}
         </SyncedCodeBox>
       </div>
     )
@@ -386,7 +548,8 @@ export function UnifiedLineRow({
     <div
       data-diff-line-selected={isSelected ? 'true' : undefined}
       className={cn(
-        'group/diff-line relative flex h-full items-stretch',
+        'group/diff-line relative flex items-stretch',
+        wordWrap ? 'min-h-full' : 'h-full',
         isSelected ? 'bg-[var(--selected-strong)]' : rowBg,
       )}
     >
@@ -414,7 +577,12 @@ export function UnifiedLineRow({
           isChangeLine && !lineSelection?.disabled && 'cursor-pointer',
         )}
       >
-        <span className="flex w-6 shrink-0 items-center justify-center bg-[var(--surface-raised)] pl-1">
+        <span
+          className={cn(
+            'flex w-6 shrink-0 justify-center bg-[var(--surface-raised)] pl-1',
+            gutterAlign,
+          )}
+        >
           {isChangeLine && (
             <LineSelectCheckbox
               checked={isSelected}
@@ -426,27 +594,42 @@ export function UnifiedLineRow({
             />
           )}
         </span>
-        <span className="type-meta-mono flex w-[42px] shrink-0 items-center justify-end bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
+        <span
+          className={cn(
+            'type-meta-mono flex w-[42px] shrink-0 justify-end bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]',
+            gutterAlign,
+          )}
+        >
           {row.oldLine ?? ''}
         </span>
-        <span className="type-meta-mono flex w-[42px] shrink-0 items-center justify-end border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
+        <span
+          className={cn(
+            'type-meta-mono flex w-[42px] shrink-0 justify-end border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]',
+            gutterAlign,
+          )}
+        >
           {row.newLine ?? ''}
         </span>
         <span
           aria-hidden="true"
-          className={cn('type-code flex w-6 shrink-0 items-center justify-center', markerColor)}
+          className={cn(
+            'type-code flex w-6 shrink-0 justify-center',
+            gutterAlign,
+            markerColor,
+          )}
         >
           {marker}
         </span>
       </div>
       <SyncedCodeBox
+        wordWrap={wordWrap}
         scrollInsideCell={scrollInsideCell}
         codeScrollKey={codeScrollKey}
         initialScrollLeft={initialScrollLeft}
         onCodeScroll={onCodeScroll}
         className="type-code flex min-w-0 flex-1 items-center whitespace-pre pr-4 text-[var(--text-primary)]"
       >
-        {renderCodeContent(row.content, row.kind, language, row.segments)}
+        {renderCodeContent(row.content, row.kind, language, row.segments, findHighlight)}
       </SyncedCodeBox>
     </div>
   )
@@ -457,6 +640,9 @@ export function SplitCellView({
   cell,
   language,
   lineSelection,
+  wordWrap = false,
+  findHighlight,
+  isExpandedContext = false,
   scrollInsideCell = false,
   codeScrollKey,
   initialScrollLeft,
@@ -465,9 +651,13 @@ export function SplitCellView({
   cell: SplitCell | null
   language: string | null
   lineSelection?: DiffLineSelectionControl
+  wordWrap?: boolean
+  findHighlight?: DiffFindHighlightOptions | null
+  isExpandedContext?: boolean
 }) {
   const { t } = useI18n()
-  const selectionEnabled = Boolean(lineSelection?.enabled)
+  const selectionEnabled = Boolean(lineSelection?.enabled) && !isExpandedContext
+  const gutterAlign = wordWrap ? 'items-start pt-[3px]' : 'items-center'
 
   if (!cell) {
     return (
@@ -504,24 +694,41 @@ export function SplitCellView({
 
   if (!selectionEnabled) {
     return (
-      <div className={cn('flex h-full min-w-0 flex-1 items-stretch overflow-hidden', rowBg)}>
-        <span className="type-meta-mono flex w-11 shrink-0 select-none items-center justify-end self-stretch border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
+      <div
+        className={cn(
+          'flex min-w-0 flex-1 items-stretch overflow-hidden',
+          wordWrap ? 'min-h-full' : 'h-full',
+          rowBg,
+          isExpandedContext && 'opacity-80',
+        )}
+      >
+        <span
+          className={cn(
+            'type-meta-mono flex w-11 shrink-0 select-none justify-end self-stretch border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]',
+            gutterAlign,
+          )}
+        >
           {cell.lineNumber ?? ''}
         </span>
         <span
           aria-hidden="true"
-          className={cn('type-code flex w-5 shrink-0 select-none items-center justify-center', markerColor)}
+          className={cn(
+            'type-code flex w-5 shrink-0 select-none justify-center',
+            gutterAlign,
+            markerColor,
+          )}
         >
           {marker}
         </span>
         <SyncedCodeBox
+          wordWrap={wordWrap}
           scrollInsideCell={scrollInsideCell}
           codeScrollKey={codeScrollKey}
           initialScrollLeft={initialScrollLeft}
           onCodeScroll={onCodeScroll}
           className="type-code flex min-w-0 flex-1 items-center whitespace-pre pr-3 text-[var(--text-primary)]"
         >
-          {renderCodeContent(cell.content, cell.kind, language, cell.segments)}
+          {renderCodeContent(cell.content, cell.kind, language, cell.segments, findHighlight)}
         </SyncedCodeBox>
       </div>
     )
@@ -531,7 +738,8 @@ export function SplitCellView({
     <div
       data-diff-line-selected={isSelected ? 'true' : undefined}
       className={cn(
-        'group/split-cell relative flex h-full min-w-0 flex-1 items-stretch overflow-hidden',
+        'group/split-cell relative flex min-w-0 flex-1 items-stretch overflow-hidden',
+        wordWrap ? 'min-h-full' : 'h-full',
         isSelected ? 'bg-[var(--selected-strong)]' : rowBg,
       )}
     >
@@ -559,7 +767,12 @@ export function SplitCellView({
           isChangeLine && !lineSelection?.disabled && 'cursor-pointer',
         )}
       >
-        <span className="flex w-6 shrink-0 items-center justify-center self-stretch bg-[var(--surface-raised)] pl-1">
+        <span
+          className={cn(
+            'flex w-6 shrink-0 justify-center self-stretch bg-[var(--surface-raised)] pl-1',
+            gutterAlign,
+          )}
+        >
           {isChangeLine && (
             <LineSelectCheckbox
               checked={isSelected}
@@ -571,24 +784,30 @@ export function SplitCellView({
             />
           )}
         </span>
-        <span className="type-meta-mono flex w-9 shrink-0 items-center justify-end self-stretch border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]">
+        <span
+          className={cn(
+            'type-meta-mono flex w-9 shrink-0 justify-end self-stretch border-r border-[var(--border-subtle)] bg-[var(--surface-raised)] pr-2 text-[var(--text-quaternary)]',
+            gutterAlign,
+          )}
+        >
           {cell.lineNumber ?? ''}
         </span>
         <span
           aria-hidden="true"
-          className={cn('type-code flex w-5 shrink-0 items-center justify-center', markerColor)}
+          className={cn('type-code flex w-5 shrink-0 justify-center', gutterAlign, markerColor)}
         >
           {marker}
         </span>
       </div>
       <SyncedCodeBox
+        wordWrap={wordWrap}
         scrollInsideCell={scrollInsideCell}
         codeScrollKey={codeScrollKey}
         initialScrollLeft={initialScrollLeft}
         onCodeScroll={onCodeScroll}
         className="type-code flex min-w-0 flex-1 items-center whitespace-pre pr-3 text-[var(--text-primary)]"
       >
-        {renderCodeContent(cell.content, cell.kind, language, cell.segments)}
+        {renderCodeContent(cell.content, cell.kind, language, cell.segments, findHighlight)}
       </SyncedCodeBox>
     </div>
   )
@@ -600,6 +819,9 @@ export function SplitLineRow({
   language,
   leftSelection,
   rightSelection,
+  wordWrap = false,
+  leftFindHighlight,
+  rightFindHighlight,
   scrollInsideCell = false,
   codeScrollKey,
   initialScrollLeft = 0,
@@ -610,14 +832,25 @@ export function SplitLineRow({
   language: string | null
   leftSelection?: DiffLineSelectionControl
   rightSelection?: DiffLineSelectionControl
+  wordWrap?: boolean
+  leftFindHighlight?: DiffFindHighlightOptions | null
+  rightFindHighlight?: DiffFindHighlightOptions | null
   initialScrollLeftRight?: number
 }) {
   return (
-    <div className="grid h-full grid-cols-2 divide-x divide-[var(--border)]">
+    <div
+      className={cn(
+        'grid grid-cols-2 divide-x divide-[var(--border)]',
+        wordWrap ? 'min-h-full' : 'h-full',
+      )}
+    >
       <SplitCellView
         cell={row.left}
         language={language}
         lineSelection={leftSelection}
+        wordWrap={wordWrap}
+        findHighlight={leftFindHighlight}
+        isExpandedContext={row.isExpandedContext}
         scrollInsideCell={scrollInsideCell}
         codeScrollKey={codeScrollKey ? `${codeScrollKey}:L` : undefined}
         initialScrollLeft={initialScrollLeft}
@@ -627,6 +860,9 @@ export function SplitLineRow({
         cell={row.right}
         language={language}
         lineSelection={rightSelection}
+        wordWrap={wordWrap}
+        findHighlight={rightFindHighlight}
+        isExpandedContext={row.isExpandedContext}
         scrollInsideCell={scrollInsideCell}
         codeScrollKey={codeScrollKey ? `${codeScrollKey}:R` : undefined}
         initialScrollLeft={initialScrollLeftRight}
@@ -646,6 +882,7 @@ export function WorkingHunkHeaderRow({
   hunk,
   file,
   readOnly = false,
+  patchLocked = false,
   mutating,
   borderTop = true,
   borderBottom = true,
@@ -660,6 +897,7 @@ export function WorkingHunkHeaderRow({
   const isConflicted = !readOnly && !file.staged && file.status === 'U'
   const showLineActionBar =
     !readOnly &&
+    !patchLocked &&
     !isConflicted &&
     Boolean(diff && !diff.isUntracked) &&
     Boolean(lineSelection && lineSelection.stats.total > 0)
@@ -781,7 +1019,7 @@ export function WorkingHunkHeaderRow({
             <Button
               variant="ghost"
               size="sm"
-              disabled={mutating}
+              disabled={mutating || patchLocked}
               className="h-6 px-2 type-meta"
               onClick={() => onUnstageHunk?.(diff, hunk)}
             >
@@ -792,7 +1030,7 @@ export function WorkingHunkHeaderRow({
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={mutating}
+                disabled={mutating || patchLocked}
                 className="h-6 px-2 type-meta hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
                 onClick={() => onRequestDiscardHunk?.(diff, hunk)}
               >
@@ -801,7 +1039,7 @@ export function WorkingHunkHeaderRow({
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={mutating}
+                disabled={mutating || patchLocked}
                 className="h-6 px-2 type-meta"
                 onClick={() => onStageHunk?.(diff, hunk)}
               >

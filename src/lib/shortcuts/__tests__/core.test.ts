@@ -114,10 +114,11 @@ describe('shortcuts validation, conflict scopes, formatting, and persistence', (
       'historyNextCommit',
     ])
 
-    // Settings-only F5/⌘B does not conflict with review-only ⌘B
+    // Settings-only F5/⌘B does not conflict with review-only ⌘B, and diffFind ⌘F does not conflict with settingsSearch ⌘F
     expect(findShortcutConflicts('settingsSearch', { mod: true, key: 'B' }, resolved, true)).toEqual(
       [],
     )
+    expect(findShortcutConflicts('diffFind', { mod: true, key: 'F' }, resolved, true)).toEqual([])
     // But settingsSearch ⌘R conflicts with global refresh
     expect(findShortcutConflicts('settingsSearch', { mod: true, key: 'R' }, resolved, true)).toEqual(
       ['refresh'],
@@ -164,7 +165,7 @@ describe('shortcuts validation, conflict scopes, formatting, and persistence', (
     expect(parseShortcutOverrides(noisy)).toEqual({
       historyNextCommit: { key: 'N' },
     })
-    expect(SHORTCUT_DEFINITIONS).toHaveLength(22)
+    expect(SHORTCUT_DEFINITIONS).toHaveLength(23)
     expect(DEFAULT_SHORTCUT_BINDINGS.stashChanges).toEqual({
       mod: true,
       shift: true,

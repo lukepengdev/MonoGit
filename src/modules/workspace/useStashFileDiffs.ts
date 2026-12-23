@@ -19,8 +19,11 @@ export function useStashFileDiffs(
   repoPath: string,
   stashKey: string | null,
   reference: string | null,
+  ignoreWhitespace = false,
 ) {
-  const sessionKey = stashKey ? `${repoPath}\0${stashKey}` : ''
+  const sessionKey = stashKey
+    ? `${repoPath}\0${stashKey}\0${ignoreWhitespace ? '1' : '0'}`
+    : ''
   const [store, setStore] = useState<{ key: string; map: Map<string, FileDiffState> }>(() => ({
     key: sessionKey,
     map: new Map(),
@@ -59,7 +62,7 @@ export function useStashFileDiffs(
   }, [sessionKey])
 
   const drainQueue = useCallback(
-    (seq: number, key: string, reqRepo: string, reqRef: string) => {
+    (seq: number, key: string, reqRepo: string, reqRef: string, noWs: boolean) => {
       while (inFlightRef.current < MAX_CONCURRENT_DIFFS && queueRef.current.length > 0) {
         if (sessionSeqRef.current !== seq) return
         const file = queueRef.current.shift()
@@ -68,7 +71,7 @@ export function useStashFileDiffs(
         queuedKeysRef.current.delete(fileKey)
         inFlightRef.current += 1
 
-        void repoStashDiffFile(reqRepo, reqRef, file.path, file.isUntracked, file.origPath)
+        void repoStashDiffFile(reqRepo, reqRef, file.path, file.isUntracked, file.origPath, noWs)
           .then((diff) => {
             if (sessionSeqRef.current !== seq) return
             const next = new Map(diffsRef.current)
@@ -86,7 +89,7 @@ export function useStashFileDiffs(
           .finally(() => {
             if (sessionSeqRef.current !== seq) return
             inFlightRef.current = Math.max(0, inFlightRef.current - 1)
-            drainQueue(seq, key, reqRepo, reqRef)
+            drainQueue(seq, key, reqRepo, reqRef, noWs)
           })
       }
     },
@@ -116,9 +119,9 @@ export function useStashFileDiffs(
       diffsRef.current = next
       setStore({ key: sessionKey, map: next })
 
-      drainQueue(sessionSeqRef.current, sessionKey, repoPath, reference)
+      drainQueue(sessionSeqRef.current, sessionKey, repoPath, reference, ignoreWhitespace)
     },
-    [drainQueue, reference, repoPath, sessionKey],
+    [drainQueue, ignoreWhitespace, reference, repoPath, sessionKey],
   )
 
   const retryFile = useCallback(
@@ -136,9 +139,9 @@ export function useStashFileDiffs(
       diffsRef.current = next
       setStore({ key: sessionKey, map: next })
 
-      drainQueue(sessionSeqRef.current, sessionKey, repoPath, reference)
+      drainQueue(sessionSeqRef.current, sessionKey, repoPath, reference, ignoreWhitespace)
     },
-    [drainQueue, reference, repoPath, sessionKey],
+    [drainQueue, ignoreWhitespace, reference, repoPath, sessionKey],
   )
 
   return {

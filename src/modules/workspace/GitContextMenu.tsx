@@ -13,10 +13,12 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Folder,
   FolderOpen,
   GitBranch,
   GitBranchPlus,
   GitCommitHorizontal,
+  GitCompareArrows,
   GitMerge,
   History,
   Minus,
@@ -43,6 +45,7 @@ import type {
   BranchInfo,
   CommitFileChange,
   CommitSummary,
+  CompareMode,
   RemoteInfo,
   StashEntry,
   StatusFile,
@@ -51,6 +54,8 @@ import type {
 import { cn } from '@/lib/utils'
 import { canDeleteLocalBranch } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
+import type { ChangeDirContextTarget } from './ChangesListPane'
+import { collectStashablePaths, partitionDiscardFiles } from './changes-tree-helpers'
 import type { RebaseRequestTarget } from './rebase-helpers'
 import type { FileHistoryDisplayMode } from './file-history-helpers'
 import type { CreateTagDialogRequest } from './TagDialogs'
@@ -95,6 +100,14 @@ export type GitContextMenuState =
   | {
       kind: 'change-file'
       file: StatusFile
+      selectedFiles?: StatusFile[]
+      left: number
+      top: number
+      triggerEl: HTMLElement | null
+    }
+  | {
+      kind: 'change-dir'
+      dir: ChangeDirContextTarget
       left: number
       top: number
       triggerEl: HTMLElement | null
@@ -159,9 +172,13 @@ export interface GitContextMenuProps {
   onRequestClearStashes?: () => void
   onStageFile?: (path: string) => void
   onUnstageFile?: (path: string) => void
+  onStagePaths?: (paths: string[]) => void
+  onUnstagePaths?: (paths: string[]) => void
   onRequestStashFile?: (file: StatusFile) => void
+  onRequestStashPaths?: (paths: string[]) => void
   onRequestIgnoreFile?: (file: StatusFile) => void
   onRequestDiscardFile?: (file: StatusFile) => void
+  onRequestDiscardFiles?: (files: StatusFile[], label?: string) => void
   onCopyFilePath?: (path: string) => void
   onRevealFilePath?: (path: string) => void
   onOpenFileHistory?: (
@@ -172,6 +189,9 @@ export interface GitContextMenuProps {
   onOpenCommitFileReview?: (fileIndex: number) => void
   onOpenFileInEditor?: (path: string) => void
   onOpenInTerminal?: (dirPath: string) => void
+  onRequestCompareRefs?: (baseRef: string, headRef: string, mode?: CompareMode) => void
+  compareBaseCommit?: CommitSummary | null
+  onSetCompareBaseCommit?: (commit: CommitSummary | null) => void
 }
 
 /**
@@ -230,15 +250,22 @@ export function GitContextMenu({
   onRequestClearStashes,
   onStageFile,
   onUnstageFile,
+  onStagePaths,
+  onUnstagePaths,
   onRequestStashFile,
+  onRequestStashPaths,
   onRequestIgnoreFile,
   onRequestDiscardFile,
+  onRequestDiscardFiles,
   onCopyFilePath,
   onRevealFilePath,
   onOpenFileHistory,
   onOpenCommitFileReview,
   onOpenFileInEditor,
   onOpenInTerminal,
+  onRequestCompareRefs,
+  compareBaseCommit = null,
+  onSetCompareBaseCommit,
 }: GitContextMenuProps) {
   const { t } = useI18n()
   const { detected, editorPref, terminalPref } = useExternalTools()
@@ -414,7 +441,9 @@ export function GitContextMenu({
             ? t('stash.menu.ariaLabel', { reference: menu.stash.reference })
             : menu.kind === 'change-file'
               ? t('workspace.changes.menu.ariaLabel', { path: menu.file.path })
-              : t('history.menu.ariaLabel', { hash: menu.commit.shortHash })
+              : menu.kind === 'change-dir'
+                ? t('workspace.changes.dir.menuAria', { path: menu.dir.displayName })
+                : t('history.menu.ariaLabel', { hash: menu.commit.shortHash })
     : ''
 
   const menuTree = (
@@ -513,6 +542,30 @@ export function GitContextMenu({
                         strokeWidth={1.65}
                       />
                       <span className="truncate">{t('branch.menu.rebaseOnto')}</span>
+                    </span>
+                  </button>
+                )}
+
+                {onRequestCompareRefs && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating}
+                    onClick={() => {
+                      onClose(false)
+                      onRequestCompareRefs(targetBranchLabel, liveBranch.name, 'three-dot')
+                    }}
+                    className={itemClass}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <GitCompareArrows
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">
+                        {t('branch.menu.compareWithCurrent', { target: targetBranchLabel })}
+                      </span>
                     </span>
                   </button>
                 )}
@@ -675,6 +728,34 @@ export function GitContextMenu({
                             strokeWidth={1.65}
                           />
                           <span className="truncate">{t('branch.menu.rebaseOnto')}</span>
+                        </span>
+                      </button>
+                    )}
+
+                    {onRequestCompareRefs && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating || (liveBranch.isCurrent && !isDetached)}
+                        onClick={() => {
+                          onClose(false)
+                          onRequestCompareRefs(
+                            targetBranchLabel,
+                            liveBranch.name,
+                            'three-dot',
+                          )
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <GitCompareArrows
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('branch.menu.compareWithCurrent', { target: targetBranchLabel })}
+                          </span>
                         </span>
                       </button>
                     )}
@@ -900,6 +981,90 @@ export function GitContextMenu({
                           {t('history.menu.alreadyMergedHint')}
                         </span>
                       )}
+                    </button>
+                  )}
+
+                  {onRequestCompareRefs && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating || headCommitHash === commit.hash}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestCompareRefs(commit.hash, 'HEAD', 'two-dot')
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <GitCompareArrows
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('history.menu.compareWithHead')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {onRequestCompareRefs &&
+                    compareBaseCommit &&
+                    compareBaseCommit.hash !== commit.hash && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating}
+                        onClick={() => {
+                          onClose(false)
+                          onRequestCompareRefs(
+                            compareBaseCommit.hash,
+                            commit.hash,
+                            'two-dot',
+                          )
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <ArrowRightLeft
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('history.menu.compareWithBase', {
+                              base: compareBaseCommit.shortHash,
+                            })}
+                          </span>
+                        </span>
+                      </button>
+                    )}
+
+                  {onSetCompareBaseCommit && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onSetCompareBaseCommit(
+                          compareBaseCommit?.hash === commit.hash ? null : commit,
+                        )
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <GitCompareArrows
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">
+                          {compareBaseCommit?.hash === commit.hash
+                            ? t('history.menu.clearCompareBase', {
+                                hash: commit.shortHash,
+                              })
+                            : t('history.menu.setCompareBase')}
+                        </span>
+                      </span>
                     </button>
                   )}
 
@@ -1677,6 +1842,140 @@ export function GitContextMenu({
             </>
           ) : menu.kind === 'change-file' ? (
             (() => {
+              const selectedList =
+                menu.selectedFiles && menu.selectedFiles.length >= 2
+                  ? menu.selectedFiles
+                  : null
+              if (selectedList) {
+                const unstagedStagePaths = selectedList
+                  .filter((item) => !item.staged && item.status !== 'U')
+                  .map((item) => item.path)
+                const stagedPaths = selectedList
+                  .filter((item) => item.staged)
+                  .map((item) => item.path)
+                const stashPaths = collectStashablePaths(selectedList)
+                const discardPartition = partitionDiscardFiles(selectedList)
+                const discardAllowed = new Set([
+                  ...discardPartition.trackedPaths,
+                  ...discardPartition.untrackedPaths,
+                ])
+                const discardableFiles = selectedList.filter(
+                  (item) => !item.staged && discardAllowed.has(item.path),
+                )
+
+                return (
+                  <>
+                    <div className="type-meta-mono mb-1 truncate border-b border-[var(--border-subtle)] px-2.5 py-1.5 text-[var(--text-tertiary)]">
+                      {t('workspace.changes.menu.batchHeader', { count: selectedList.length })}
+                    </div>
+
+                    {unstagedStagePaths.length > 0 && onStagePaths && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating}
+                        onClick={() => {
+                          onClose(false)
+                          onStagePaths(unstagedStagePaths)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Plus
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('workspace.changes.menu.batchStage', {
+                              count: unstagedStagePaths.length,
+                            })}
+                          </span>
+                        </span>
+                      </button>
+                    )}
+
+                    {stagedPaths.length > 0 && onUnstagePaths && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating}
+                        onClick={() => {
+                          onClose(false)
+                          onUnstagePaths(stagedPaths)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Minus
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('workspace.changes.menu.batchUnstage', {
+                              count: stagedPaths.length,
+                            })}
+                          </span>
+                        </span>
+                      </button>
+                    )}
+
+                    {stashPaths.length > 0 && onRequestStashPaths && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating}
+                        onClick={() => {
+                          onClose(false)
+                          onRequestStashPaths(stashPaths)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Archive
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('workspace.changes.menu.batchStash', {
+                              count: stashPaths.length,
+                            })}
+                          </span>
+                        </span>
+                      </button>
+                    )}
+
+                    {discardableFiles.length > 0 && onRequestDiscardFiles && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating}
+                        onClick={() => {
+                          onClose(false)
+                          onRequestDiscardFiles(discardableFiles)
+                        }}
+                        className={dangerItemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <RotateCcw
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('workspace.changes.menu.batchDiscard', {
+                              count: discardableFiles.length,
+                            })}
+                          </span>
+                        </span>
+                      </button>
+                    )}
+                  </>
+                )
+              }
+
               const file = menu.file
               const isConflicted = file.status === 'U'
               const absPath = activeWorktreePath ? `${activeWorktreePath}/${file.path}` : file.path
@@ -1950,6 +2249,180 @@ export function GitContextMenu({
                           onClick={() => {
                             onClose(false)
                             onRevealFilePath(absPath)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <FolderOpen
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">
+                              {t('workspace.changes.menu.revealInFinder')}
+                            </span>
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                </>
+              )
+            })()
+          ) : menu.kind === 'change-dir' ? (
+            (() => {
+              const { dir } = menu
+              const isStagedDir = dir.group === 'staged'
+              const dirAllPaths = dir.files.map((item) => item.path)
+              const dirStagePaths = dir.files
+                .filter((item) => !item.staged && item.status !== 'U')
+                .map((item) => item.path)
+              const dirStashPaths = collectStashablePaths(dir.files)
+              const dirDiscardPartition = partitionDiscardFiles(dir.files)
+              const dirDiscardAllowed = new Set([
+                ...dirDiscardPartition.trackedPaths,
+                ...dirDiscardPartition.untrackedPaths,
+              ])
+              const dirDiscardableFiles = dir.files.filter(
+                (item) => !item.staged && dirDiscardAllowed.has(item.path),
+              )
+              const absDirPath = activeWorktreePath
+                ? `${activeWorktreePath}/${dir.dirPath}`
+                : dir.dirPath
+
+              return (
+                <>
+                  <div className="mb-1 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
+                    <span className="type-meta-mono flex min-w-0 items-center gap-1.5 truncate text-[var(--text-tertiary)]">
+                      <Folder className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                      <span className="truncate">{dir.displayName}</span>
+                    </span>
+                    <span className="type-meta-mono shrink-0 tabular-nums text-[var(--text-quaternary)]">
+                      {t('workspace.changes.dir.filesCount', { count: dir.files.length })}
+                    </span>
+                  </div>
+
+                  {isStagedDir ? (
+                    onUnstagePaths && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating}
+                        onClick={() => {
+                          onClose(false)
+                          onUnstagePaths(dirAllPaths)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Minus
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">{t('workspace.changes.dir.unstage')}</span>
+                        </span>
+                      </button>
+                    )
+                  ) : (
+                    dirStagePaths.length > 0 &&
+                    onStagePaths && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating}
+                        onClick={() => {
+                          onClose(false)
+                          onStagePaths(dirStagePaths)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Plus
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">{t('workspace.changes.dir.stage')}</span>
+                        </span>
+                      </button>
+                    )
+                  )}
+
+                  {dirStashPaths.length > 0 && onRequestStashPaths && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestStashPaths(dirStashPaths)
+                      }}
+                      className={itemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Archive
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('workspace.changes.dir.stash')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {!isStagedDir && dirDiscardableFiles.length > 0 && onRequestDiscardFiles && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating}
+                      onClick={() => {
+                        onClose(false)
+                        onRequestDiscardFiles(dirDiscardableFiles, dir.displayName)
+                      }}
+                      className={dangerItemClass}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <RotateCcw
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('workspace.changes.dir.discard')}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {(onCopyFilePath || onRevealFilePath) && (
+                    <>
+                      <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      {onCopyFilePath && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onClose(false)
+                            onCopyFilePath(absDirPath)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Copy
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">{t('workspace.changes.menu.copyPath')}</span>
+                          </span>
+                        </button>
+                      )}
+                      {onRevealFilePath && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onClose(false)
+                            onRevealFilePath(absDirPath)
                           }}
                           className={itemClass}
                         >

@@ -7,6 +7,11 @@ import {
   type ReviewNoticeKind,
 } from './commit-review-helpers'
 import {
+  diffSupportsContextExpand,
+  type ContextGapControl,
+  type ExpandedContextEntry,
+} from './diff-context-expand'
+import {
   buildSplitRows,
   buildUnifiedRows,
   type SplitRow,
@@ -49,6 +54,14 @@ export type ChangesReviewRow =
       fileKey: string
       fileIndex: number
       hunk: DiffHunk
+      isLastInFile: boolean
+    }
+  | {
+      type: 'context-expand'
+      key: string
+      fileKey: string
+      fileIndex: number
+      gap: ContextGapControl
       isLastInFile: boolean
     }
   | {
@@ -214,12 +227,21 @@ export function buildChangesReviewRows(input: {
   svgSourceKeys?: ReadonlySet<string>
   diffs: ReadonlyMap<string, FileDiffState>
   mode: DiffViewMode
+  expandedByFile?: ReadonlyMap<string, ExpandedContextEntry> | null
 }): {
   rows: ChangesReviewRow[]
   fileHeaderIndexes: number[]
   fileEndIndexes: number[]
 } {
-  const { scopeKey, files, expandedOverrides, svgSourceKeys, diffs, mode } = input
+  const {
+    scopeKey,
+    files,
+    expandedOverrides,
+    svgSourceKeys,
+    diffs,
+    mode,
+    expandedByFile,
+  } = input
   const rows: ChangesReviewRow[] = []
   const fileHeaderIndexes: number[] = []
   const fileEndIndexes: number[] = []
@@ -330,7 +352,10 @@ export function buildChangesReviewRows(input: {
           isLastInFile: true,
         })
       } else if (mode === 'unified') {
-        const unified = buildUnifiedRows(diffState.diff)
+        const unified = buildUnifiedRows(diffState.diff, {
+          supportsContextExpand: diffSupportsContextExpand(diffState.diff),
+          expandedContext: expandedByFile?.get(fileKey) ?? null,
+        })
         if (unified.length === 0) {
           rows.push({
             type: 'notice',
@@ -353,6 +378,15 @@ export function buildChangesReviewRows(input: {
                 hunk: item.hunk,
                 isLastInFile,
               })
+            } else if (item.type === 'context-expand') {
+              rows.push({
+                type: 'context-expand',
+                key: `ce:${rowFileKey}:${item.key}`,
+                fileKey,
+                fileIndex,
+                gap: item.gap,
+                isLastInFile,
+              })
             } else {
               rows.push({
                 type: 'line',
@@ -366,7 +400,10 @@ export function buildChangesReviewRows(input: {
           }
         }
       } else {
-        const split = buildSplitRows(diffState.diff)
+        const split = buildSplitRows(diffState.diff, {
+          supportsContextExpand: diffSupportsContextExpand(diffState.diff),
+          expandedContext: expandedByFile?.get(fileKey) ?? null,
+        })
         if (split.length === 0) {
           rows.push({
             type: 'notice',
@@ -387,6 +424,15 @@ export function buildChangesReviewRows(input: {
                 fileKey,
                 fileIndex,
                 hunk: item.hunk,
+                isLastInFile,
+              })
+            } else if (item.type === 'context-expand') {
+              rows.push({
+                type: 'context-expand',
+                key: `ce:${rowFileKey}:${item.key}`,
+                fileKey,
+                fileIndex,
+                gap: item.gap,
                 isLastInFile,
               })
             } else {
