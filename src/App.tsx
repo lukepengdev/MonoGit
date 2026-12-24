@@ -23,8 +23,10 @@ import {
   moveRepoTab,
   openRepoTab,
   parseRepoTabsState,
+  readInitialRepoTabs,
   reconcileRepoTabs,
   serializeRepoTabsState,
+  writeLocalRepoTabs,
   type RepoTabsState,
 } from '@/components/layout/repo-tabs-core'
 import {
@@ -175,6 +177,12 @@ import {
 } from '@/lib/tauri'
 import { ThemeProvider, useTheme } from '@/lib/theme'
 import { ShortcutsProvider, isRecordingShortcut, useShortcuts } from '@/lib/shortcuts'
+import { BatchPushDialog } from '@/modules/overview/BatchPushDialog'
+import {
+  resolveBatchPushTargetRemotes,
+  type BatchPushCandidate,
+  type BatchPushScope,
+} from '@/modules/overview/batch-push-helpers'
 import { OverviewView } from '@/modules/overview/OverviewView'
 import {
   OVERVIEW_VIEW_MODE_KV_KEY,
@@ -369,10 +377,11 @@ function MonoGitWorkspace() {
   const [groups, setGroups] = useState<RepoGroupRecord[]>([])
   const [repos, setRepos] = useState<RepoRecord[]>([])
   const [activeRepoId, setActiveRepoId] = useState<string | null>(null)
-  const [tabs, setTabs] = useState<RepoTabsState>(EMPTY_REPO_TABS)
+  const [tabs, setTabs] = useState<RepoTabsState>(() => readInitialRepoTabs() ?? EMPTY_REPO_TABS)
   const [tabsHydrated, setTabsHydrated] = useState(false)
   const [focusSearchToken, setFocusSearchToken] = useState(0)
   const [fetchingAll, setFetchingAll] = useState(false)
+  const [batchPushScope, setBatchPushScope] = useState<BatchPushScope | null>(null)
   const [pendingRemoveRepo, setPendingRemoveRepo] = useState<RepoRecord | null>(null)
   const [removingRepo, setRemovingRepo] = useState(false)
   const [pendingDeleteGroup, setPendingDeleteGroup] = useState<RepoGroupRecord | null>(null)
@@ -639,6 +648,36 @@ function MonoGitWorkspace() {
     [worktrees, activeRepoBasePath],
   )
 
+  const reposRef = useRef(repos)
+  reposRef.current = repos
+  const remotesRef = useRef(remotes)
+  remotesRef.current = remotes
+  const remotesLoadedPathRef = useRef(remotesLoadedPath)
+  remotesLoadedPathRef.current = remotesLoadedPath
+  const pushRemotesByRepoRef = useRef(pushRemotesByRepo)
+  pushRemotesByRepoRef.current = pushRemotesByRepo
+
+  const showOverview = tabs.activeId === null
+  const allRepoPaths = useMemo(() => repos.map((item) => item.path), [repos])
+  const trackedRepoPaths = useMemo(() => {
+    const pathById = new Map(repos.map((item) => [item.id, item.path]))
+    return tabs.openIds
+      .map((id) => pathById.get(id))
+      .filter((path): path is string => path !== undefined)
+  }, [repos, tabs.openIds])
+
+  const {
+    summaries,
+    refresh: refreshSummaries,
+    patchFromStatus: patchSummaryFromStatus,
+    patchHasRemote: patchSummaryHasRemote,
+  } = useRepoSummaries({
+    allPaths: allRepoPaths,
+    trackedPaths: trackedRepoPaths,
+    overviewVisible: showOverview,
+    hydrated: tabsHydrated,
+  })
+
   // 切换书签仓库时重置为该仓库默认目录，同时强制重置 selectedCommit 以便切库刷新历史
   useEffect(() => {
     setActiveWorktreePath(null)
@@ -801,13 +840,13 @@ function MonoGitWorkspace() {
           .map((item) => item.id)
       })
       // 首次启动无标签存档时沿用旧版行为：自动打开列表中的第一个仓库
-      setTabs(
-        reconcileRepoTabs(
-          parseRepoTabsState(storedTabs?.value),
-          list.map((item) => item.id),
-          list[0]?.id ?? null,
-        ),
+      const nextTabs = reconcileRepoTabs(
+        parseRepoTabsState(storedTabs?.value) ?? readInitialRepoTabs(),
+        list.map((item) => item.id),
+        list[0]?.id ?? null,
       )
+      setTabs(nextTabs)
+      writeLocalRepoTabs(nextTabs)
       setTabsHydrated(true)
     } catch {
       // ignore startup error
@@ -914,6 +953,11 @@ function MonoGitWorkspace() {
             ),
           )
         }
+        if (reposRef.current.some((item) => item.path === repoPath)) {
+          const hasRemoteHint =
+            remotesLoadedPathRef.current === repoPath ? remotesRef.current.length > 0 : undefined
+          patchSummaryFromStatus(repoPath, nextStatus, hasRemoteHint)
+        }
 
         const nextSelected = reconcileSelectedFile(
           nextStatus,
@@ -939,7 +983,7 @@ function MonoGitWorkspace() {
         }
       }
     },
-    [loadDiffFor, t, toast],
+    [loadDiffFor, patchSummaryFromStatus, t, toast],
   )
 
   const clearChangesReviewState = useCallback(() => {
@@ -1042,6 +1086,9 @@ function MonoGitWorkspace() {
       if (remotesReqSeq.current === seq) {
         setRemotes(list)
         setRemotesLoadedPath(repoPath)
+        if (reposRef.current.some((item) => item.path === repoPath)) {
+          patchSummaryHasRemote(repoPath, list.length > 0)
+        }
       }
       return list
     } catch {
@@ -1051,7 +1098,7 @@ function MonoGitWorkspace() {
       }
       return [] as RemoteInfo[]
     }
-  }, [])
+  }, [patchSummaryHasRemote])
 
   const showNextAuthPrompt = useCallback(() => {
     if (activeAuthEntryRef.current) return
@@ -1573,6 +1620,7 @@ function MonoGitWorkspace() {
 
   useEffect(() => {
     if (!tabsHydrated) return
+    writeLocalRepoTabs(tabs)
     const timer = window.setTimeout(() => {
       void kvSet(REPO_TABS_KV_KEY, serializeRepoTabsState(tabs), true).catch(() => {})
     }, 300)
@@ -5172,8 +5220,6 @@ function MonoGitWorkspace() {
     [t, toast],
   )
 
-  const showOverview = tabs.activeId === null
-
   const handleOpenRepoTab = useCallback((id: string) => {
     setTabs((prev) => openRepoTab(prev, id))
   }, [])
@@ -5187,26 +5233,18 @@ function MonoGitWorkspace() {
     setFocusSearchToken((prev) => prev + 1)
   }, [])
 
-  const allRepoPaths = useMemo(() => repos.map((item) => item.path), [repos])
-  const trackedRepoPaths = useMemo(() => {
-    const pathById = new Map(repos.map((item) => [item.id, item.path]))
-    return tabs.openIds
-      .map((id) => pathById.get(id))
-      .filter((path): path is string => path !== undefined)
-  }, [repos, tabs.openIds])
-
-  const { summaries, refresh: refreshSummaries } = useRepoSummaries({
-    allPaths: allRepoPaths,
-    trackedPaths: trackedRepoPaths,
-    overviewVisible: showOverview,
-  })
-
   // 当前仓库主工作树使用实时状态覆盖摘要，保证标签角标与变更列表一致
   const liveSummaries = useMemo(() => {
     if (!activeRepo || !status || effectiveRepoPath !== activeRepo.path) return summaries
-    const merged = mergeLiveStatus(summaries[activeRepo.path], activeRepo.path, status)
+    const hasRemoteHint = remotesLoadedPath === activeRepo.path ? remotes.length > 0 : undefined
+    const merged = mergeLiveStatus(
+      summaries[activeRepo.path],
+      activeRepo.path,
+      status,
+      hasRemoteHint,
+    )
     return merged ? { ...summaries, [activeRepo.path]: merged } : summaries
-  }, [activeRepo, effectiveRepoPath, status, summaries])
+  }, [activeRepo, effectiveRepoPath, remotes.length, remotesLoadedPath, status, summaries])
 
   const activeRepoChangeCount = useMemo(() => {
     if (!activeRepo) return 0
@@ -5269,7 +5307,7 @@ function MonoGitWorkspace() {
               duration: 2400,
             },
     )
-    await refreshSummaries(allPaths)
+    await refreshSummaries(allPaths, { isFull: true })
     if (effectiveRepoPath) {
       void refreshRepoStatus(effectiveRepoPath, undefined, true)
       void loadBranches(effectiveRepoPath, true)
@@ -5289,6 +5327,103 @@ function MonoGitWorkspace() {
     t,
     toast,
   ])
+
+  const handlePushRepoForBatch = useCallback(
+    async (
+      repo: RepoRecord,
+      candidate: BatchPushCandidate,
+    ): Promise<{ summary: string }> => {
+      const actualRemotes = await repoRemotes(repo.path).catch((err) => {
+        throw new Error(formatRemoteErrorDescription(err))
+      })
+      if (actualRemotes.length === 0) {
+        throw new Error(t('sync.noRemote.title'))
+      }
+
+      const { targetRemotes, primaryRemote } = resolveBatchPushTargetRemotes(
+        pushRemotesByRepoRef.current[repo.path],
+        actualRemotes,
+      )
+
+      if (targetRemotes.length > 0) {
+        const outcomes = await Promise.all(
+          targetRemotes.map(async (remoteName) => {
+            const isPrimary = primaryRemote !== null && remoteName === primaryRemote
+            const hostHint = resolveAuthHostHint(remoteName, actualRemotes)
+            try {
+              const res = await runWithRemoteAuth(hostHint, (auth) =>
+                repoPush(repo.path, {
+                  remote: remoteName,
+                  setUpstream: isPrimary,
+                  auth,
+                }),
+              )
+              return {
+                ok: true as const,
+                text: res.summary || t('topbar.pushRemoteSucceeded', { remote: remoteName }),
+              }
+            } catch (err) {
+              return {
+                ok: false as const,
+                text: `${remoteName} · ${formatRemoteErrorDescription(err)}`,
+              }
+            }
+          }),
+        )
+
+        const failed = outcomes.filter((item) => !item.ok)
+        if (failed.length > 0) {
+          throw new Error(failed.map((item) => item.text).join('\n'))
+        }
+        return {
+          summary:
+            targetRemotes.length > 1
+              ? t('topbar.pushMultiDone', { remotes: targetRemotes.join(' · ') })
+              : (outcomes[0]?.text ?? ''),
+        }
+      }
+
+      const hostHint = resolveAuthHostHint(candidate.summary.upstream, actualRemotes)
+      try {
+        const res = await runWithRemoteAuth(hostHint, (auth) =>
+          repoPush(repo.path, { auth }),
+        )
+        return { summary: res.summary }
+      } catch (err) {
+        throw new Error(formatRemoteErrorDescription(err))
+      }
+    },
+    [formatRemoteErrorDescription, resolveAuthHostHint, runWithRemoteAuth, t],
+  )
+
+  const handleAfterBatchPush = useCallback(
+    async (pushedPaths: readonly string[]) => {
+      const uniquePaths = Array.from(new Set(pushedPaths.filter(Boolean)))
+      if (uniquePaths.length === 0) return
+      await refreshSummaries(uniquePaths)
+      const currentPath = effectiveRepoPathRef.current
+      const basePath = activeRepo?.path
+      if (
+        currentPath &&
+        (uniquePaths.includes(currentPath) || (basePath && uniquePaths.includes(basePath)))
+      ) {
+        await Promise.all([
+          refreshRepoStatus(currentPath, undefined, true),
+          loadBranches(currentPath, true),
+          loadWorktrees(currentPath, true),
+          refreshHistory(currentPath, true),
+        ])
+      }
+    },
+    [
+      activeRepo?.path,
+      loadBranches,
+      loadWorktrees,
+      refreshHistory,
+      refreshRepoStatus,
+      refreshSummaries,
+    ],
+  )
 
   const handleOpenCloneDialog = useCallback(
     (groupId?: string | null) => {
@@ -5497,6 +5632,9 @@ function MonoGitWorkspace() {
     setRemoteConfigState((prev) =>
       prev.repoPath === targetPath ? { ...prev, remotes: list } : prev,
     )
+    if (reposRef.current.some((item) => item.path === targetPath)) {
+      patchSummaryHasRemote(targetPath, list.length > 0)
+    }
     if (targetPath === effectiveRepoPath) {
       setRemotes(list)
       setRemotesLoadedPath(targetPath)
@@ -5507,6 +5645,7 @@ function MonoGitWorkspace() {
   }, [
     effectiveRepoPath,
     loadBranches,
+    patchSummaryHasRemote,
     refreshRepoStatus,
     refreshSummaries,
     remoteConfigState.repoPath,
@@ -5893,7 +6032,7 @@ function MonoGitWorkspace() {
         handleOpenCloneDialog(null)
       } else if (shortcuts.matches('refresh', event) && showOverview) {
         event.preventDefault()
-        void refreshSummaries(allRepoPaths)
+        void refreshSummaries(allRepoPaths, { isFull: true })
       } else if (shortcuts.matches('refresh', event) && effectiveRepoPath) {
         event.preventDefault()
         void loadBranches(effectiveRepoPath)
@@ -6738,7 +6877,7 @@ function MonoGitWorkspace() {
         shortcut: shortcuts.format('refresh') ?? undefined,
         onExecute: () => {
           if (showOverview) {
-            void refreshSummaries(allRepoPaths)
+            void refreshSummaries(allRepoPaths, { isFull: true })
             return
           }
           if (!effectiveRepoPath) return
@@ -6834,6 +6973,7 @@ function MonoGitWorkspace() {
             openRepoIds={tabs.openIds}
             focusSearchToken={focusSearchToken}
             fetchingAll={fetchingAll}
+            hydrated={tabsHydrated}
             viewMode={overviewViewMode}
             onViewModeChange={handleOverviewViewModeChange}
             onOpenRepo={handleOpenRepoTab}
@@ -6854,6 +6994,7 @@ function MonoGitWorkspace() {
             onRequestDeleteGroup={(group) => void handleRequestDeleteGroup(group)}
             onReorderCommit={(commit) => void handleReorderCommit(commit)}
             onFetchAll={() => void handleFetchAll()}
+            onOpenBatchPush={setBatchPushScope}
           />
         }
         sidebar={{
@@ -7828,6 +7969,19 @@ function MonoGitWorkspace() {
           handleProbeRemote(urlOrName, repoPathArg, false)
         }
         onOpenExternalUrl={(url) => void handleOpenRemoteInBrowser(url)}
+      />
+
+      <BatchPushDialog
+        scope={batchPushScope}
+        groups={groups}
+        repos={repos}
+        summaries={liveSummaries}
+        pushRemotesByRepo={pushRemotesByRepo}
+        onClose={() => setBatchPushScope(null)}
+        onOpenRepo={handleOpenRepoTab}
+        onRefreshScope={(paths) => refreshSummaries(paths)}
+        onPushRepo={handlePushRepoForBatch}
+        onAfterBatchPush={handleAfterBatchPush}
       />
 
       <CredentialPromptDialog

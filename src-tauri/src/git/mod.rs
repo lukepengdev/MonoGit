@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::env;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -99,7 +100,6 @@ pub(super) const GIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
 const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REFSPECS_PER_PUSH: usize = 50;
-const STATUS_SUMMARY_CONCURRENCY: usize = 4;
 /// 单次批量状态摘要最多处理的仓库数
 pub const MAX_STATUS_SUMMARY_PATHS: usize = 200;
 
@@ -363,26 +363,41 @@ impl GitService {
         Ok(status)
     }
 
-    /// 批量读取仓库状态摘要：每批最多并发 4 个仓库，单仓失败不影响其他仓库。
+    /// 批量读取仓库状态摘要：4 路动态并发池按需领取任务避免慢仓队头阻塞，单仓失败不影响其他仓库。
     pub async fn status_summaries(&self, paths: &[String]) -> Vec<RepoStatusSummary> {
-        let mut summaries = Vec::with_capacity(paths.len());
-        for chunk in paths.chunks(STATUS_SUMMARY_CONCURRENCY) {
-            let (first, second, third, fourth) = tokio::join!(
-                self.status_summary_slot(chunk.first()),
-                self.status_summary_slot(chunk.get(1)),
-                self.status_summary_slot(chunk.get(2)),
-                self.status_summary_slot(chunk.get(3)),
-            );
-            summaries.extend([first, second, third, fourth].into_iter().flatten());
+        if paths.is_empty() {
+            return Vec::new();
         }
-        summaries
+        let next_idx = AtomicUsize::new(0);
+        let (w0, w1, w2, w3) = tokio::join!(
+            self.status_summary_worker(paths, &next_idx),
+            self.status_summary_worker(paths, &next_idx),
+            self.status_summary_worker(paths, &next_idx),
+            self.status_summary_worker(paths, &next_idx),
+        );
+        let mut indexed = Vec::with_capacity(paths.len());
+        indexed.extend(w0);
+        indexed.extend(w1);
+        indexed.extend(w2);
+        indexed.extend(w3);
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, summary)| summary).collect()
     }
 
-    async fn status_summary_slot(&self, path: Option<&String>) -> Option<RepoStatusSummary> {
-        match path {
-            Some(path) => Some(self.status_summary(path).await),
-            None => None,
+    async fn status_summary_worker(
+        &self,
+        paths: &[String],
+        next_idx: &AtomicUsize,
+    ) -> Vec<(usize, RepoStatusSummary)> {
+        let mut results = Vec::new();
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = paths.get(idx) else {
+                break;
+            };
+            results.push((idx, self.status_summary(path).await));
         }
+        results
     }
 
     async fn status_summary(&self, raw_path: &str) -> RepoStatusSummary {
@@ -392,20 +407,12 @@ impl GitService {
             return RepoStatusSummary::failed(trimmed, err);
         }
 
-        let status_bytes = match self
-            .run_git_raw_no_locks(
+        let (status_res, log_res, remote_res) = tokio::join!(
+            self.run_git_raw_no_locks(
                 Some(repo_path),
                 &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
                 GIT_PROBE_TIMEOUT,
-            )
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(err) => return RepoStatusSummary::failed(trimmed, err),
-        };
-        let status = parse_porcelain_v2_z(&status_bytes);
-
-        let (log_res, remote_res) = tokio::join!(
+            ),
             self.run_git_raw_no_locks(
                 Some(repo_path),
                 &["log", "-1", "--format=%ct%x1f%h"],
@@ -413,6 +420,12 @@ impl GitService {
             ),
             self.run_git_raw_no_locks(Some(repo_path), &["remote"], GIT_PROBE_TIMEOUT),
         );
+
+        let status_bytes = match status_res {
+            Ok(bytes) => bytes,
+            Err(err) => return RepoStatusSummary::failed(trimmed, err),
+        };
+        let status = parse_porcelain_v2_z(&status_bytes);
 
         // 空仓库没有提交时 log 会失败，按无提交时间处理
         let (last_commit_at, short_hash) = match log_res {
@@ -431,13 +444,16 @@ impl GitService {
             Some(status.branch.clone())
         };
 
+        let change_count = count_changed_paths(&status);
+
         RepoStatusSummary {
             path: trimmed.to_string(),
             branch,
             is_detached: status.is_detached,
+            upstream: status.upstream,
             ahead: status.ahead,
             behind: status.behind,
-            change_count: count_changed_paths(&status),
+            change_count,
             last_commit_at,
             has_remote,
             error: None,
@@ -5922,7 +5938,7 @@ impl GitService {
         let (log_res, pushed) = tokio::join!(
             self.run_git_raw_no_locks(
                 Some(repo_path),
-                &["log", "-1", "--format=%H%x1f%h%x1f%P%x1f%s%x1f%b", "HEAD"],
+                &["log", "-1", "--format=%H%x1f%h%x1f%P%x1f%ct%x1f%s%x1f%b", "HEAD"],
                 GIT_PROBE_TIMEOUT,
             ),
             self.is_commit_pushed(repo_path, "HEAD"),
@@ -7865,11 +7881,13 @@ export function build(items: Item[]) {
         assert!(ok.error.is_none());
         assert!(!ok.is_detached);
         assert!(ok.branch.is_some());
+        assert_eq!(ok.upstream, None);
         assert_eq!(ok.change_count, 2);
         assert!(ok.last_commit_at.unwrap_or(0) > 0);
 
         assert_eq!(summaries[1].path, missing);
         assert!(summaries[1].error.is_some());
+        assert_eq!(summaries[1].upstream, None);
         assert_eq!(summaries[4], summaries[0]);
     }
 
@@ -9638,6 +9656,7 @@ export function build(items: Item[]) {
         assert_eq!(root_head.body, "initial body");
         assert_eq!(root_head.parent_count, 0);
         assert!(!root_head.is_pushed);
+        assert!(root_head.timestamp.unwrap_or(0) > 0);
 
         let amended = git
             .commit_amend(dir.path(), "feat: init amended\n\nupdated body")
@@ -9661,6 +9680,11 @@ export function build(items: Item[]) {
 
         let pushed_status = git.status(dir.path()).await.unwrap();
         assert!(pushed_status.head_commit.as_ref().unwrap().is_pushed);
+        let pushed_sum = git
+            .status_summaries(&[dir.path().to_string_lossy().into_owned()])
+            .await;
+        assert_eq!(pushed_sum[0].upstream.as_deref(), Some("origin/main"));
+        assert!(pushed_sum[0].has_remote);
         assert!(git.commit_amend(dir.path(), "blocked amend").await.is_err());
         assert!(git.undo_last_commit(dir.path()).await.is_err());
 

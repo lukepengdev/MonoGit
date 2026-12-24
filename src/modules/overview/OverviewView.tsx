@@ -30,6 +30,7 @@ import {
   Plus,
   Search,
   Terminal,
+  Upload,
   X,
 } from 'lucide-react'
 import { Button, EmptyState, Kbd, Tooltip, useFloatingPopover } from '@/components/ui'
@@ -56,6 +57,7 @@ import type { RepoGroupRecord, RepoRecord, RepoStatusSummary } from '@/lib/tauri
 import { cn } from '@/lib/utils'
 import { formatRelativeTime } from '@/modules/workspace/commit-graph'
 import { OverviewContextMenu, type OverviewContextMenuState } from './OverviewContextMenu'
+import { countBatchPushRepos, type BatchPushScope } from './batch-push-helpers'
 import {
   OVERVIEW_FILTERS,
   OVERVIEW_VIEW_MODES,
@@ -68,7 +70,7 @@ import {
 
 const MENU_ESTIMATED_WIDTH = 224
 const REPO_MENU_BASE_HEIGHT = 292
-const GROUP_MENU_ESTIMATED_HEIGHT = 216
+const GROUP_MENU_ESTIMATED_HEIGHT = 252
 
 export interface OverviewViewProps {
   groups: readonly RepoGroupRecord[]
@@ -78,6 +80,8 @@ export interface OverviewViewProps {
   /** 每次递增时聚焦搜索框（⌘T / 标签栏 + 按钮） */
   focusSearchToken: number
   fetchingAll: boolean
+  /** 仓库列表与标签是否已完成水合；未完成前不渲染 EmptyState，避免冷启动首帧闪烁 */
+  hydrated?: boolean
   viewMode?: OverviewViewMode
   onViewModeChange?: (mode: OverviewViewMode) => void
   onOpenRepo: (id: string) => void
@@ -98,6 +102,7 @@ export interface OverviewViewProps {
   onRequestDeleteGroup: (group: RepoGroupRecord) => void
   onReorderCommit: (commit: SidebarReorderCommit) => void
   onFetchAll: () => void
+  onOpenBatchPush?: (scope: BatchPushScope) => void
 }
 
 const FILTER_LABEL_KEYS = {
@@ -164,6 +169,7 @@ export function OverviewView({
   openRepoIds,
   focusSearchToken,
   fetchingAll,
+  hydrated = true,
   viewMode: controlledViewMode,
   onViewModeChange,
   onOpenRepo,
@@ -184,6 +190,7 @@ export function OverviewView({
   onRequestDeleteGroup,
   onReorderCommit,
   onFetchAll,
+  onOpenBatchPush,
 }: OverviewViewProps) {
   const { t, locale } = useI18n()
   const shortcuts = useShortcuts()
@@ -266,6 +273,7 @@ export function OverviewView({
   const tree = useMemo(() => buildSidebarRepoTree(groups, repos), [groups, repos])
   const openSet = useMemo(() => new Set(openRepoIds), [openRepoIds])
   const counts = useMemo(() => countOverviewFilters(repos, summaries), [repos, summaries])
+  const pushCounts = useMemo(() => countBatchPushRepos(repos, summaries), [repos, summaries])
   const filtering = query.trim() !== '' || filter !== 'all'
   const matches = useMemo(() => {
     const map = new Map<string, number[]>()
@@ -960,6 +968,10 @@ export function OverviewView({
   const toolbarIconButton =
     'no-drag focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color,opacity] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] cursor-pointer'
 
+  if (!hydrated) {
+    return <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg)]" />
+  }
+
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg)]">
       {/* 工具栏：搜索 + 状态筛选 + 视图切换 + 批量操作 */}
@@ -1080,6 +1092,27 @@ export function OverviewView({
               {t('overview.fetchAll')}
             </Button>
           </Tooltip>
+          {onOpenBatchPush && (
+            <Tooltip content={t('overview.batchPushTooltip')} side="bottom">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={repos.length === 0 || fetchingAll}
+                leftIcon={<Upload className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                onClick={() => onOpenBatchPush({ kind: 'all' })}
+                className="h-9 rounded-[var(--radius-control)] px-3"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <span>{t('overview.batchPush')}</span>
+                  {pushCounts.ready > 0 && (
+                    <span className="type-badge rounded-[var(--radius-pill)] bg-[var(--info-soft)] px-1.5 py-0.5 font-mono tabular-nums text-[var(--info)]">
+                      {pushCounts.ready}
+                    </span>
+                  )}
+                </span>
+              </Button>
+            </Tooltip>
+          )}
           <Tooltip content={t('shell.sidebar.newGroupTooltip')} side="bottom">
             <Button
               variant="secondary"
@@ -1223,6 +1256,7 @@ export function OverviewView({
               const isAutoExpanding = activeDrag?.autoExpandGroupId === group.id && group.collapsed
               const menuOpenForGroup =
                 contextMenu?.kind === 'group' && contextMenu.group.id === group.id
+              const groupPushCounts = countBatchPushRepos(groupRepos, summaries)
 
               return (
                 <section key={group.id} className="relative">
@@ -1300,6 +1334,38 @@ export function OverviewView({
                             <span className="type-badge rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 text-[var(--text-primary)]">
                               {group.collapsed ? t('shell.sidebar.autoExpandHint') : t('shell.sidebar.dropIntoGroup')}
                             </span>
+                          )}
+                          {groupPushCounts.ready > 0 && onOpenBatchPush && (
+                            <Tooltip
+                              content={t('overview.pushGroupTooltip', {
+                                name: group.name,
+                                count: groupPushCounts.ready,
+                              })}
+                              side="bottom"
+                            >
+                              <button
+                                type="button"
+                                data-no-drag-item="true"
+                                aria-label={t('overview.pushGroupTooltip', {
+                                  name: group.name,
+                                  count: groupPushCounts.ready,
+                                })}
+                                onClick={(event) => {
+                                  event.stopPropagation()
+                                  onOpenBatchPush({
+                                    kind: 'group',
+                                    groupId: group.id,
+                                    groupName: group.name,
+                                  })
+                                }}
+                                className={cn(
+                                  toolbarIconButton,
+                                  'opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
+                                )}
+                              >
+                                <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              </button>
+                            </Tooltip>
                           )}
                           <Tooltip content={t('shell.sidebar.addRepoToGroup')} side="bottom">
                             <button
@@ -1424,6 +1490,12 @@ export function OverviewView({
         onRequestDeleteGroup={onRequestDeleteGroup}
         onReorderCommit={onReorderCommit}
         onStartRenameGroup={setEditingGroupId}
+        onPushGroup={
+          onOpenBatchPush
+            ? (group) =>
+                onOpenBatchPush({ kind: 'group', groupId: group.id, groupName: group.name })
+            : undefined
+        }
       />
 
       {typeof document !== 'undefined' &&

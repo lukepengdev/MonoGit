@@ -16,6 +16,7 @@ import {
   SlidersHorizontal,
   Terminal,
   Trash2,
+  Upload,
 } from 'lucide-react'
 import {
   canStepMoveGroup,
@@ -72,6 +73,7 @@ export interface OverviewContextMenuProps {
   onRequestDeleteGroup: (group: RepoGroupRecord) => void
   onReorderCommit: (commit: SidebarReorderCommit) => void
   onStartRenameGroup: (groupId: string) => void
+  onPushGroup?: (group: RepoGroupRecord) => void
 }
 
 const ITEM_CLASS =
@@ -110,6 +112,7 @@ export function OverviewContextMenu({
   onRequestDeleteGroup,
   onReorderCommit,
   onStartRenameGroup,
+  onPushGroup,
 }: OverviewContextMenuProps) {
   const { t } = useI18n()
   const { detected, editorPref, terminalPref } = useExternalTools()
@@ -459,6 +462,9 @@ export function OverviewContextMenu({
 
   const renderGroupItems = (target: RepoGroupRecord) => {
     const { canMoveUp, canMoveDown } = canStepMoveGroup(groups, target.id)
+    const hasGroupRepos = repos.some(
+      (repo) => repo.pinnedAt === null && repo.groupId === target.id,
+    )
     const commitMove = (delta: -1 | 1) => {
       const res = stepMoveGroup(groups, target.id, delta)
       if (!res.changed) return
@@ -467,6 +473,21 @@ export function OverviewContextMenu({
 
     return (
       <>
+        {onPushGroup && (
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!hasGroupRepos}
+            className={ITEM_CLASS}
+            onClick={() => {
+              onClose(false)
+              onPushGroup(target)
+            }}
+          >
+            <Upload aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+            <span className="truncate">{t('overview.pushGroup')}</span>
+          </button>
+        )}
         <button
           type="button"
           role="menuitem"

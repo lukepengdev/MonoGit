@@ -9,11 +9,31 @@ export interface RepoTabsState {
 }
 
 export const REPO_TABS_KV_KEY = 'workspace.openTabs'
+export const REPO_TABS_STORAGE_KEY = 'monogit.openTabs'
 
 export const EMPTY_REPO_TABS: RepoTabsState = { openIds: [], activeId: null }
 
 function dedupe(ids: readonly string[]): string[] {
   return Array.from(new Set(ids))
+}
+
+export function readInitialRepoTabs(): RepoTabsState | null {
+  try {
+    if (typeof localStorage === 'undefined') return null
+    return parseRepoTabsState(localStorage.getItem(REPO_TABS_STORAGE_KEY))
+  } catch {
+    return null
+  }
+}
+
+export function writeLocalRepoTabs(state: RepoTabsState): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(REPO_TABS_STORAGE_KEY, serializeRepoTabsState(state))
+    }
+  } catch {
+    // 忽略无存储环境或配额错误
+  }
 }
 
 export function parseRepoTabsState(raw: string | null | undefined): RepoTabsState | null {

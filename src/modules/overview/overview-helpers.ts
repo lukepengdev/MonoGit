@@ -10,6 +10,8 @@ export const OVERVIEW_VIEW_MODES: readonly OverviewViewMode[] = ['large', 'compa
 
 export const OVERVIEW_VIEW_MODE_KV_KEY = 'overview.viewMode'
 export const OVERVIEW_VIEW_MODE_STORAGE_KEY = 'monogit.overviewViewMode'
+export const OVERVIEW_SUMMARIES_STORAGE_KEY = 'monogit.repoSummaries.v1'
+const MAX_CACHED_SUMMARIES = 200
 
 export function parseOverviewViewMode(raw: string | null | undefined): OverviewViewMode {
   if (raw === 'compact' || raw === 'list') return raw
@@ -35,6 +37,127 @@ export function writeLocalOverviewViewMode(mode: OverviewViewMode): void {
   }
 }
 
+function isNonNegativeFiniteInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function normalizeCachedSummary(
+  key: string,
+  raw: unknown,
+): RepoStatusSummary | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const item = raw as Record<string, unknown>
+  if (typeof item.path !== 'string' || item.path.trim() === '' || item.path !== key) {
+    return null
+  }
+  if (typeof item.error === 'string' && item.error.length > 0) return null
+  if (item.error !== null && item.error !== undefined) return null
+  if (item.branch !== null && typeof item.branch !== 'string') return null
+  if (typeof item.isDetached !== 'boolean') return null
+  if (item.upstream !== null && item.upstream !== undefined && typeof item.upstream !== 'string') {
+    return null
+  }
+  if (
+    !isNonNegativeFiniteInt(item.ahead) ||
+    !isNonNegativeFiniteInt(item.behind) ||
+    !isNonNegativeFiniteInt(item.changeCount)
+  ) {
+    return null
+  }
+  if (
+    item.lastCommitAt !== null &&
+    (typeof item.lastCommitAt !== 'number' || !Number.isFinite(item.lastCommitAt))
+  ) {
+    return null
+  }
+  if (typeof item.hasRemote !== 'boolean') return null
+  return {
+    path: item.path,
+    branch: item.branch,
+    isDetached: item.isDetached,
+    upstream: item.upstream ?? null,
+    ahead: item.ahead,
+    behind: item.behind,
+    changeCount: item.changeCount,
+    lastCommitAt: item.lastCommitAt,
+    hasRemote: item.hasRemote,
+    error: null,
+  }
+}
+
+export function parseRepoSummariesCache(
+  raw: string | null | undefined,
+): Record<string, RepoStatusSummary> {
+  if (!raw) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const result: Record<string, RepoStatusSummary> = {}
+    let count = 0
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (count >= MAX_CACHED_SUMMARIES) break
+      const normalized = normalizeCachedSummary(key, value)
+      if (!normalized) continue
+      result[key] = normalized
+      count += 1
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+export function readInitialRepoSummaries(): Record<string, RepoStatusSummary> {
+  try {
+    if (typeof localStorage === 'undefined') return {}
+    return parseRepoSummariesCache(localStorage.getItem(OVERVIEW_SUMMARIES_STORAGE_KEY))
+  } catch {
+    return {}
+  }
+}
+
+export function writeLocalRepoSummaries(
+  summaries: Readonly<Record<string, RepoStatusSummary>>,
+  validPaths?: readonly string[],
+): void {
+  try {
+    if (typeof localStorage === 'undefined') return
+    const validSet = validPaths ? new Set(validPaths.filter(Boolean)) : null
+    const snapshot: Record<string, RepoStatusSummary> = {}
+    let count = 0
+    for (const [path, item] of Object.entries(summaries)) {
+      if (count >= MAX_CACHED_SUMMARIES) break
+      if (!path || item.error) continue
+      if (validSet && !validSet.has(path)) continue
+      snapshot[path] = item
+      count += 1
+    }
+    localStorage.setItem(OVERVIEW_SUMMARIES_STORAGE_KEY, JSON.stringify(snapshot))
+  } catch {
+    // 忽略无存储环境或配额错误
+  }
+}
+
+export function areRepoSummariesEqual(
+  a: RepoStatusSummary | undefined,
+  b: RepoStatusSummary | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.path === b.path &&
+    a.branch === b.branch &&
+    a.isDetached === b.isDetached &&
+    a.upstream === b.upstream &&
+    a.ahead === b.ahead &&
+    a.behind === b.behind &&
+    a.changeCount === b.changeCount &&
+    a.lastCommitAt === b.lastCommitAt &&
+    a.hasRemote === b.hasRemote &&
+    a.error === b.error
+  )
+}
+
 /** 统计变更文件数：同一路径同时有暂存与未暂存改动时只计一次（与后端摘要口径一致）。 */
 export function countChangedPaths(status: Pick<RepoStatus, 'staged' | 'unstaged'>): number {
   const unique = new Set<string>()
@@ -55,11 +178,12 @@ export function mergeLiveStatus(
     path,
     branch: status.branch || null,
     isDetached: status.isDetached,
+    upstream: status.upstream ?? null,
     ahead: status.ahead,
     behind: status.behind,
     changeCount: countChangedPaths(status),
-    lastCommitAt: summary?.lastCommitAt ?? null,
-    hasRemote: hasRemote ?? summary?.hasRemote ?? Boolean(status.upstream),
+    lastCommitAt: status.headCommit?.timestamp ?? summary?.lastCommitAt ?? null,
+    hasRemote: hasRemote ?? (status.upstream ? true : (summary?.hasRemote ?? false)),
     error: null,
   }
 }

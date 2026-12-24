@@ -41,6 +41,7 @@ pub struct HeadCommitInfo {
     pub parent_count: u32,
     pub is_merge: bool,
     pub is_pushed: bool,
+    pub timestamp: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -115,7 +116,7 @@ pub fn compose_commit_message(subject: &str, body: &str) -> String {
     }
 }
 
-/// 解析 `git log -1 --format=%H%x1f%h%x1f%P%x1f%s%x1f%b HEAD` 输出。
+/// 解析 `git log -1 --format=%H%x1f%h%x1f%P%x1f%ct%x1f%s%x1f%b HEAD` 输出。
 pub fn parse_head_commit_output(raw: &str, is_pushed: bool) -> Option<HeadCommitInfo> {
     let trimmed = raw.trim_start_matches(['\r', '\n']);
     if trimmed.trim().is_empty() {
@@ -123,7 +124,7 @@ pub fn parse_head_commit_output(raw: &str, is_pushed: bool) -> Option<HeadCommit
     }
 
     let fields: Vec<&str> = trimmed.split('\x1f').collect();
-    if fields.len() < 5 {
+    if fields.len() < 6 {
         return None;
     }
 
@@ -136,8 +137,13 @@ pub fn parse_head_commit_output(raw: &str, is_pushed: bool) -> Option<HeadCommit
         .split_whitespace()
         .filter(|p| !p.is_empty())
         .count() as u32;
-    let subject = fields[3].trim().to_string();
-    let body = fields[4..].join("\x1f").trim().to_string();
+    let timestamp = fields[3]
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value > 0);
+    let subject = fields[4].trim().to_string();
+    let body = fields[5..].join("\x1f").trim().to_string();
 
     Some(HeadCommitInfo {
         hash,
@@ -147,6 +153,7 @@ pub fn parse_head_commit_output(raw: &str, is_pushed: bool) -> Option<HeadCommit
         parent_count,
         is_merge: parent_count > 1,
         is_pushed,
+        timestamp,
     })
 }
 
@@ -276,22 +283,28 @@ mod tests {
             "feat: a\n\nline 1\nline 2"
         );
 
-        let raw = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1faaaaaaa\x1fbbbbbbb ccccccc\x1fMerge branch 'feat'\x1fBody line 1\nBody line 2\n";
+        let raw = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1faaaaaaa\x1fbbbbbbb ccccccc\x1f1766448000\x1fMerge branch 'feat'\x1fBody line 1\nBody line 2\n";
         let info = parse_head_commit_output(raw, true).expect("parse head commit");
         assert_eq!(info.hash, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert_eq!(info.short_hash, "aaaaaaa");
         assert_eq!(info.parent_count, 2);
         assert!(info.is_merge);
         assert!(info.is_pushed);
+        assert_eq!(info.timestamp, Some(1_766_448_000));
         assert_eq!(info.subject, "Merge branch 'feat'");
         assert_eq!(info.body, "Body line 1\nBody line 2");
 
-        let root_raw = "1111111111111111111111111111111111111111\x1f1111111\x1f\x1finit\x1f";
+        let root_raw = "1111111111111111111111111111111111111111\x1f1111111\x1f\x1f\x1finit\x1f";
         let root_info = parse_head_commit_output(root_raw, false).expect("parse root commit");
         assert_eq!(root_info.parent_count, 0);
         assert!(!root_info.is_merge);
         assert!(!root_info.is_pushed);
+        assert_eq!(root_info.timestamp, None);
         assert_eq!(root_info.body, "");
+
+        let bad_ts_raw = "1111111111111111111111111111111111111111\x1f1111111\x1f\x1fnot-a-ts\x1finit\x1f";
+        let bad_ts_info = parse_head_commit_output(bad_ts_raw, false).expect("parse invalid ts");
+        assert_eq!(bad_ts_info.timestamp, None);
     }
 
     #[test]

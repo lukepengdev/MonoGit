@@ -115,6 +115,7 @@ export interface HeadCommitInfo {
   parentCount: number
   isMerge: boolean
   isPushed: boolean
+  timestamp?: number | null
 }
 
 export interface RepoStatus {
@@ -598,6 +599,7 @@ export interface RepoStatusSummary {
   path: string
   branch: string | null
   isDetached: boolean
+  upstream: string | null
   ahead: number
   behind: number
   changeCount: number
@@ -1078,6 +1080,7 @@ export async function repoStatusSummary(paths: string[]): Promise<RepoStatusSumm
       path,
       branch: null,
       isDetached: false,
+      upstream: null,
       ahead: 0,
       behind: 0,
       changeCount: 0,

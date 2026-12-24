@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import {
   EMPTY_REPO_TABS,
+  REPO_TABS_STORAGE_KEY,
   activateOverviewTab,
   closeOtherRepoTabs,
   closeRepoTab,
@@ -9,8 +10,10 @@ import {
   moveRepoTab,
   openRepoTab,
   parseRepoTabsState,
+  readInitialRepoTabs,
   reconcileRepoTabs,
   serializeRepoTabsState,
+  writeLocalRepoTabs,
   type RepoTabsState,
 } from '../repo-tabs-core'
 
@@ -32,6 +35,38 @@ describe('repo-tabs-core persistence', () => {
     expect(reconcileRepoTabs(tabs(['a', 'x', 'b'], 'x'), ['a', 'b'], 'a')).toEqual(tabs(['a', 'b'], null))
     const unchanged = tabs(['a'], null)
     expect(reconcileRepoTabs(unchanged, ['a'], 'a')).toBe(unchanged)
+  })
+})
+
+describe('repo-tabs-core localStorage helpers', () => {
+  const prevStorage = Reflect.get(globalThis, 'localStorage')
+
+  afterEach(() => {
+    if (prevStorage === undefined) {
+      Reflect.deleteProperty(globalThis, 'localStorage')
+    } else {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: prevStorage,
+      })
+    }
+  })
+
+  it('reads and writes local tab snapshot safely', () => {
+    const store = new Map<string, string>()
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => void store.set(k, v),
+      },
+    })
+
+    expect(readInitialRepoTabs()).toBeNull()
+    const state = tabs(['repo-1', 'repo-2'], 'repo-2')
+    writeLocalRepoTabs(state)
+    expect(store.get(REPO_TABS_STORAGE_KEY)).toBe(serializeRepoTabsState(state))
+    expect(readInitialRepoTabs()).toEqual(state)
   })
 })
 
