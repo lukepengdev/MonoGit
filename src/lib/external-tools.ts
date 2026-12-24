@@ -14,7 +14,7 @@ export const EXTERNAL_EDITOR_KV_KEY = 'monogit.externalEditor'
 export const EXTERNAL_TERMINAL_KV_KEY = 'monogit.externalTerminal'
 
 export interface ExternalEditorPreference {
-  /** 'auto' | 'cursor' | 'vscode' | 'zed' | 'antigravity' | 'xcode' | 'sublime' | 'system' | 'custom' */
+  /** 'auto' | 'cursor' | 'vscode' | 'zed' | 'antigravity' | 'winc' | 'xcode' | 'sublime' | 'system' | 'custom' */
   toolId: string
   customCommand: string
 }

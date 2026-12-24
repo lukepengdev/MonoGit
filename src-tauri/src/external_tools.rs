@@ -108,6 +108,14 @@ const EDITOR_DEFS: &[EditorDef] = &[
         command_preview: "antigravity --goto {file}:{line}",
     },
     EditorDef {
+        id: "winc",
+        name: "Winc",
+        cli_names: &["winc"],
+        mac_app_names: &["winc", "Winc"],
+        mac_bundled_rel_bins: &["Contents/MacOS/winc"],
+        command_preview: "winc {file}:{line}",
+    },
+    EditorDef {
         id: "xcode",
         name: "Xcode",
         cli_names: &["xed"],
@@ -203,6 +211,20 @@ fn find_cli_in_paths(cli_names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn find_mac_app_bundle_in_roots(roots: &[PathBuf], app_names: &[&str]) -> Option<PathBuf> {
+    for app_name in app_names {
+        let bundle_name = format!("{app_name}.app");
+        for root in roots {
+            let candidate = root.join(&bundle_name);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn find_mac_app_bundle(app_names: &[&str]) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -215,16 +237,7 @@ fn find_mac_app_bundle(app_names: &[&str]) -> Option<PathBuf> {
         if let Some(home) = env::var_os("HOME") {
             roots.push(PathBuf::from(home).join("Applications"));
         }
-        for app_name in app_names {
-            let bundle_name = format!("{app_name}.app");
-            for root in &roots {
-                let candidate = root.join(&bundle_name);
-                if candidate.exists() {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
+        find_mac_app_bundle_in_roots(&roots, app_names)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -233,17 +246,24 @@ fn find_mac_app_bundle(app_names: &[&str]) -> Option<PathBuf> {
     }
 }
 
+fn find_bundled_mac_bin(bundle: &Path, rel_bins: &[&str]) -> Option<PathBuf> {
+    for rel in rel_bins {
+        let bundled = bundle.join(rel);
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    None
+}
+
 fn resolve_editor_executable(def: &EditorDef) -> (Option<PathBuf>, Option<PathBuf>) {
     let app_bundle = find_mac_app_bundle(def.mac_app_names);
     if let Some(cli) = find_cli_in_paths(def.cli_names) {
         return (Some(cli), app_bundle);
     }
     if let Some(ref bundle) = app_bundle {
-        for rel in def.mac_bundled_rel_bins {
-            let bundled = bundle.join(rel);
-            if bundled.is_file() {
-                return (Some(bundled), app_bundle);
-            }
+        if let Some(bundled) = find_bundled_mac_bin(bundle, def.mac_bundled_rel_bins) {
+            return (Some(bundled), app_bundle);
         }
     }
     (None, app_bundle)
@@ -477,7 +497,7 @@ pub fn build_builtin_editor_launch_spec(
                 Some(l) => vec!["--goto".to_string(), format!("{target_path}:{l}")],
                 None => vec![target_path.to_string()],
             },
-            "zed" | "sublime" => match valid_line {
+            "zed" | "sublime" | "winc" => match valid_line {
                 Some(l) => vec![format!("{target_path}:{l}")],
                 None => vec![target_path.to_string()],
             },
@@ -746,7 +766,12 @@ pub async fn open_in_external_editor(
                 AppLocale::En => format!("{} was not detected on this machine; pick another editor in Settings", selected_def.name),
             });
         }
-        let mac_app = app_bundle.as_ref().and_then(|_| selected_def.mac_app_names.first().copied());
+        let mac_app = app_bundle.as_deref().and_then(|bundle| {
+            bundle
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .or_else(|| selected_def.mac_app_names.first().copied())
+        });
         build_builtin_editor_launch_spec(
             selected_def.id,
             cli_path.as_deref(),
@@ -859,6 +884,109 @@ mod tests {
     }
 
     #[test]
+    fn builds_winc_launch_spec_with_line_dir_and_mac_app_fallback() {
+        let cli = Path::new("/Applications/winc.app/Contents/MacOS/winc");
+        let with_line = build_builtin_editor_launch_spec(
+            "winc",
+            Some(cli),
+            Some("winc"),
+            "/tmp/repo/src/main.rs",
+            false,
+            Some(27),
+        );
+        assert_eq!(with_line.program, "/Applications/winc.app/Contents/MacOS/winc");
+        assert_eq!(with_line.args, vec!["/tmp/repo/src/main.rs:27"]);
+        assert!(!with_line.wait_for_exit);
+
+        let without_line = build_builtin_editor_launch_spec(
+            "winc",
+            Some(cli),
+            Some("winc"),
+            "/tmp/repo/src/main.rs",
+            false,
+            None,
+        );
+        assert_eq!(without_line.args, vec!["/tmp/repo/src/main.rs"]);
+
+        let for_dir = build_builtin_editor_launch_spec(
+            "winc",
+            Some(cli),
+            Some("winc"),
+            "/tmp/repo",
+            true,
+            Some(27),
+        );
+        assert_eq!(for_dir.args, vec!["/tmp/repo"]);
+
+        #[cfg(target_os = "macos")]
+        {
+            let fallback = build_builtin_editor_launch_spec(
+                "winc",
+                None,
+                Some("winc"),
+                "/tmp/repo/src/main.rs",
+                false,
+                Some(27),
+            );
+            assert_eq!(fallback.program, "/usr/bin/open");
+            assert_eq!(fallback.args, vec!["-a", "winc", "/tmp/repo/src/main.rs"]);
+            assert!(fallback.wait_for_exit);
+        }
+    }
+
+    #[test]
+    fn detects_winc_app_bundle_and_bundled_cli_in_custom_roots() {
+        let winc_def = EDITOR_DEFS
+            .iter()
+            .find(|def| def.id == "winc")
+            .expect("winc should be registered");
+
+        for app_dir_name in ["winc.app", "Winc.app"] {
+            let root = tempfile::tempdir().expect("temp dir");
+            let bundled_bin = root
+                .path()
+                .join(app_dir_name)
+                .join("Contents/MacOS/winc");
+            std::fs::create_dir_all(bundled_bin.parent().expect("bin parent"))
+                .expect("create bundle dir");
+            std::fs::File::create(&bundled_bin).expect("create stub winc binary");
+
+            let roots = vec![root.path().to_path_buf()];
+            let found_bundle = find_mac_app_bundle_in_roots(&roots, winc_def.mac_app_names)
+                .expect("winc bundle should be detected");
+            assert!(found_bundle.is_dir());
+            assert_eq!(
+                found_bundle
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("winc.app"),
+            );
+
+            let found_bin = find_bundled_mac_bin(&found_bundle, winc_def.mac_bundled_rel_bins)
+                .expect("bundled winc cli should be detected");
+            assert!(found_bin.is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(
+                    std::fs::metadata(&found_bundle).expect("found meta").ino(),
+                    std::fs::metadata(root.path().join(app_dir_name))
+                        .expect("expected meta")
+                        .ino(),
+                );
+                assert_eq!(
+                    std::fs::metadata(&found_bin).expect("found bin meta").ino(),
+                    std::fs::metadata(&bundled_bin)
+                        .expect("expected bin meta")
+                        .ino(),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn splits_and_substitutes_custom_command_safely_without_shell() {
         let spec = build_custom_editor_launch_spec(
             "\"/Applications/My Editor/bin/ed\" --goto {file}:{line}",
@@ -944,11 +1072,23 @@ mod tests {
                 "vscode",
                 "zed",
                 "antigravity",
+                "winc",
                 "xcode",
                 "sublime",
                 "system",
             ]
         );
+        let winc = detected
+            .editors
+            .iter()
+            .find(|e| e.id == "winc")
+            .expect("winc entry should exist");
+        assert_eq!(winc.name, "Winc");
+        assert_eq!(winc.command_preview, "winc {file}:{line}");
+        if Path::new("/Applications/winc.app/Contents/MacOS/winc").is_file() {
+            assert!(winc.available);
+            assert!(winc.executable_path.is_some());
+        }
         assert!(detected
             .editors
             .iter()

@@ -6702,7 +6702,7 @@ function MonoGitWorkspace() {
       {
         id: 'open-editor',
         title: t('commandPalette.action.openEditor'),
-        keywords: ['editor', 'vscode', 'cursor', 'zed', '编辑器'],
+        keywords: ['editor', 'vscode', 'cursor', 'zed', 'winc', '编辑器'],
         disabled: !effectiveRepoPath,
         onExecute: () => effectiveRepoPath && void handleOpenInEditor(effectiveRepoPath),
       },

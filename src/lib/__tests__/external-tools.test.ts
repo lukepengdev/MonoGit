@@ -47,6 +47,14 @@ const SAMPLE_EDITORS: ExternalToolInfo[] = [
     executablePath: '/usr/local/bin/code',
   },
   {
+    id: 'winc',
+    name: 'Winc',
+    kind: 'editor',
+    available: true,
+    commandPreview: 'winc {file}:{line}',
+    executablePath: '/Applications/winc.app/Contents/MacOS/winc',
+  },
+  {
     id: 'system',
     name: 'System Default',
     kind: 'editor',
@@ -103,6 +111,29 @@ describe('external-tools', () => {
       toolId: 'vscode',
       name: 'VS Code',
       commandPreview: 'code --goto {file}:{line}',
+      customCommand: null,
+      available: true,
+    })
+
+    expect(
+      resolvePreferredEditor(SAMPLE_EDITORS, { toolId: 'winc', customCommand: '' }),
+    ).toEqual({
+      toolId: 'winc',
+      name: 'Winc',
+      commandPreview: 'winc {file}:{line}',
+      customCommand: null,
+      available: true,
+    })
+
+    expect(
+      resolvePreferredEditor(
+        SAMPLE_EDITORS.filter((tool) => tool.id === 'winc' || tool.id === 'system'),
+        { toolId: 'auto', customCommand: '' },
+      ),
+    ).toEqual({
+      toolId: 'winc',
+      name: 'Winc',
+      commandPreview: 'winc {file}:{line}',
       customCommand: null,
       available: true,
     })

@@ -507,6 +507,7 @@ export function SettingsDialog({
           'cursor',
           'vscode',
           'zed',
+          'winc',
           'xcode',
           'sublime',
           'terminal',
