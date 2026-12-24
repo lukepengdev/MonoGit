@@ -60,6 +60,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
     ref,
   ) => {
     const reducedMotion = useReducedMotion()
+    const isIconOnly = size === 'icon' || size === 'icon-sm'
     const isInteractive = !disabled && !isLoading
 
     const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
@@ -96,6 +97,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
         {isLoading ? (
           <Loader2
             aria-hidden="true"
+            strokeWidth={1.65}
             className={cn(
               'shrink-0 animate-spin motion-reduce:animate-none',
               size === 'sm' || size === 'icon-sm' ? 'h-3.5 w-3.5' : 'h-4 w-4',
@@ -108,6 +110,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
         {isLoading && loadingText ? (
           <span>{loadingText}</span>
         ) : (
+          !(isLoading && isIconOnly) &&
           children !== undefined &&
           children !== null && (
             <span className="inline-flex items-center gap-1.5">{children}</span>
