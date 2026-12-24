@@ -24,6 +24,7 @@ export type ShortcutId =
   | 'openRepo'
   | 'cloneRepo'
   | 'refresh'
+  | 'runActiveWorktree'
   | 'viewChanges'
   | 'viewHistory'
   | 'viewWorktrees'
@@ -149,6 +150,14 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     requireModifier: true,
     defaultBinding: { mod: true, key: 'R' },
     labelKey: 'shortcuts.action.refresh',
+  },
+  {
+    id: 'runActiveWorktree',
+    group: 'navigation',
+    scope: 'global',
+    requireModifier: true,
+    defaultBinding: { mod: true, shift: true, key: 'R' },
+    labelKey: 'shortcuts.action.runActiveWorktree',
   },
   {
     id: 'viewChanges',

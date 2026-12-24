@@ -187,6 +187,37 @@ const tauriMocks = vi.hoisted(() => ({
     hunks: [],
   })),
   formatInvokeError: (err: unknown) => String(err),
+  openInNativeIde: vi.fn(async () => null),
+  runInspectProject: vi.fn(async (mainRepoPath: string, worktreePath: string) => ({
+    mainRepoPath,
+    worktreePath,
+    profiles: [],
+    primaryKind: null,
+    nativeIde: null,
+    suggestedSyncFiles: [],
+  })),
+  runListDevices: vi.fn(async () => []),
+  runStart: vi.fn(async () => {
+    throw new Error('mock')
+  }),
+  runStop: vi.fn(async () => false),
+  runListSessions: vi.fn(async () => []),
+  runGetLogs: vi.fn(async () => null),
+  runSyncWorktreeFiles: vi.fn(async () => ({
+    copied: [],
+    skippedExisting: [],
+    missingInMain: [],
+  })),
+  runCacheStats: vi.fn(async () => ({
+    rootPath: '',
+    totalBytes: 0,
+    spmBytes: 0,
+    derivedDataBytes: 0,
+    cargoBytes: 0,
+    derivedDataEntries: 0,
+  })),
+  runCacheClear: vi.fn(async () => 0),
+  onRunEvent: vi.fn(async () => () => {}),
 }))
 
 vi.mock('@/lib/tauri', () => tauriMocks)

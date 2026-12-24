@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::db::{
     KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord, ResolvedBatchImportItem,
 };
-use crate::external_tools::{self, DetectedExternalTools};
+use crate::external_tools::{self, DetectedExternalTools, NativeIdeInfo};
 use crate::git::blame::{FileBlameResult, FileHistoryPage, FileSnapshotResult};
 use crate::git::blob::{BlobSource, FileLinesRangeResult};
 use crate::git::branch::{
@@ -44,6 +44,13 @@ use crate::git::tag::TagInfo;
 use crate::git::worktree::WorktreeInfo;
 use crate::git::{CommitResult, GitEnvironment, GitService, HunkAction, MAX_STATUS_SUMMARY_PATHS};
 use crate::i18n::{pick, LocaleState, KEY_LOCALE};
+use crate::runner::{
+    bootstrap::sync_worktree_ignored_files,
+    detect::inspect_repo_run_profiles,
+    devices::list_devices,
+    BootstrapSyncReport, ProjectKind, RepoRunInspection, RunCacheStats, RunDevice,
+    RunLogsResponse, RunManager, RunRequest, RunSessionSnapshot,
+};
 use crate::tray;
 use crate::AppState;
 
@@ -1327,10 +1334,14 @@ pub async fn repo_worktree_remove(
     worktree_path: String,
     force: bool,
 ) -> Result<(), String> {
+    let wt_trimmed = worktree_path.trim().to_string();
+    state.runner.stop_for_worktree(Path::new(&wt_trimmed)).await;
     state
         .git
-        .remove_worktree(Path::new(path.trim()), &worktree_path, force)
-        .await
+        .remove_worktree(Path::new(path.trim()), &wt_trimmed, force)
+        .await?;
+    state.runner.cleanup_worktree_cache(Path::new(&wt_trimmed));
+    Ok(())
 }
 
 #[tauri::command]
@@ -2088,4 +2099,108 @@ pub async fn repo_import_batch(
         skipped_existing_count: db_res.skipped_existing_count,
         failed,
     })
+}
+
+#[tauri::command]
+pub async fn open_in_native_ide(
+    state: State<'_, AppState>,
+    dir_path: String,
+) -> Result<NativeIdeInfo, String> {
+    external_tools::open_in_native_ide(&dir_path, state.locale.current()).await
+}
+
+#[tauri::command]
+pub async fn run_inspect_project(
+    main_repo_path: String,
+    worktree_path: String,
+) -> Result<RepoRunInspection, String> {
+    tokio::task::spawn_blocking(move || {
+        inspect_repo_run_profiles(
+            Path::new(main_repo_path.trim()),
+            Path::new(worktree_path.trim()),
+        )
+    })
+    .await
+    .map_err(|err| format!("Failed to inspect project run profiles: {err}"))
+}
+
+#[tauri::command]
+pub async fn run_list_devices(
+    state: State<'_, AppState>,
+    project_kind: ProjectKind,
+    worktree_path: String,
+    main_repo_path: String,
+) -> Result<Vec<RunDevice>, String> {
+    list_devices(
+        project_kind,
+        Path::new(worktree_path.trim()),
+        Path::new(main_repo_path.trim()),
+        state.locale.current(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn run_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: RunRequest,
+) -> Result<RunSessionSnapshot, String> {
+    state
+        .runner
+        .start_run(app, request, state.locale.current())
+        .await
+}
+
+#[tauri::command]
+pub async fn run_stop(state: State<'_, AppState>, run_id: String) -> Result<bool, String> {
+    state.runner.stop_run(run_id.trim()).await
+}
+
+#[tauri::command]
+pub fn run_list_sessions(state: State<'_, AppState>) -> Vec<RunSessionSnapshot> {
+    state.runner.list_sessions()
+}
+
+#[tauri::command]
+pub fn run_get_logs(state: State<'_, AppState>, run_id: String) -> Option<RunLogsResponse> {
+    state.runner.get_logs(run_id.trim())
+}
+
+#[tauri::command]
+pub async fn run_sync_worktree_files(
+    main_repo_path: String,
+    worktree_path: String,
+    rel_paths: Vec<String>,
+    overwrite: bool,
+) -> Result<BootstrapSyncReport, String> {
+    tokio::task::spawn_blocking(move || {
+        sync_worktree_ignored_files(
+            Path::new(main_repo_path.trim()),
+            Path::new(worktree_path.trim()),
+            &rel_paths,
+            overwrite,
+        )
+    })
+    .await
+    .map_err(|err| format!("Failed to sync worktree files: {err}"))?
+}
+
+#[tauri::command]
+pub async fn run_cache_stats(state: State<'_, AppState>) -> Result<RunCacheStats, String> {
+    let cache_root = state.runner.cache_root().to_path_buf();
+    tokio::task::spawn_blocking(move || RunManager::new(cache_root).cache_stats())
+        .await
+        .map_err(|err| format!("Failed to inspect run cache stats: {err}"))
+}
+
+#[tauri::command]
+pub async fn run_cache_clear(
+    state: State<'_, AppState>,
+    scope: Option<String>,
+) -> Result<u64, String> {
+    let cache_root = state.runner.cache_root().to_path_buf();
+    tokio::task::spawn_blocking(move || RunManager::new(cache_root).clear_cache(scope.as_deref()))
+        .await
+        .map_err(|err| format!("Failed to clear run cache: {err}"))?
 }

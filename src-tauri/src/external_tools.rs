@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -131,7 +131,32 @@ const EDITOR_DEFS: &[EditorDef] = &[
         mac_bundled_rel_bins: &["Contents/SharedSupport/bin/subl"],
         command_preview: "subl {file}:{line}",
     },
+    EditorDef {
+        id: "android-studio",
+        name: "Android Studio",
+        cli_names: &["studio"],
+        mac_app_names: &["Android Studio"],
+        mac_bundled_rel_bins: &["Contents/MacOS/studio"],
+        command_preview: "open -a \"Android Studio\" {file}",
+    },
+    EditorDef {
+        id: "deveco-studio",
+        name: "DevEco Studio",
+        cli_names: &[],
+        mac_app_names: &["DevEco-Studio", "DevEco Studio"],
+        mac_bundled_rel_bins: &[],
+        command_preview: "open -a DevEco-Studio {file}",
+    },
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeIdeInfo {
+    pub id: String,
+    pub name: String,
+    pub target_path: String,
+    pub available: bool,
+}
 
 const TERMINAL_DEFS: &[TerminalDef] = &[
     TerminalDef {
@@ -697,6 +722,137 @@ async fn execute_launch_spec(spec: LaunchSpec, locale: AppLocale) -> Result<(), 
     Ok(())
 }
 
+fn is_editor_available_by_id(id: &str) -> bool {
+    EDITOR_DEFS
+        .iter()
+        .find(|def| def.id == id)
+        .is_some_and(|def| {
+            let (cli, app) = resolve_editor_executable(def);
+            cli.is_some() || app.is_some()
+        })
+}
+
+/// 在目录顶层按 `.xcworkspace` > `.xcodeproj` > `Package.swift` 优先级定位 Xcode 工程入口。
+pub fn resolve_xcode_project_target(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut workspaces: Vec<PathBuf> = Vec::new();
+    let mut projects: Vec<PathBuf> = Vec::new();
+    let mut package_swift: Option<PathBuf> = None;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if name.ends_with(".xcworkspace") && path.is_dir() {
+            workspaces.push(path);
+        } else if name.ends_with(".xcodeproj") && path.is_dir() {
+            projects.push(path);
+        } else if name == "Package.swift" && path.is_file() {
+            package_swift = Some(path);
+        }
+    }
+
+    workspaces.sort();
+    projects.sort();
+    workspaces
+        .into_iter()
+        .next()
+        .or_else(|| projects.into_iter().next())
+        .or(package_swift)
+}
+
+/// 根据目录特征识别匹配的原生 IDE（Xcode / DevEco Studio / Android Studio）。
+pub fn detect_native_ide_for_dir(dir: &Path) -> Option<NativeIdeInfo> {
+    if !dir.is_dir() {
+        return None;
+    }
+    if let Some(xcode_target) = resolve_xcode_project_target(dir) {
+        return Some(NativeIdeInfo {
+            id: "xcode".to_string(),
+            name: "Xcode".to_string(),
+            target_path: xcode_target.to_string_lossy().into_owned(),
+            available: is_editor_available_by_id("xcode"),
+        });
+    }
+    if dir.join("AppScope/app.json5").is_file()
+        || dir.join("hvigorfile.ts").is_file()
+        || dir.join("build-profile.json5").is_file()
+    {
+        return Some(NativeIdeInfo {
+            id: "deveco-studio".to_string(),
+            name: "DevEco Studio".to_string(),
+            target_path: dir.to_string_lossy().into_owned(),
+            available: is_editor_available_by_id("deveco-studio"),
+        });
+    }
+    if dir.join("gradlew").is_file()
+        || dir.join("settings.gradle.kts").is_file()
+        || dir.join("settings.gradle").is_file()
+    {
+        return Some(NativeIdeInfo {
+            id: "android-studio".to_string(),
+            name: "Android Studio".to_string(),
+            target_path: dir.to_string_lossy().into_owned(),
+            available: is_editor_available_by_id("android-studio"),
+        });
+    }
+    None
+}
+
+/// 使用项目匹配的原生 IDE 打开仓库/工作树目录或工程文件。
+pub async fn open_in_native_ide(
+    dir_path: &str,
+    locale: AppLocale,
+) -> Result<NativeIdeInfo, String> {
+    let canonical = validate_existing_path(dir_path, true, locale)?;
+    let info = detect_native_ide_for_dir(&canonical).ok_or_else(|| {
+        pick(
+            locale,
+            "当前工作树未识别到 Xcode、Android Studio 或 DevEco Studio 工程特征",
+            "No Xcode, Android Studio, or DevEco Studio project markers were detected in this directory",
+        )
+        .to_string()
+    })?;
+
+    if !info.available {
+        return Err(match locale {
+            AppLocale::ZhCn => format!("未在本机检测到 {}，请先安装对应原生 IDE", info.name),
+            AppLocale::En => format!("{} was not detected on this machine", info.name),
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(def) = EDITOR_DEFS.iter().find(|d| d.id == info.id) {
+            if let Some(bundle) = find_mac_app_bundle(def.mac_app_names) {
+                let app_name = bundle
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .or_else(|| def.mac_app_names.first().copied())
+                    .unwrap_or(&info.name);
+                let spec = LaunchSpec {
+                    program: "/usr/bin/open".to_string(),
+                    args: vec![
+                        "-a".to_string(),
+                        app_name.to_string(),
+                        info.target_path.clone(),
+                    ],
+                    wait_for_exit: true,
+                };
+                execute_launch_spec(spec, locale).await?;
+                return Ok(info);
+            }
+        }
+    }
+
+    open_in_external_editor(&info.target_path, None, Some(&info.id), None, locale).await?;
+    Ok(info)
+}
+
 /// 在外部代码编辑器中打开指定文件或目录（支持可选行号与自定义命令模板）。
 pub async fn open_in_external_editor(
     file_path: &str,
@@ -772,11 +928,28 @@ pub async fn open_in_external_editor(
                 .and_then(|s| s.to_str())
                 .or_else(|| selected_def.mac_app_names.first().copied())
         });
+        let xcode_dir_project = if selected_def.id == "xcode" && is_dir {
+            resolve_xcode_project_target(&canonical)
+        } else {
+            None
+        };
+        let (effective_target, effective_cli) = if let Some(proj_path) = xcode_dir_project {
+            (
+                proj_path.to_string_lossy().into_owned(),
+                if cfg!(target_os = "macos") && mac_app.is_some() {
+                    None
+                } else {
+                    cli_path.as_deref()
+                },
+            )
+        } else {
+            (canonical_str.clone(), cli_path.as_deref())
+        };
         build_builtin_editor_launch_spec(
             selected_def.id,
-            cli_path.as_deref(),
+            effective_cli,
             mac_app,
-            &canonical_str,
+            &effective_target,
             is_dir,
             line,
         )
@@ -1075,6 +1248,8 @@ mod tests {
                 "winc",
                 "xcode",
                 "sublime",
+                "android-studio",
+                "deveco-studio",
                 "system",
             ]
         );
@@ -1115,5 +1290,52 @@ mod tests {
             AppLocale::En,
         );
         assert!(dir_err.is_err());
+    }
+
+    #[test]
+    fn resolves_xcode_project_target_with_workspace_priority() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("Package.swift"), "// swift-tools-version:6.0")
+            .expect("write Package.swift");
+        assert_eq!(
+            resolve_xcode_project_target(dir.path()),
+            Some(dir.path().join("Package.swift"))
+        );
+
+        std::fs::create_dir_all(dir.path().join("Demo.xcodeproj")).expect("create xcodeproj");
+        assert_eq!(
+            resolve_xcode_project_target(dir.path()),
+            Some(dir.path().join("Demo.xcodeproj"))
+        );
+
+        std::fs::create_dir_all(dir.path().join("Demo.xcworkspace")).expect("create xcworkspace");
+        assert_eq!(
+            resolve_xcode_project_target(dir.path()),
+            Some(dir.path().join("Demo.xcworkspace"))
+        );
+    }
+
+    #[test]
+    fn detects_native_ide_markers_for_xcode_harmony_and_android() {
+        let xcode_dir = tempfile::tempdir().expect("xcode dir");
+        std::fs::create_dir_all(xcode_dir.path().join("App.xcodeproj")).expect("xcodeproj");
+        let xcode_ide = detect_native_ide_for_dir(xcode_dir.path()).expect("xcode ide");
+        assert_eq!(xcode_ide.id, "xcode");
+        assert!(xcode_ide.target_path.ends_with("App.xcodeproj"));
+
+        let harmony_dir = tempfile::tempdir().expect("harmony dir");
+        std::fs::create_dir_all(harmony_dir.path().join("AppScope")).expect("AppScope");
+        std::fs::write(harmony_dir.path().join("AppScope/app.json5"), "{}").expect("app.json5");
+        let harmony_ide = detect_native_ide_for_dir(harmony_dir.path()).expect("harmony ide");
+        assert_eq!(harmony_ide.id, "deveco-studio");
+
+        let android_dir = tempfile::tempdir().expect("android dir");
+        std::fs::write(android_dir.path().join("settings.gradle.kts"), "").expect("gradle");
+        let android_ide = detect_native_ide_for_dir(android_dir.path()).expect("android ide");
+        assert_eq!(android_ide.id, "android-studio");
+
+        let web_dir = tempfile::tempdir().expect("web dir");
+        std::fs::write(web_dir.path().join("package.json"), "{}").expect("package.json");
+        assert!(detect_native_ide_for_dir(web_dir.path()).is_none());
     }
 }

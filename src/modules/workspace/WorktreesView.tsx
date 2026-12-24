@@ -3,15 +3,19 @@ import {
   Check,
   Code2,
   Copy,
+  ExternalLink,
   FolderOpen,
   FolderPlus,
   FolderTree,
   GitBranch,
   GitCompareArrows,
+  Loader2,
   Lock,
   Maximize2,
+  Play,
   Plus,
   RefreshCw,
+  Square,
   Terminal,
   Trash2,
 } from 'lucide-react'
@@ -33,6 +37,8 @@ import {
   isTauriRuntime,
   openDirectoryDialog,
   type BranchInfo,
+  type NativeIdeInfo,
+  type RunSessionSnapshot,
   type WorktreeAddMode,
   type WorktreeAgent,
   type WorktreeInfo,
@@ -77,6 +83,12 @@ export interface WorktreesViewProps {
   onOpenInTerminal?: (path: string) => void
   onCompareWorktree?: (wt: WorktreeInfo) => void
   onReviewWorktreeChanges?: (wt: WorktreeInfo) => void
+  nativeIde?: NativeIdeInfo | null
+  runSessionsByWorktree?: Record<string, RunSessionSnapshot | undefined>
+  onRunWorktree?: (wt: WorktreeInfo) => void
+  onStopWorktreeRun?: (runId: string) => void
+  onOpenWorktreeRunLogs?: (runId: string) => void
+  onOpenInNativeIde?: (path: string) => void
 }
 
 function agentBadgeKey(agent: WorktreeAgent) {
@@ -344,6 +356,12 @@ export function WorktreesView({
   onOpenInTerminal,
   onCompareWorktree,
   onReviewWorktreeChanges,
+  nativeIde = null,
+  runSessionsByWorktree,
+  onRunWorktree,
+  onStopWorktreeRun,
+  onOpenWorktreeRunLogs,
+  onOpenInNativeIde,
 }: WorktreesViewProps) {
   const { locale, t } = useI18n()
   const { detected, editorPref, terminalPref } = useExternalTools()
@@ -474,6 +492,13 @@ export function WorktreesView({
                   const canReview = canReviewWorktreeChanges(wt) && Boolean(onReviewWorktreeChanges)
                   const canSwitch = wt.exists && !wt.isBare && !isActive
                   const canRemove = !wt.isMain && !wt.isLocked
+                  const runSession = runSessionsByWorktree?.[wt.path]
+                  const canRunThisWorktree =
+                    !isMissing && !wt.isBare && Boolean(onRunWorktree || onStopWorktreeRun)
+                  const showNativeIdeButton =
+                    !isMissing &&
+                    Boolean(onOpenInNativeIde) &&
+                    Boolean(nativeIde && nativeIde.available && nativeIde.id !== preferredEditor.toolId)
                   const { parent, name } = splitWorktreePath(wt.path)
 
                   const statusNode = isMissing ? null : wt.isLocked ? (
@@ -553,6 +578,42 @@ export function WorktreesView({
                               {statusNode}
                             </>
                           )}
+
+                          {runSession && (
+                            <>
+                              <span aria-hidden="true" className="text-[var(--text-quaternary)]">
+                                ·
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onOpenWorktreeRunLogs?.(runSession.runId)}
+                                className={cn(
+                                  'focus-ring inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 type-badge transition-[background-color,color] duration-150 cursor-pointer',
+                                  runSession.phase === 'failed'
+                                    ? 'bg-[var(--danger-soft)] text-[var(--danger)] hover:opacity-85'
+                                    : runSession.isActive
+                                      ? 'bg-[var(--info-soft)] text-[var(--info)] hover:opacity-85'
+                                      : runSession.phase === 'succeeded'
+                                        ? 'bg-[var(--success-soft)] text-[var(--success)] hover:opacity-85'
+                                        : 'bg-[var(--surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                                )}
+                              >
+                                {runSession.isActive && (
+                                  <Loader2
+                                    aria-hidden="true"
+                                    className="h-2.5 w-2.5 animate-spin motion-reduce:animate-none"
+                                    strokeWidth={2}
+                                  />
+                                )}
+                                <span>{t(`runner.phase.${runSession.phase}`)}</span>
+                                {runSession.detectedUrl && (
+                                  <span className="font-mono opacity-85">
+                                    {runSession.detectedUrl.replace(/^https?:\/\//, '')}
+                                  </span>
+                                )}
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -573,6 +634,26 @@ export function WorktreesView({
                           ) : (
                             <span aria-hidden="true" className="h-7 w-7 shrink-0" />
                           )}
+
+                          {showNativeIdeButton && nativeIde ? (
+                            <Tooltip
+                              content={t('runner.worktree.openNativeIde', {
+                                ide: nativeIde.name,
+                              })}
+                              side="top"
+                            >
+                              <button
+                                type="button"
+                                aria-label={t('runner.worktree.openNativeIde', {
+                                  ide: nativeIde.name,
+                                })}
+                                onClick={() => onOpenInNativeIde?.(wt.path)}
+                                className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.65} />
+                              </button>
+                            </Tooltip>
+                          ) : null}
 
                           {!isMissing && onOpenInEditor ? (
                             <Tooltip
@@ -661,8 +742,36 @@ export function WorktreesView({
                           )}
                         </div>
 
-                        {/* 全幅审阅入口 + 最右 84px 固定主操作/状态列 */}
+                        {/* 行内直达运行 + 全幅审阅入口 + 最右 84px 固定主操作/状态列 */}
                         <div className="flex shrink-0 items-center gap-2">
+                          {canRunThisWorktree ? (
+                            runSession?.isActive ? (
+                              <Tooltip content={t('runner.worktree.stopTooltip')} side="top">
+                                <button
+                                  type="button"
+                                  aria-label={t('runner.worktree.stopTooltip')}
+                                  onClick={() => onStopWorktreeRun?.(runSession.runId)}
+                                  className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)] transition-[opacity,color,background-color,border-color] duration-150 hover:opacity-90 cursor-pointer"
+                                >
+                                  <Square className="h-3 w-3" strokeWidth={1.85} />
+                                </button>
+                              </Tooltip>
+                            ) : (
+                              <Tooltip content={t('runner.worktree.runTooltip')} side="top">
+                                <button
+                                  type="button"
+                                  aria-label={t('runner.worktree.runTooltip')}
+                                  onClick={() => onRunWorktree?.(wt)}
+                                  className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] opacity-0 transition-[opacity,color,background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:bg-[var(--selected)] hover:text-[var(--text-primary)] group-hover:opacity-100 group-focus-within:opacity-100 cursor-pointer"
+                                >
+                                  <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                </button>
+                              </Tooltip>
+                            )
+                          ) : (
+                            <span aria-hidden="true" className="h-7 w-7 shrink-0" />
+                          )}
+
                           {canReview ? (
                             <Tooltip content={t('worktree.reviewChangesTooltip')} side="top">
                               <button

@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MotionConfig } from 'framer-motion'
-import { ArrowDown, ArrowUp, Code2, Download, FolderOpen, GitMerge, Loader2, Terminal } from 'lucide-react'
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  Code2,
+  Download,
+  FolderOpen,
+  GitMerge,
+  Loader2,
+  Play,
+  Terminal,
+} from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
 import { CommandPalette, type CommandPaletteAction } from '@/components/layout/CommandPalette'
 import type { CommandPaletteMode } from '@/components/layout/command-palette-core'
@@ -156,6 +167,7 @@ import {
   type GitignoreUndoSnapshot,
   type InProgressOpKind,
   type MergeStrategy,
+  type NativeIdeInfo,
   type PatchApplyResult,
   type PullStrategy,
   type RawDiffScope,
@@ -167,6 +179,8 @@ import {
   type RepoRecord,
   type RepoStatus,
   type ResetMode,
+  type RunLogLine,
+  type RunSessionSnapshot,
   type StashEntry,
   type StashFileChange,
   type StashPushMode,
@@ -176,7 +190,16 @@ import {
   type WorktreeInfo,
 } from '@/lib/tauri'
 import { ThemeProvider, useTheme } from '@/lib/theme'
-import { ShortcutsProvider, isRecordingShortcut, useShortcuts } from '@/lib/shortcuts'
+import { ShortcutsProvider, appendShortcutHint, isRecordingShortcut, useShortcuts } from '@/lib/shortcuts'
+import { RunConfigPopover } from '@/modules/runner/RunConfigPopover'
+import { RunLogDrawer } from '@/modules/runner/RunLogDrawer'
+import { RunSettingsDialog } from '@/modules/runner/RunSettingsDialog'
+import {
+  buildAiErrorReport,
+  projectNeedsDeviceSelection,
+  resolveEffectiveProjectKind,
+} from '@/modules/runner/run-config'
+import { useRunManager } from '@/modules/runner/useRunManager'
 import { BatchPushDialog } from '@/modules/overview/BatchPushDialog'
 import { ImportReposDialog } from '@/modules/overview/ImportReposDialog'
 import {
@@ -420,7 +443,7 @@ function useRepoListLoader<T>(
 }
 
 function MonoGitWorkspace() {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const { toast } = useToast()
   const shortcuts = useShortcuts()
   const { setMode: setThemeMode } = useTheme()
@@ -465,6 +488,10 @@ function MonoGitWorkspace() {
   const [activeRepoGitConfig, setActiveRepoGitConfig] = useState<RepoGitConfig | null>(null)
   const [commitErrorState, setCommitErrorState] = useState<CommitErrorDialogState | null>(null)
   const [applyPatchOpen, setApplyPatchOpen] = useState(false)
+  const runManager = useRunManager()
+  const [runConfigOpen, setRunConfigOpen] = useState(false)
+  const [runSettingsOpen, setRunSettingsOpen] = useState(false)
+  const runTriggerRef = useRef<HTMLDivElement>(null)
 
   // 工作区变更状态（M1）
   const [status, setStatus] = useState<RepoStatus | null>(null)
@@ -5583,6 +5610,221 @@ function MonoGitWorkspace() {
     }
   }, [flushDraftsNow])
 
+  const {
+    inspectWorktree,
+    refreshDevices: refreshRunDevices,
+    saveRepoPref: saveRunRepoPref,
+    startWorktreeRun,
+    stopSession: stopRunSession,
+    clearSessionLogs: clearRunSessionLogs,
+    openDrawerForRun,
+    openNativeIdeForDir,
+    syncFilesNow: syncRunFilesNow,
+  } = runManager
+
+  useEffect(() => {
+    if (showOverview || !effectiveRepoPath || !mainWorktreePath) return
+    void inspectWorktree(mainWorktreePath, effectiveRepoPath).catch(() => {})
+  }, [effectiveRepoPath, inspectWorktree, mainWorktreePath, showOverview])
+
+  const activeRunInspection = effectiveRepoPath
+    ? runManager.inspectionByWorktree[effectiveRepoPath] ?? null
+    : null
+  const activeRunPref = mainWorktreePath
+    ? runManager.configsByMainRepo[mainWorktreePath] ?? {}
+    : {}
+  const activeRunKind = resolveEffectiveProjectKind(activeRunInspection, activeRunPref)
+  const activeRunDevicesKey = mainWorktreePath
+    ? `${mainWorktreePath}::${activeRunKind}`
+    : ''
+  const activeRunDevices = activeRunDevicesKey
+    ? runManager.devicesByKey[activeRunDevicesKey] ?? []
+    : []
+  const activeWorktreeRunSession = effectiveRepoPath
+    ? runManager.sessionsByWorktree[effectiveRepoPath] ?? null
+    : null
+
+  useEffect(() => {
+    if (!runConfigOpen || !effectiveRepoPath || !mainWorktreePath) return
+    if (!projectNeedsDeviceSelection(activeRunKind)) return
+    void refreshRunDevices(activeRunKind, effectiveRepoPath, mainWorktreePath).catch(() => {})
+  }, [activeRunKind, effectiveRepoPath, mainWorktreePath, refreshRunDevices, runConfigOpen])
+
+  const nativeIdeByWorktree = useMemo(() => {
+    const map: Record<string, NativeIdeInfo | null | undefined> = {}
+    for (const [wtPath, insp] of Object.entries(runManager.inspectionByWorktree)) {
+      map[wtPath] = insp.nativeIde
+    }
+    return map
+  }, [runManager.inspectionByWorktree])
+
+  const handleRunWorktreeTarget = useCallback(
+    async (wtPath: string, wtLabel?: string | null, wtBranch?: string | null) => {
+      const hostPath = mainWorktreePath ?? wtPath
+      try {
+        const outcome = await startWorktreeRun(
+          {
+            mainRepoPath: hostPath,
+            worktreePath: wtPath,
+            worktreeLabel: wtLabel,
+            branch: wtBranch,
+          },
+          { openPopoverIfDeviceMissing: wtPath === effectiveRepoPath },
+        )
+        if (outcome.status === 'needs-config') {
+          if (wtPath !== effectiveRepoPath) {
+            handleSwitchWorktree(wtPath, true)
+          }
+          setRunConfigOpen(true)
+          const neededKind = resolveEffectiveProjectKind(
+            outcome.inspection,
+            runManager.configsByMainRepo[hostPath],
+          )
+          if (projectNeedsDeviceSelection(neededKind)) {
+            void refreshRunDevices(neededKind, wtPath, hostPath).catch(() => {})
+          }
+          return
+        }
+        toast({
+          title: t('runner.toast.started', { name: outcome.session.worktreeLabel }),
+          variant: 'neutral',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('runner.toast.startFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [
+      effectiveRepoPath,
+      handleSwitchWorktree,
+      mainWorktreePath,
+      refreshRunDevices,
+      runManager.configsByMainRepo,
+      startWorktreeRun,
+      t,
+      toast,
+    ],
+  )
+
+  const handleTopBarPrimaryRun = useCallback(() => {
+    if (!effectiveRepoPath) return
+    if (activeWorktreeRunSession?.isActive) {
+      void openDrawerForRun(activeWorktreeRunSession.runId)
+      return
+    }
+    const currentBranch = status?.branch ?? activeRepo?.headLabel ?? null
+    const label = activeWorktree
+      ? formatWorktreeShortLabel(activeWorktree)
+      : activeRepo?.name
+    void handleRunWorktreeTarget(effectiveRepoPath, label, currentBranch)
+  }, [
+    activeRepo?.headLabel,
+    activeRepo?.name,
+    activeWorktree,
+    activeWorktreeRunSession,
+    effectiveRepoPath,
+    handleRunWorktreeTarget,
+    openDrawerForRun,
+    status?.branch,
+  ])
+
+  const handleStopRunSession = useCallback(
+    async (runId: string) => {
+      try {
+        await stopRunSession(runId)
+        const target = runManager.sessionsById[runId]
+        if (target) {
+          toast({
+            title: t('runner.toast.stopped', { name: target.worktreeLabel }),
+            variant: 'neutral',
+            duration: 2000,
+          })
+        }
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [runManager.sessionsById, stopRunSession, t, toast],
+  )
+
+  const handleOpenNativeIde = useCallback(
+    async (dirPath: string) => {
+      try {
+        await openNativeIdeForDir(dirPath)
+      } catch (err) {
+        toast({
+          title: t('runner.toast.ideOpenFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [openNativeIdeForDir, t, toast],
+  )
+
+  const handleCopyRunErrorForAi = useCallback(
+    async (session: RunSessionSnapshot, logs: readonly RunLogLine[]) => {
+      try {
+        await copyText(buildAiErrorReport(session, logs))
+        toast({
+          title: t('runner.drawer.copiedForAiToast'),
+          variant: 'success',
+          duration: 2400,
+        })
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [t, toast],
+  )
+
+  const handleRerunSession = useCallback(
+    (session: RunSessionSnapshot) => {
+      void handleRunWorktreeTarget(
+        session.worktreePath,
+        session.worktreeLabel,
+        session.branch,
+      )
+    },
+    [handleRunWorktreeTarget],
+  )
+
+  const handleSyncRunFilesNow = useCallback(
+    async (files: string[]) => {
+      if (!effectiveRepoPath || !mainWorktreePath) return
+      try {
+        const report = await syncRunFilesNow(mainWorktreePath, effectiveRepoPath, files, true)
+        toast({
+          title: t('runner.settings.syncReportToast', {
+            copied: report.copied.length,
+            skipped: report.skippedExisting.length,
+          }),
+          variant: 'success',
+          duration: 2400,
+        })
+      } catch (err) {
+        toast({
+          title: t('runner.toast.syncFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [effectiveRepoPath, mainWorktreePath, syncRunFilesNow, t, toast],
+  )
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || isRecordingShortcut()) {
@@ -5708,6 +5950,9 @@ function MonoGitWorkspace() {
       } else if (shortcuts.matches('refresh', event) && showOverview) {
         event.preventDefault()
         void refreshSummaries(allRepoPaths, { isFull: true })
+      } else if (shortcuts.matches('runActiveWorktree', event) && effectiveRepoPath && !showOverview) {
+        event.preventDefault()
+        handleTopBarPrimaryRun()
       } else if (shortcuts.matches('refresh', event) && effectiveRepoPath) {
         event.preventDefault()
         void loadBranches(effectiveRepoPath)
@@ -5745,6 +5990,7 @@ function MonoGitWorkspace() {
     handleOpenCloneDialog,
     handleOpenRepo,
     handleToggleSidebarCollapsed,
+    handleTopBarPrimaryRun,
     historyReview,
     loadBranches,
     loadRemotes,
@@ -6163,6 +6409,72 @@ function MonoGitWorkspace() {
         </div>
 
         {effectiveRepoPath && (
+          <div ref={runTriggerRef} className={topBarGroupClass}>
+            <Tooltip
+              content={
+                activeWorktreeRunSession?.isActive
+                  ? t('runner.topBar.viewLogsTooltip')
+                  : appendShortcutHint(
+                      t('runner.topBar.runTooltip'),
+                      shortcuts.format('runActiveWorktree'),
+                      locale,
+                    )
+              }
+              side="bottom"
+              className="h-full"
+            >
+              <button
+                type="button"
+                aria-label={
+                  activeWorktreeRunSession?.isActive
+                    ? t('runner.topBar.viewLogsTooltip')
+                    : t('runner.topBar.run')
+                }
+                onClick={handleTopBarPrimaryRun}
+                className={cn(
+                  topBarSegmentClass,
+                  activeWorktreeRunSession?.isActive && 'text-[var(--text-primary)]',
+                )}
+              >
+                {activeWorktreeRunSession?.isActive ? (
+                  <Loader2
+                    aria-hidden="true"
+                    className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none"
+                    strokeWidth={1.75}
+                  />
+                ) : (
+                  <Play aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+                )}
+                <span className="hidden lg:inline">
+                  {activeWorktreeRunSession?.isActive
+                    ? t(`runner.phase.${activeWorktreeRunSession.phase}`)
+                    : t('runner.topBar.run')}
+                </span>
+              </button>
+            </Tooltip>
+
+            <Tooltip content={t('runner.topBar.configTooltip')} side="bottom" className="h-full">
+              <button
+                type="button"
+                aria-label={t('runner.topBar.configTooltip')}
+                aria-expanded={runConfigOpen}
+                onClick={() => setRunConfigOpen((prev) => !prev)}
+                className={cn(topBarSegmentClass, 'px-1.5 lg:px-1.5')}
+              >
+                <ChevronDown
+                  aria-hidden="true"
+                  className={cn(
+                    'h-3.5 w-3.5 transition-transform duration-150',
+                    runConfigOpen && 'rotate-180',
+                  )}
+                  strokeWidth={1.75}
+                />
+              </button>
+            </Tooltip>
+          </div>
+        )}
+
+        {effectiveRepoPath && (
           <div className={topBarGroupClass}>
             <Tooltip
               content={t('externalTools.openRepoInTerminal', {
@@ -6506,6 +6818,37 @@ function MonoGitWorkspace() {
         onExecute: () => setImportDialogOpen(true),
       },
       {
+        id: 'run-worktree',
+        title: t('commandPalette.action.runWorktree'),
+        keywords: ['run', 'build', 'xcode', 'android', 'harmony', 'dev', '运行', '构建', '真机'],
+        shortcut: shortcuts.format('runActiveWorktree') ?? undefined,
+        disabled: !effectiveRepoPath,
+        onExecute: handleTopBarPrimaryRun,
+      },
+      {
+        id: 'open-run-logs',
+        title: t('commandPalette.action.openRunLogs'),
+        keywords: ['log', 'console', 'runner', '日志', '构建日志'],
+        disabled: runManager.orderedSessions.length === 0,
+        onExecute: () => {
+          const first = activeWorktreeRunSession ?? runManager.orderedSessions[0]
+          if (first) {
+            void openDrawerForRun(first.runId)
+          }
+        },
+      },
+      {
+        id: 'open-native-ide',
+        title: t('commandPalette.action.openNativeIde'),
+        keywords: ['xcode', 'android studio', 'deveco', 'ide', '原生'],
+        disabled: !effectiveRepoPath || !activeRunInspection?.nativeIde?.available,
+        onExecute: () => {
+          if (effectiveRepoPath) {
+            void handleOpenNativeIde(effectiveRepoPath)
+          }
+        },
+      },
+      {
         id: 'open-terminal',
         title: t('commandPalette.action.openTerminal'),
         keywords: ['terminal', 'shell', 'iterm', '终端'],
@@ -6580,6 +6923,8 @@ function MonoGitWorkspace() {
     activeRepo,
     activeRepoChangeCount,
     activeRepoId,
+    activeRunInspection?.nativeIde?.available,
+    activeWorktreeRunSession,
     allRepoPaths,
     branches,
     clearChangesReviewState,
@@ -6592,12 +6937,14 @@ function MonoGitWorkspace() {
     handleOpenInEditor,
     handleOpenInTerminal,
     handleOpenInitDialog,
+    handleOpenNativeIde,
     handleOpenReflog,
     handleOpenRepo,
     handleOpenRepoGitConfigFor,
     handleRevealPath,
     handleShowOverview,
     handleToggleSidebarCollapsed,
+    handleTopBarPrimaryRun,
     hasInProgressOp,
     loadActiveRepoGitConfig,
     loadBranches,
@@ -6606,10 +6953,12 @@ function MonoGitWorkspace() {
     loadTags,
     loadWorktrees,
     mutating,
+    openDrawerForRun,
     openMergeDialog,
     refreshHistory,
     refreshRepoStatus,
     refreshSummaries,
+    runManager.orderedSessions,
     setThemeMode,
     shortcuts,
     showOverview,
@@ -7148,6 +7497,14 @@ function MonoGitWorkspace() {
           onCompareCommits={handleCompareCommits}
           onCompareWorktree={handleCompareWorktree}
           onReviewWorktreeChanges={handleReviewWorktreeChanges}
+          nativeIde={activeRunInspection?.nativeIde ?? null}
+          runSessionsByWorktree={runManager.sessionsByWorktree}
+          onRunWorktree={(wt) =>
+            void handleRunWorktreeTarget(wt.path, wt.name, wt.branch)
+          }
+          onStopWorktreeRun={(runId) => void handleStopRunSession(runId)}
+          onOpenWorktreeRunLogs={(runId) => void openDrawerForRun(runId)}
+          onOpenInNativeIde={(dirPath) => void handleOpenNativeIde(dirPath)}
         />
       </AppShell>
 
@@ -7715,6 +8072,68 @@ function MonoGitWorkspace() {
         destructive
         isLoading={removingRepo}
         onConfirm={handleConfirmRemoveRepo}
+      />
+
+      {effectiveRepoPath && mainWorktreePath && (
+        <RunConfigPopover
+          open={runConfigOpen}
+          onOpenChange={setRunConfigOpen}
+          triggerRef={runTriggerRef}
+          worktreeLabel={
+            activeWorktree
+              ? formatWorktreeShortLabel(activeWorktree)
+              : activeRepo?.name ?? ''
+          }
+          branch={branchLabel}
+          inspection={activeRunInspection}
+          devices={activeRunDevices}
+          loadingDevices={Boolean(runManager.loadingDevicesByKey[activeRunDevicesKey])}
+          pref={activeRunPref}
+          activeSession={activeWorktreeRunSession}
+          onChangePref={(updater) => void saveRunRepoPref(mainWorktreePath, updater)}
+          onRefreshDevices={(kind) =>
+            void refreshRunDevices(kind, effectiveRepoPath, mainWorktreePath).catch(() => {})
+          }
+          onRun={() => {
+            const label = activeWorktree
+              ? formatWorktreeShortLabel(activeWorktree)
+              : activeRepo?.name
+            void handleRunWorktreeTarget(effectiveRepoPath, label, branchLabel)
+          }}
+          onStop={(runId) => void handleStopRunSession(runId)}
+          onOpenLogs={(runId) => void openDrawerForRun(runId)}
+          onOpenNativeIde={() => void handleOpenNativeIde(effectiveRepoPath)}
+          onOpenSettings={() => setRunSettingsOpen(true)}
+        />
+      )}
+
+      {mainWorktreePath && (
+        <RunSettingsDialog
+          open={runSettingsOpen}
+          onOpenChange={setRunSettingsOpen}
+          inspection={activeRunInspection}
+          pref={activeRunPref}
+          isLinkedWorktree={Boolean(
+            effectiveRepoPath && effectiveRepoPath !== mainWorktreePath,
+          )}
+          onSave={(nextPref) => saveRunRepoPref(mainWorktreePath, nextPref)}
+          onSyncNow={handleSyncRunFilesNow}
+        />
+      )}
+
+      <RunLogDrawer
+        open={runManager.drawerOpen}
+        onOpenChange={runManager.setDrawerOpen}
+        sessions={runManager.orderedSessions}
+        activeRunId={runManager.activeDrawerRunId}
+        onSelectRunId={(runId) => void openDrawerForRun(runId)}
+        logsById={runManager.logsById}
+        nativeIdeByWorktree={nativeIdeByWorktree}
+        onStop={(runId) => void handleStopRunSession(runId)}
+        onRerun={handleRerunSession}
+        onClearLogs={clearRunSessionLogs}
+        onCopyErrorForAi={(session, logs) => void handleCopyRunErrorForAi(session, logs)}
+        onOpenNativeIde={(dirPath) => void handleOpenNativeIde(dirPath)}
       />
 
       <ConfirmDialog

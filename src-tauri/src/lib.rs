@@ -3,6 +3,7 @@ pub mod db;
 pub mod external_tools;
 pub mod git;
 pub mod i18n;
+pub mod runner;
 pub mod tray;
 
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use crate::git::remote::CloneManager;
 use crate::git::watcher::RepoWatcher;
 use crate::git::GitService;
 use crate::i18n::LocaleState;
+use crate::runner::RunManager;
 use crate::tray::DesktopBehavior;
 
 pub struct AppState {
@@ -21,6 +23,7 @@ pub struct AppState {
     pub git: GitService,
     pub watcher: RepoWatcher,
     pub clone_manager: CloneManager,
+    pub runner: RunManager,
     pub desktop_behavior: DesktopBehavior,
     pub locale: Arc<LocaleState>,
     pub app_name: String,
@@ -50,11 +53,13 @@ pub fn run() {
                 .clone()
                 .unwrap_or_else(|| pkg.name.clone());
 
+            let cache_dir = data_dir.join("run-cache");
             app.manage(AppState {
                 db,
                 git: GitService::with_locale(locale.clone()),
                 watcher: RepoWatcher::new(),
                 clone_manager: CloneManager::new(),
+                runner: RunManager::new(cache_dir),
                 desktop_behavior,
                 locale,
                 app_name,
@@ -206,15 +211,31 @@ pub fn run() {
             commands::repo_export_patch,
             commands::repo_apply_patch_preview,
             commands::repo_apply_patch,
+            commands::open_in_native_ide,
+            commands::run_inspect_project,
+            commands::run_list_devices,
+            commands::run_start,
+            commands::run_stop,
+            commands::run_list_sessions,
+            commands::run_get_logs,
+            commands::run_sync_worktree_files,
+            commands::run_cache_stats,
+            commands::run_cache_clear,
         ])
         .build(tauri::generate_context!())
         .expect("构建 MonoGit 桌面应用失败")
         .run(|app_handle, event| {
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                tray::show_main_window(app_handle);
+            match event {
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen { .. } => {
+                    tray::show_main_window(app_handle);
+                }
+                tauri::RunEvent::Exit => {
+                    if let Some(state) = app_handle.try_state::<AppState>() {
+                        state.runner.stop_all();
+                    }
+                }
+                _ => {}
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app_handle, event);
         });
 }

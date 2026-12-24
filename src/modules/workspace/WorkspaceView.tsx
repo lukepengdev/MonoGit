@@ -14,9 +14,11 @@ import type {
   FileDiff,
   GitEnvironment,
   InProgressOpKind,
+  NativeIdeInfo,
   RemoteInfo,
   RepoRecord,
   RepoStatus,
+  RunSessionSnapshot,
   StashEntry,
   StatusFile,
   TagInfo,
@@ -204,6 +206,12 @@ export interface WorkspaceViewProps {
   onCompareCommits?: (baseCommit: CommitSummary, headCommit: CommitSummary) => void
   onCompareWorktree?: (wt: WorktreeInfo) => void
   onReviewWorktreeChanges?: (wt: WorktreeInfo) => void
+  nativeIde?: NativeIdeInfo | null
+  runSessionsByWorktree?: Record<string, RunSessionSnapshot | undefined>
+  onRunWorktree?: (wt: WorktreeInfo) => void
+  onStopWorktreeRun?: (runId: string) => void
+  onOpenWorktreeRunLogs?: (runId: string) => void
+  onOpenInNativeIde?: (path: string) => void
 }
 
 /**
@@ -330,6 +338,12 @@ export function WorkspaceView({
   onCompareCommits,
   onCompareWorktree,
   onReviewWorktreeChanges,
+  nativeIde,
+  runSessionsByWorktree,
+  onRunWorktree,
+  onStopWorktreeRun,
+  onOpenWorktreeRunLogs,
+  onOpenInNativeIde,
 }: WorkspaceViewProps) {
   const { locale, t } = useI18n()
   const shortcuts = useShortcuts()
@@ -523,6 +537,12 @@ export function WorkspaceView({
           onOpenInTerminal={onOpenInTerminal}
           onCompareWorktree={onCompareWorktree}
           onReviewWorktreeChanges={onReviewWorktreeChanges}
+          nativeIde={nativeIde}
+          runSessionsByWorktree={runSessionsByWorktree}
+          onRunWorktree={onRunWorktree}
+          onStopWorktreeRun={onStopWorktreeRun}
+          onOpenWorktreeRunLogs={onOpenWorktreeRunLogs}
+          onOpenInNativeIde={onOpenInNativeIde}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">

@@ -519,6 +519,142 @@ export interface DetectedExternalTools {
   terminals: ExternalToolInfo[]
 }
 
+export interface NativeIdeInfo {
+  id: string
+  name: string
+  targetPath: string
+  available: boolean
+}
+
+export type ProjectKind =
+  | 'xcode-ios'
+  | 'xcode-macos'
+  | 'android'
+  | 'harmony'
+  | 'tauri'
+  | 'web'
+  | 'custom'
+
+export type RunPhase =
+  | 'bootstrapping'
+  | 'installing-deps'
+  | 'building'
+  | 'installing'
+  | 'launching'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'stopped'
+
+export interface RunTargetOption {
+  id: string
+  label: string
+  description: string | null
+  isDefault: boolean
+}
+
+export interface RunProfile {
+  kind: ProjectKind
+  label: string
+  entryPath: string
+  targets: RunTargetOption[]
+  defaultTarget: string | null
+  packageManager: string | null
+  devPort: number | null
+  suggestedSyncFiles: string[]
+  missingDepsHint: string | null
+  signingReady: boolean | null
+}
+
+export interface RepoRunInspection {
+  mainRepoPath: string
+  worktreePath: string
+  profiles: RunProfile[]
+  primaryKind: ProjectKind | null
+  nativeIde: NativeIdeInfo | null
+  suggestedSyncFiles: string[]
+}
+
+export interface RunDevice {
+  id: string
+  displayName: string
+  platform: string
+  kind: string
+  state: string
+  osVersion: string | null
+  transport: string | null
+  hardwareUdid: string | null
+}
+
+export interface RunRequest {
+  mainRepoPath: string
+  worktreePath: string
+  worktreeLabel?: string | null
+  branch?: string | null
+  projectKind: ProjectKind
+  targetName?: string | null
+  deviceId?: string | null
+  hardwareUdid?: string | null
+  deviceKind?: string | null
+  deviceLabel?: string | null
+  syncFiles: string[]
+  autoInstallDeps: boolean
+  useSharedCache: boolean
+  customCommand?: string | null
+}
+
+export interface RunLogLine {
+  seq: number
+  stream: string
+  text: string
+  level: string
+}
+
+export interface RunSessionSnapshot {
+  runId: string
+  mainRepoPath: string
+  worktreePath: string
+  worktreeLabel: string
+  branch: string | null
+  projectKind: ProjectKind
+  targetName: string | null
+  deviceId: string | null
+  deviceLabel: string | null
+  phase: RunPhase
+  detectedUrl: string | null
+  errorMessage: string | null
+  errorHint: string | null
+  startedAtMs: number
+  endedAtMs: number | null
+  commandPreview: string
+  isActive: boolean
+}
+
+export interface RunEventPayload {
+  session: RunSessionSnapshot
+  appendedLogs: RunLogLine[]
+}
+
+export interface RunLogsResponse {
+  session: RunSessionSnapshot
+  logs: RunLogLine[]
+}
+
+export interface RunCacheStats {
+  rootPath: string
+  totalBytes: number
+  spmBytes: number
+  derivedDataBytes: number
+  cargoBytes: number
+  derivedDataEntries: number
+}
+
+export interface BootstrapSyncReport {
+  copied: string[]
+  skippedExisting: string[]
+  missingInMain: string[]
+}
+
 export type WorktreeAgent = 'main' | 'codex' | 'antigravity' | 'claude' | 'cursor' | 'linked'
 export type WorktreeAddMode = 'new-branch' | 'existing-branch' | 'detach'
 
@@ -2088,6 +2224,131 @@ export async function openInTerminal(options: {
   })
 }
 
+export async function openInNativeIde(dirPath: string): Promise<NativeIdeInfo | null> {
+  if (!isTauriRuntime()) return null
+  return invoke<NativeIdeInfo>('open_in_native_ide', { dirPath })
+}
+
+export async function runInspectProject(
+  mainRepoPath: string,
+  worktreePath: string,
+): Promise<RepoRunInspection> {
+  if (!isTauriRuntime()) {
+    return {
+      mainRepoPath,
+      worktreePath,
+      profiles: [],
+      primaryKind: null,
+      nativeIde: null,
+      suggestedSyncFiles: [],
+    }
+  }
+  return invoke<RepoRunInspection>('run_inspect_project', {
+    mainRepoPath,
+    worktreePath,
+  })
+}
+
+export async function runListDevices(
+  projectKind: ProjectKind,
+  worktreePath: string,
+  mainRepoPath: string,
+): Promise<RunDevice[]> {
+  if (!isTauriRuntime()) {
+    if (projectKind === 'xcode-ios') {
+      return [
+        {
+          id: 'preview-sim-1',
+          displayName: 'iPhone 17 Pro',
+          platform: 'ios',
+          kind: 'simulator',
+          state: 'booted',
+          osVersion: '26.0',
+          transport: 'local',
+          hardwareUdid: 'preview-sim-1',
+        },
+      ]
+    }
+    return [
+      {
+        id: 'local',
+        displayName: 'Local Machine',
+        platform: 'local',
+        kind: 'local',
+        state: 'connected',
+        osVersion: null,
+        transport: 'local',
+        hardwareUdid: null,
+      },
+    ]
+  }
+  return invoke<RunDevice[]>('run_list_devices', {
+    projectKind,
+    worktreePath,
+    mainRepoPath,
+  })
+}
+
+export async function runStart(request: RunRequest): Promise<RunSessionSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('error.actionFailed'))
+  }
+  return invoke<RunSessionSnapshot>('run_start', { request })
+}
+
+export async function runStop(runId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false
+  return invoke<boolean>('run_stop', { runId })
+}
+
+export async function runListSessions(): Promise<RunSessionSnapshot[]> {
+  if (!isTauriRuntime()) return []
+  return invoke<RunSessionSnapshot[]>('run_list_sessions')
+}
+
+export async function runGetLogs(runId: string): Promise<RunLogsResponse | null> {
+  if (!isTauriRuntime()) return null
+  return invoke<RunLogsResponse | null>('run_get_logs', { runId })
+}
+
+export async function runSyncWorktreeFiles(
+  mainRepoPath: string,
+  worktreePath: string,
+  relPaths: string[],
+  overwrite: boolean,
+): Promise<BootstrapSyncReport> {
+  if (!isTauriRuntime()) {
+    return { copied: [], skippedExisting: [], missingInMain: [] }
+  }
+  return invoke<BootstrapSyncReport>('run_sync_worktree_files', {
+    mainRepoPath,
+    worktreePath,
+    relPaths,
+    overwrite,
+  })
+}
+
+export async function runCacheStats(): Promise<RunCacheStats> {
+  if (!isTauriRuntime()) {
+    return {
+      rootPath: '',
+      totalBytes: 0,
+      spmBytes: 0,
+      derivedDataBytes: 0,
+      cargoBytes: 0,
+      derivedDataEntries: 0,
+    }
+  }
+  return invoke<RunCacheStats>('run_cache_stats')
+}
+
+export async function runCacheClear(
+  scope?: 'all' | 'derived-data' | 'spm' | 'cargo',
+): Promise<number> {
+  if (!isTauriRuntime()) return 0
+  return invoke<number>('run_cache_clear', { scope: scope ?? null })
+}
+
 export async function repoMergeAbort(path: string): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_merge_abort', { path })
@@ -2830,6 +3091,17 @@ export async function onFlushDrafts(handler: () => void): Promise<UnlistenFn> {
   }
   return listen('monogit://flush-drafts', () => {
     handler()
+  })
+}
+
+export async function onRunEvent(
+  handler: (payload: RunEventPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {}
+  }
+  return listen<RunEventPayload>('monogit://run-event', (event) => {
+    handler(event.payload)
   })
 }
 
