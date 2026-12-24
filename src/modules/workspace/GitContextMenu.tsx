@@ -7,9 +7,11 @@ import {
   ArrowRightLeft,
   ArrowUp,
   CheckCheck,
+  ClipboardCopy,
   CloudDownload,
   Code2,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -20,6 +22,7 @@ import {
   GitCommitHorizontal,
   GitCompareArrows,
   GitMerge,
+  GitPullRequest,
   History,
   Minus,
   Pencil,
@@ -52,6 +55,14 @@ import type {
   TagInfo,
 } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import {
+  buildBranchWebLink,
+  buildCommitWebLink,
+  buildPullRequestWebLink,
+  resolveRemoteForBranch,
+  resolveRemoteForCommit,
+  stripRemoteFromBranchName,
+} from '@/modules/remote/hosting-links'
 import { canDeleteLocalBranch } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import type { ChangeDirContextTarget } from './ChangesListPane'
@@ -192,6 +203,10 @@ export interface GitContextMenuProps {
   onRequestCompareRefs?: (baseRef: string, headRef: string, mode?: CompareMode) => void
   compareBaseCommit?: CommitSummary | null
   onSetCompareBaseCommit?: (commit: CommitSummary | null) => void
+  onOpenHostingUrl?: (url: string) => void
+  onCopyCommitDiff?: (commit: CommitSummary) => void
+  onExportCommitPatch?: (commit: CommitSummary) => void
+  onCopyFileDiff?: (file: StatusFile) => void
 }
 
 /**
@@ -266,6 +281,10 @@ export function GitContextMenu({
   onRequestCompareRefs,
   compareBaseCommit = null,
   onSetCompareBaseCommit,
+  onOpenHostingUrl,
+  onCopyCommitDiff,
+  onExportCommitPatch,
+  onCopyFileDiff,
 }: GitContextMenuProps) {
   const { t } = useI18n()
   const { detected, editorPref, terminalPref } = useExternalTools()
@@ -467,7 +486,20 @@ export function GitContextMenu({
         >
           {menu.kind === 'branch' && liveBranch ? (
             liveBranch.isRemote ? (
-              <>
+              (() => {
+                const branchRemote = resolveRemoteForBranch(liveBranch, remotes)
+                const hostingBranchName = branchRemote
+                  ? stripRemoteFromBranchName(liveBranch, branchRemote.name)
+                  : liveBranch.name
+                const branchWebLink = branchRemote
+                  ? buildBranchWebLink(branchRemote, hostingBranchName)
+                  : null
+                const prWebLink = branchRemote
+                  ? buildPullRequestWebLink(branchRemote, hostingBranchName)
+                  : null
+
+                return (
+                  <>
                 <div className="type-meta-mono mb-1 truncate border-b border-[var(--border-subtle)] px-2.5 py-1.5 text-[var(--text-tertiary)]">
                   {t('branch.menu.remoteHeader', { name: liveBranch.name })}
                 </div>
@@ -612,6 +644,63 @@ export function GitContextMenu({
                   </span>
                 </button>
 
+                {onOpenHostingUrl && (branchWebLink || prWebLink) && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    {branchWebLink && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onClose(false)
+                          onOpenHostingUrl(branchWebLink.url)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <ExternalLink
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('hosting.viewBranch', {
+                              provider: branchWebLink.provider.label,
+                            })}
+                          </span>
+                        </span>
+                      </button>
+                    )}
+                    {prWebLink && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onClose(false)
+                          onOpenHostingUrl(prWebLink.url)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <GitPullRequest
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t(
+                              prWebLink.isMergeRequest
+                                ? 'hosting.createMergeRequest'
+                                : 'hosting.createPullRequest',
+                              { provider: prWebLink.provider.label },
+                            )}
+                          </span>
+                        </span>
+                      </button>
+                    )}
+                  </>
+                )}
+
                 <div className="my-1 border-t border-[var(--border-subtle)]" />
 
                 <button
@@ -630,6 +719,8 @@ export function GitContextMenu({
                   </span>
                 </button>
               </>
+            )
+            })()
             ) : (
               (() => {
                 const occupiedElsewhere = Boolean(
@@ -637,6 +728,16 @@ export function GitContextMenu({
                     (!activeWorktreePath || liveBranch.worktreePath !== activeWorktreePath),
                 )
                 const deleteGuard = canDeleteLocalBranch(liveBranch, activeWorktreePath)
+                const branchRemote = resolveRemoteForBranch(liveBranch, remotes)
+                const hostingBranchName = branchRemote
+                  ? stripRemoteFromBranchName(liveBranch, branchRemote.name)
+                  : liveBranch.name
+                const branchWebLink = branchRemote
+                  ? buildBranchWebLink(branchRemote, hostingBranchName)
+                  : null
+                const prWebLink = branchRemote
+                  ? buildPullRequestWebLink(branchRemote, hostingBranchName)
+                  : null
 
                 return (
                   <>
@@ -844,6 +945,63 @@ export function GitContextMenu({
                       </span>
                     </button>
 
+                    {onOpenHostingUrl && (branchWebLink || prWebLink) && (
+                      <>
+                        <div className="my-1 border-t border-[var(--border-subtle)]" />
+                        {branchWebLink && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              onClose(false)
+                              onOpenHostingUrl(branchWebLink.url)
+                            }}
+                            className={itemClass}
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              <ExternalLink
+                                aria-hidden="true"
+                                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                                strokeWidth={1.65}
+                              />
+                              <span className="truncate">
+                                {t('hosting.viewBranch', {
+                                  provider: branchWebLink.provider.label,
+                                })}
+                              </span>
+                            </span>
+                          </button>
+                        )}
+                        {prWebLink && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              onClose(false)
+                              onOpenHostingUrl(prWebLink.url)
+                            }}
+                            className={itemClass}
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              <GitPullRequest
+                                aria-hidden="true"
+                                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                                strokeWidth={1.65}
+                              />
+                              <span className="truncate">
+                                {t(
+                                  prWebLink.isMergeRequest
+                                    ? 'hosting.createMergeRequest'
+                                    : 'hosting.createPullRequest',
+                                  { provider: prWebLink.provider.label },
+                                )}
+                              </span>
+                            </span>
+                          </button>
+                        )}
+                      </>
+                    )}
+
                     <div className="my-1 border-t border-[var(--border-subtle)]" />
 
                     <button
@@ -879,6 +1037,10 @@ export function GitContextMenu({
               const primaryDeleteGuard = primaryCommitBranch
                 ? canDeleteLocalBranch(primaryCommitBranch, activeWorktreePath)
                 : { allowed: false, reason: null }
+              const commitWebLink =
+                remotes.length > 0
+                  ? buildCommitWebLink(resolveRemoteForCommit(commit, remotes), commit.hash)
+                  : null
 
               return (
                 <>
@@ -1295,6 +1457,79 @@ export function GitContextMenu({
                       <span className="truncate">{t('history.menu.copySubject')}</span>
                     </span>
                   </button>
+
+                  {(onCopyCommitDiff || onExportCommitPatch) && (
+                    <>
+                      {onCopyCommitDiff && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onClose(false)
+                            onCopyCommitDiff(commit)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <ClipboardCopy
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">{t('patch.copyCommitDiff')}</span>
+                          </span>
+                        </button>
+                      )}
+                      {onExportCommitPatch && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onClose(false)
+                            onExportCommitPatch(commit)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Download
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">{t('patch.exportCommit')}</span>
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  )}
+
+                  {commitWebLink && onOpenHostingUrl && (
+                    <>
+                      <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onClose(false)
+                          onOpenHostingUrl(commitWebLink.url)
+                        }}
+                        className={itemClass}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <ExternalLink
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('hosting.viewCommit', {
+                              provider: commitWebLink.provider.label,
+                            })}
+                          </span>
+                        </span>
+                      </button>
+                    </>
+                  )}
                 </>
               )
             })()
@@ -2169,10 +2404,31 @@ export function GitContextMenu({
 
                   {(onOpenFileInEditor ||
                     onOpenInTerminal ||
+                    onCopyFileDiff ||
                     onCopyFilePath ||
                     onRevealFilePath) && (
                     <>
                       <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      {onCopyFileDiff && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onClose(false)
+                            onCopyFileDiff(file)
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <ClipboardCopy
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">{t('patch.copyFileDiff')}</span>
+                          </span>
+                        </button>
+                      )}
                       {onOpenFileInEditor && (
                         <button
                           type="button"

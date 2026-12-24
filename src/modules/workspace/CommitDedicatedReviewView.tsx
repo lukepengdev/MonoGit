@@ -16,7 +16,12 @@ import { Button, EmptyState, Kbd, Tooltip, hasOpenDialog } from '@/components/ui
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
-import type { CommitFileChange, CommitRef, CommitSummary } from '@/lib/tauri'
+import {
+  repoCommitDetail,
+  type CommitFileChange,
+  type CommitRef,
+  type CommitSummary,
+} from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import type { MergeRequestTarget } from './BranchDialogs'
@@ -26,6 +31,7 @@ import {
   sumCommitStats,
 } from './commit-review-helpers'
 import { CommitRefPill } from './CommitRefPill'
+import { CommitSignatureBadge } from './CommitSignatureBadge'
 import { CommitReviewPane } from './CommitReviewPane'
 import { resolveCommitContextSource } from './diff-context-expand'
 import { DiffFileMetaBadges } from './DiffDisplayOptions'
@@ -157,6 +163,45 @@ export function CommitDedicatedReviewView({
   const { codeFontSize } = useTheme()
   const reducedMotion = useReducedMotion()
   const lineHeight = codeRowHeight(codeFontSize)
+
+  const detailCacheRef = useRef<Map<string, CommitSummary>>(new Map())
+  const detailSeqRef = useRef(0)
+  const [loadedDetail, setLoadedDetail] = useState<{
+    key: string
+    detail: CommitSummary
+  } | null>(null)
+
+  useEffect(() => {
+    const cacheKey = `${repoPath}:${commit.hash}`
+    if (commit.signatureStatus !== undefined) {
+      return
+    }
+    const cached = detailCacheRef.current.get(cacheKey)
+    if (cached) {
+      setLoadedDetail({ key: cacheKey, detail: cached })
+      return
+    }
+    const seq = ++detailSeqRef.current
+    void repoCommitDetail(repoPath, commit.hash)
+      .then((detail) => {
+        if (!detail) return
+        detailCacheRef.current.set(cacheKey, detail)
+        if (detailSeqRef.current === seq) {
+          setLoadedDetail({ key: cacheKey, detail })
+        }
+      })
+      .catch(() => {
+        // 签名查询失败不影响审阅正文渲染
+      })
+  }, [commit.hash, commit.signatureStatus, repoPath])
+
+  const effectiveCommit = useMemo(() => {
+    const cacheKey = `${repoPath}:${commit.hash}`
+    if (loadedDetail?.key === cacheKey) {
+      return { ...commit, ...loadedDetail.detail }
+    }
+    return commit
+  }, [commit, loadedDetail, repoPath])
 
   const [drawerOpen, setDrawerOpen] = useState(true)
   const [localIgnoreWhitespace, setLocalIgnoreWhitespace] = useState(false)
@@ -949,6 +994,11 @@ export function CommitDedicatedReviewView({
               maxWidthClass="hidden md:inline-flex max-w-[120px]"
             />
           )}
+          <CommitSignatureBadge
+            signatureStatus={effectiveCommit.signatureStatus}
+            signatureSigner={effectiveCommit.signatureSigner}
+            signatureKey={effectiveCommit.signatureKey}
+          />
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
@@ -1274,7 +1324,7 @@ export function CommitDedicatedReviewView({
         ) : (
           <CommitReviewPane
             repoPath={repoPath}
-            commit={commit}
+            commit={effectiveCommit}
             commitFiles={commitFiles}
             loadingCommitFiles={loadingCommitFiles}
             diffMode={diffMode}

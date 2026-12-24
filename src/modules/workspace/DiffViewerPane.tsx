@@ -4,6 +4,7 @@ import {
   Archive,
   Check,
   ChevronLeft,
+  ClipboardCopy,
   Code2,
   Copy,
   FolderOpen,
@@ -115,6 +116,7 @@ export interface DiffViewerPaneProps {
   onRevealPath: (path: string) => void
   onOpenDedicatedReview?: () => void
   onOpenFileHistory?: (filePath: string, mode: FileHistoryDisplayMode) => void
+  onCopyFileDiff?: (file: DiffFileDescriptor) => void
   /** 选中文件为图片时的前后版本来源，存在时以图片画布替代文本 Diff */
   imageSources?: ImageSourcePair | null
   imageNav?: ImageNav | null
@@ -182,6 +184,7 @@ export function DiffViewerPane({
   onRevealPath,
   onOpenDedicatedReview,
   onOpenFileHistory,
+  onCopyFileDiff,
   imageSources = null,
   imageNav = null,
   onBackToGallery,
@@ -693,6 +696,19 @@ export function DiffViewerPane({
                 </Button>
               </Tooltip>
             </>
+          )}
+
+          {selectedFile && !showImage && !diff?.isBinary && onCopyFileDiff && (
+            <Tooltip content={t('patch.copyFileDiff')} side="bottom">
+              <Button
+                variant="secondary"
+                size="icon-sm"
+                aria-label={t('patch.copyFileDiff')}
+                onClick={() => onCopyFileDiff(selectedFile)}
+              >
+                <ClipboardCopy className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </Button>
+            </Tooltip>
           )}
 
           {selectedFile && selectedFile.status !== 'D' && onOpenInEditor && !showConflictBlockResolver && (

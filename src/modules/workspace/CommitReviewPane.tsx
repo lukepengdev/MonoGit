@@ -21,6 +21,7 @@ import type { CommitFileChange, CommitSummary } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import { formatCommitDate } from './commit-graph'
+import { CommitSignatureBadge } from './CommitSignatureBadge'
 import {
   activeFileIndexAt,
   autoCollapseReason,
@@ -985,9 +986,16 @@ export function CommitReviewPane({
     <div className="w-full px-4 pb-4 pt-5 sm:px-6">
       <article className="flex flex-wrap items-start justify-between gap-4 rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)] p-4">
         <div className="min-w-0 flex-1">
-          <h2 className="type-panel-title break-words text-[var(--text-primary)]">
-            {commit.subject}
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="type-panel-title break-words text-[var(--text-primary)]">
+              {commit.subject}
+            </h2>
+            <CommitSignatureBadge
+              signatureStatus={commit.signatureStatus}
+              signatureSigner={commit.signatureSigner}
+              signatureKey={commit.signatureKey}
+            />
+          </div>
           {bodyBlocks.length > 0 && (
             <div className="mt-1.5 space-y-1">
               {bodyBlocks.map((block, index) =>

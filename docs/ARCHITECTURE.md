@@ -17,8 +17,8 @@ flowchart LR
   end
 
   subgraph Backend["Backend (Tauri 2 + Rust)"]
-    Commands["commands/mod.rs\n112 个 IPC Commands"]
-    Git["git/{mod,status,diff,blob,log,blame,branch,commit_ops,compare,rebase,conflict,init_ignore,remote,stash,tag,worktree}.rs\nGitService (tokio::process)"]
+    Commands["commands/mod.rs\n119 个 IPC Commands"]
+    Git["git/{mod,status,diff,blob,log,blame,branch,commit_ops,compare,config,patch,rebase,reflog,conflict,init_ignore,remote,stash,tag,worktree}.rs\nGitService (tokio::process)"]
     ExtToolsBE["external_tools.rs\nIDE 与终端安全探测/参数数组拉起"]
     Watcher["git/watcher.rs\nnotify-debouncer-mini (400ms)"]
     DB["db/mod.rs\nSQLite WAL + schema_migrations"]
@@ -149,8 +149,8 @@ flowchart LR
 | `repo_unstage` | `path, paths` | `()` | 取消暂存（兼容无初始提交的 unborn HEAD 仓库） |
 | `repo_discard` | `path, trackedPaths, untrackedPaths` | `()` | 还原工作区已跟踪文件或删除经安全校验的未跟踪路径 |
 | `repo_apply_hunk` | `path, fileHeader, hunkRawPatch, action` | `()` | 通过 `git apply` 按 Hunk 或单行补丁执行 `stage` / `unstage` / `discard` |
-| `repo_commit` | `path, message` | `CommitResult` | 通过标准输入流提交并更新仓库 HEAD 记录 |
-| `repo_commit_amend` | `path, message` | `CommitResult` | 修改最近一次本地提交（已推送提交与进行中操作硬拦截） |
+| `repo_commit` | `path, message, noVerify?` | `CommitResult` | 通过标准输入流提交（支持 `--no-verify`、120s 超时与结构化 `CommitErrorPayload`）并更新仓库 HEAD 记录 |
+| `repo_commit_amend` | `path, message, noVerify?` | `CommitResult` | 修改最近一次本地提交（已推送提交与进行中操作硬拦截，支持 `--no-verify`） |
 | `repo_undo_last_commit` | `path` | `UndoCommitResult` | 撤回最近一次本地提交并保留暂存区改动（兼容唯一根提交，已推送提交硬拦截） |
 | `repo_reset_preview` | `path, targetHash` | `ResetPreview` | 预检重置到目标提交的影响范围（回退提交数、是否含已推送提交、脏文件数） |
 | `repo_reset` | `path, targetHash, mode` | `SyncResult` | 执行 `soft` / `mixed` / `hard` 重置（硬拦截进行中操作） |
@@ -158,6 +158,10 @@ flowchart LR
 | `repo_revert_abort` | `path` | `()` | 中止进行中的 Revert 并还原工作区 |
 | `repo_cherry_pick` | `path, hash, mainline?, noCommit?, appendOrigin?` | `CommitOpResult` | 跨分支拣选指定提交（支持 `-m`、`--no-commit` 与 `-x`），返回冲突状态 |
 | `repo_cherry_pick_abort` | `path` | `()` | 中止进行中的 Cherry-pick 并还原工作区 |
+| `repo_get_raw_diff` | `path, scope, filePath?, hash?` | `String` | 读取单文件/全工作区/暂存区/指定提交的原始统一 Diff 文本 |
+| `repo_export_patch` | `path, outputPath, scope, filePath?, hash?` | `PatchExportResult` | 导出 `.patch` 补丁文件至用户选择路径 |
+| `repo_apply_patch_preview` | `path, patchPath` | `PatchPreviewResult` | 预检补丁受影响文件与增删行数、`format-patch` 邮件格式识别及干跑冲突检测 |
+| `repo_apply_patch` | `path, patchPath, threeWay?, reverse?` | `PatchApplyResult` | 应用本地 `.patch`/`.diff` 补丁文件（支持 `--3way` 与 `--reverse`） |
 
 #### 变基、分支、合并与冲突裁决（23 个）
 
@@ -187,19 +191,22 @@ flowchart LR
 | `repo_read_conflict_blocks` | `path, filePath` | `ConflictFileData` | 安全校验路径并结构化解析两路/diff3 冲突块（含 2 MB 与二进制保护） |
 | `repo_write_resolved_file` | `path, filePath, content, stageAfter` | `()` | 拦截路径穿越、悬空符号链接与残留冲突标记，写回净文本并按需暂存 |
 
-#### 历史图谱、区间对比、单文件历史与 Blame（11 个）
+#### 历史图谱、Reflog 恢复、区间对比、单文件历史与 Blame（14 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `repo_log_page` | `path, skip, limit, currentOnly?` | `CommitLogPage` | 分页拉取 `--topo-order --date-order --decorate=full` 提交历史（支持全分支或仅当前分支） |
 | `repo_log_search` | `path, query, mode, sinceDays?, hideMerges?, currentOnly?, skip, limit` | `CommitLogPage` | 后端 `--no-optional-locks` 分页全仓检索（`all`/`subject`/`author`/`path`/`pickaxe` 5 模式） |
+| `repo_reflog` | `path, targetRef?, skip, limit` | `ReflogPage` | 读取 `HEAD` 或指定本地分支指针移动轨迹，并经 `name-rev --annotate-stdin` 标出可抢救孤立提交 |
 | `repo_file_history` | `path, filePath, skip, limit` | `FileHistoryPage` | 执行 `git log --follow --name-status --numstat` 返回单文件含重命名轨迹的分页提交历史 |
 | `repo_file_at_commit` | `path, hash, filePath` | `FileSnapshotResult` | 读取指定提交时的单文件文本快照（含 1 MB 与二进制保护） |
 | `repo_restore_file_from_commit` | `path, hash, filePath` | `()` | 将指定历史提交的单文件安全恢复至当前工作区 |
 | `repo_file_blame` | `path, filePath, rev?` | `FileBlameResult` | 解析 `git blame --porcelain`（支持 `rev` 穿透追溯与 1 MB / 20,000 行及二进制保护） |
 | `repo_commit_files` | `path, hash` | `Vec<CommitFileChange>` | 解析单条提交（含根提交与合并提交）的文件变更清单及 `--numstat` 增删行数 |
 | `repo_commit_diff_file` | `path, hash, filePath, ignoreWhitespace?` | `FileDiff` | 读取单条提交中指定文件的只读 Diff（可选 `-w` 忽略空白） |
-| `repo_commit_detail` | `path, hash` | `Option<CommitSummary>` | 查询单条提交的完整元数据（作者、时间、父节点与引用） |
+| `repo_commit_detail` | `path, hash` | `Option<CommitSummary>` | 查询单条提交的完整元数据（作者、时间、父节点、引用与 GPG/SSH 签名状态） |
+| `repo_git_config_get` | `path: String` | `RepoGitConfig` | 读取仓库局部（`.git/config`）、全局（`~/.gitconfig`）与最终生效的签名身份、拉取与换行符配置及来源标注 |
+| `repo_git_config_set` | `path, request` | `RepoGitConfig` | 按作用域修改或清除 Git 配置项并防注入校验枚举值与控制字符 |
 | `repo_compare_summary` | `path, baseRef, headRef, mode?` | `CompareSummary` | 执行区间对比（默认 `base...head` 共同祖先语义，孤儿分支安全回退 `base..head`；最多返回 200 条提交与完整文件汇总） |
 | `repo_compare_diff_file` | `path, baseRef, headRef, filePath, mode?, origPath?, ignoreWhitespace?` | `FileDiff` | 按指定对比模式与 `-w` 选项加载区间单文件 Diff（支持重命名 `origPath` 与 1 MB / 15,000 行保护） |
 
@@ -219,7 +226,6 @@ flowchart LR
 | `repo_clone_start` | `request, auth?` | `CloneStartResult` | 后台启动 `git clone --progress` 任务并通过 `monogit://clone-progress` 推送流式进度与纳管结果 |
 | `repo_clone_cancel` | `taskId` | `bool` | 向指定克隆任务发送即时取消信号并在新建目录下执行安全回滚清理 |
 | `default_clone_dir` | 无 | `Option<String>` | 读取最近记忆的克隆父目录或回退至系统用户文档目录 |
-
 #### 标签、储藏、文件监听、多 Agent Worktree 与外部工具（25 个）
 
 | Command | 参数 | 返回值 | 说明 |
@@ -250,6 +256,8 @@ flowchart LR
 | `open_in_external_editor` | `filePath, line?, toolId?, customCommand?` | `()` | 参数数组安全拉起外部编辑器并按需定位行号（零 Shell 拼接注入） |
 | `open_in_terminal` | `dirPath, toolId?` | `()` | 参数数组安全在指定仓库或 Worktree 目录打开外部终端 |
 
+> 当前 `src-tauri/src/lib.rs` 共注册 **119 个 IPC Commands**（除上表外还涵盖仓库分组排序、Reflog/配置/补丁扩展及多远端 `push_branches`/`push_tags` 鉴权与 `--force-with-lease`）。
+
 ### 5.2 Tauri 后端事件清单
 
 | Event | 触发源 | Payload / 用途 |
@@ -273,4 +281,4 @@ flowchart LR
 | **M0** | `tauri`、`tauri-plugin-{dialog,clipboard-manager,opener}`、`rusqlite`、`tokio`、`serde`、`serde_json`、`uuid` | `react`、`react-dom`、`framer-motion`、`lucide-react`、`clsx`、`tailwind-merge`、`tailwindcss` | 基础壳层、SQLite 持久化、托盘与仓库管理 |
 | **M1** | 启用 `tokio` `io-util`（标准输入管道，零新增 crate） | `@tanstack/react-virtual`、`highlight.js`（按需注册 18 种常用语言） | 变更文件列表、Unified/Split 虚拟化 Diff 与 Hunk 级操作 |
 | **M2** | `notify`、`notify-debouncer-mini`（`tokio` 启用 `sync` 特性支持克隆即时取消） | 复用 `@tanstack/react-virtual` | 工作区自动刷新（400ms 防抖 + 失焦降频）、提交历史图与远程仓库克隆/配置闭环 |
-| **M3（当前）** | 零新增第三方 crate（复用 `tokio::process` 与原生安全进程拉起） | 零新增第三方 npm 依赖（复用 `@tanstack/react-virtual` 与快捷键/主题基础设施） | 多 Agent Worktree 协同、冲突块裁决画布、行级暂存/取消/丢弃、全仓历史检索与单文件历史/Blame、变更目录树/多选/草稿持久化、Diff 查找/上下文展开/`-w`/软换行、区间对比审阅、提交补救与变基闭环、外部编辑器/终端联动及快捷键自定义 |
+| **M3（当前）** | 零新增第三方 crate（复用 `tokio::process` 与原生安全进程拉起） | 零新增第三方 npm 依赖（复用 `@tanstack/react-virtual` 与快捷键/主题基础设施） | 多 Agent Worktree 协同、冲突块裁决画布、行级暂存/取消/丢弃、全仓历史检索与单文件历史/Blame、变更目录树/多选/草稿持久化、Diff 查找/上下文展开/`-w`/软换行、区间对比审阅、Reflog 恢复中心、仓库级 Git 配置、补丁导入/导出、GPG/SSH 签名徽章、托管平台直达、统一命令面板（`⌘K`）、提交补救与变基闭环、外部编辑器/终端联动及快捷键自定义 |
