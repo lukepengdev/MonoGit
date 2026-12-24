@@ -70,6 +70,7 @@ export interface OverviewViewProps {
   onCloneRepo: (groupId?: string | null) => void
   onInitRepo: (groupId?: string | null) => void
   onConfigureRemotes: (repo: RepoRecord) => void
+  onOpenRepoGitConfig?: (repo: RepoRecord) => void
   onRemoveRepo: (repo: RepoRecord) => void
   onTogglePinRepo: (repo: RepoRecord) => void
   onCopyRepoPath: (path: string) => void
@@ -144,6 +145,7 @@ export function OverviewView({
   onCloneRepo,
   onInitRepo,
   onConfigureRemotes,
+  onOpenRepoGitConfig,
   onRemoveRepo,
   onTogglePinRepo,
   onCopyRepoPath,
@@ -1031,6 +1033,7 @@ export function OverviewView({
         onAddRepo={onAddRepo}
         onCloneRepo={onCloneRepo}
         onConfigureRemotes={onConfigureRemotes}
+        onOpenRepoGitConfig={onOpenRepoGitConfig}
         onRemoveRepo={onRemoveRepo}
         onTogglePinRepo={onTogglePinRepo}
         onCopyRepoPath={onCopyRepoPath}

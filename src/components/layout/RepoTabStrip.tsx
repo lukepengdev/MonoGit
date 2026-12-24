@@ -10,7 +10,17 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
-import { ChevronDown, Copy, FolderGit2, FolderOpen, LayoutGrid, Plus, Settings, X } from 'lucide-react'
+import {
+  ChevronDown,
+  Copy,
+  FolderGit2,
+  FolderOpen,
+  LayoutGrid,
+  Plus,
+  Settings,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react'
 import { Tooltip, useFloatingPopover } from '@/components/ui'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
@@ -25,7 +35,7 @@ const OVERFLOW_TRIGGER_WIDTH = 48
 const NEW_TAB_WIDTH = 30
 const DRAG_THRESHOLD_PX = 5
 const TAB_MENU_WIDTH = 208
-const TAB_MENU_HEIGHT = 168
+const TAB_MENU_HEIGHT = 204
 
 export interface RepoTabStripProps {
   repos: readonly RepoRecord[]
@@ -41,6 +51,7 @@ export interface RepoTabStripProps {
   onMoveRepo: (id: string, targetIndex: number) => void
   onNewTab: () => void
   onOpenSettings: () => void
+  onOpenRepoGitConfig?: (repo: RepoRecord) => void
   onRevealRepoPath: (path: string) => void
   onCopyRepoPath: (path: string) => void
 }
@@ -77,6 +88,7 @@ export function RepoTabStrip({
   onMoveRepo,
   onNewTab,
   onOpenSettings,
+  onOpenRepoGitConfig,
   onRevealRepoPath,
   onCopyRepoPath,
 }: RepoTabStripProps) {
@@ -381,6 +393,21 @@ export function RepoTabStrip({
             <span className="truncate">{t('tabs.closeOthers')}</span>
           </button>
           <div className="my-1 border-t border-[var(--border-subtle)]" />
+          {onOpenRepoGitConfig && (
+            <button
+              type="button"
+              role="menuitem"
+              className={MENU_ITEM_CLASS}
+              onClick={() => {
+                const target = tabMenu.repo
+                setTabMenu(null)
+                onOpenRepoGitConfig(target)
+              }}
+            >
+              <SlidersHorizontal aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+              <span className="truncate">{t('repoConfig.openAction')}</span>
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"

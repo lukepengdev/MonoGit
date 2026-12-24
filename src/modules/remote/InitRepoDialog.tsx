@@ -29,6 +29,7 @@ import {
   canSubmitInitRepo,
   validateInitBranchName,
 } from '@/modules/workspace/init-ignore-helpers'
+import { isAuthorIdentityErrorMessage } from '@/modules/workspace/repo-config-helpers'
 
 const UNGROUPED_GROUP_VALUE = '__UNGROUPED__'
 
@@ -552,7 +553,7 @@ export function InitRepoDialog({
           <div className="space-y-2 rounded-[var(--radius-control)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5">
             <Eyebrow className="text-[var(--danger)]">ERROR</Eyebrow>
             <p className="type-compact text-[var(--text-primary)]">{errorMessage}</p>
-            {onOpenGlobalGitConfig && /user\.name|user\.email|Author identity/i.test(errorMessage) && (
+            {onOpenGlobalGitConfig && isAuthorIdentityErrorMessage(errorMessage) && (
               <div>
                 <Button
                   variant="secondary"

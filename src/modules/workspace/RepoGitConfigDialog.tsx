@@ -1,99 +1,81 @@
-import { useEffect, useMemo, useState } from 'react'
-import {
-  Button,
-  CapsuleBadge,
-  CardDivider,
-  Dialog,
-  SectionHeader,
-  Select,
-  SettingCard,
-  SettingRow,
-  useToast,
-  type CapsuleBadgeVariant,
-  type SelectOption,
-} from '@/components/ui'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { AlertTriangle, ArrowUpRight, RotateCcw } from 'lucide-react'
+import { Button, CapsuleBadge, Dialog, useToast } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import {
   formatInvokeError,
   repoGitConfigGet,
   repoGitConfigSet,
-  type ConfigValueDetail,
   type RepoGitConfig,
 } from '@/lib/tauri'
-import { cn } from '@/lib/utils'
+import { GitConfigForm } from './GitConfigForm'
 import {
   buildUpdateConfigRequest,
+  countDirtyConfigFields,
+  countLocalOverrides,
+  EMPTY_CONFIG_FORM_VALUES,
   extractFormValuesForScope,
-  isConfigFormDirty,
-  looksLikeValidEmail,
+  type EditableConfigKey,
   type RepoConfigFormValues,
-  type RepoConfigScope,
 } from './repo-config-helpers'
 
 export interface RepoGitConfigDialogProps {
   open: boolean
   repoPath: string | null
   repoName?: string
-  initialScope?: RepoConfigScope
   onOpenChange: (open: boolean) => void
-  onSaved?: (config: RepoGitConfig) => void
-}
-
-function sourceBadgeVariant(source: ConfigValueDetail['source']): CapsuleBadgeVariant {
-  switch (source) {
-    case 'local':
-      return 'info'
-    case 'global':
-      return 'subtle'
-    case 'system':
-      return 'subtle'
-    default:
-      return 'subtle'
-  }
+  onOpenGlobalGitConfig?: () => void
+  onSaved?: (config: RepoGitConfig, repoPath: string) => void
 }
 
 /**
- * 仓库级 / 全局 Git 配置弹窗：
- * 支持当前仓库 (.git/config) 与全局默认 (~/.gitconfig) 切换，展示来源徽章与生效值，并支持一键恢复继承全局。
+ * 聚焦式仓库 Git 配置弹窗（.git/config）：
+ * 专注管理当前仓库的覆写配置，支持单字段「恢复继承」、全部重置、实时作者预览，
+ * 以及跳往全局配置（「设置 → Git」）时的未保存更改拦截。
  */
 export function RepoGitConfigDialog({
   open,
   repoPath,
   repoName,
-  initialScope = 'local',
   onOpenChange,
+  onOpenGlobalGitConfig,
   onSaved,
 }: RepoGitConfigDialogProps) {
   const { t } = useI18n()
   const { toast } = useToast()
 
-  const hasRepo = Boolean(repoPath?.trim())
-  const effectiveInitialScope: RepoConfigScope = hasRepo ? initialScope : 'global'
+  const trimmedRepoPath = repoPath?.trim() ?? ''
+  const hasRepo = trimmedRepoPath.length > 0
 
-  const [scope, setScope] = useState<RepoConfigScope>(effectiveInitialScope)
   const [config, setConfig] = useState<RepoGitConfig | null>(null)
-  const [initialValues, setInitialValues] = useState<RepoConfigFormValues>({
-    userName: '',
-    userEmail: '',
-    pullRebase: '',
-    coreAutocrlf: '',
-    commitGpgsign: '',
-  })
-  const [values, setValues] = useState<RepoConfigFormValues>(initialValues)
+  const [initialValues, setInitialValues] = useState<RepoConfigFormValues>(
+    EMPTY_CONFIG_FORM_VALUES,
+  )
+  const [values, setValues] = useState<RepoConfigFormValues>(EMPTY_CONFIG_FORM_VALUES)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [dirtyGuardOpen, setDirtyGuardOpen] = useState(false)
+  const loadedRepoPathRef = useRef<string | null>(null)
 
   useEffect(() => {
-    if (!open) return
+    setDirtyGuardOpen(false)
+    if (!open || !trimmedRepoPath) {
+      return
+    }
     let active = true
-    setScope(effectiveInitialScope)
+    if (loadedRepoPathRef.current !== trimmedRepoPath) {
+      setConfig(null)
+      setInitialValues(EMPTY_CONFIG_FORM_VALUES)
+      setValues(EMPTY_CONFIG_FORM_VALUES)
+    }
     setLoading(true)
 
-    void repoGitConfigGet(repoPath ?? '')
+    void repoGitConfigGet(trimmedRepoPath)
       .then((res) => {
         if (!active) return
+        loadedRepoPathRef.current = trimmedRepoPath
         setConfig(res)
-        const next = extractFormValuesForScope(res, effectiveInitialScope)
+        const next = extractFormValuesForScope(res, 'local')
         setInitialValues(next)
         setValues(next)
       })
@@ -113,88 +95,42 @@ export function RepoGitConfigDialog({
     return () => {
       active = false
     }
-  }, [effectiveInitialScope, open, repoPath, t, toast])
+  }, [open, trimmedRepoPath, t, toast])
 
-  const handleSwitchScope = (nextScope: RepoConfigScope) => {
-    if (nextScope === 'local' && !hasRepo) return
-    setScope(nextScope)
-    if (config) {
-      const next = extractFormValuesForScope(config, nextScope)
-      setInitialValues(next)
-      setValues(next)
-    }
-  }
-
-  const dirty = useMemo(
-    () => isConfigFormDirty(initialValues, values),
+  const dirtyCount = useMemo(
+    () => countDirtyConfigFields(initialValues, values),
     [initialValues, values],
   )
-  const emailLooksValid = useMemo(
-    () => looksLikeValidEmail(values.userEmail),
-    [values.userEmail],
-  )
+  const overrideCount = useMemo(() => countLocalOverrides(values), [values])
 
-  const inheritLabel = (globalVal: string | null | undefined) =>
-    globalVal
-      ? t('repoConfig.inheritOption', { value: globalVal })
-      : t('repoConfig.inheritOptionUnset')
-
-  const pullRebaseOptions = useMemo<SelectOption[]>(
-    () => [
-      { value: '', label: inheritLabel(config?.pullRebase.global) },
-      { value: 'false', label: t('repoConfig.pullRebase.false') },
-      { value: 'true', label: t('repoConfig.pullRebase.true') },
-      { value: 'merges', label: t('repoConfig.pullRebase.merges') },
-    ],
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [config?.pullRebase.global, t],
-  )
-
-  const autocrlfOptions = useMemo<SelectOption[]>(
-    () => [
-      { value: '', label: inheritLabel(config?.coreAutocrlf.global) },
-      { value: 'false', label: t('repoConfig.autocrlf.false') },
-      { value: 'input', label: t('repoConfig.autocrlf.input') },
-      { value: 'true', label: t('repoConfig.autocrlf.true') },
-    ],
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [config?.coreAutocrlf.global, t],
-  )
-
-  const gpgsignOptions = useMemo<SelectOption[]>(
-    () => [
-      { value: '', label: inheritLabel(config?.commitGpgsign.global) },
-      { value: 'true', label: t('repoConfig.gpgsign.true') },
-      { value: 'false', label: t('repoConfig.gpgsign.false') },
-    ],
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [config?.commitGpgsign.global, t],
-  )
-
-  const handleSave = async () => {
-    if ((scope === 'local' && !hasRepo) || !dirty) {
+  const persistChanges = async (afterSave?: () => void) => {
+    if (!hasRepo || dirtyCount === 0) {
       onOpenChange(false)
+      afterSave?.()
       return
     }
-    const req = buildUpdateConfigRequest(scope, initialValues, values)
+    const req = buildUpdateConfigRequest('local', initialValues, values)
     if (!req) {
       onOpenChange(false)
+      afterSave?.()
       return
     }
     setSaving(true)
     try {
-      const updated = await repoGitConfigSet(repoPath ?? '', req)
+      const updated = await repoGitConfigSet(trimmedRepoPath, req)
       setConfig(updated)
-      const next = extractFormValuesForScope(updated, scope)
+      const next = extractFormValuesForScope(updated, 'local')
       setInitialValues(next)
       setValues(next)
+      setDirtyGuardOpen(false)
       toast({
         title: t('repoConfig.savedToast'),
         variant: 'success',
         duration: 2400,
       })
-      onSaved?.(updated)
+      onSaved?.(updated, trimmedRepoPath)
       onOpenChange(false)
+      afterSave?.()
     } catch (err) {
       toast({
         title: t('error.actionFailed'),
@@ -206,40 +142,23 @@ export function RepoGitConfigDialog({
     }
   }
 
-  const handleResetLocalIdentity = () => {
-    if (scope !== 'local') {
-      handleSwitchScope('local')
+  const handleResetField = (field: EditableConfigKey) => {
+    setValues((prev) => ({ ...prev, [field]: '' }))
+  }
+
+  const handleResetAll = () => {
+    setValues(EMPTY_CONFIG_FORM_VALUES)
+  }
+
+  const handleTryEditGlobal = () => {
+    if (!onOpenGlobalGitConfig) return
+    if (dirtyCount > 0) {
+      setDirtyGuardOpen(true)
+      return
     }
-    setValues((prev) => ({
-      ...prev,
-      userName: '',
-      userEmail: '',
-    }))
-    toast({
-      title: t('repoConfig.resetIdentityToast'),
-      variant: 'neutral',
-      duration: 2400,
-    })
+    onOpenChange(false)
+    onOpenGlobalGitConfig()
   }
-
-  const renderSourceBadge = (detail: ConfigValueDetail | undefined) => {
-    if (!detail) return null
-    return (
-      <CapsuleBadge variant={sourceBadgeVariant(detail.source)}>
-        {t(`repoConfig.source.${detail.source}` as const)}
-      </CapsuleBadge>
-    )
-  }
-
-  const signingMeta = useMemo(() => {
-    if (!config) return ''
-    const key = config.userSigningkey.effective
-    if (!key) return t('repoConfig.signingKeyUnset')
-    return t('repoConfig.signingKeyMeta', {
-      format: config.gpgFormat.effective || 'gpg',
-      key,
-    })
-  }, [config, t])
 
   return (
     <Dialog
@@ -248,227 +167,136 @@ export function RepoGitConfigDialog({
         if (!saving) onOpenChange(next)
       }}
       title={repoName ? `${t('repoConfig.title')} · ${repoName}` : t('repoConfig.title')}
-      description={repoPath ?? undefined}
+      description={trimmedRepoPath ? `${trimmedRepoPath}/.git/config` : undefined}
       size="lg"
       footer={
-        <>
-          <Button
-            variant="secondary"
-            size="md"
-            disabled={saving}
-            onClick={() => onOpenChange(false)}
-          >
-            {t('ui.cancel')}
-          </Button>
-          <Button
-            variant="primary"
-            size="md"
-            isLoading={saving}
-            disabled={loading || !dirty || (scope === 'local' && !hasRepo)}
-            onClick={() => void handleSave()}
-          >
-            {t('repoConfig.saveAction')}
-          </Button>
-        </>
+        <div className="flex w-full flex-wrap items-center justify-between gap-3">
+          <span className="type-meta text-[var(--text-tertiary)]">
+            {dirtyCount > 0
+              ? t('repoConfig.dirtySummary', { count: dirtyCount })
+              : overrideCount > 0
+                ? t('repoConfig.overrideCountBadge', { count: overrideCount })
+                : t('repoConfig.inheritAllBadge')}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              size="md"
+              disabled={saving}
+              onClick={() => onOpenChange(false)}
+            >
+              {t('ui.cancel')}
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              isLoading={saving}
+              disabled={loading || dirtyCount === 0 || !hasRepo}
+              onClick={() => void persistChanges()}
+            >
+              {dirtyCount > 0
+                ? t('repoConfig.saveActionCount', { count: dirtyCount })
+                : t('repoConfig.saveAction')}
+            </Button>
+          </div>
+        </div>
       }
     >
-      <div className="space-y-5">
-        {/* 作用域分段切换 */}
-        <div
-          role="group"
-          aria-label={t('repoConfig.title')}
-          className="inline-flex h-9 items-center gap-1 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] p-1"
-        >
-          {(['local', 'global'] as const).map((targetScope) => {
-            const active = scope === targetScope
-            return (
-              <button
-                key={targetScope}
-                type="button"
-                aria-pressed={active}
-                disabled={saving || (targetScope === 'local' && !hasRepo)}
-                onClick={() => handleSwitchScope(targetScope)}
-                className={cn(
-                  'type-compact focus-ring inline-flex h-7 items-center rounded-[var(--radius-sm)] px-3 cursor-pointer transition-[color,background-color,border-color] duration-150',
-                  active
-                    ? 'border border-[var(--border)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                    : 'border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                )}
-              >
-                {targetScope === 'local'
-                  ? t('repoConfig.scopeLocal')
-                  : t('repoConfig.scopeGlobal')}
-              </button>
-            )
-          })}
+      <div className="space-y-4">
+        {/* 顶部工具条：覆写计数 + 重置全部 + 跳转全局设置 */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <CapsuleBadge variant={overrideCount > 0 ? 'info' : 'subtle'}>
+              {overrideCount > 0
+                ? t('repoConfig.overrideCountBadge', { count: overrideCount })
+                : t('repoConfig.inheritAllBadge')}
+            </CapsuleBadge>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={loading || saving || overrideCount === 0 || !hasRepo}
+              leftIcon={<RotateCcw className="h-3.5 w-3.5" strokeWidth={1.65} />}
+              onClick={handleResetAll}
+            >
+              {t('repoConfig.resetAllAction')}
+            </Button>
+          </div>
+
+          {onOpenGlobalGitConfig && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={saving}
+              onClick={handleTryEditGlobal}
+            >
+              <span className="inline-flex items-center gap-1">
+                <span>{t('repoConfig.editGlobalLink')}</span>
+                <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </span>
+            </Button>
+          )}
         </div>
 
-        {loading && !config ? (
-          <div className="py-10 text-center type-compact text-[var(--text-tertiary)]">
-            {t('repoConfig.loading')}
-          </div>
-        ) : (
-          <>
-            <div>
-              <SectionHeader
-                eyebrow="IDENTITY"
-                title={t('repoConfig.identitySection')}
-                action={
-                  scope === 'local' &&
-                  (values.userName.trim() !== '' || values.userEmail.trim() !== '') ? (
-                    <Button variant="ghost" size="sm" onClick={handleResetLocalIdentity}>
-                      {t('repoConfig.resetIdentity')}
-                    </Button>
-                  ) : undefined
-                }
+        {/* 未保存跳往全局配置时的就地三选一拦截 */}
+        {dirtyGuardOpen && dirtyCount > 0 && onOpenGlobalGitConfig && (
+          <div className="flex flex-col gap-3 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] p-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 items-start gap-2.5">
+              <AlertTriangle
+                aria-hidden="true"
+                className="mt-0.5 h-4 w-4 shrink-0 text-[var(--warning)]"
+                strokeWidth={1.75}
               />
-              <SettingCard className="rounded-[var(--radius-subpanel)]">
-                <SettingRow
-                  label={
-                    <span className="inline-flex flex-wrap items-center gap-2">
-                      <span>{t('repoConfig.nameLabel')}</span>
-                      {renderSourceBadge(config?.userName)}
-                    </span>
-                  }
-                  description={
-                    config?.userName.effective
-                      ? t('repoConfig.effectiveValue', { value: config.userName.effective })
-                      : t('repoConfig.effectiveUnset')
-                  }
-                >
-                  <input
-                    type="text"
-                    value={values.userName}
-                    disabled={saving}
-                    onChange={(event) =>
-                      setValues((prev) => ({ ...prev, userName: event.target.value }))
-                    }
-                    placeholder={
-                      scope === 'local' && config?.userName.global
-                        ? t('repoConfig.namePlaceholderLocal', {
-                            value: config.userName.global,
-                          })
-                        : t('repoConfig.namePlaceholderGlobal')
-                    }
-                    aria-label={t('repoConfig.nameLabel')}
-                    className="type-compact focus-ring h-9 w-full rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3 text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] sm:w-64"
-                  />
-                </SettingRow>
-
-                <CardDivider inset />
-
-                <SettingRow
-                  label={
-                    <span className="inline-flex flex-wrap items-center gap-2">
-                      <span>{t('repoConfig.emailLabel')}</span>
-                      {renderSourceBadge(config?.userEmail)}
-                    </span>
-                  }
-                  description={
-                    !emailLooksValid
-                      ? t('repoConfig.emailWarning')
-                      : config?.userEmail.effective
-                        ? t('repoConfig.effectiveValue', { value: config.userEmail.effective })
-                        : t('repoConfig.effectiveUnset')
-                  }
-                >
-                  <input
-                    type="email"
-                    value={values.userEmail}
-                    disabled={saving}
-                    onChange={(event) =>
-                      setValues((prev) => ({ ...prev, userEmail: event.target.value }))
-                    }
-                    placeholder={
-                      scope === 'local' && config?.userEmail.global
-                        ? t('repoConfig.emailPlaceholderLocal', {
-                            value: config.userEmail.global,
-                          })
-                        : t('repoConfig.emailPlaceholderGlobal')
-                    }
-                    aria-label={t('repoConfig.emailLabel')}
-                    className="type-meta-mono focus-ring h-9 w-full rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3 text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] sm:w-64"
-                  />
-                </SettingRow>
-              </SettingCard>
+              <div className="min-w-0 space-y-0.5">
+                <p className="type-compact-medium text-[var(--text-primary)]">
+                  {t('repoConfig.unsavedGuardTitle', { count: dirtyCount })}
+                </p>
+                <p className="type-meta text-[var(--text-secondary)]">
+                  {t('repoConfig.unsavedGuardDesc')}
+                </p>
+              </div>
             </div>
-
-            <div>
-              <SectionHeader eyebrow="WORKFLOW" title={t('repoConfig.workflowSection')} />
-              <SettingCard className="rounded-[var(--radius-subpanel)]">
-                <SettingRow
-                  label={
-                    <span className="inline-flex flex-wrap items-center gap-2">
-                      <span>{t('repoConfig.pullRebaseLabel')}</span>
-                      {renderSourceBadge(config?.pullRebase)}
-                    </span>
-                  }
-                  description={t('repoConfig.pullRebaseDesc')}
-                >
-                  <Select
-                    value={values.pullRebase}
-                    options={pullRebaseOptions}
-                    ariaLabel={t('repoConfig.pullRebaseLabel')}
-                    disabled={saving}
-                    onChange={(next) =>
-                      setValues((prev) => ({ ...prev, pullRebase: next }))
-                    }
-                    className="w-full sm:w-56"
-                  />
-                </SettingRow>
-
-                <CardDivider inset />
-
-                <SettingRow
-                  label={
-                    <span className="inline-flex flex-wrap items-center gap-2">
-                      <span>{t('repoConfig.autocrlfLabel')}</span>
-                      {renderSourceBadge(config?.coreAutocrlf)}
-                    </span>
-                  }
-                  description={t('repoConfig.autocrlfDesc')}
-                >
-                  <Select
-                    value={values.coreAutocrlf}
-                    options={autocrlfOptions}
-                    ariaLabel={t('repoConfig.autocrlfLabel')}
-                    disabled={saving}
-                    onChange={(next) =>
-                      setValues((prev) => ({ ...prev, coreAutocrlf: next }))
-                    }
-                    className="w-full sm:w-56"
-                  />
-                </SettingRow>
-              </SettingCard>
+            <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={saving}
+                onClick={() => setDirtyGuardOpen(false)}
+              >
+                {t('repoConfig.guardContinue')}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={saving}
+                onClick={() => {
+                  setDirtyGuardOpen(false)
+                  onOpenChange(false)
+                  onOpenGlobalGitConfig()
+                }}
+              >
+                {t('repoConfig.guardDiscardAndGo')}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                isLoading={saving}
+                onClick={() => void persistChanges(onOpenGlobalGitConfig)}
+              >
+                {t('repoConfig.guardSaveAndGo')}
+              </Button>
             </div>
-
-            <div>
-              <SectionHeader eyebrow="SIGNING" title={t('repoConfig.signingSection')} />
-              <SettingCard className="rounded-[var(--radius-subpanel)]">
-                <SettingRow
-                  label={
-                    <span className="inline-flex flex-wrap items-center gap-2">
-                      <span>{t('repoConfig.gpgsignLabel')}</span>
-                      {renderSourceBadge(config?.commitGpgsign)}
-                    </span>
-                  }
-                  description={signingMeta || t('repoConfig.gpgsignDesc')}
-                >
-                  <Select
-                    value={values.commitGpgsign}
-                    options={gpgsignOptions}
-                    ariaLabel={t('repoConfig.gpgsignLabel')}
-                    disabled={saving}
-                    onChange={(next) =>
-                      setValues((prev) => ({ ...prev, commitGpgsign: next }))
-                    }
-                    className="w-full sm:w-56"
-                  />
-                </SettingRow>
-              </SettingCard>
-            </div>
-          </>
+          </div>
         )}
+
+        <GitConfigForm
+          scope="local"
+          config={config}
+          values={values}
+          disabled={saving || !hasRepo}
+          loading={loading && !config}
+          onChange={setValues}
+          onResetField={handleResetField}
+        />
       </div>
     </Dialog>
   )

@@ -4,6 +4,7 @@ import { Button, CapsuleBadge, Dialog, Eyebrow, useToast } from '@/components/ui
 import { useI18n } from '@/lib/i18n'
 import { copyText, formatInvokeError, type CommitErrorPayload } from '@/lib/tauri'
 import { formatCombinedCommitLogs, shouldShowBypassRetry } from './commit-error-helpers'
+import { isAuthorIdentityErrorMessage } from './repo-config-helpers'
 
 export interface CommitErrorDialogState {
   detail: CommitErrorPayload
@@ -16,17 +17,22 @@ export interface CommitErrorDialogProps {
   retrying: boolean
   onClose: () => void
   onRetryNoVerify: (message: string, isAmend: boolean) => Promise<void>
+  onOpenGlobalGitConfig?: () => void
+  onOpenRepoGitConfig?: () => void
 }
 
 /**
  * 提交 / Hook 失败完整诊断日志弹窗：
- * 展示退出码与脱色后的 stdout + stderr，支持一键复制日志与按需 `--no-verify` 重试。
+ * 展示退出码与脱色后的 stdout + stderr，支持一键复制日志、按需 `--no-verify` 重试，
+ * 并在检测到缺失提交身份错误时提供全局 / 仓库配置双路径快捷引导。
  */
 export function CommitErrorDialog({
   state,
   retrying,
   onClose,
   onRetryNoVerify,
+  onOpenGlobalGitConfig,
+  onOpenRepoGitConfig,
 }: CommitErrorDialogProps) {
   const { t } = useI18n()
   const { toast } = useToast()
@@ -44,6 +50,14 @@ export function CommitErrorDialog({
     [display],
   )
   const canRetryBypass = shouldShowBypassRetry(display?.detail ?? null)
+  const isIdentityError = useMemo(
+    () =>
+      Boolean(
+        display &&
+          isAuthorIdentityErrorMessage(`${display.detail.summary}\n${combinedLog}`),
+      ),
+    [combinedLog, display],
+  )
 
   const handleCopy = async () => {
     if (!combinedLog) return
@@ -90,6 +104,26 @@ export function CommitErrorDialog({
           >
             {t('commitError.closeModify')}
           </Button>
+          {isIdentityError && state && onOpenRepoGitConfig && (
+            <Button
+              variant="secondary"
+              size="md"
+              disabled={retrying}
+              onClick={onOpenRepoGitConfig}
+            >
+              {t('commitError.configureLocalIdentity')}
+            </Button>
+          )}
+          {isIdentityError && state && onOpenGlobalGitConfig && (
+            <Button
+              variant="primary"
+              size="md"
+              disabled={retrying}
+              onClick={onOpenGlobalGitConfig}
+            >
+              {t('commitError.configureGlobalIdentity')}
+            </Button>
+          )}
           {canRetryBypass && state && (
             <Button
               variant="destructive"

@@ -75,6 +75,7 @@ import {
   repoExportPatch,
   repoFetch,
   repoGetRawDiff,
+  repoGitConfigGet,
   repoGitignoreUndo,
   repoGroupCreate,
   repoGroupDelete,
@@ -153,6 +154,7 @@ import {
   type RemoteInfo,
   type RemoteProbeResult,
   type RepoGroupRecord,
+  type RepoGitConfig,
   type RepoRecord,
   type RepoStatus,
   type ResetMode,
@@ -256,7 +258,6 @@ import type { HistoryScrollRequest } from '@/modules/workspace/HistoryView'
 import { RebaseDialog } from '@/modules/workspace/RebaseDialog'
 import { ReflogDedicatedView } from '@/modules/workspace/ReflogDedicatedView'
 import { RepoGitConfigDialog } from '@/modules/workspace/RepoGitConfigDialog'
-import type { RepoConfigScope } from '@/modules/workspace/repo-config-helpers'
 import { SyncConfirmDialog } from '@/modules/workspace/SyncConfirmDialog'
 import {
   formatRebaseStepBadge,
@@ -378,8 +379,10 @@ function MonoGitWorkspace() {
   const [commitReviewOrigin, setCommitReviewOrigin] = useState<'history' | 'reflog'>('history')
   const [repoConfigDialog, setRepoConfigDialog] = useState<{
     open: boolean
-    scope: RepoConfigScope
-  }>({ open: false, scope: 'local' })
+    repoPath: string | null
+    repoName: string
+  }>({ open: false, repoPath: null, repoName: '' })
+  const [activeRepoGitConfig, setActiveRepoGitConfig] = useState<RepoGitConfig | null>(null)
   const [commitErrorState, setCommitErrorState] = useState<CommitErrorDialogState | null>(null)
   const [applyPatchOpen, setApplyPatchOpen] = useState(false)
 
@@ -574,6 +577,7 @@ function MonoGitWorkspace() {
   const stashesReqSeq = useRef(0)
   const stashFilesReqSeq = useRef(0)
   const worktreesReqSeq = useRef(0)
+  const repoGitConfigReqSeq = useRef(0)
   const historyReqSeq = useRef(0)
   const historyScrollSeqRef = useRef(0)
   const commitFilesReqSeq = useRef(0)
@@ -1218,6 +1222,24 @@ function MonoGitWorkspace() {
     [],
   )
 
+  const loadActiveRepoGitConfig = useCallback(async (repoPath: string | null) => {
+    const seq = ++repoGitConfigReqSeq.current
+    if (!repoPath) {
+      setActiveRepoGitConfig(null)
+      return
+    }
+    try {
+      const cfg = await repoGitConfigGet(repoPath)
+      if (repoGitConfigReqSeq.current === seq) {
+        setActiveRepoGitConfig(cfg)
+      }
+    } catch {
+      if (repoGitConfigReqSeq.current === seq) {
+        setActiveRepoGitConfig(null)
+      }
+    }
+  }, [])
+
   const selectCommitAndInspect = useCallback(
     async (repoPath: string, commit: CommitSummary | null) => {
       const changedCommit = commit?.hash !== selectedCommitRef.current?.hash
@@ -1560,7 +1582,7 @@ function MonoGitWorkspace() {
     setCommitDraftSeed(null)
     setReflogOpen(false)
     setCommitReviewOrigin('history')
-    setRepoConfigDialog({ open: false, scope: 'local' })
+    setRepoConfigDialog({ open: false, repoPath: null, repoName: '' })
     setCommitErrorState(null)
     setApplyPatchOpen(false)
     commitsCountRef.current = 0
@@ -1584,6 +1606,7 @@ function MonoGitWorkspace() {
       void loadRemotes(effectiveRepoPath)
       void loadStashes(effectiveRepoPath)
       void loadWorktrees(effectiveRepoPath)
+      void loadActiveRepoGitConfig(effectiveRepoPath)
       void refreshHistory(
         effectiveRepoPath,
         false,
@@ -1597,12 +1620,15 @@ function MonoGitWorkspace() {
     } else {
       historyReqSeq.current += 1
       commitFilesReqSeq.current += 1
+      repoGitConfigReqSeq.current += 1
       setLoadingHistory(false)
       setLoadingCommitFiles(false)
       setWorktrees([])
+      setActiveRepoGitConfig(null)
     }
   }, [
     effectiveRepoPath,
+    loadActiveRepoGitConfig,
     loadBranches,
     loadRemotes,
     loadStashes,
@@ -1638,6 +1664,7 @@ function MonoGitWorkspace() {
         void loadRemotes(effectiveRepoPath, true)
         void loadStashes(effectiveRepoPath, true)
         void loadWorktrees(effectiveRepoPath, true)
+        void loadActiveRepoGitConfig(effectiveRepoPath)
         if (activeViewRef.current === 'history') {
           void refreshHistory(effectiveRepoPath, true)
         }
@@ -1677,6 +1704,7 @@ function MonoGitWorkspace() {
     }
   }, [
     effectiveRepoPath,
+    loadActiveRepoGitConfig,
     loadBranches,
     loadRemotes,
     loadStashes,
@@ -6286,6 +6314,27 @@ function MonoGitWorkspace() {
     return preferredLocal ?? branches.find((b) => b.isRemote) ?? null
   }, [branches, effectiveRepoPath, status?.upstream])
 
+  const handleOpenGlobalGitConfig = useCallback(() => {
+    setRepoConfigDialog((prev) => ({ ...prev, open: false }))
+    setSettingsSection('git')
+    setSettingsOpen(true)
+  }, [])
+
+  const handleOpenRepoGitConfigFor = useCallback(
+    (target?: { path: string; name: string } | null) => {
+      const targetPath = target?.path ?? effectiveRepoPath
+      if (!targetPath) return
+      const targetName = target?.name ?? activeRepo?.name ?? ''
+      setSettingsOpen(false)
+      setRepoConfigDialog({
+        open: true,
+        repoPath: targetPath,
+        repoName: targetName,
+      })
+    },
+    [activeRepo?.name, effectiveRepoPath],
+  )
+
   const commandPaletteActions = useMemo<CommandPaletteAction[]>(() => {
     const switchRepoView = (view: WorkspaceViewId) => {
       setReflogOpen(false)
@@ -6349,12 +6398,15 @@ function MonoGitWorkspace() {
       {
         id: 'open-repo-config',
         title: t('commandPalette.action.openRepoConfig'),
-        keywords: ['git', 'config', 'identity', 'email', 'gpg', 'signing', '配置'],
-        onExecute: () =>
-          setRepoConfigDialog({
-            open: true,
-            scope: effectiveRepoPath ? 'local' : 'global',
-          }),
+        keywords: ['git', 'config', 'identity', 'email', 'gpg', 'signing', '仓库', '配置'],
+        disabled: !effectiveRepoPath,
+        onExecute: () => handleOpenRepoGitConfigFor(),
+      },
+      {
+        id: 'open-global-git-config',
+        title: t('commandPalette.action.openGlobalGitConfig'),
+        keywords: ['git', 'global', 'config', 'identity', 'email', 'gpg', 'signing', '全局', '配置'],
+        onExecute: handleOpenGlobalGitConfig,
       },
       {
         id: 'git-fetch',
@@ -6535,6 +6587,7 @@ function MonoGitWorkspace() {
           void loadRemotes(effectiveRepoPath)
           void loadStashes(effectiveRepoPath)
           void loadWorktrees(effectiveRepoPath)
+          void loadActiveRepoGitConfig(effectiveRepoPath)
           if (activeViewRef.current === 'history') {
             void refreshHistory(effectiveRepoPath)
           } else if (activeViewRef.current === 'changes') {
@@ -6560,14 +6613,17 @@ function MonoGitWorkspace() {
     handleCopyAllDiff,
     handleExportWorkspacePatch,
     handleOpenCloneDialog,
+    handleOpenGlobalGitConfig,
     handleOpenInEditor,
     handleOpenInTerminal,
     handleOpenInitDialog,
     handleOpenReflog,
     handleOpenRepo,
+    handleOpenRepoGitConfigFor,
     handleRevealPath,
     handleShowOverview,
     hasInProgressOp,
+    loadActiveRepoGitConfig,
     loadBranches,
     loadRemotes,
     loadStashes,
@@ -6603,6 +6659,7 @@ function MonoGitWorkspace() {
           onMoveRepo: (id, index) => setTabs((prev) => moveRepoTab(prev, id, index)),
           onNewTab: handleNewTab,
           onOpenSettings: () => setSettingsOpen(true),
+          onOpenRepoGitConfig: (repo) => handleOpenRepoGitConfigFor(repo),
           onRevealRepoPath: (path) => void handleRevealPath(path),
           onCopyRepoPath: (path) => void handleCopyPath(path),
         }}
@@ -6620,6 +6677,7 @@ function MonoGitWorkspace() {
             onCloneRepo={handleOpenCloneDialog}
             onInitRepo={handleOpenInitDialog}
             onConfigureRemotes={(repo) => void handleConfigureOverviewRemotes(repo)}
+            onOpenRepoGitConfig={(repo) => handleOpenRepoGitConfigFor(repo)}
             onRemoveRepo={setPendingRemoveRepo}
             onTogglePinRepo={(repo) => void handleTogglePinRepo(repo)}
             onCopyRepoPath={(path) => void handleCopyPath(path)}
@@ -6666,6 +6724,8 @@ function MonoGitWorkspace() {
           onOpenTagMenu: openTagContextMenu,
           onOpenRemoteConfig: handleOpenActiveRemoteConfig,
           onOpenRemoteMenu: openRemoteContextMenu,
+          repoGitConfig: activeRepo ? activeRepoGitConfig : null,
+          onOpenRepoGitConfig: () => handleOpenRepoGitConfigFor(),
         }}
         pageTitle={pageTitle}
         branchLabel={branchLabel}
@@ -7052,7 +7112,7 @@ function MonoGitWorkspace() {
           onAmendCommit={handleCommitAmend}
           onRequestUndoLastCommit={() => setPendingUndoOpen(true)}
           onRequestRevertHead={() => void handleRequestRevertHead()}
-          onOpenRepoConfig={() => setRepoConfigDialog({ open: true, scope: 'local' })}
+          onOpenRepoConfig={() => handleOpenRepoGitConfigFor()}
           onCopyAllDiff={handleCopyAllDiff}
           onExportWorkspacePatch={handleExportWorkspacePatch}
           onOpenApplyPatch={() => setApplyPatchOpen(true)}
@@ -7471,17 +7531,28 @@ function MonoGitWorkspace() {
         gitEnv={gitEnv}
         onGitEnvRefresh={refreshGitEnv}
         activeRepoName={activeRepo?.name ?? null}
-        onOpenRepoConfig={(scope) => setRepoConfigDialog({ open: true, scope })}
+        activeRepoConfig={activeRepo ? activeRepoGitConfig : null}
+        onOpenActiveRepoConfig={() => handleOpenRepoGitConfigFor()}
+        onGlobalGitConfigSaved={() => {
+          if (effectiveRepoPath) {
+            void loadActiveRepoGitConfig(effectiveRepoPath)
+          }
+        }}
       />
 
       <RepoGitConfigDialog
         open={repoConfigDialog.open}
-        repoPath={effectiveRepoPath}
-        repoName={activeRepo?.name}
-        initialScope={repoConfigDialog.scope}
+        repoPath={repoConfigDialog.repoPath}
+        repoName={repoConfigDialog.repoName}
         onOpenChange={(open) =>
           setRepoConfigDialog((prev) => ({ ...prev, open }))
         }
+        onOpenGlobalGitConfig={handleOpenGlobalGitConfig}
+        onSaved={(updated, savedPath) => {
+          if (savedPath === effectiveRepoPath) {
+            setActiveRepoGitConfig(updated)
+          }
+        }}
       />
 
       <CommitErrorDialog
@@ -7489,6 +7560,14 @@ function MonoGitWorkspace() {
         retrying={committing}
         onClose={() => setCommitErrorState(null)}
         onRetryNoVerify={handleRetryCommitNoVerify}
+        onOpenGlobalGitConfig={() => {
+          setCommitErrorState(null)
+          handleOpenGlobalGitConfig()
+        }}
+        onOpenRepoGitConfig={() => {
+          setCommitErrorState(null)
+          handleOpenRepoGitConfigFor()
+        }}
       />
 
       <ApplyPatchDialog
@@ -7540,7 +7619,10 @@ function MonoGitWorkspace() {
         onInitialized={handleRepoInitialized}
         onOpenExistingRepo={handleOpenRepoTab}
         onAddExistingRepo={handleAddExistingRepoFromInit}
-        onOpenGlobalGitConfig={() => setRepoConfigDialog({ open: true, scope: 'global' })}
+        onOpenGlobalGitConfig={() => {
+          setInitDialogState((prev) => ({ ...prev, open: false }))
+          handleOpenGlobalGitConfig()
+        }}
       />
 
       <GitignoreDialog

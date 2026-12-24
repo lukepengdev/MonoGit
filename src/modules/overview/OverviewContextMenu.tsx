@@ -13,6 +13,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  SlidersHorizontal,
   Terminal,
   Trash2,
 } from 'lucide-react'
@@ -59,6 +60,7 @@ export interface OverviewContextMenuProps {
   onAddRepo: (groupId?: string | null) => void
   onCloneRepo: (groupId?: string | null) => void
   onConfigureRemotes: (repo: RepoRecord) => void
+  onOpenRepoGitConfig?: (repo: RepoRecord) => void
   onRemoveRepo: (repo: RepoRecord) => void
   onTogglePinRepo: (repo: RepoRecord) => void
   onCopyRepoPath: (path: string) => void
@@ -96,6 +98,7 @@ export function OverviewContextMenu({
   onAddRepo,
   onCloneRepo,
   onConfigureRemotes,
+  onOpenRepoGitConfig,
   onRemoveRepo,
   onTogglePinRepo,
   onCopyRepoPath,
@@ -293,6 +296,20 @@ export function OverviewContextMenu({
           <Cloud aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
           <span className="truncate">{t('shell.sidebar.configureRemotes')}</span>
         </button>
+        {onOpenRepoGitConfig && (
+          <button
+            type="button"
+            role="menuitem"
+            className={ITEM_CLASS}
+            onClick={() => {
+              onClose(false)
+              onOpenRepoGitConfig(target)
+            }}
+          >
+            <SlidersHorizontal aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+            <span className="truncate">{t('repoConfig.openAction')}</span>
+          </button>
+        )}
 
         <Divider />
 

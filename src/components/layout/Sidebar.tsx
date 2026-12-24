@@ -12,17 +12,23 @@ import {
   MoreHorizontal,
   Plus,
   Search,
+  SlidersHorizontal,
   Tag,
   X,
 } from 'lucide-react'
-import { Kbd, OverlayScrollArea, Tooltip } from '@/components/ui'
+import { CapsuleBadge, Kbd, OverlayScrollArea, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { useShortcuts, type ShortcutId } from '@/lib/shortcuts'
-import type { BranchInfo, RemoteInfo, StashEntry, TagInfo } from '@/lib/tauri'
+import type { BranchInfo, RemoteInfo, RepoGitConfig, StashEntry, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { formatCompactRemoteTarget } from '@/modules/remote/remote-helpers'
 import { partitionBranches } from '@/modules/workspace/branch-helpers'
 import { formatRelativeTime } from '@/modules/workspace/commit-graph'
+import {
+  countRepoConfigOverrides,
+  isIdentityMissing,
+  isSigningKeyMissingWarning,
+} from '@/modules/workspace/repo-config-helpers'
 import { filterTags, formatTagTooltip } from '@/modules/workspace/tag-helpers'
 
 export type WorkspaceViewId = 'changes' | 'history' | 'worktrees'
@@ -75,6 +81,8 @@ export interface SidebarProps {
     clientY: number,
     triggerEl: HTMLElement | null,
   ) => void
+  repoGitConfig?: RepoGitConfig | null
+  onOpenRepoGitConfig?: () => void
   mobileOpen?: boolean
   onMobileClose?: () => void
 }
@@ -107,6 +115,8 @@ function SidebarContent({
   onOpenTagMenu,
   onOpenRemoteConfig,
   onOpenRemoteMenu,
+  repoGitConfig = null,
+  onOpenRepoGitConfig,
   showCloseButton = false,
   onClose,
 }: Omit<SidebarProps, 'mobileOpen' | 'onMobileClose'> & {
@@ -1112,6 +1122,84 @@ function SidebarContent({
       )}
         </div>
       </OverlayScrollArea>
+
+      {hasActiveRepo && onOpenRepoGitConfig && (() => {
+        const effName = repoGitConfig?.userName.effective?.trim() ?? ''
+        const effEmail = repoGitConfig?.userEmail.effective?.trim() ?? ''
+        const missingIdentity = Boolean(repoGitConfig) && isIdentityMissing(effName, effEmail)
+        const missingKey = Boolean(
+          repoGitConfig &&
+            isSigningKeyMissingWarning(
+              repoGitConfig.commitGpgsign.effective ?? '',
+              repoGitConfig,
+            ),
+        )
+        const overrideCount = countRepoConfigOverrides(repoGitConfig)
+        const authorSummary = repoGitConfig
+          ? !effName && !effEmail
+            ? t('repoConfig.sidebarMissingIdentityDetail')
+            : `${effName || t('repoConfig.authorUnnamed')} · ${effEmail || t('repoConfig.authorNoEmail')}`
+          : t('repoConfig.loading')
+
+        return (
+          <div className="shrink-0 border-t border-[var(--border-subtle)] px-3 py-2.5">
+            <button
+              type="button"
+              aria-label={t('repoConfig.sidebarCardAria')}
+              title={authorSummary}
+              onClick={() => {
+                onOpenRepoGitConfig()
+                onClose?.()
+              }}
+              className={cn(
+                'focus-ring flex w-full cursor-pointer flex-col gap-1 rounded-[var(--radius-sm)] border px-2.5 py-2 text-left transition-[color,background-color,border-color] duration-150 hover:bg-[var(--surface-hover)]',
+                missingIdentity || missingKey
+                  ? 'border-[var(--warning-border)] bg-[var(--warning-soft)]'
+                  : overrideCount > 0
+                    ? 'border-[var(--info-border)] bg-[var(--surface)]'
+                    : 'border-[var(--border)] bg-[var(--surface)]',
+              )}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex min-w-0 items-center gap-1.5 text-[var(--text-primary)]">
+                  <SlidersHorizontal
+                    aria-hidden="true"
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                    strokeWidth={1.65}
+                  />
+                  <span className="type-compact-medium truncate">
+                    {t('repoConfig.title')}
+                  </span>
+                </span>
+
+                {repoGitConfig && (
+                  <CapsuleBadge
+                    variant={
+                      missingIdentity || missingKey
+                        ? 'warning'
+                        : overrideCount > 0
+                          ? 'info'
+                          : 'subtle'
+                    }
+                  >
+                    {missingIdentity
+                      ? t('repoConfig.sidebarMissingIdentity')
+                      : missingKey
+                        ? t('repoConfig.sidebarMissingKey')
+                        : overrideCount > 0
+                          ? t('repoConfig.overrideCountBadge', { count: overrideCount })
+                          : t('repoConfig.inheritAllBadge')}
+                  </CapsuleBadge>
+                )}
+              </div>
+
+              <span className="type-meta-mono truncate text-[var(--text-tertiary)]">
+                {authorSummary}
+              </span>
+            </button>
+          </div>
+        )
+      })()}
     </div>
   )
 }
