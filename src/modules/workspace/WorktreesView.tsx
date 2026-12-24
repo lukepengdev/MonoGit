@@ -15,6 +15,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  ScrollText,
   Square,
   Terminal,
   Trash2,
@@ -85,9 +86,11 @@ export interface WorktreesViewProps {
   onReviewWorktreeChanges?: (wt: WorktreeInfo) => void
   nativeIde?: NativeIdeInfo | null
   runSessionsByWorktree?: Record<string, RunSessionSnapshot | undefined>
+  hasActiveRun?: boolean
   onRunWorktree?: (wt: WorktreeInfo) => void
   onStopWorktreeRun?: (runId: string) => void
   onOpenWorktreeRunLogs?: (runId: string) => void
+  onOpenRunLogsDrawer?: () => void
   onOpenInNativeIde?: (path: string) => void
 }
 
@@ -358,9 +361,11 @@ export function WorktreesView({
   onReviewWorktreeChanges,
   nativeIde = null,
   runSessionsByWorktree,
+  hasActiveRun = false,
   onRunWorktree,
   onStopWorktreeRun,
   onOpenWorktreeRunLogs,
+  onOpenRunLogsDrawer,
   onOpenInNativeIde,
 }: WorktreesViewProps) {
   const { locale, t } = useI18n()
@@ -453,6 +458,26 @@ export function WorktreesView({
                   >
                     {t('worktree.pruneButton')}
                   </Button>
+                )}
+
+                {onOpenRunLogsDrawer && (
+                  <Tooltip content={t('runner.topBar.logsTooltip')} side="bottom">
+                    <Button
+                      variant="secondary"
+                      size="icon-sm"
+                      aria-label={t('runner.topBar.logsTooltip')}
+                      onClick={onOpenRunLogsDrawer}
+                      className="relative"
+                    >
+                      <ScrollText className="h-3.5 w-3.5" strokeWidth={1.65} />
+                      {hasActiveRun && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute right-1 top-1 h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--info)]"
+                        />
+                      )}
+                    </Button>
+                  </Tooltip>
                 )}
 
                 <Tooltip content={refreshTooltip} side="bottom">

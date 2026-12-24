@@ -584,6 +584,7 @@ export interface RunDevice {
   osVersion: string | null
   transport: string | null
   hardwareUdid: string | null
+  emulatorName: string | null
 }
 
 export interface RunRequest {
@@ -597,6 +598,7 @@ export interface RunRequest {
   hardwareUdid?: string | null
   deviceKind?: string | null
   deviceLabel?: string | null
+  emulatorName?: string | null
   syncFiles: string[]
   autoInstallDeps: boolean
   useSharedCache: boolean
@@ -620,6 +622,12 @@ export interface RunSessionSnapshot {
   targetName: string | null
   deviceId: string | null
   deviceLabel: string | null
+  runtimeDeviceId: string | null
+  runtimeDeviceKind: string | null
+  emulatorName: string | null
+  launchedBundleId: string | null
+  launchedPid: number | null
+  emulatorRunning: boolean
   phase: RunPhase
   detectedUrl: string | null
   errorMessage: string | null
@@ -2266,6 +2274,7 @@ export async function runListDevices(
           osVersion: '26.0',
           transport: 'local',
           hardwareUdid: 'preview-sim-1',
+          emulatorName: 'iPhone 17 Pro',
         },
       ]
     }
@@ -2279,6 +2288,7 @@ export async function runListDevices(
         osVersion: null,
         transport: 'local',
         hardwareUdid: null,
+        emulatorName: null,
       },
     ]
   }
@@ -2309,6 +2319,38 @@ export async function runListSessions(): Promise<RunSessionSnapshot[]> {
 export async function runGetLogs(runId: string): Promise<RunLogsResponse | null> {
   if (!isTauriRuntime()) return null
   return invoke<RunLogsResponse | null>('run_get_logs', { runId })
+}
+
+export async function runRemoveSession(runId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false
+  return invoke<boolean>('run_remove_session', { runId })
+}
+
+export async function runClearSessions(): Promise<number> {
+  if (!isTauriRuntime()) return 0
+  return invoke<number>('run_clear_sessions')
+}
+
+export async function runStopDeviceApp(runId: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('run_stop_device_app', { runId })
+}
+
+export async function runShutdownEmulator(params: {
+  projectKind: ProjectKind
+  deviceId: string
+  emulatorName?: string | null
+  worktreePath: string
+  mainRepoPath: string
+}): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('run_shutdown_emulator', {
+    projectKind: params.projectKind,
+    deviceId: params.deviceId,
+    emulatorName: params.emulatorName ?? null,
+    worktreePath: params.worktreePath,
+    mainRepoPath: params.mainRepoPath,
+  })
 }
 
 export async function runSyncWorktreeFiles(

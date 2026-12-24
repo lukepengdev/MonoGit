@@ -203,6 +203,10 @@ const tauriMocks = vi.hoisted(() => ({
   runStop: vi.fn(async () => false),
   runListSessions: vi.fn(async () => []),
   runGetLogs: vi.fn(async () => null),
+  runRemoveSession: vi.fn(async () => true),
+  runClearSessions: vi.fn(async () => 0),
+  runStopDeviceApp: vi.fn(async () => {}),
+  runShutdownEmulator: vi.fn(async () => {}),
   runSyncWorktreeFiles: vi.fn(async () => ({
     copied: [],
     skippedExisting: [],

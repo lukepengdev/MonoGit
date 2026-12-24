@@ -2,7 +2,27 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::SystemTime;
 
+use serde_json::Value;
 use tokio::process::Command;
+use uuid::Uuid;
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub fn parse_devicectl_launch_pid(raw_json: &str) -> Option<u32> {
+    let root = serde_json::from_str::<Value>(raw_json).ok()?;
+    let pid = root
+        .get("result")?
+        .get("process")?
+        .get("processIdentifier")?
+        .as_u64()?;
+    u32::try_from(pid).ok()
+}
 
 use crate::external_tools::resolve_xcode_project_target;
 use crate::i18n::{pick, AppLocale};
@@ -225,6 +245,15 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
     }
 
     let is_simulator = !is_macos && device_kind.as_deref() == Some("simulator");
+    if !is_macos {
+        ctx.update_runtime_target(
+            device_id.clone(),
+            Some(if is_simulator { "simulator" } else { "physical" }.to_string()),
+            req.device_label.clone(),
+            is_simulator,
+        );
+    }
+
     let derived_data = ctx
         .cache_root
         .join("derived-data")
@@ -243,6 +272,10 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
     }
 
     if is_simulator {
+        if ctx.is_cancelled() {
+            ctx.finish_stopped();
+            return;
+        }
         if let Some(ref sim_udid) = device_id {
             ctx.append_system_log(
                 "info",
@@ -262,6 +295,10 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
                 .stderr(Stdio::null())
                 .status()
                 .await;
+        }
+        if ctx.is_cancelled() {
+            ctx.finish_stopped();
+            return;
         }
     }
 
@@ -496,6 +533,7 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
             );
             return;
         }
+        ctx.set_launched_app(bundle_id.clone(), None);
     } else {
         let install_res = match ctx
             .spawn_cancellable_command(SpawnCommandSpec {
@@ -538,6 +576,10 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
         }
 
         ctx.update_phase(RunPhase::Launching, None);
+        let launch_json_path =
+            std::env::temp_dir().join(format!("monogit-devicectl-launch-{}.json", Uuid::new_v4()));
+        let _launch_guard = TempFileGuard(launch_json_path.clone());
+        let launch_json_str = launch_json_path.to_string_lossy().into_owned();
         let launch_res = match ctx
             .spawn_cancellable_command(SpawnCommandSpec {
                 program: "/usr/bin/xcrun".to_string(),
@@ -549,6 +591,8 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
                     "--device".to_string(),
                     target_dev,
                     "--terminate-existing".to_string(),
+                    "--json-output".to_string(),
+                    launch_json_str,
                     bundle_id.clone(),
                 ],
                 cwd: wt.to_path_buf(),
@@ -578,6 +622,10 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
             );
             return;
         }
+        let launched_pid = std::fs::read_to_string(&launch_json_path)
+            .ok()
+            .and_then(|raw| parse_devicectl_launch_pid(&raw));
+        ctx.set_launched_app(bundle_id.clone(), launched_pid);
     }
 
     ctx.append_system_log(
@@ -588,4 +636,23 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
         ),
     );
     ctx.update_phase(RunPhase::Succeeded, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_devicectl_launch_process_identifier() {
+        let sample = r#"{
+          "info": { "jsonVersion": 2 },
+          "result": {
+            "process": {
+              "processIdentifier": 10684
+            }
+          }
+        }"#;
+        assert_eq!(parse_devicectl_launch_pid(sample), Some(10684));
+        assert_eq!(parse_devicectl_launch_pid("{}"), None);
+    }
 }

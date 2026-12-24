@@ -16,6 +16,7 @@ export interface RepoRunPreference {
   deviceHardwareUdid?: string
   deviceKind?: string
   deviceLabel?: string
+  deviceEmulatorName?: string
   syncFiles?: string[]
   syncFilesConfigured?: boolean
   autoInstallDeps?: boolean
@@ -68,6 +69,9 @@ export function parseRepoRunConfigMap(raw: string | null | undefined): RepoRunCo
       }
       if (typeof obj.deviceLabel === 'string' && obj.deviceLabel.trim()) {
         pref.deviceLabel = obj.deviceLabel.trim()
+      }
+      if (typeof obj.deviceEmulatorName === 'string' && obj.deviceEmulatorName.trim()) {
+        pref.deviceEmulatorName = obj.deviceEmulatorName.trim()
       }
       if (Array.isArray(obj.syncFiles)) {
         pref.syncFiles = obj.syncFiles
@@ -147,6 +151,17 @@ export function resolveEffectiveDevice(
   if (pref?.deviceId) {
     const matched = devices.find((d) => d.id === pref.deviceId)
     if (matched) return matched
+  }
+  const wantedEmulator =
+    pref?.deviceEmulatorName?.trim() ||
+    (pref?.deviceId?.startsWith('avd:')
+      ? pref.deviceId.slice(4).trim()
+      : pref?.deviceId?.startsWith('hvd:')
+        ? pref.deviceId.slice(4).trim()
+        : '')
+  if (wantedEmulator) {
+    const matchedByEmulator = devices.find((d) => d.emulatorName === wantedEmulator)
+    if (matchedByEmulator) return matchedByEmulator
   }
   const connectedPhysical = devices.find(
     (d) => d.kind === 'physical' && d.state === 'connected',

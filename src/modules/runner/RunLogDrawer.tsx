@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Globe,
   Play,
+  Power,
   Square,
   Trash2,
   X,
@@ -39,6 +40,12 @@ export interface RunLogDrawerProps {
   onStop: (runId: string) => void
   onRerun: (session: RunSessionSnapshot) => void
   onClearLogs: (runId: string) => void
+  onRemoveSession: (runId: string) => void
+  onClearFinishedSessions: () => void
+  onStopDeviceApp: (runId: string) => void
+  onShutdownEmulator: (session: RunSessionSnapshot) => void
+  stoppingAppRunId?: string | null
+  shuttingDownEmulatorRunId?: string | null
   onCopyErrorForAi: (session: RunSessionSnapshot, logs: readonly RunLogLine[]) => void
   onOpenNativeIde: (worktreePath: string) => void
 }
@@ -80,6 +87,12 @@ export function RunLogDrawer({
   onStop,
   onRerun,
   onClearLogs,
+  onRemoveSession,
+  onClearFinishedSessions,
+  onStopDeviceApp,
+  onShutdownEmulator,
+  stoppingAppRunId = null,
+  shuttingDownEmulatorRunId = null,
   onCopyErrorForAi,
   onOpenNativeIde,
 }: RunLogDrawerProps) {
@@ -135,6 +148,28 @@ export function RunLogDrawer({
   const nativeIde = activeSession
     ? nativeIdeByWorktree[activeSession.worktreePath] ?? null
     : null
+  const hasFinishedSessions = useMemo(
+    () => sessions.some((s) => !s.isActive),
+    [sessions],
+  )
+  const canStopDeviceApp = Boolean(
+    activeSession &&
+      !activeSession.isActive &&
+      activeSession.phase === 'succeeded' &&
+      activeSession.launchedBundleId &&
+      activeSession.runtimeDeviceId &&
+      (activeSession.projectKind === 'android' ||
+        activeSession.projectKind === 'harmony' ||
+        (activeSession.projectKind === 'xcode-ios' &&
+          (activeSession.runtimeDeviceKind === 'simulator' ||
+            activeSession.launchedPid !== null))),
+  )
+  const canShutdownEmulator = Boolean(
+    activeSession &&
+      activeSession.emulatorRunning &&
+      activeSession.runtimeDeviceKind === 'simulator' &&
+      (activeSession.runtimeDeviceId || activeSession.emulatorName),
+  )
 
   const drawerTransition = reducedMotion
     ? motionTransitions.reduced
@@ -164,34 +199,77 @@ export function RunLogDrawer({
             transition={drawerTransition}
             className="relative z-10 flex h-full w-full max-w-[520px] flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-elevated)] outline-none"
           >
-            {sessions.length > 1 && (
-              <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg)] px-4 py-2">
-                {sessions.slice(0, 6).map((sess) => {
-                  const selected = sess.runId === activeSession?.runId
-                  return (
+            {sessions.length > 0 && (
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg)] px-4 py-2">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
+                  {sessions.map((sess) => {
+                    const selected = sess.runId === activeSession?.runId
+                    const dotClass = sess.isActive
+                      ? 'bg-[var(--info)]'
+                      : sess.phase === 'succeeded'
+                        ? 'bg-[var(--success)]'
+                        : sess.phase === 'failed'
+                          ? 'bg-[var(--danger)]'
+                          : 'bg-[var(--warning)]'
+
+                    return (
+                      <div
+                        key={sess.runId}
+                        className={cn(
+                          'inline-flex h-7 shrink-0 items-center rounded-[var(--radius-pill)] border transition-[background-color,border-color] duration-150',
+                          selected
+                            ? 'border-[var(--border-hover)] bg-[var(--surface)] shadow-[var(--shadow-subtle)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--surface-raised)] hover:border-[var(--border)]',
+                        )}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onSelectRunId(sess.runId)}
+                          className={cn(
+                            'focus-ring inline-flex h-full items-center gap-1.5 rounded-[var(--radius-pill)] pl-2.5 type-meta transition-[color] duration-150 cursor-pointer',
+                            sess.isActive ? 'pr-2.5' : 'pr-1.5',
+                            selected
+                              ? 'font-medium text-[var(--text-primary)]'
+                              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                          )}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={cn('h-1.5 w-1.5 shrink-0 rounded-[var(--radius-pill)]', dotClass)}
+                          />
+                          <span className="max-w-[140px] truncate font-mono">
+                            {sess.worktreeLabel}
+                          </span>
+                        </button>
+
+                        {!sess.isActive && (
+                          <Tooltip content={t('runner.drawer.removeSession')} side="bottom">
+                            <button
+                              type="button"
+                              aria-label={t('runner.drawer.removeSession')}
+                              onClick={() => onRemoveSession(sess.runId)}
+                              className="focus-ring mr-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-pill)] text-[var(--text-tertiary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              <X className="h-3 w-3" strokeWidth={1.75} />
+                            </button>
+                          </Tooltip>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {hasFinishedSessions && (
+                  <Tooltip content={t('runner.drawer.clearFinishedTooltip')} side="bottom">
                     <button
-                      key={sess.runId}
                       type="button"
-                      onClick={() => onSelectRunId(sess.runId)}
-                      className={cn(
-                        'focus-ring inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--radius-pill)] border px-2.5 type-meta transition-[background-color,border-color,color] duration-150 cursor-pointer',
-                        selected
-                          ? 'border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                          : 'border-[var(--border-subtle)] bg-[var(--surface-raised)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                      )}
+                      onClick={onClearFinishedSessions}
+                      className="focus-ring type-meta inline-flex h-7 shrink-0 items-center rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-2.5 text-[var(--text-secondary)] transition-[background-color,border-color,color] duration-150 hover:border-[var(--border-hover)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
-                      {sess.isActive && (
-                        <span
-                          aria-hidden="true"
-                          className="h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--info)]"
-                        />
-                      )}
-                      <span className="max-w-[140px] truncate font-mono">
-                        {sess.worktreeLabel}
-                      </span>
+                      {t('runner.drawer.clearFinished')}
                     </button>
-                  )
-                })}
+                  </Tooltip>
+                )}
               </div>
             )}
 
@@ -262,16 +340,46 @@ export function RunLogDrawer({
                   </Button>
                 ) : (
                   activeSession && (
-                    <Tooltip content={t('runner.drawer.rerun')} side="bottom">
-                      <Button
-                        variant="secondary"
-                        size="icon-sm"
-                        aria-label={t('runner.drawer.rerun')}
-                        onClick={() => onRerun(activeSession)}
-                      >
-                        <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
-                      </Button>
-                    </Tooltip>
+                    <>
+                      <Tooltip content={t('runner.drawer.rerun')} side="bottom">
+                        <Button
+                          variant="secondary"
+                          size="icon-sm"
+                          aria-label={t('runner.drawer.rerun')}
+                          onClick={() => onRerun(activeSession)}
+                        >
+                          <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </Button>
+                      </Tooltip>
+
+                      {canStopDeviceApp && (
+                        <Tooltip content={t('runner.drawer.stopApp')} side="bottom">
+                          <Button
+                            variant="secondary"
+                            size="icon-sm"
+                            isLoading={stoppingAppRunId === activeSession.runId}
+                            aria-label={t('runner.drawer.stopApp')}
+                            onClick={() => onStopDeviceApp(activeSession.runId)}
+                          >
+                            <Square className="h-3 w-3" strokeWidth={1.75} />
+                          </Button>
+                        </Tooltip>
+                      )}
+
+                      {canShutdownEmulator && (
+                        <Tooltip content={t('runner.popover.shutdownEmulator')} side="bottom">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            isLoading={shuttingDownEmulatorRunId === activeSession.runId}
+                            leftIcon={<Power className="h-3.5 w-3.5" strokeWidth={1.7} />}
+                            onClick={() => onShutdownEmulator(activeSession)}
+                          >
+                            {t('runner.drawer.shutdownEmulator')}
+                          </Button>
+                        </Tooltip>
+                      )}
+                    </>
                   )
                 )}
 

@@ -4,12 +4,16 @@ import {
   kvSet,
   onRunEvent,
   openInNativeIde,
+  runClearSessions,
   runGetLogs,
   runInspectProject,
   runListDevices,
   runListSessions,
+  runRemoveSession,
+  runShutdownEmulator,
   runStart,
   runStop,
+  runStopDeviceApp,
   runSyncWorktreeFiles,
   type BootstrapSyncReport,
   type NativeIdeInfo,
@@ -259,6 +263,7 @@ export function useRunManager() {
         deviceHardwareUdid: chosenDevice?.hardwareUdid ?? pref.deviceHardwareUdid,
         deviceKind: chosenDevice?.kind ?? pref.deviceKind,
         deviceLabel: chosenDevice?.displayName ?? pref.deviceLabel,
+        deviceEmulatorName: chosenDevice?.emulatorName ?? pref.deviceEmulatorName,
         autoInstallDeps,
         useSharedCache,
       }
@@ -275,6 +280,7 @@ export function useRunManager() {
         hardwareUdid: chosenDevice?.hardwareUdid ?? pref.deviceHardwareUdid ?? null,
         deviceKind: chosenDevice?.kind ?? pref.deviceKind ?? null,
         deviceLabel: chosenDevice?.displayName ?? pref.deviceLabel ?? null,
+        emulatorName: chosenDevice?.emulatorName ?? pref.deviceEmulatorName ?? null,
         syncFiles,
         autoInstallDeps,
         useSharedCache,
@@ -308,6 +314,87 @@ export function useRunManager() {
     }))
   }, [])
 
+  const removeSession = useCallback(
+    async (runId: string) => {
+      if (sessionsById[runId]?.isActive) return
+      await runRemoveSession(runId)
+      let nextActiveId: string | null = activeDrawerRunId
+      setSessionsById((prev) => {
+        if (!prev[runId]) return prev
+        const next = { ...prev }
+        delete next[runId]
+        const remaining = Object.values(next).sort((a, b) => {
+          if (a.isActive !== b.isActive) return a.isActive ? -1 : 1
+          return b.startedAtMs - a.startedAtMs
+        })
+        if (nextActiveId === runId) {
+          nextActiveId = remaining[0]?.runId ?? null
+        }
+        return next
+      })
+      setLogsById((prev) => {
+        if (!(runId in prev)) return prev
+        const next = { ...prev }
+        delete next[runId]
+        return next
+      })
+      if (activeDrawerRunId === runId) {
+        setActiveDrawerRunId(nextActiveId)
+      }
+    },
+    [activeDrawerRunId, sessionsById],
+  )
+
+  const clearFinishedSessions = useCallback(async () => {
+    await runClearSessions()
+    let activeIds = new Set<string>()
+    let firstRemainingId: string | null = null
+    setSessionsById((prev) => {
+      const next: Record<string, RunSessionSnapshot> = {}
+      const remaining: RunSessionSnapshot[] = []
+      for (const [id, session] of Object.entries(prev)) {
+        if (session.isActive) {
+          next[id] = session
+          remaining.push(session)
+        }
+      }
+      remaining.sort((a, b) => b.startedAtMs - a.startedAtMs)
+      activeIds = new Set(remaining.map((s) => s.runId))
+      firstRemainingId = remaining[0]?.runId ?? null
+      return next
+    })
+    setLogsById((prev) => {
+      const next: Record<string, RunLogLine[]> = {}
+      for (const id of activeIds) {
+        if (prev[id]) next[id] = prev[id]
+      }
+      return next
+    })
+    setActiveDrawerRunId((cur) => (cur && activeIds.has(cur) ? cur : firstRemainingId))
+  }, [])
+
+  const stopDeviceApp = useCallback(async (runId: string) => {
+    await runStopDeviceApp(runId)
+  }, [])
+
+  const shutdownEmulator = useCallback(
+    async (params: {
+      projectKind: ProjectKind
+      deviceId: string
+      emulatorName?: string | null
+      worktreePath: string
+      mainRepoPath: string
+    }) => {
+      await runShutdownEmulator(params)
+      if (projectNeedsDeviceSelection(params.projectKind)) {
+        void refreshDevices(params.projectKind, params.worktreePath, params.mainRepoPath).catch(
+          () => {},
+        )
+      }
+    },
+    [refreshDevices],
+  )
+
   const openNativeIdeForDir = useCallback(async (dirPath: string): Promise<NativeIdeInfo | null> => {
     return openInNativeIde(dirPath)
   }, [])
@@ -330,6 +417,18 @@ export function useRunManager() {
       return b.startedAtMs - a.startedAtMs
     })
   }, [sessionsById])
+
+  const openDrawer = useCallback(
+    async (preferredRunId?: string | null) => {
+      setDrawerOpen(true)
+      const targetId =
+        preferredRunId ?? activeDrawerRunId ?? orderedSessions[0]?.runId ?? null
+      if (targetId) {
+        await openDrawerForRun(targetId)
+      }
+    },
+    [activeDrawerRunId, openDrawerForRun, orderedSessions],
+  )
 
   const sessionsByWorktree = useMemo(() => {
     const map: Record<string, RunSessionSnapshot | undefined> = {}
@@ -361,6 +460,11 @@ export function useRunManager() {
     startWorktreeRun,
     stopSession,
     clearSessionLogs,
+    removeSession,
+    clearFinishedSessions,
+    stopDeviceApp,
+    shutdownEmulator,
+    openDrawer,
     openDrawerForRun,
     openNativeIdeForDir,
     syncFilesNow,

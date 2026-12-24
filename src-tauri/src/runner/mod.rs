@@ -116,6 +116,7 @@ pub struct RunDevice {
     pub os_version: Option<String>,
     pub transport: Option<String>,
     pub hardware_udid: Option<String>,
+    pub emulator_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +132,8 @@ pub struct RunRequest {
     pub hardware_udid: Option<String>,
     pub device_kind: Option<String>,
     pub device_label: Option<String>,
+    #[serde(default)]
+    pub emulator_name: Option<String>,
     #[serde(default)]
     pub sync_files: Vec<String>,
     #[serde(default = "default_true")]
@@ -165,6 +168,12 @@ pub struct RunSessionSnapshot {
     pub target_name: Option<String>,
     pub device_id: Option<String>,
     pub device_label: Option<String>,
+    pub runtime_device_id: Option<String>,
+    pub runtime_device_kind: Option<String>,
+    pub emulator_name: Option<String>,
+    pub launched_bundle_id: Option<String>,
+    pub launched_pid: Option<u32>,
+    pub emulator_running: bool,
     pub phase: RunPhase,
     pub detected_url: Option<String>,
     pub error_message: Option<String>,
@@ -209,6 +218,15 @@ pub struct BootstrapSyncReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct ShutdownEmulatorTarget<'a> {
+    pub project_kind: ProjectKind,
+    pub device_id: &'a str,
+    pub emulator_name: Option<&'a str>,
+    pub worktree_path: &'a Path,
+    pub main_repo_path: &'a Path,
+}
+
+#[derive(Debug, Clone)]
 pub struct AndroidToolchain {
     pub sdk_dir: PathBuf,
     pub adb_path: Option<PathBuf>,
@@ -224,6 +242,7 @@ pub struct DevEcoToolchain {
     pub ohpm_path: Option<PathBuf>,
     pub node_bin_dir: Option<PathBuf>,
     pub hdc_path: Option<PathBuf>,
+    pub emulator_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -579,6 +598,7 @@ pub fn find_deveco_toolchain() -> Option<DevEcoToolchain> {
             .map(|s| s.join("default/openharmony/toolchains/hdc"))
             .filter(|p| p.is_file())
     };
+    let emulator = app_contents.join("tools/emulator/Emulator");
 
     Some(DevEcoToolchain {
         app_contents,
@@ -587,6 +607,7 @@ pub fn find_deveco_toolchain() -> Option<DevEcoToolchain> {
         ohpm_path: ohpm.is_file().then_some(ohpm),
         node_bin_dir: node_bin.is_dir().then_some(node_bin),
         hdc_path,
+        emulator_path: emulator.is_file().then_some(emulator),
     })
 }
 
@@ -681,6 +702,67 @@ impl RunContext {
         );
     }
 
+    pub fn update_runtime_target(
+        &self,
+        device_id: Option<String>,
+        device_kind: Option<String>,
+        emulator_name: Option<String>,
+        emulator_running: bool,
+    ) {
+        let snapshot = {
+            let Ok(mut guard) = self.sessions.lock() else {
+                return;
+            };
+            let Some(session) = guard.get_mut(&self.run_id) else {
+                return;
+            };
+            if session.snapshot.device_id.is_none() {
+                session.snapshot.device_id = device_id.clone();
+            }
+            if let Some(dev_id) = device_id {
+                session.snapshot.runtime_device_id = Some(dev_id);
+            }
+            if let Some(kind) = device_kind {
+                session.snapshot.runtime_device_kind = Some(kind);
+            }
+            if let Some(emu_name) = emulator_name {
+                session.snapshot.emulator_name = Some(emu_name);
+            }
+            session.snapshot.emulator_running = emulator_running;
+            session.snapshot.clone()
+        };
+        let _ = self.app_handle.emit_to(
+            tray::MAIN_WINDOW_LABEL,
+            RUN_EVENT_NAME,
+            RunEventPayload {
+                session: snapshot,
+                appended_logs: Vec::new(),
+            },
+        );
+    }
+
+    pub fn set_launched_app(&self, bundle_id: String, pid: Option<u32>) {
+        let snapshot = {
+            let Ok(mut guard) = self.sessions.lock() else {
+                return;
+            };
+            let Some(session) = guard.get_mut(&self.run_id) else {
+                return;
+            };
+            session.snapshot.launched_bundle_id = Some(bundle_id);
+            session.snapshot.launched_pid = pid;
+            session.snapshot.clone()
+        };
+        let _ = self.app_handle.emit_to(
+            tray::MAIN_WINDOW_LABEL,
+            RUN_EVENT_NAME,
+            RunEventPayload {
+                session: snapshot,
+                appended_logs: Vec::new(),
+            },
+        );
+    }
+
     pub fn append_system_log(&self, level: &str, text: impl Into<String>) {
         let line_text = text.into();
         if line_text.trim().is_empty() {
@@ -694,6 +776,30 @@ impl RunContext {
                 return;
             };
             let line = push_session_log_line(session, "system", level, line_text);
+            RunEventPayload {
+                session: session.snapshot.clone(),
+                appended_logs: vec![line],
+            }
+        };
+        let _ = self
+            .app_handle
+            .emit_to(tray::MAIN_WINDOW_LABEL, RUN_EVENT_NAME, payload);
+    }
+
+    pub fn append_stream_log(&self, stream: &str, raw_text: &str) {
+        let clean = sanitize_terminal_line(raw_text);
+        if clean.trim().is_empty() {
+            return;
+        }
+        let level = classify_log_level(stream, &clean);
+        let payload = {
+            let Ok(mut guard) = self.sessions.lock() else {
+                return;
+            };
+            let Some(session) = guard.get_mut(&self.run_id) else {
+                return;
+            };
+            let line = push_session_log_line(session, stream, level, clean);
             RunEventPayload {
                 session: session.snapshot.clone(),
                 appended_logs: vec![line],
@@ -1152,6 +1258,18 @@ impl RunManager {
                     .to_string()
             });
 
+        let runtime_device_id = req
+            .device_id
+            .clone()
+            .filter(|id| !id.starts_with("avd:") && !id.starts_with("hvd:"));
+        let runtime_device_kind = req.device_kind.clone().map(|k| {
+            if k == "avd" || k == "hvd" {
+                "simulator".to_string()
+            } else {
+                k
+            }
+        });
+
         let snapshot = RunSessionSnapshot {
             run_id: run_id.clone(),
             main_repo_path: main_str.clone(),
@@ -1162,6 +1280,12 @@ impl RunManager {
             target_name: req.target_name.clone(),
             device_id: req.device_id.clone(),
             device_label: req.device_label.clone(),
+            runtime_device_id,
+            runtime_device_kind,
+            emulator_name: req.emulator_name.clone(),
+            launched_bundle_id: None,
+            launched_pid: None,
+            emulator_running: false,
             phase: RunPhase::Bootstrapping,
             detected_url: None,
             error_message: None,
@@ -1290,6 +1414,240 @@ impl RunManager {
         }
 
         Ok(true)
+    }
+
+    pub fn remove_session(&self, run_id: &str) -> Result<bool, String> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| "Run session lock poisoned".to_string())?;
+        let Some(entry) = guard.get(run_id) else {
+            return Ok(false);
+        };
+        if entry.snapshot.is_active {
+            return Ok(false);
+        }
+        guard.remove(run_id);
+        Ok(true)
+    }
+
+    pub fn clear_finished_sessions(&self) -> Result<usize, String> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .map_err(|_| "Run session lock poisoned".to_string())?;
+        let before = guard.len();
+        guard.retain(|_, s| s.snapshot.is_active);
+        Ok(before.saturating_sub(guard.len()))
+    }
+
+    pub fn mark_emulator_stopped(
+        &self,
+        app_handle: &AppHandle,
+        project_kind: ProjectKind,
+        device_id: &str,
+        emulator_name: Option<&str>,
+    ) {
+        let updated: Vec<RunSessionSnapshot> = {
+            let Ok(mut guard) = self.sessions.lock() else {
+                return;
+            };
+            let mut changed = Vec::new();
+            for session in guard.values_mut() {
+                if session.snapshot.project_kind != project_kind
+                    || !session.snapshot.emulator_running
+                {
+                    continue;
+                }
+                let matches_id = session.snapshot.runtime_device_id.as_deref() == Some(device_id)
+                    || session.snapshot.device_id.as_deref() == Some(device_id);
+                let matches_emu = emulator_name.is_some_and(|name| {
+                    session.snapshot.emulator_name.as_deref() == Some(name)
+                });
+                if matches_id || matches_emu {
+                    session.snapshot.emulator_running = false;
+                    changed.push(session.snapshot.clone());
+                }
+            }
+            changed
+        };
+
+        for snapshot in updated {
+            let _ = app_handle.emit_to(
+                tray::MAIN_WINDOW_LABEL,
+                RUN_EVENT_NAME,
+                RunEventPayload {
+                    session: snapshot,
+                    appended_logs: Vec::new(),
+                },
+            );
+        }
+    }
+
+    pub async fn stop_device_app(
+        &self,
+        app_handle: &AppHandle,
+        run_id: &str,
+        locale: AppLocale,
+    ) -> Result<(), String> {
+        let (
+            project_kind,
+            runtime_device_id,
+            runtime_device_kind,
+            launched_bundle_id,
+            launched_pid,
+            worktree_path,
+            main_repo_path,
+        ) = {
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|_| "Run session lock poisoned".to_string())?;
+            let Some(session) = guard.get(run_id) else {
+                return Err(pick(locale, "未找到对应的运行记录", "Run session not found").to_string());
+            };
+            (
+                session.snapshot.project_kind,
+                session.snapshot.runtime_device_id.clone(),
+                session.snapshot.runtime_device_kind.clone(),
+                session.snapshot.launched_bundle_id.clone(),
+                session.snapshot.launched_pid,
+                session.snapshot.worktree_path.clone(),
+                session.snapshot.main_repo_path.clone(),
+            )
+        };
+
+        let Some(target_device_id) = runtime_device_id.filter(|s| !s.is_empty()) else {
+            return Err(
+                pick(locale, "未记录运行目标设备，无法停止应用", "Target runtime device unknown")
+                    .to_string(),
+            );
+        };
+        let Some(bundle_id) = launched_bundle_id.filter(|s| !s.is_empty()) else {
+            return Err(
+                pick(locale, "未记录已启动的应用包名，无法停止应用", "Launched bundle identifier unknown")
+                    .to_string(),
+            );
+        };
+
+        match project_kind {
+            ProjectKind::Android => {
+                let toolchain =
+                    find_android_toolchain(Path::new(&worktree_path), Path::new(&main_repo_path))
+                        .ok_or_else(|| {
+                            pick(locale, "未检测到 Android SDK", "Android SDK not detected")
+                                .to_string()
+                        })?;
+                let adb = toolchain.adb_path.ok_or_else(|| {
+                    pick(locale, "未找到 adb 工具", "adb binary not found").to_string()
+                })?;
+                run_control_command(
+                    &adb,
+                    &["-s", &target_device_id, "shell", "am", "force-stop", &bundle_id],
+                )
+                .await?;
+            }
+            ProjectKind::XcodeIos => {
+                if runtime_device_kind.as_deref() == Some("simulator") {
+                    run_control_command(
+                        Path::new("/usr/bin/xcrun"),
+                        &["simctl", "terminate", &target_device_id, &bundle_id],
+                    )
+                    .await?;
+                } else if let Some(pid) = launched_pid {
+                    let pid_str = pid.to_string();
+                    run_control_command(
+                        Path::new("/usr/bin/xcrun"),
+                        &[
+                            "devicectl",
+                            "device",
+                            "process",
+                            "terminate",
+                            "--device",
+                            &target_device_id,
+                            "--pid",
+                            &pid_str,
+                        ],
+                    )
+                    .await?;
+                } else {
+                    return Err(pick(
+                        locale,
+                        "未能获取真机应用进程 PID，请直接在设备上切换或关闭应用",
+                        "Physical iOS app PID unavailable; close the app on device directly",
+                    )
+                    .to_string());
+                }
+            }
+            ProjectKind::Harmony => {
+                let toolchain = find_deveco_toolchain().ok_or_else(|| {
+                    pick(locale, "未检测到 DevEco Studio", "DevEco Studio not detected").to_string()
+                })?;
+                let hdc = toolchain.hdc_path.ok_or_else(|| {
+                    pick(locale, "未在 DevEco Studio 中找到 hdc 工具", "hdc binary not found")
+                        .to_string()
+                })?;
+                run_control_command(
+                    &hdc,
+                    &["-t", &target_device_id, "shell", "aa", "force-stop", &bundle_id],
+                )
+                .await?;
+            }
+            _ => {
+                return Err(pick(
+                    locale,
+                    "当前工程类型不支持远程停止设备应用",
+                    "Remote device app termination is not supported for this project type",
+                )
+                .to_string());
+            }
+        }
+
+        let log_text = format!(
+            "{} ({bundle_id})",
+            pick(locale, "已停止设备上的应用", "Stopped app on device")
+        );
+        let payload = {
+            let Ok(mut guard) = self.sessions.lock() else {
+                return Ok(());
+            };
+            guard.get_mut(run_id).map(|session| {
+                let line = push_session_log_line(session, "system", "info", log_text);
+                RunEventPayload {
+                    session: session.snapshot.clone(),
+                    appended_logs: vec![line],
+                }
+            })
+        };
+        if let Some(payload) = payload {
+            let _ = app_handle.emit_to(tray::MAIN_WINDOW_LABEL, RUN_EVENT_NAME, payload);
+        }
+
+        Ok(())
+    }
+
+    pub async fn shutdown_emulator(
+        &self,
+        app_handle: &AppHandle,
+        target: ShutdownEmulatorTarget<'_>,
+        locale: AppLocale,
+    ) -> Result<(), String> {
+        devices::shutdown_emulator_instance(
+            target.project_kind,
+            target.device_id,
+            target.emulator_name,
+            target.worktree_path,
+            target.main_repo_path,
+            locale,
+        )
+        .await?;
+        self.mark_emulator_stopped(
+            app_handle,
+            target.project_kind,
+            target.device_id,
+            target.emulator_name,
+        );
+        Ok(())
     }
 
     pub async fn stop_for_worktree(&self, worktree_path: &Path) {
@@ -1447,6 +1805,31 @@ fn dir_size_bytes(root: &Path) -> u64 {
     total
 }
 
+async fn run_control_command(program: &Path, args: &[&str]) -> Result<(), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| format!("执行设备控制命令超时: {}", program.display()))?
+        .map_err(|e| format!("无法执行设备控制命令 ({}): {e}", program.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if detail.is_empty() {
+            format!("{} exited with {:?}", program.display(), output.status.code())
+        } else {
+            detail
+        });
+    }
+    Ok(())
+}
+
 async fn execute_run_pipeline(mut ctx: RunContext, req: RunRequest) {
     match req.project_kind {
         ProjectKind::XcodeIos | ProjectKind::XcodeMacos => {
@@ -1520,5 +1903,69 @@ mod tests {
         let cleared = manager.clear_cache(Some("all")).expect("clear all");
         assert_eq!(cleared, 512);
         assert_eq!(manager.cache_stats().total_bytes, 0);
+    }
+
+    fn dummy_session(run_id: &str, phase: RunPhase, started_at_ms: i64) -> StoredSession {
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        StoredSession {
+            snapshot: RunSessionSnapshot {
+                run_id: run_id.to_string(),
+                main_repo_path: "/tmp/repo".to_string(),
+                worktree_path: "/tmp/repo".to_string(),
+                worktree_label: "main".to_string(),
+                branch: Some("main".to_string()),
+                project_kind: ProjectKind::Web,
+                target_name: Some("dev".to_string()),
+                device_id: None,
+                device_label: None,
+                runtime_device_id: None,
+                runtime_device_kind: None,
+                emulator_name: None,
+                launched_bundle_id: None,
+                launched_pid: None,
+                emulator_running: false,
+                phase,
+                detected_url: None,
+                error_message: None,
+                error_hint: None,
+                started_at_ms,
+                ended_at_ms: if phase.is_active() {
+                    None
+                } else {
+                    Some(started_at_ms + 100)
+                },
+                command_preview: "pnpm dev".to_string(),
+                is_active: phase.is_active(),
+            },
+            logs: VecDeque::new(),
+            log_bytes: 0,
+            next_seq: 0,
+            cancel_tx,
+            active_pgid: Arc::new(AtomicI32::new(0)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn removes_only_inactive_sessions_and_clears_finished() {
+        let root = tempfile::tempdir().expect("temp cache root");
+        let manager = RunManager::new(root.path().to_path_buf());
+        {
+            let mut guard = manager.sessions.lock().unwrap();
+            guard.insert("r-active".into(), dummy_session("r-active", RunPhase::Running, 3));
+            guard.insert("r-done".into(), dummy_session("r-done", RunPhase::Succeeded, 1));
+            guard.insert("r-fail".into(), dummy_session("r-fail", RunPhase::Failed, 2));
+        }
+
+        assert!(!manager.remove_session("r-active").unwrap());
+        assert!(!manager.remove_session("missing").unwrap());
+        assert!(manager.remove_session("r-done").unwrap());
+        assert_eq!(manager.list_sessions().len(), 2);
+
+        let cleared = manager.clear_finished_sessions().unwrap();
+        assert_eq!(cleared, 1);
+        let remaining = manager.list_sessions();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].run_id, "r-active");
     }
 }

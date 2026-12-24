@@ -19,6 +19,7 @@ describe('run-config helpers', () => {
         projectKind: 'xcode-ios',
         targetName: 'DemoApp',
         deviceId: 'PHYS-1',
+        deviceEmulatorName: 'Demo Emulator',
         syncFiles: ['LocalSecrets.xcconfig'],
         syncFilesConfigured: true,
         autoInstallDeps: true,
@@ -30,6 +31,7 @@ describe('run-config helpers', () => {
       projectKind: 'xcode-ios',
       targetName: 'DemoApp',
       deviceId: 'PHYS-1',
+      deviceEmulatorName: 'Demo Emulator',
       syncFiles: ['LocalSecrets.xcconfig'],
       syncFilesConfigured: true,
       autoInstallDeps: true,
@@ -51,6 +53,7 @@ describe('run-config helpers', () => {
         osVersion: '26.0',
         transport: 'local',
         hardwareUdid: 'sim-shutdown',
+        emulatorName: 'iPhone 17',
       },
       {
         id: 'sim-booted',
@@ -61,6 +64,7 @@ describe('run-config helpers', () => {
         osVersion: '26.0',
         transport: 'local',
         hardwareUdid: 'sim-booted',
+        emulatorName: 'iPhone 17 Pro',
       },
       {
         id: 'phys-1',
@@ -71,6 +75,7 @@ describe('run-config helpers', () => {
         osVersion: '27.3',
         transport: 'wired',
         hardwareUdid: 'HW-UDID-1',
+        emulatorName: null,
       },
     ]
 
@@ -78,6 +83,42 @@ describe('run-config helpers', () => {
     expect(resolveEffectiveDevice(devices, { deviceId: 'sim-booted' })?.id).toBe('sim-booted')
     expect(resolveEffectiveDevice(devices, { deviceId: 'missing' })?.id).toBe('phys-1')
     expect(resolveEffectiveDevice([devices[0], devices[1]], undefined)?.id).toBe('sim-booted')
+
+    const harmonyDevices: RunDevice[] = [
+      {
+        id: '127.0.0.1:5555',
+        displayName: 'Demo Phone',
+        platform: 'harmony',
+        kind: 'simulator',
+        state: 'booted',
+        osVersion: 'HarmonyOS 6.1.1(24)',
+        transport: 'local',
+        hardwareUdid: null,
+        emulatorName: 'Demo Phone',
+      },
+    ]
+    expect(
+      resolveEffectiveDevice(harmonyDevices, {
+        deviceId: 'hvd:Demo Phone',
+        deviceEmulatorName: 'Demo Phone',
+      })?.id,
+    ).toBe('127.0.0.1:5555')
+    expect(
+      resolveEffectiveDevice(
+        [
+          {
+            ...harmonyDevices[0],
+            id: 'hvd:Demo Phone',
+            kind: 'hvd',
+            state: 'shutdown',
+          },
+        ],
+        {
+          deviceId: '127.0.0.1:5555',
+          deviceEmulatorName: 'Demo Phone',
+        },
+      )?.id,
+    ).toBe('hvd:Demo Phone')
   })
 
   it('resolves effective profile, target, sync files, and mobile device requirement', () => {
@@ -131,6 +172,12 @@ describe('run-config helpers', () => {
       targetName: 'DemoApp',
       deviceId: 'DEV-1',
       deviceLabel: 'iPhone 17',
+      runtimeDeviceId: 'DEV-1',
+      runtimeDeviceKind: 'physical',
+      emulatorName: null,
+      launchedBundleId: 'com.example.demo',
+      launchedPid: 1234,
+      emulatorRunning: false,
       phase: 'failed',
       detectedUrl: null,
       errorMessage: 'Xcode build failed',

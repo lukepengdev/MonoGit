@@ -10,6 +10,8 @@ import {
   GitMerge,
   Loader2,
   Play,
+  ScrollText,
+  Square,
   Terminal,
 } from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
@@ -169,6 +171,7 @@ import {
   type MergeStrategy,
   type NativeIdeInfo,
   type PatchApplyResult,
+  type ProjectKind,
   type PullStrategy,
   type RawDiffScope,
   type RemoteAuthInput,
@@ -179,6 +182,7 @@ import {
   type RepoRecord,
   type RepoStatus,
   type ResetMode,
+  type RunDevice,
   type RunLogLine,
   type RunSessionSnapshot,
   type StashEntry,
@@ -491,6 +495,9 @@ function MonoGitWorkspace() {
   const runManager = useRunManager()
   const [runConfigOpen, setRunConfigOpen] = useState(false)
   const [runSettingsOpen, setRunSettingsOpen] = useState(false)
+  const [stoppingAppRunId, setStoppingAppRunId] = useState<string | null>(null)
+  const [shuttingDownEmulatorRunId, setShuttingDownEmulatorRunId] = useState<string | null>(null)
+  const [shuttingDownDeviceId, setShuttingDownDeviceId] = useState<string | null>(null)
   const runTriggerRef = useRef<HTMLDivElement>(null)
 
   // 工作区变更状态（M1）
@@ -5617,6 +5624,11 @@ function MonoGitWorkspace() {
     startWorktreeRun,
     stopSession: stopRunSession,
     clearSessionLogs: clearRunSessionLogs,
+    removeSession: removeRunSession,
+    clearFinishedSessions: clearFinishedRunSessions,
+    stopDeviceApp,
+    shutdownEmulator: shutdownRunEmulator,
+    openDrawer: openRunLogsDrawer,
     openDrawerForRun,
     openNativeIdeForDir,
     syncFilesNow: syncRunFilesNow,
@@ -5799,6 +5811,120 @@ function MonoGitWorkspace() {
       )
     },
     [handleRunWorktreeTarget],
+  )
+
+  const handleRemoveRunSession = useCallback(
+    async (runId: string) => {
+      try {
+        await removeRunSession(runId)
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [removeRunSession, t, toast],
+  )
+
+  const handleClearFinishedRunSessions = useCallback(async () => {
+    try {
+      await clearFinishedRunSessions()
+    } catch (err) {
+      toast({
+        title: t('workspace.toast.operationFailed'),
+        description: formatInvokeError(err),
+        variant: 'danger',
+      })
+    }
+  }, [clearFinishedRunSessions, t, toast])
+
+  const handleStopDeviceApp = useCallback(
+    async (runId: string) => {
+      setStoppingAppRunId(runId)
+      try {
+        await stopDeviceApp(runId)
+        toast({
+          title: t('runner.toast.appStopped'),
+          variant: 'neutral',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setStoppingAppRunId((cur) => (cur === runId ? null : cur))
+      }
+    },
+    [stopDeviceApp, t, toast],
+  )
+
+  const handleShutdownEmulatorForSession = useCallback(
+    async (session: RunSessionSnapshot) => {
+      const targetId = session.runtimeDeviceId ?? session.deviceId ?? ''
+      setShuttingDownEmulatorRunId(session.runId)
+      try {
+        await shutdownRunEmulator({
+          projectKind: session.projectKind,
+          deviceId: targetId,
+          emulatorName: session.emulatorName,
+          worktreePath: session.worktreePath,
+          mainRepoPath: session.mainRepoPath,
+        })
+        toast({
+          title: t('runner.toast.emulatorShutdown', {
+            name: session.emulatorName ?? session.deviceLabel ?? targetId,
+          }),
+          variant: 'neutral',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('runner.toast.emulatorShutdownFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setShuttingDownEmulatorRunId((cur) => (cur === session.runId ? null : cur))
+      }
+    },
+    [shutdownRunEmulator, t, toast],
+  )
+
+  const handleShutdownEmulatorForDevice = useCallback(
+    async (kind: ProjectKind, device: RunDevice) => {
+      if (!effectiveRepoPath || !mainWorktreePath) return
+      setShuttingDownDeviceId(device.id)
+      try {
+        await shutdownRunEmulator({
+          projectKind: kind,
+          deviceId: device.id,
+          emulatorName: device.emulatorName,
+          worktreePath: effectiveRepoPath,
+          mainRepoPath: mainWorktreePath,
+        })
+        toast({
+          title: t('runner.toast.emulatorShutdown', {
+            name: device.displayName,
+          }),
+          variant: 'neutral',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('runner.toast.emulatorShutdownFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setShuttingDownDeviceId((cur) => (cur === device.id ? null : cur))
+      }
+    },
+    [effectiveRepoPath, mainWorktreePath, shutdownRunEmulator, t, toast],
   )
 
   const handleSyncRunFilesNow = useCallback(
@@ -6410,46 +6536,88 @@ function MonoGitWorkspace() {
 
         {effectiveRepoPath && (
           <div ref={runTriggerRef} className={topBarGroupClass}>
-            <Tooltip
-              content={
-                activeWorktreeRunSession?.isActive
-                  ? t('runner.topBar.viewLogsTooltip')
-                  : appendShortcutHint(
-                      t('runner.topBar.runTooltip'),
-                      shortcuts.format('runActiveWorktree'),
-                      locale,
-                    )
-              }
-              side="bottom"
-              className="h-full"
-            >
+            {activeWorktreeRunSession?.isActive ? (
+              <Tooltip
+                content={t('runner.topBar.stopTooltip', {
+                  phase: t(`runner.phase.${activeWorktreeRunSession.phase}`),
+                })}
+                side="bottom"
+                className="h-full"
+              >
+                <button
+                  type="button"
+                  aria-label={t('runner.topBar.stop')}
+                  onClick={() => void handleStopRunSession(activeWorktreeRunSession.runId)}
+                  className={cn(
+                    topBarSegmentClass,
+                    'text-[var(--danger)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]',
+                  )}
+                >
+                  <Square aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span className="hidden lg:inline">{t('runner.topBar.stop')}</span>
+                </button>
+              </Tooltip>
+            ) : (
+              <Tooltip
+                content={appendShortcutHint(
+                  t('runner.topBar.runTooltip'),
+                  shortcuts.format('runActiveWorktree'),
+                  locale,
+                )}
+                side="bottom"
+                className="h-full"
+              >
+                <button
+                  type="button"
+                  aria-label={t('runner.topBar.run')}
+                  onClick={handleTopBarPrimaryRun}
+                  className={topBarSegmentClass}
+                >
+                  <Play aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span className="hidden lg:inline">{t('runner.topBar.run')}</span>
+                </button>
+              </Tooltip>
+            )}
+
+            <Tooltip content={t('runner.topBar.logsTooltip')} side="bottom" className="h-full">
               <button
                 type="button"
-                aria-label={
-                  activeWorktreeRunSession?.isActive
-                    ? t('runner.topBar.viewLogsTooltip')
-                    : t('runner.topBar.run')
-                }
-                onClick={handleTopBarPrimaryRun}
+                aria-label={t('runner.topBar.logsTooltip')}
+                aria-pressed={runManager.drawerOpen}
+                onClick={() => {
+                  if (runManager.drawerOpen) {
+                    runManager.setDrawerOpen(false)
+                  } else {
+                    void openRunLogsDrawer(activeWorktreeRunSession?.runId ?? null)
+                  }
+                }}
                 className={cn(
                   topBarSegmentClass,
-                  activeWorktreeRunSession?.isActive && 'text-[var(--text-primary)]',
+                  'relative px-2 lg:px-2',
+                  runManager.drawerOpen && 'bg-[var(--surface-hover)] text-[var(--text-primary)]',
                 )}
               >
                 {activeWorktreeRunSession?.isActive ? (
                   <Loader2
                     aria-hidden="true"
-                    className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none"
+                    className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none text-[var(--info)]"
                     strokeWidth={1.75}
                   />
                 ) : (
-                  <Play aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <ScrollText aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
                 )}
-                <span className="hidden lg:inline">
-                  {activeWorktreeRunSession?.isActive
-                    ? t(`runner.phase.${activeWorktreeRunSession.phase}`)
-                    : t('runner.topBar.run')}
-                </span>
+                {!activeWorktreeRunSession?.isActive &&
+                  (runManager.orderedSessions.some((s) => s.isActive) ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--info)]"
+                    />
+                  ) : activeWorktreeRunSession?.phase === 'failed' ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--danger)]"
+                    />
+                  ) : null)}
               </button>
             </Tooltip>
 
@@ -6829,12 +6997,8 @@ function MonoGitWorkspace() {
         id: 'open-run-logs',
         title: t('commandPalette.action.openRunLogs'),
         keywords: ['log', 'console', 'runner', '日志', '构建日志'],
-        disabled: runManager.orderedSessions.length === 0,
         onExecute: () => {
-          const first = activeWorktreeRunSession ?? runManager.orderedSessions[0]
-          if (first) {
-            void openDrawerForRun(first.runId)
-          }
+          void openRunLogsDrawer(activeWorktreeRunSession?.runId ?? null)
         },
       },
       {
@@ -6953,12 +7117,11 @@ function MonoGitWorkspace() {
     loadTags,
     loadWorktrees,
     mutating,
-    openDrawerForRun,
     openMergeDialog,
+    openRunLogsDrawer,
     refreshHistory,
     refreshRepoStatus,
     refreshSummaries,
-    runManager.orderedSessions,
     setThemeMode,
     shortcuts,
     showOverview,
@@ -7499,11 +7662,15 @@ function MonoGitWorkspace() {
           onReviewWorktreeChanges={handleReviewWorktreeChanges}
           nativeIde={activeRunInspection?.nativeIde ?? null}
           runSessionsByWorktree={runManager.sessionsByWorktree}
+          hasActiveRun={runManager.orderedSessions.some((s) => s.isActive)}
           onRunWorktree={(wt) =>
             void handleRunWorktreeTarget(wt.path, wt.name, wt.branch)
           }
           onStopWorktreeRun={(runId) => void handleStopRunSession(runId)}
           onOpenWorktreeRunLogs={(runId) => void openDrawerForRun(runId)}
+          onOpenRunLogsDrawer={() =>
+            void openRunLogsDrawer(activeWorktreeRunSession?.runId ?? null)
+          }
           onOpenInNativeIde={(dirPath) => void handleOpenNativeIde(dirPath)}
         />
       </AppShell>
@@ -8090,6 +8257,8 @@ function MonoGitWorkspace() {
           loadingDevices={Boolean(runManager.loadingDevicesByKey[activeRunDevicesKey])}
           pref={activeRunPref}
           activeSession={activeWorktreeRunSession}
+          totalSessionCount={runManager.orderedSessions.length}
+          shuttingDownDeviceId={shuttingDownDeviceId}
           onChangePref={(updater) => void saveRunRepoPref(mainWorktreePath, updater)}
           onRefreshDevices={(kind) =>
             void refreshRunDevices(kind, effectiveRepoPath, mainWorktreePath).catch(() => {})
@@ -8102,6 +8271,12 @@ function MonoGitWorkspace() {
           }}
           onStop={(runId) => void handleStopRunSession(runId)}
           onOpenLogs={(runId) => void openDrawerForRun(runId)}
+          onOpenLogsDrawer={() =>
+            void openRunLogsDrawer(activeWorktreeRunSession?.runId ?? null)
+          }
+          onShutdownEmulator={(kind, device) =>
+            void handleShutdownEmulatorForDevice(kind, device)
+          }
           onOpenNativeIde={() => void handleOpenNativeIde(effectiveRepoPath)}
           onOpenSettings={() => setRunSettingsOpen(true)}
         />
@@ -8132,6 +8307,14 @@ function MonoGitWorkspace() {
         onStop={(runId) => void handleStopRunSession(runId)}
         onRerun={handleRerunSession}
         onClearLogs={clearRunSessionLogs}
+        onRemoveSession={(runId) => void handleRemoveRunSession(runId)}
+        onClearFinishedSessions={() => void handleClearFinishedRunSessions()}
+        onStopDeviceApp={(runId) => void handleStopDeviceApp(runId)}
+        onShutdownEmulator={(session) =>
+          void handleShutdownEmulatorForSession(session)
+        }
+        stoppingAppRunId={stoppingAppRunId}
+        shuttingDownEmulatorRunId={shuttingDownEmulatorRunId}
         onCopyErrorForAi={(session, logs) => void handleCopyRunErrorForAi(session, logs)}
         onOpenNativeIde={(dirPath) => void handleOpenNativeIde(dirPath)}
       />

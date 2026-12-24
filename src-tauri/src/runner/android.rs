@@ -4,6 +4,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::i18n::pick;
@@ -183,7 +184,13 @@ pub async fn run_android(ctx: &mut RunContext, req: &RunRequest) {
         return;
     };
 
-    if let Some(avd_name) = serial.strip_prefix("avd:").map(str::to_string) {
+    let mut avd_name = req
+        .emulator_name
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(avd) = serial.strip_prefix("avd:").map(str::to_string) {
         let Some(ref emulator) = android.emulator_path else {
             ctx.finish_error(
                 pick(locale, "未在 Android SDK 中找到 emulator 工具", "Android emulator binary not found")
@@ -192,12 +199,13 @@ pub async fn run_android(ctx: &mut RunContext, req: &RunRequest) {
             );
             return;
         };
+        avd_name = Some(avd.clone());
 
-        ctx.update_phase(RunPhase::Launching, None);
+        ctx.update_phase(RunPhase::Launching, Some(format!("emulator -avd {avd}")));
         ctx.append_system_log(
             "info",
             format!(
-                "{}: {avd_name}",
+                "{}: {avd}",
                 pick(locale, "正在冷启动 Android 模拟器", "Booting Android emulator")
             ),
         );
@@ -215,26 +223,90 @@ pub async fn run_android(ctx: &mut RunContext, req: &RunRequest) {
             })
             .unwrap_or_default();
 
-        let spawn_emu = Command::new(emulator)
-            .args(["-avd", &avd_name])
+        let mut emu_cmd = Command::new(emulator);
+        emu_cmd
+            .args(["-avd", &avd])
             .env("ANDROID_HOME", &android.sdk_dir)
             .env("ANDROID_SDK_ROOT", &android.sdk_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if let Err(err) = spawn_emu {
-            ctx.finish_error(format!("启动 Android 模拟器失败: {err}"), None);
-            return;
-        }
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        emu_cmd.process_group(0);
+
+        let mut emu_child = match emu_cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                ctx.finish_error(format!("启动 Android 模拟器失败: {err}"), None);
+                return;
+            }
+        };
+        let emu_pgid = emu_child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .unwrap_or(0);
 
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut booted_serial: Option<String> = None;
         while Instant::now() < deadline {
             if !ctx.sleep_cancellable(Duration::from_millis(1500)).await {
+                #[cfg(unix)]
+                if emu_pgid > 0 {
+                    let neg = format!("-{emu_pgid}");
+                    let _ = Command::new("/bin/kill")
+                        .args(["-TERM", "--", &neg])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
+                }
+                let _ = emu_child.kill().await;
+                if let Ok(out) = Command::new(&adb).arg("devices").output().await {
+                    let parsed = parse_adb_devices_output(&String::from_utf8_lossy(&out.stdout));
+                    for dev in parsed {
+                        if dev.kind == "simulator" && !before_serials.contains(&dev.id) {
+                            let _ = Command::new(&adb)
+                                .args(["-s", &dev.id, "emu", "kill"])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status()
+                                .await;
+                        }
+                    }
+                }
                 ctx.finish_stopped();
                 return;
             }
+
+            if let Ok(Some(exit_status)) = emu_child.try_wait() {
+                if !exit_status.success() {
+                    let mut stderr_buf = String::new();
+                    if let Some(mut stderr) = emu_child.stderr.take() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            stderr.read_to_string(&mut stderr_buf),
+                        )
+                        .await;
+                    }
+                    let detail = stderr_buf.trim();
+                    let msg = if detail.is_empty() {
+                        format!(
+                            "{}: {avd}",
+                            pick(locale, "启动 Android 模拟器失败", "Android emulator exited unexpectedly")
+                        )
+                    } else {
+                        format!(
+                            "{} ({detail})",
+                            pick(locale, "启动 Android 模拟器失败", "Failed to start Android emulator")
+                        )
+                    };
+                    ctx.finish_error(msg, None);
+                    return;
+                }
+            }
+
             if let Ok(out) = Command::new(&adb).arg("devices").output().await {
                 let parsed = parse_adb_devices_output(&String::from_utf8_lossy(&out.stdout));
                 for dev in parsed {
@@ -261,6 +333,18 @@ pub async fn run_android(ctx: &mut RunContext, req: &RunRequest) {
         }
 
         let Some(new_serial) = booted_serial else {
+            #[cfg(unix)]
+            if emu_pgid > 0 {
+                let neg = format!("-{emu_pgid}");
+                let _ = Command::new("/bin/kill")
+                    .args(["-TERM", "--", &neg])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
+            let _ = emu_child.kill().await;
             ctx.finish_error(
                 pick(
                     locale,
@@ -273,7 +357,33 @@ pub async fn run_android(ctx: &mut RunContext, req: &RunRequest) {
             return;
         };
         serial = new_serial;
+    } else if serial.starts_with("emulator-") && avd_name.is_none() {
+        if let Ok(Ok(out)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            Command::new(&adb)
+                .args(["-s", &serial, "emu", "avd", "name"])
+                .output(),
+        )
+        .await
+        {
+            if let Some(first_line) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "OK")
+            {
+                avd_name = Some(first_line.to_string());
+            }
+        }
     }
+
+    let is_emulator = serial.starts_with("emulator-");
+    ctx.update_runtime_target(
+        Some(serial.clone()),
+        Some(if is_emulator { "simulator" } else { "physical" }.to_string()),
+        avd_name,
+        is_emulator,
+    );
 
     let task = req
         .target_name
@@ -441,6 +551,7 @@ pub async fn run_android(ctx: &mut RunContext, req: &RunRequest) {
         return;
     }
 
+    ctx.set_launched_app(app_id.clone(), None);
     ctx.append_system_log(
         "info",
         format!(

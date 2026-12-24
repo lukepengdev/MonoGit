@@ -49,7 +49,7 @@ use crate::runner::{
     detect::inspect_repo_run_profiles,
     devices::list_devices,
     BootstrapSyncReport, ProjectKind, RepoRunInspection, RunCacheStats, RunDevice,
-    RunLogsResponse, RunManager, RunRequest, RunSessionSnapshot,
+    RunLogsResponse, RunManager, RunRequest, RunSessionSnapshot, ShutdownEmulatorTarget,
 };
 use crate::tray;
 use crate::AppState;
@@ -2165,6 +2165,54 @@ pub fn run_list_sessions(state: State<'_, AppState>) -> Vec<RunSessionSnapshot> 
 #[tauri::command]
 pub fn run_get_logs(state: State<'_, AppState>, run_id: String) -> Option<RunLogsResponse> {
     state.runner.get_logs(run_id.trim())
+}
+
+#[tauri::command]
+pub fn run_remove_session(state: State<'_, AppState>, run_id: String) -> Result<bool, String> {
+    state.runner.remove_session(run_id.trim())
+}
+
+#[tauri::command]
+pub fn run_clear_sessions(state: State<'_, AppState>) -> Result<usize, String> {
+    state.runner.clear_finished_sessions()
+}
+
+#[tauri::command]
+pub async fn run_stop_device_app(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<(), String> {
+    state
+        .runner
+        .stop_device_app(&app, run_id.trim(), state.locale.current())
+        .await
+}
+
+#[tauri::command]
+pub async fn run_shutdown_emulator(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_kind: ProjectKind,
+    device_id: String,
+    emulator_name: Option<String>,
+    worktree_path: String,
+    main_repo_path: String,
+) -> Result<(), String> {
+    state
+        .runner
+        .shutdown_emulator(
+            &app,
+            ShutdownEmulatorTarget {
+                project_kind,
+                device_id: device_id.trim(),
+                emulator_name: emulator_name.as_deref(),
+                worktree_path: Path::new(worktree_path.trim()),
+                main_repo_path: Path::new(main_repo_path.trim()),
+            },
+            state.locale.current(),
+        )
+        .await
 }
 
 #[tauri::command]

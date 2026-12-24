@@ -15,7 +15,9 @@ import {
   ExternalLink,
   FileText,
   Play,
+  Power,
   RefreshCw,
+  ScrollText,
   SlidersHorizontal,
   Square,
 } from 'lucide-react'
@@ -58,11 +60,15 @@ export interface RunConfigPopoverProps {
   loadingDevices: boolean
   pref: RepoRunPreference
   activeSession: RunSessionSnapshot | null
+  totalSessionCount: number
+  shuttingDownDeviceId?: string | null
   onChangePref: (updater: (prev: RepoRunPreference) => RepoRunPreference) => void
   onRefreshDevices: (kind: ProjectKind) => void
   onRun: () => void
   onStop: (runId: string) => void
   onOpenLogs: (runId: string) => void
+  onOpenLogsDrawer: () => void
+  onShutdownEmulator: (kind: ProjectKind, device: RunDevice) => void
   onOpenNativeIde: () => void
   onOpenSettings: () => void
 }
@@ -78,11 +84,15 @@ export function RunConfigPopover({
   loadingDevices,
   pref,
   activeSession,
+  totalSessionCount,
+  shuttingDownDeviceId = null,
   onChangePref,
   onRefreshDevices,
   onRun,
   onStop,
   onOpenLogs,
+  onOpenLogsDrawer,
+  onShutdownEmulator,
   onOpenNativeIde,
   onOpenSettings,
 }: RunConfigPopoverProps) {
@@ -157,7 +167,9 @@ export function RunConfigPopover({
           ? t('runner.popover.devicePhysical')
           : d.kind === 'avd'
             ? t('runner.popover.deviceAvd')
-            : t('runner.popover.deviceSimulator')
+            : d.kind === 'hvd'
+              ? t('runner.popover.deviceHvd')
+              : t('runner.popover.deviceSimulator')
       const stateLabel =
         d.state === 'connected'
           ? t('runner.popover.deviceConnected')
@@ -217,8 +229,16 @@ export function RunConfigPopover({
           <ul role="listbox" className="space-y-0.5">
             {options.map((opt) => {
               const selected = opt.value === selectedValue
+              const matchedDevice =
+                section === 'device' ? devices.find((d) => d.id === opt.value) : undefined
+              const canShutdownOption = Boolean(
+                matchedDevice &&
+                  matchedDevice.kind === 'simulator' &&
+                  matchedDevice.state === 'booted',
+              )
+
               return (
-                <li key={opt.value}>
+                <li key={opt.value} className="flex items-center gap-1">
                   <button
                     type="button"
                     role="option"
@@ -228,7 +248,7 @@ export function RunConfigPopover({
                       setExpandedPicker(null)
                     }}
                     className={cn(
-                      'focus-ring flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left transition-[background-color,color] duration-150 cursor-pointer',
+                      'focus-ring flex min-w-0 flex-1 items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left transition-[background-color,color] duration-150 cursor-pointer',
                       selected
                         ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
                         : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
@@ -265,6 +285,20 @@ export function RunConfigPopover({
                       />
                     )}
                   </button>
+
+                  {canShutdownOption && matchedDevice && (
+                    <Tooltip content={t('runner.popover.shutdownEmulator')} side="top">
+                      <button
+                        type="button"
+                        disabled={shuttingDownDeviceId === matchedDevice.id}
+                        aria-label={t('runner.popover.shutdownEmulator')}
+                        onClick={() => onShutdownEmulator(effectiveKind, matchedDevice)}
+                        className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--danger)] disabled:opacity-45 cursor-pointer"
+                      >
+                        <Power className="h-3.5 w-3.5" strokeWidth={1.65} />
+                      </button>
+                    </Tooltip>
+                  )}
                 </li>
               )
             })}
@@ -455,6 +489,22 @@ export function RunConfigPopover({
                       <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
                     </Button>
                   </Tooltip>
+
+                  {effectiveDevice &&
+                    effectiveDevice.kind === 'simulator' &&
+                    effectiveDevice.state === 'booted' && (
+                      <Tooltip content={t('runner.popover.shutdownEmulator')} side="top">
+                        <Button
+                          variant="secondary"
+                          size="icon"
+                          isLoading={shuttingDownDeviceId === effectiveDevice.id}
+                          aria-label={t('runner.popover.shutdownEmulator')}
+                          onClick={() => onShutdownEmulator(effectiveKind, effectiveDevice)}
+                        >
+                          <Power className="h-3.5 w-3.5" strokeWidth={1.65} />
+                        </Button>
+                      </Tooltip>
+                    )}
                 </div>
                 {renderInlinePicker(
                   'device',
@@ -469,6 +519,7 @@ export function RunConfigPopover({
                       deviceHardwareUdid: matched?.hardwareUdid ?? undefined,
                       deviceKind: matched?.kind,
                       deviceLabel: matched?.displayName,
+                      deviceEmulatorName: matched?.emulatorName ?? undefined,
                     }))
                   },
                   t('runner.popover.noDevices'),
@@ -476,7 +527,7 @@ export function RunConfigPopover({
               </div>
             )}
 
-            {effectiveProfile?.signingReady === false && (
+            {effectiveProfile?.signingReady === false && effectiveDevice?.kind === 'physical' && (
               <p className="type-meta rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2 text-[var(--text-primary)]">
                 {t('runner.popover.signingMissingHint')}
               </p>
@@ -525,6 +576,25 @@ export function RunConfigPopover({
           </div>
 
           <div className="shrink-0 space-y-0.5 border-t border-[var(--border-subtle)] p-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                onOpenChange(false)
+                onOpenLogsDrawer()
+              }}
+              className="focus-ring type-compact-medium flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2">
+                <ScrollText className="h-3.5 w-3.5" strokeWidth={1.65} />
+                <span>{t('runner.popover.runLogs')}</span>
+              </span>
+              {totalSessionCount > 0 && (
+                <span className="type-badge font-mono tabular-nums text-[var(--text-tertiary)]">
+                  {totalSessionCount}
+                </span>
+              )}
+            </button>
+
             {inspection?.nativeIde && inspection.nativeIde.available && (
               <button
                 type="button"

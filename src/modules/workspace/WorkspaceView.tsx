@@ -208,9 +208,11 @@ export interface WorkspaceViewProps {
   onReviewWorktreeChanges?: (wt: WorktreeInfo) => void
   nativeIde?: NativeIdeInfo | null
   runSessionsByWorktree?: Record<string, RunSessionSnapshot | undefined>
+  hasActiveRun?: boolean
   onRunWorktree?: (wt: WorktreeInfo) => void
   onStopWorktreeRun?: (runId: string) => void
   onOpenWorktreeRunLogs?: (runId: string) => void
+  onOpenRunLogsDrawer?: () => void
   onOpenInNativeIde?: (path: string) => void
 }
 
@@ -340,9 +342,11 @@ export function WorkspaceView({
   onReviewWorktreeChanges,
   nativeIde,
   runSessionsByWorktree,
+  hasActiveRun,
   onRunWorktree,
   onStopWorktreeRun,
   onOpenWorktreeRunLogs,
+  onOpenRunLogsDrawer,
   onOpenInNativeIde,
 }: WorkspaceViewProps) {
   const { locale, t } = useI18n()
@@ -539,9 +543,11 @@ export function WorkspaceView({
           onReviewWorktreeChanges={onReviewWorktreeChanges}
           nativeIde={nativeIde}
           runSessionsByWorktree={runSessionsByWorktree}
+          hasActiveRun={hasActiveRun}
           onRunWorktree={onRunWorktree}
           onStopWorktreeRun={onStopWorktreeRun}
           onOpenWorktreeRunLogs={onOpenWorktreeRunLogs}
+          onOpenRunLogsDrawer={onOpenRunLogsDrawer}
           onOpenInNativeIde={onOpenInNativeIde}
         />
       ) : (
