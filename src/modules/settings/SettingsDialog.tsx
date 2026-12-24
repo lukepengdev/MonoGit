@@ -1312,7 +1312,7 @@ export function SettingsDialog({
 
             <SettingRow label={t('settings.env.versionLabel')}>
               <span className="type-meta-mono tabular-nums text-[var(--text-secondary)]">
-                v{envInfo?.version ?? '0.3.0'}
+                v{envInfo?.version ?? '0.4.0'}
               </span>
             </SettingRow>
 
@@ -1535,7 +1535,7 @@ export function SettingsDialog({
                     </span>
                   </span>
                   <span className="type-meta-mono tabular-nums text-[var(--text-tertiary)]">
-                    v{envInfo?.version ?? '0.3.0'}
+                    v{envInfo?.version ?? '0.4.0'}
                   </span>
                 </button>
               </div>
