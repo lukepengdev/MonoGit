@@ -3,9 +3,11 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { Check, Minus, Search, X } from 'lucide-react'
 import { Button, CapsuleBadge, Dialog, Eyebrow } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import type { BranchInfo, RemoteInfo, TagInfo } from '@/lib/tauri'
+import type { BranchInfo, PullStrategy, RemoteInfo, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import { isProtectedPushBranch } from './rebase-helpers'
 import {
+  buildPullCommandPreview,
   buildPushSelectionSummary,
   buildSyncConfirmContent,
   computeSelectAllState,
@@ -13,13 +15,19 @@ import {
   filterPushableBranches,
   formatRepoDisplay,
   getDefaultSelectedPushBranches,
+  getForcePushGuardState,
+  getSinglePushForceGuardState,
   hasNonDefaultUpstreamDisplay,
+  isBranchDiverged,
   isNoRemoteBlockedSync,
+  resolveDefaultSelectedPushRemotes,
   sortPushableBranches,
+  togglePushRemoteSelection,
   toggleRangeBranchSelection,
   toggleSelectAllVisible,
   type SyncAction,
   type SyncConfirmContent,
+  type SyncConfirmOptions,
   type SyncContext,
 } from './sync-helpers'
 
@@ -32,8 +40,16 @@ export interface SyncConfirmDialogProps {
   branches?: readonly BranchInfo[]
   tags?: readonly TagInfo[]
   remotes?: readonly RemoteInfo[]
+  defaultPushRemotes?: readonly string[]
+  defaultPullStrategy?: PullStrategy
   onCancel: () => void
-  onConfirm: (action: SyncAction, selectedBranches?: string[], pushTags?: boolean) => void
+  onConfirm: (
+    action: SyncAction,
+    selectedBranches?: string[],
+    pushTags?: boolean,
+    targetRemotes?: string[],
+    options?: SyncConfirmOptions,
+  ) => void
   onConfigureRemotes?: () => void
 }
 
@@ -69,6 +85,8 @@ export function SyncConfirmDialog({
   branches = [],
   tags = [],
   remotes,
+  defaultPushRemotes,
+  defaultPullStrategy = 'merge',
   onCancel,
   onConfirm,
   onConfigureRemotes,
@@ -98,8 +116,13 @@ export function SyncConfirmDialog({
   const displayRemotes = open ? remotes : lastRemotesRef.current
 
   const [selectedNames, setSelectedNames] = useState<Set<string>>(() => new Set())
+  const [selectedRemoteNames, setSelectedRemoteNames] = useState<string[]>([])
   const [query, setQuery] = useState('')
   const [pushTags, setPushTags] = useState(false)
+  const [pullStrategy, setPullStrategy] = useState<PullStrategy>(defaultPullStrategy)
+  const [pullAutostash, setPullAutostash] = useState(false)
+  const [rememberPullStrategy, setRememberPullStrategy] = useState(false)
+  const [forceWithLease, setForceWithLease] = useState(false)
   const hasUserInteractedRef = useRef(false)
   const lastClickedIndexRef = useRef<number | null>(null)
   const wasOpenRef = useRef(false)
@@ -115,6 +138,8 @@ export function SyncConfirmDialog({
   }, [displayAction, displayBranches])
 
   const noRemoteMode = isNoRemoteBlockedSync(displayAction, displayRemotes)
+  const showRemoteSelector =
+    !noRemoteMode && displayAction === 'push' && (displayRemotes?.length ?? 0) >= 2
   const isMultiPushMode = !noRemoteMode && displayAction === 'push' && sortedLocalBranches.length > 0
 
   useEffect(() => {
@@ -125,6 +150,10 @@ export function SyncConfirmDialog({
     if (becameOpen) {
       setQuery('')
       setPushTags(false)
+      setForceWithLease(false)
+      setPullStrategy(defaultPullStrategy)
+      setPullAutostash(false)
+      setRememberPullStrategy(false)
       hasUserInteractedRef.current = false
       lastClickedIndexRef.current = null
       if (action === 'push') {
@@ -133,8 +162,16 @@ export function SyncConfirmDialog({
           Boolean(context?.isDetached),
         )
         setSelectedNames(new Set(defaults))
+        if (remotes && remotes.length >= 2) {
+          setSelectedRemoteNames(
+            resolveDefaultSelectedPushRemotes(remotes, defaultPushRemotes),
+          )
+        } else {
+          setSelectedRemoteNames([])
+        }
       } else {
         setSelectedNames(new Set())
+        setSelectedRemoteNames([])
       }
       return
     }
@@ -161,7 +198,25 @@ export function SyncConfirmDialog({
       }
       return changed ? next : prev
     })
-  }, [action, context?.isDetached, open, sortedLocalBranches])
+
+    if (remotes && remotes.length >= 2) {
+      const validRemoteSet = new Set(remotes.map((r) => r.name))
+      setSelectedRemoteNames((prev) => {
+        const filtered = prev.filter((name) => validRemoteSet.has(name))
+        return filtered.length === prev.length ? prev : filtered
+      })
+    } else {
+      setSelectedRemoteNames([])
+    }
+  }, [
+    action,
+    context?.isDetached,
+    defaultPullStrategy,
+    defaultPushRemotes,
+    open,
+    remotes,
+    sortedLocalBranches,
+  ])
 
   const filteredBranches = useMemo(
     () => filterPushableBranches(sortedLocalBranches, query),
@@ -193,9 +248,51 @@ export function SyncConfirmDialog({
   )
 
   const selectionSummary = useMemo(
-    () => buildPushSelectionSummary(selectedBranchInfos, t),
-    [selectedBranchInfos, t],
+    () =>
+      buildPushSelectionSummary(
+        selectedBranchInfos,
+        t,
+        showRemoteSelector ? selectedRemoteNames : undefined,
+      ),
+    [selectedBranchInfos, selectedRemoteNames, showRemoteSelector, t],
   )
+
+  const multiForceGuard = useMemo(
+    () =>
+      getForcePushGuardState({
+        selectedBranches: selectedBranchInfos,
+        forceWithLease,
+      }),
+    [selectedBranchInfos, forceWithLease],
+  )
+
+  const singleForceGuard = useMemo(
+    () =>
+      getSinglePushForceGuardState({
+        context: displayAction === 'push' && !isMultiPushMode ? displayContext : null,
+        forceWithLease,
+      }),
+    [displayAction, displayContext, forceWithLease, isMultiPushMode],
+  )
+
+  const showForceOption = isMultiPushMode
+    ? multiForceGuard.showForceOption
+    : singleForceGuard.showForceOption
+  const effectiveForceWithLease = isMultiPushMode
+    ? multiForceGuard.effectiveForceWithLease
+    : singleForceGuard.effectiveForceWithLease
+  const blockedByProtected = isMultiPushMode
+    ? multiForceGuard.blockedByProtected
+    : singleForceGuard.blockedByProtected
+  const protectedBranchListText = isMultiPushMode
+    ? multiForceGuard.protectedBranches.map((b) => b.name).join(', ')
+    : (singleForceGuard.protectedName ?? '')
+
+  useEffect(() => {
+    if (!showForceOption && forceWithLease) {
+      setForceWithLease(false)
+    }
+  }, [showForceOption, forceWithLease])
 
   const virtualizer = useVirtualizer({
     count: isMultiPushMode ? filteredBranches.length : 0,
@@ -252,20 +349,151 @@ export function SyncConfirmDialog({
     setSelectedNames(new Set())
   }
 
+  const handleToggleRemote = (remoteName: string) => {
+    setSelectedRemoteNames((prev) =>
+      togglePushRemoteSelection(displayRemotes ?? [], prev, remoteName),
+    )
+  }
+
+  const handleToggleAllRemotes = () => {
+    const allNames = (displayRemotes ?? []).map((r) => r.name)
+    if (allNames.length === 0) return
+    setSelectedRemoteNames((prev) => (prev.length === allNames.length ? [] : allNames))
+  }
+
+  const isPullMode = !noRemoteMode && displayAction === 'pull'
   const canPushTags = isMultiPushMode && tags.length > 0
   const effectivePushTags = canPushTags && pushTags
+  const hasMissingRemoteSelection = showRemoteSelector && selectedRemoteNames.length === 0
   const confirmDisabled = noRemoteMode
     ? !onConfigureRemotes
-    : isMultiPushMode && orderedSelectedNames.length === 0 && !effectivePushTags
+    : blockedByProtected ||
+      hasMissingRemoteSelection ||
+      (isMultiPushMode && orderedSelectedNames.length === 0 && !effectivePushTags)
+  const useDestructiveConfirm =
+    !noRemoteMode &&
+    displayAction === 'push' &&
+    effectiveForceWithLease &&
+    !blockedByProtected
   const confirmLabel = noRemoteMode
     ? t('sync.noRemote.configureAction')
-    : isMultiPushMode
-      ? orderedSelectedNames.length === 0 && effectivePushTags
-        ? t('sync.push.confirmTagsOnly')
-        : orderedSelectedNames.length > 1
-          ? t('sync.push.confirmCount', { count: orderedSelectedNames.length })
-          : t('topbar.push')
-      : (content?.confirmLabel ?? t('ui.confirm'))
+    : useDestructiveConfirm
+      ? showRemoteSelector && selectedRemoteNames.length > 1
+        ? t('sync.push.forceConfirmRemotes', { count: selectedRemoteNames.length })
+        : isMultiPushMode && orderedSelectedNames.length > 1
+          ? t('sync.push.forceConfirmCount', { count: orderedSelectedNames.length })
+          : t('sync.push.forceConfirmSingle')
+      : showRemoteSelector && selectedRemoteNames.length > 1
+        ? t('sync.push.confirmRemotes', { count: selectedRemoteNames.length })
+        : isMultiPushMode
+          ? orderedSelectedNames.length === 0 && effectivePushTags
+            ? t('sync.push.confirmTagsOnly')
+            : orderedSelectedNames.length > 1
+              ? t('sync.push.confirmCount', { count: orderedSelectedNames.length })
+              : t('topbar.push')
+          : (content?.confirmLabel ?? t('ui.confirm'))
+
+  const pullStrategyOptions: {
+    id: PullStrategy
+    label: string
+    desc: string
+  }[] = useMemo(
+    () => [
+      {
+        id: 'merge',
+        label: t('sync.pull.strategyMerge'),
+        desc: t('sync.pull.strategyMergeDesc'),
+      },
+      {
+        id: 'rebase',
+        label: t('sync.pull.strategyRebase'),
+        desc: t('sync.pull.strategyRebaseDesc'),
+      },
+      {
+        id: 'ff-only',
+        label: t('sync.pull.strategyFfOnly'),
+        desc: t('sync.pull.strategyFfOnlyDesc'),
+      },
+    ],
+    [t],
+  )
+  const activePullStrategyMeta =
+    pullStrategyOptions.find((opt) => opt.id === pullStrategy) ?? pullStrategyOptions[0]
+
+  const remoteSelectorSection = showRemoteSelector && displayRemotes && (
+    <div className="space-y-2 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] p-3">
+      <div className="flex items-center justify-between gap-2">
+        <span className="type-compact-medium text-[var(--text-secondary)]">
+          {t('sync.push.targetRemotesLabel')}
+        </span>
+        {displayRemotes.length >= 3 && (
+          <button
+            type="button"
+            onClick={handleToggleAllRemotes}
+            className="focus-ring type-meta cursor-pointer rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+          >
+            {t('sync.push.selectAllRemotes')}
+          </button>
+        )}
+      </div>
+
+      <div
+        role="group"
+        aria-label={t('sync.push.targetRemotesLabel')}
+        className="flex flex-wrap gap-1.5"
+      >
+        {displayRemotes.map((remote) => {
+          const checked = selectedRemoteNames.includes(remote.name)
+          return (
+            <button
+              key={remote.name}
+              type="button"
+              role="checkbox"
+              aria-checked={checked}
+              onClick={() => handleToggleRemote(remote.name)}
+              className={cn(
+                'focus-ring inline-flex min-h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-[var(--radius-pill)] border px-2.5 py-1 text-left transition-[background-color,border-color,color] duration-150',
+                checked
+                  ? 'border-transparent bg-[var(--accent)] text-[var(--on-accent)]'
+                  : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[var(--radius-pill)] border',
+                  checked
+                    ? 'border-transparent bg-[var(--on-accent)]/20 text-[var(--on-accent)]'
+                    : 'border-[var(--border-hover)] text-transparent',
+                )}
+              >
+                <Check className="h-2.5 w-2.5" strokeWidth={2.4} />
+              </span>
+              <span className="type-compact-medium truncate font-mono">
+                {remote.name}
+              </span>
+              {remote.host && (
+                <span
+                  className={cn(
+                    'type-meta truncate font-mono',
+                    checked ? 'opacity-75' : 'text-[var(--text-quaternary)]',
+                  )}
+                >
+                  {remote.host}
+                </span>
+              )}
+            </button>
+          )
+        })}
+      </div>
+
+      {hasMissingRemoteSelection && (
+        <p className="type-meta text-[var(--danger)]">
+          {t('sync.push.emptyRemoteSelectionHint')}
+        </p>
+      )}
+    </div>
+  )
 
   return (
     <Dialog
@@ -285,7 +513,13 @@ export function SyncConfirmDialog({
           ? formatRepoDisplay(displayContext)
           : undefined
       }
-      size={noRemoteMode ? 'sm' : isMultiPushMode ? 'md' : 'sm'}
+      size={
+        noRemoteMode
+          ? 'sm'
+          : isMultiPushMode || showRemoteSelector || isPullMode
+            ? 'md'
+            : 'sm'
+      }
       initialFocusRef={cancelRef}
       footer={
         <>
@@ -298,7 +532,7 @@ export function SyncConfirmDialog({
             {t('ui.cancel')}
           </Button>
           <Button
-            variant="primary"
+            variant={useDestructiveConfirm ? 'destructive' : 'primary'}
             size="md"
             disabled={confirmDisabled}
             onClick={() => {
@@ -308,11 +542,35 @@ export function SyncConfirmDialog({
                 onConfigureRemotes?.()
                 return
               }
+              if (blockedByProtected || hasMissingRemoteSelection) return
+              const targetRemotesArg = showRemoteSelector
+                ? selectedRemoteNames
+                : undefined
               if (isMultiPushMode) {
                 if (orderedSelectedNames.length === 0 && !effectivePushTags) return
-                onConfirm('push', orderedSelectedNames, effectivePushTags)
+                onConfirm(
+                  'push',
+                  orderedSelectedNames,
+                  effectivePushTags,
+                  targetRemotesArg,
+                  effectiveForceWithLease ? { forceWithLease: true } : undefined,
+                )
+              } else if (action === 'pull') {
+                onConfirm('pull', undefined, undefined, undefined, {
+                  pullStrategy,
+                  pullAutostash,
+                  rememberPullStrategy,
+                })
+              } else if (action === 'push') {
+                onConfirm(
+                  'push',
+                  undefined,
+                  undefined,
+                  targetRemotesArg,
+                  effectiveForceWithLease ? { forceWithLease: true } : undefined,
+                )
               } else {
-                onConfirm(action)
+                onConfirm(action, undefined, undefined, targetRemotesArg)
               }
             }}
           >
@@ -330,6 +588,7 @@ export function SyncConfirmDialog({
         </div>
       ) : isMultiPushMode ? (
         <div className="space-y-3">
+          {remoteSelectorSection}
           <div className="overflow-hidden rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)]">
             {sortedLocalBranches.length > 1 && (
               <div className="flex h-9 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface)] px-3">
@@ -443,6 +702,8 @@ export function SyncConfirmDialog({
                       hasMultipleRemotes,
                     )
                     const isUnpublished = !branch.upstream
+                    const isDiverged = isBranchDiverged(branch)
+                    const isProtected = isProtectedPushBranch(branch)
 
                     return (
                       <div
@@ -487,6 +748,11 @@ export function SyncConfirmDialog({
                                 {t('branch.currentBadge')}
                               </CapsuleBadge>
                             )}
+                            {isProtected && showForceOption && (
+                              <CapsuleBadge variant="subtle" className="shrink-0">
+                                {t('sync.push.protectedBadge')}
+                              </CapsuleBadge>
+                            )}
                           </span>
 
                           <span className="flex shrink-0 items-center gap-1.5">
@@ -500,15 +766,26 @@ export function SyncConfirmDialog({
                                 {t('sync.push.unpublishedBadge')}
                               </CapsuleBadge>
                             )}
-                            {branch.ahead > 0 && (
-                              <span className="type-meta-mono tabular-nums text-[var(--info)]">
-                                ↑{branch.ahead}
-                              </span>
-                            )}
-                            {branch.behind > 0 && (
-                              <span className="type-meta-mono tabular-nums text-[var(--warning)]">
-                                ↓{branch.behind}
-                              </span>
+                            {isDiverged ? (
+                              <CapsuleBadge variant="warning" mono className="shrink-0">
+                                {t('sync.push.divergedBadge', {
+                                  ahead: branch.ahead,
+                                  behind: branch.behind,
+                                })}
+                              </CapsuleBadge>
+                            ) : (
+                              <>
+                                {branch.ahead > 0 && (
+                                  <span className="type-meta-mono tabular-nums text-[var(--info)]">
+                                    ↑{branch.ahead}
+                                  </span>
+                                )}
+                                {branch.behind > 0 && (
+                                  <span className="type-meta-mono tabular-nums text-[var(--warning)]">
+                                    ↓{branch.behind}
+                                  </span>
+                                )}
+                              </>
                             )}
                           </span>
                         </button>
@@ -536,7 +813,9 @@ export function SyncConfirmDialog({
             >
               <MonoCheckbox state={pushTags ? 'all' : 'none'} />
               <span className="type-compact-medium truncate">
-                {t('sync.push.alsoPushTags', { count: tags.length })}
+                {showRemoteSelector && selectedRemoteNames.length > 1
+                  ? t('sync.push.alsoPushTagsToSelected', { count: tags.length })
+                  : t('sync.push.alsoPushTags', { count: tags.length })}
               </span>
             </button>
           )}
@@ -545,7 +824,12 @@ export function SyncConfirmDialog({
             effectivePushTags ? (
               <div className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3.5 py-2.5">
                 <span className="type-compact-medium min-w-0 truncate text-[var(--text-primary)]">
-                  {t('sync.push.tagsOnlySummary', { count: tags.length })}
+                  {showRemoteSelector && selectedRemoteNames.length > 0
+                    ? t('sync.push.tagsOnlyToRemotes', {
+                        count: tags.length,
+                        remotes: selectedRemoteNames.join(' · '),
+                      })
+                    : t('sync.push.tagsOnlySummary', { count: tags.length })}
                 </span>
               </div>
             ) : (
@@ -573,7 +857,37 @@ export function SyncConfirmDialog({
             </div>
           )}
 
-          {selectionSummary.warning && (
+          {showForceOption && (
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+              <input
+                type="checkbox"
+                checked={forceWithLease}
+                onChange={(event) => setForceWithLease(event.target.checked)}
+                className="focus-ring mt-0.5 h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--danger)]"
+              />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="type-compact-medium text-[var(--text-primary)]">
+                  {t('sync.push.forceWithLeaseTitle')}
+                </div>
+                <p className="type-meta text-[var(--text-secondary)]">
+                  {t('sync.push.forceWithLeaseDesc')}
+                </p>
+              </div>
+            </label>
+          )}
+
+          {blockedByProtected && (
+            <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5">
+              <Eyebrow className="text-[var(--danger)]">PROTECTED BRANCH</Eyebrow>
+              <p className="type-compact text-[var(--text-primary)]">
+                {t('sync.push.protectedBlockedDesc', {
+                  branches: protectedBranchListText,
+                })}
+              </p>
+            </div>
+          )}
+
+          {selectionSummary.warning && !effectiveForceWithLease && (
             <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
               <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
               <p className="type-compact text-[var(--text-primary)]">
@@ -584,7 +898,8 @@ export function SyncConfirmDialog({
         </div>
       ) : (
         content && (
-          <div className="space-y-3">
+          <div className="space-y-3.5">
+            {remoteSelectorSection}
             <dl className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
               {content.rows.map((row) => (
                 <div
@@ -606,12 +921,119 @@ export function SyncConfirmDialog({
               ))}
             </dl>
 
-            {content.warning && (
-              <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
-                <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
-                <p className="type-compact text-[var(--text-primary)]">{content.warning}</p>
+            {isPullMode && (
+              <>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="type-compact-medium text-[var(--text-secondary)]">
+                      {t('sync.pull.strategyLabel')}
+                    </span>
+                    <span className="type-meta-mono truncate text-[var(--text-tertiary)]">
+                      {buildPullCommandPreview(pullStrategy, pullAutostash)}
+                    </span>
+                  </div>
+
+                  <div
+                    role="radiogroup"
+                    aria-label={t('sync.pull.strategyLabel')}
+                    className="grid grid-cols-3 gap-1 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-1"
+                  >
+                    {pullStrategyOptions.map((option) => {
+                      const active = pullStrategy === option.id
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={() => setPullStrategy(option.id)}
+                          className={cn(
+                            'focus-ring type-meta h-7 cursor-pointer truncate rounded-[var(--radius-pill)] px-2 transition-[background-color,color,border-color] duration-150',
+                            active
+                              ? 'border border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                              : 'border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                          )}
+                        >
+                          {option.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+
+                  <p className="type-meta text-[var(--text-secondary)]">
+                    {activePullStrategyMeta.desc}
+                  </p>
+                </div>
+
+                <div className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
+                  <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5">
+                    <span className="type-compact text-[var(--text-primary)]">
+                      {t('sync.pull.autostashLabel')}
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={pullAutostash}
+                      onChange={(event) => setPullAutostash(event.target.checked)}
+                      className="focus-ring h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5">
+                    <span className="type-compact text-[var(--text-primary)]">
+                      {t('sync.pull.rememberStrategyLabel', {
+                        repo: displayContext?.repoName ?? '',
+                      })}
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={rememberPullStrategy}
+                      onChange={(event) =>
+                        setRememberPullStrategy(event.target.checked)
+                      }
+                      className="focus-ring h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
+                    />
+                  </label>
+                </div>
+              </>
+            )}
+
+            {displayAction === 'push' && showForceOption && (
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+                <input
+                  type="checkbox"
+                  checked={forceWithLease}
+                  onChange={(event) => setForceWithLease(event.target.checked)}
+                  className="focus-ring mt-0.5 h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--danger)]"
+                />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="type-compact-medium text-[var(--text-primary)]">
+                    {t('sync.push.forceWithLeaseTitle')}
+                  </div>
+                  <p className="type-meta text-[var(--text-secondary)]">
+                    {t('sync.push.forceWithLeaseDesc')}
+                  </p>
+                </div>
+              </label>
+            )}
+
+            {displayAction === 'push' && blockedByProtected && (
+              <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5">
+                <Eyebrow className="text-[var(--danger)]">PROTECTED BRANCH</Eyebrow>
+                <p className="type-compact text-[var(--text-primary)]">
+                  {t('sync.push.protectedBlockedDesc', {
+                    branches: protectedBranchListText,
+                  })}
+                </p>
               </div>
             )}
+
+            {content.warning &&
+              !(isPullMode && pullAutostash) &&
+              !(displayAction === 'push' && effectiveForceWithLease) && (
+                <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+                  <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
+                  <p className="type-compact text-[var(--text-primary)]">{content.warning}</p>
+                </div>
+              )}
           </div>
         )
       )}

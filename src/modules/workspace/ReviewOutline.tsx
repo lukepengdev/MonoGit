@@ -4,7 +4,6 @@ import { FileText } from 'lucide-react'
 import { Kbd } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { useShortcuts } from '@/lib/shortcuts'
-import type { CommitFileChange } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { formatCommitFileDisplay, isBinaryCommitFile } from './commit-review-helpers'
 import { STATUS_BADGE_CLASSES } from './diff-rows'
@@ -14,14 +13,26 @@ const COMPACT_BAR_THRESHOLD = 40
 const VIRTUAL_ROW_HEIGHT = 30
 const LEAVE_CLOSE_DELAY_MS = 120
 
+export interface ReviewOutlineFile {
+  key?: string
+  path: string
+  origPath: string | null
+  status: string
+  additions: number | null
+  deletions: number | null
+  isBinary?: boolean
+}
+
 export interface ReviewOutlineProps {
-  files: readonly CommitFileChange[]
+  files: readonly ReviewOutlineFile[]
   activeFileIndex: number
+  topLabel?: string
+  showCommitShortcut?: boolean
   onJumpToTop: () => void
   onJumpToFile: (fileIndex: number) => void
 }
 
-function OutlineFileStat({ file }: { file: CommitFileChange }) {
+function OutlineFileStat({ file }: { file: ReviewOutlineFile }) {
   if (isImagePath(file.path)) {
     return (
       <span className="type-badge shrink-0 font-mono text-[var(--text-tertiary)]">
@@ -29,10 +40,14 @@ function OutlineFileStat({ file }: { file: CommitFileChange }) {
       </span>
     )
   }
-  if (isBinaryCommitFile(file)) {
+  const isBinary = file.isBinary !== undefined ? file.isBinary : isBinaryCommitFile(file)
+  if (isBinary) {
     return (
       <span className="type-badge shrink-0 font-mono text-[var(--text-tertiary)]">BIN</span>
     )
+  }
+  if (file.additions === null && file.deletions === null) {
+    return null
   }
   return (
     <span className="type-badge flex shrink-0 items-center gap-1 font-mono tabular-nums">
@@ -48,7 +63,7 @@ function OutlineFileRow({
   tabIndex,
   onClick,
 }: {
-  file: CommitFileChange
+  file: ReviewOutlineFile
   active: boolean
   tabIndex?: number
   onClick: () => void
@@ -84,7 +99,7 @@ function VirtualOutlineFileList({
   activeFileIndex,
   onJumpToFile,
 }: {
-  files: readonly CommitFileChange[]
+  files: readonly ReviewOutlineFile[]
   activeFileIndex: number
   onJumpToFile: (fileIndex: number) => void
 }) {
@@ -110,7 +125,7 @@ function VirtualOutlineFileList({
             if (!file) return null
             return (
               <div
-                key={`${file.status}:${file.path}`}
+                key={file.key ?? `${file.status}:${file.path}`}
                 style={{
                   position: 'absolute',
                   top: 0,
@@ -135,17 +150,20 @@ function VirtualOutlineFileList({
 }
 
 /**
- * 历史审阅右侧 28px 迷你大纲细条：
- * - 顶部短横线对应提交说明，下方竖条长度按文件改动量缩放并随滚动高亮当前文件
+ * 历史/工作区审阅右侧 28px 迷你大纲细条：
+ * - 顶部短横线对应顶部摘要，下方竖条长度按文件改动量缩放并随滚动高亮当前文件
  * - 悬停或键盘聚焦时平滑展开 260px 文件跳转浮层，支持 Esc 关闭与视口高度自适应
  */
 export function ReviewOutline({
   files,
   activeFileIndex,
+  topLabel,
+  showCommitShortcut = true,
   onJumpToTop,
   onJumpToFile,
 }: ReviewOutlineProps) {
   const { t } = useI18n()
+  const resolvedTopLabel = topLabel ?? t('review.outline.message')
   const shortcuts = useShortcuts()
   const [open, setOpen] = useState(false)
   const closeTimerRef = useRef<number | null>(null)
@@ -222,7 +240,7 @@ export function ReviewOutline({
       <button
         type="button"
         onClick={onJumpToTop}
-        aria-label={t('review.outline.message')}
+        aria-label={resolvedTopLabel}
         className="focus-ring mb-2 flex h-4 w-5 shrink-0 items-center justify-center rounded-[var(--radius-2xs)] cursor-pointer"
       >
         <span
@@ -242,7 +260,7 @@ export function ReviewOutline({
             : Math.round(Math.min(72, Math.max(14, totalChanged * 1.6)))
           return (
             <button
-              key={`${file.status}:${file.path}`}
+              key={file.key ?? `${file.status}:${file.path}`}
               type="button"
               onClick={() => onJumpToFile(idx)}
               aria-label={file.path}
@@ -287,7 +305,7 @@ export function ReviewOutline({
             className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
             strokeWidth={1.65}
           />
-          <span className="type-compact truncate">{t('review.outline.message')}</span>
+          <span className="type-compact truncate">{resolvedTopLabel}</span>
         </button>
 
         {files.length > 0 && (
@@ -309,7 +327,7 @@ export function ReviewOutline({
               <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain">
                 {files.map((file, idx) => (
                   <OutlineFileRow
-                    key={`${file.status}:${file.path}`}
+                    key={file.key ?? `${file.status}:${file.path}`}
                     file={file}
                     active={activeFileIndex === idx}
                     tabIndex={open ? undefined : -1}
@@ -323,8 +341,8 @@ export function ReviewOutline({
 
         {(prevFileTokens.length > 0 ||
           nextFileTokens.length > 0 ||
-          nextCommitTokens.length > 0 ||
-          prevCommitTokens.length > 0) && (
+          (showCommitShortcut &&
+            (nextCommitTokens.length > 0 || prevCommitTokens.length > 0))) && (
           <div className="mt-1.5 shrink-0 space-y-1.5 border-t border-[var(--border-subtle)] px-2 pt-2">
             {(prevFileTokens.length > 0 || nextFileTokens.length > 0) && (
               <div className="type-meta flex flex-wrap items-center gap-1 text-[var(--text-quaternary)]">
@@ -346,7 +364,8 @@ export function ReviewOutline({
                 <span>{t('review.shortcut.files')}</span>
               </div>
             )}
-            {(nextCommitTokens.length > 0 || prevCommitTokens.length > 0) && (
+            {showCommitShortcut &&
+              (nextCommitTokens.length > 0 || prevCommitTokens.length > 0) && (
               <div className="type-meta flex flex-wrap items-center gap-1 text-[var(--text-quaternary)]">
                 {nextCommitTokens.map((tok, idx) => (
                   <Kbd key={`nc-${idx}`}>{tok}</Kbd>

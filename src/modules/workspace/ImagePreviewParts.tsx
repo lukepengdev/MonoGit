@@ -91,9 +91,11 @@ export function SegmentedControl<T extends string>({
 export function CanvasBackgroundSwitch({
   value,
   onChange,
+  size = 'md',
 }: {
   value: CanvasBackground
   onChange: (next: CanvasBackground) => void
+  size?: 'sm' | 'md'
 }) {
   const { t } = useI18n()
   const tooltips: Record<CanvasBackground, string> = {
@@ -104,6 +106,7 @@ export function CanvasBackgroundSwitch({
   return (
     <SegmentedControl
       iconOnly
+      size={size}
       ariaLabel={t('workspace.image.bgAria')}
       value={value}
       onChange={onChange}

@@ -59,6 +59,36 @@ describe('computePopoverPosition', () => {
     expect(pos.top).toBe(338)
     expect(pos.maxHeight).toBe(Math.max(POPOVER_MIN_MAX_HEIGHT, 510))
   })
+
+  it('positions right-side popovers for collapsed sidebar rail and clamps to viewport height', () => {
+    const startPos = computePopoverPosition({
+      anchor: { top: 210, left: 6, width: 48, height: 40, right: 54, bottom: 250 },
+      floating: { width: 320, height: 300 },
+      viewport: { width: 1200, height: 800 },
+      align: 'start',
+      preferredSide: 'right',
+      sideOffset: 8,
+    })
+
+    expect(startPos.side).toBe('right')
+    expect(startPos.left).toBe(62)
+    expect(startPos.top).toBe(210)
+    expect(startPos.transformOrigin).toBe('0% 20px')
+
+    const endPos = computePopoverPosition({
+      anchor: { top: 690, left: 6, width: 48, height: 36, right: 54, bottom: 726 },
+      floating: { width: 224, height: 180 },
+      viewport: { width: 1200, height: 760 },
+      align: 'end',
+      preferredSide: 'right',
+      sideOffset: 8,
+    })
+
+    expect(endPos.side).toBe('right')
+    expect(endPos.left).toBe(62)
+    expect(endPos.top).toBe(546)
+    expect(endPos.transformOrigin).toBe('0% 162px')
+  })
 })
 
 describe('isAnchorInViewport', () => {

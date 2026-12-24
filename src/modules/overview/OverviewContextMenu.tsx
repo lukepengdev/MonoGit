@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
@@ -6,13 +6,17 @@ import {
   ArrowUp,
   Check,
   Cloud,
+  Code2,
   Copy,
   FolderOpen,
   FolderPlus,
   Pin,
   PinOff,
   Plus,
+  SlidersHorizontal,
+  Terminal,
   Trash2,
+  Upload,
 } from 'lucide-react'
 import {
   canStepMoveGroup,
@@ -24,6 +28,11 @@ import {
   type SidebarReorderCommit,
 } from '@/components/layout/repo-sidebar-core'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
+import {
+  resolvePreferredEditor,
+  resolvePreferredTerminal,
+  useExternalTools,
+} from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import type { RepoGroupRecord, RepoRecord } from '@/lib/tauri'
@@ -52,15 +61,19 @@ export interface OverviewContextMenuProps {
   onAddRepo: (groupId?: string | null) => void
   onCloneRepo: (groupId?: string | null) => void
   onConfigureRemotes: (repo: RepoRecord) => void
+  onOpenRepoGitConfig?: (repo: RepoRecord) => void
   onRemoveRepo: (repo: RepoRecord) => void
   onTogglePinRepo: (repo: RepoRecord) => void
   onCopyRepoPath: (path: string) => void
   onRevealRepoPath: (path: string) => void
+  onOpenRepoInEditor?: (path: string) => void
+  onOpenRepoInTerminal?: (path: string) => void
   onCreateGroup: (name: string) => Promise<RepoGroupRecord | null>
   onToggleGroupCollapse: (id: string, collapsed: boolean) => void
   onRequestDeleteGroup: (group: RepoGroupRecord) => void
   onReorderCommit: (commit: SidebarReorderCommit) => void
   onStartRenameGroup: (groupId: string) => void
+  onPushGroup?: (group: RepoGroupRecord) => void
 }
 
 const ITEM_CLASS =
@@ -87,17 +100,36 @@ export function OverviewContextMenu({
   onAddRepo,
   onCloneRepo,
   onConfigureRemotes,
+  onOpenRepoGitConfig,
   onRemoveRepo,
   onTogglePinRepo,
   onCopyRepoPath,
   onRevealRepoPath,
+  onOpenRepoInEditor,
+  onOpenRepoInTerminal,
   onCreateGroup,
   onToggleGroupCollapse,
   onRequestDeleteGroup,
   onReorderCommit,
   onStartRenameGroup,
+  onPushGroup,
 }: OverviewContextMenuProps) {
   const { t } = useI18n()
+  const { detected, editorPref, terminalPref } = useExternalTools()
+  const preferredEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        detected.editors,
+        editorPref,
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [detected.editors, editorPref, t],
+  )
+  const preferredTerminal = useMemo(
+    () => resolvePreferredTerminal(detected.terminals, terminalPref),
+    [detected.terminals, terminalPref],
+  )
   const reducedMotion = useReducedMotion()
   const menuRef = useRef<HTMLDivElement>(null)
   const [adjusted, setAdjusted] = useState<{
@@ -199,6 +231,38 @@ export function OverviewContextMenu({
 
     return (
       <>
+        {onOpenRepoInEditor && (
+          <button
+            type="button"
+            role="menuitem"
+            className={ITEM_CLASS}
+            onClick={() => {
+              onClose(false)
+              onOpenRepoInEditor(target.path)
+            }}
+          >
+            <Code2 aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+            <span className="truncate">
+              {t('externalTools.openInEditor', { editor: preferredEditor.name })}
+            </span>
+          </button>
+        )}
+        {onOpenRepoInTerminal && (
+          <button
+            type="button"
+            role="menuitem"
+            className={ITEM_CLASS}
+            onClick={() => {
+              onClose(false)
+              onOpenRepoInTerminal(target.path)
+            }}
+          >
+            <Terminal aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+            <span className="truncate">
+              {t('externalTools.openInTerminal', { terminal: preferredTerminal.name })}
+            </span>
+          </button>
+        )}
         <button
           type="button"
           role="menuitem"
@@ -235,6 +299,20 @@ export function OverviewContextMenu({
           <Cloud aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
           <span className="truncate">{t('shell.sidebar.configureRemotes')}</span>
         </button>
+        {onOpenRepoGitConfig && (
+          <button
+            type="button"
+            role="menuitem"
+            className={ITEM_CLASS}
+            onClick={() => {
+              onClose(false)
+              onOpenRepoGitConfig(target)
+            }}
+          >
+            <SlidersHorizontal aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+            <span className="truncate">{t('repoConfig.openAction')}</span>
+          </button>
+        )}
 
         <Divider />
 
@@ -384,6 +462,9 @@ export function OverviewContextMenu({
 
   const renderGroupItems = (target: RepoGroupRecord) => {
     const { canMoveUp, canMoveDown } = canStepMoveGroup(groups, target.id)
+    const hasGroupRepos = repos.some(
+      (repo) => repo.pinnedAt === null && repo.groupId === target.id,
+    )
     const commitMove = (delta: -1 | 1) => {
       const res = stepMoveGroup(groups, target.id, delta)
       if (!res.changed) return
@@ -392,6 +473,21 @@ export function OverviewContextMenu({
 
     return (
       <>
+        {onPushGroup && (
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!hasGroupRepos}
+            className={ITEM_CLASS}
+            onClick={() => {
+              onClose(false)
+              onPushGroup(target)
+            }}
+          >
+            <Upload aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+            <span className="truncate">{t('overview.pushGroup')}</span>
+          </button>
+        )}
         <button
           type="button"
           role="menuitem"

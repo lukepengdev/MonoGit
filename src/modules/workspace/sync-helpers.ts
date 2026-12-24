@@ -1,7 +1,15 @@
 import type { MessageKey, TranslationParams } from '@/lib/i18n'
-import type { BranchInfo, RemoteInfo } from '@/lib/tauri'
+import type { BranchInfo, PullStrategy, RemoteInfo } from '@/lib/tauri'
+import { isProtectedBranchName, isProtectedPushBranch } from './rebase-helpers'
 
 export type SyncAction = 'fetch' | 'pull' | 'push'
+
+export interface SyncConfirmOptions {
+  pullStrategy?: PullStrategy
+  pullAutostash?: boolean
+  rememberPullStrategy?: boolean
+  forceWithLease?: boolean
+}
 
 export interface SyncContext {
   repoName: string
@@ -41,6 +49,218 @@ export interface PushSelectionSummary {
   primaryText: string
   secondaryText: string | null
   warning: string | null
+}
+
+export const PUSH_REMOTES_KV_KEY = 'workspace.pushRemotesByRepo'
+export const PULL_STRATEGY_KV_KEY = 'workspace.pullStrategyByRepo'
+
+function isPullStrategy(value: unknown): value is PullStrategy {
+  return value === 'merge' || value === 'rebase' || value === 'ff-only'
+}
+
+export function parsePullStrategyMap(
+  raw: string | null | undefined,
+): Record<string, PullStrategy> {
+  if (!raw) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+    const result: Record<string, PullStrategy> = {}
+    for (const [repoKey, value] of Object.entries(
+      parsed as Readonly<Record<string, unknown>>,
+    )) {
+      const cleanKey = repoKey.trim()
+      if (cleanKey && isPullStrategy(value)) {
+        result[cleanKey] = value
+      }
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+export function serializePullStrategyMap(
+  map: Readonly<Record<string, PullStrategy>>,
+): string {
+  const normalized: Record<string, PullStrategy> = {}
+  for (const [repoKey, value] of Object.entries(map)) {
+    const cleanKey = repoKey.trim()
+    if (cleanKey && isPullStrategy(value)) {
+      normalized[cleanKey] = value
+    }
+  }
+  return JSON.stringify(normalized)
+}
+
+export function buildPullCommandPreview(
+  strategy: PullStrategy,
+  autostash: boolean,
+): string {
+  const base =
+    strategy === 'rebase'
+      ? 'git pull --rebase'
+      : strategy === 'ff-only'
+        ? 'git pull --ff-only'
+        : 'git pull'
+  return autostash ? `${base} --autostash` : base
+}
+
+/** 判断本地分支与上游是否已分叉（同时存在领先与落后提交）。 */
+export function isBranchDiverged(
+  branch: Pick<BranchInfo, 'ahead' | 'behind'>,
+): boolean {
+  return branch.ahead > 0 && branch.behind > 0
+}
+
+export interface ForcePushGuardState {
+  divergedBranches: BranchInfo[]
+  protectedBranches: BranchInfo[]
+  hasDiverged: boolean
+  showForceOption: boolean
+  effectiveForceWithLease: boolean
+  blockedByProtected: boolean
+}
+
+/** 计算多分支推送场景下的安全强推（--force-with-lease）展示与受保护主分支阻断状态。 */
+export function getForcePushGuardState(params: {
+  selectedBranches: readonly BranchInfo[]
+  forceWithLease: boolean
+}): ForcePushGuardState {
+  const divergedBranches = params.selectedBranches.filter(isBranchDiverged)
+  const hasDiverged = divergedBranches.length > 0
+  const showForceOption = hasDiverged
+  const effectiveForceWithLease = showForceOption && params.forceWithLease
+  const protectedBranches = params.selectedBranches.filter(isProtectedPushBranch)
+  const blockedByProtected = effectiveForceWithLease && protectedBranches.length > 0
+  return {
+    divergedBranches,
+    protectedBranches,
+    hasDiverged,
+    showForceOption,
+    effectiveForceWithLease,
+    blockedByProtected,
+  }
+}
+
+/** 计算单分支回退推送模式下的安全强推状态（当本地分支列表不可用时使用）。 */
+export function getSinglePushForceGuardState(params: {
+  context: Pick<SyncContext, 'branch' | 'upstream' | 'ahead' | 'behind' | 'isDetached'> | null
+  forceWithLease: boolean
+}): {
+  showForceOption: boolean
+  effectiveForceWithLease: boolean
+  blockedByProtected: boolean
+  protectedName: string | null
+} {
+  const ctx = params.context
+  if (!ctx) {
+    return {
+      showForceOption: false,
+      effectiveForceWithLease: false,
+      blockedByProtected: false,
+      protectedName: null,
+    }
+  }
+  const showForceOption = ctx.ahead > 0 && ctx.behind > 0
+  const effectiveForceWithLease = showForceOption && params.forceWithLease
+  const upstreamRemoteBranch =
+    ctx.upstream && ctx.upstream.includes('/')
+      ? ctx.upstream.slice(ctx.upstream.indexOf('/') + 1)
+      : null
+  const protectedName =
+    !ctx.isDetached && isProtectedBranchName(ctx.branch)
+      ? ctx.branch.trim()
+      : isProtectedBranchName(upstreamRemoteBranch)
+        ? (upstreamRemoteBranch ?? '').trim()
+        : null
+  return {
+    showForceOption,
+    effectiveForceWithLease,
+    blockedByProtected: effectiveForceWithLease && protectedName !== null,
+    protectedName,
+  }
+}
+
+function normalizePushRemotesMap(
+  input: Readonly<Record<string, unknown>>,
+): Record<string, string[]> {
+  const result: Record<string, string[]> = {}
+  for (const [repoKey, value] of Object.entries(input)) {
+    const cleanKey = repoKey.trim()
+    if (!cleanKey || !Array.isArray(value)) continue
+    const seen = new Set<string>()
+    const list: string[] = []
+    for (const item of value) {
+      if (typeof item !== 'string') continue
+      const trimmed = item.trim()
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed)
+        list.push(trimmed)
+      }
+    }
+    if (list.length > 0) {
+      result[cleanKey] = list
+    }
+  }
+  return result
+}
+
+export function parsePushRemotesMap(
+  raw: string | null | undefined,
+): Record<string, string[]> {
+  if (!raw) return {}
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+    return normalizePushRemotesMap(parsed as Readonly<Record<string, unknown>>)
+  } catch {
+    return {}
+  }
+}
+
+export function serializePushRemotesMap(
+  map: Readonly<Record<string, readonly string[]>>,
+): string {
+  return JSON.stringify(normalizePushRemotesMap(map))
+}
+
+/** 按当前远端列表解析默认勾选的目标远端（优先恢复记忆集合，缺失时回退至默认主远端）。 */
+export function resolveDefaultSelectedPushRemotes(
+  remotes: readonly Pick<RemoteInfo, 'name' | 'isDefault'>[],
+  savedNames?: readonly string[],
+): string[] {
+  if (remotes.length === 0) return []
+  if (savedNames && savedNames.length > 0) {
+    const savedSet = new Set(savedNames.map((name) => name.trim()).filter(Boolean))
+    const matched = remotes
+      .map((remote) => remote.name)
+      .filter((name) => savedSet.has(name))
+    if (matched.length > 0) {
+      return matched
+    }
+  }
+  const primary = remotes.find((remote) => remote.isDefault) ?? remotes[0]
+  return primary ? [primary.name] : []
+}
+
+/** 切换目标远端勾选态并始终按配置列表顺序规范化输出。 */
+export function togglePushRemoteSelection(
+  remotes: readonly Pick<RemoteInfo, 'name'>[],
+  current: readonly string[],
+  targetName: string,
+): string[] {
+  const next = new Set(current)
+  if (next.has(targetName)) {
+    next.delete(targetName)
+  } else {
+    next.add(targetName)
+  }
+  return remotes.map((remote) => remote.name).filter((name) => next.has(name))
 }
 
 export function formatRepoDisplay(ctx: SyncContext): string {
@@ -343,6 +563,7 @@ export function hasNonDefaultUpstreamDisplay(
 export function buildPushSelectionSummary(
   selectedBranches: readonly BranchInfo[],
   t: SyncTranslateFn,
+  selectedRemotes?: readonly string[],
 ): PushSelectionSummary {
   if (selectedBranches.length === 0) {
     return {
@@ -352,14 +573,28 @@ export function buildPushSelectionSummary(
     }
   }
 
+  const normalizedRemotes = (selectedRemotes ?? [])
+    .map((remote) => remote.trim())
+    .filter(Boolean)
+
   if (selectedBranches.length === 1) {
     const branch = selectedBranches[0]
-    const primaryText = branch.upstream
-      ? t('sync.confirm.pushTargetUpstream', {
+    const useExplicitRemotes =
+      normalizedRemotes.length > 1 ||
+      (normalizedRemotes.length === 1 &&
+        (!branch.upstream || !branch.upstream.startsWith(`${normalizedRemotes[0]}/`)))
+
+    const primaryText = useExplicitRemotes
+      ? t('sync.push.singleBranchToRemotes', {
           branch: branch.name,
-          upstream: branch.upstream,
+          remotes: normalizedRemotes.join(' · '),
         })
-      : t('sync.confirm.pushTargetPublish', { branch: branch.name })
+      : branch.upstream
+        ? t('sync.confirm.pushTargetUpstream', {
+            branch: branch.name,
+            upstream: branch.upstream,
+          })
+        : t('sync.confirm.pushTargetPublish', { branch: branch.name })
 
     const secondaryText = !branch.upstream
       ? t('sync.confirm.pushCommitsPublish')
@@ -425,8 +660,14 @@ export function buildPushSelectionSummary(
     })
   }
 
+  const remotesDisplay = normalizedRemotes.join(' · ')
   return {
-    primaryText: t('sync.push.multiSummary', { count: selectedBranches.length }),
+    primaryText: remotesDisplay
+      ? t('sync.push.multiSummaryToRemotes', {
+          count: selectedBranches.length,
+          remotes: remotesDisplay,
+        })
+      : t('sync.push.multiSummary', { count: selectedBranches.length }),
     secondaryText: secondaryParts.join(' · '),
     warning,
   }

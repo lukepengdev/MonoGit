@@ -59,6 +59,8 @@ export interface UseSidebarRepoDndOptions {
   treeRef: RefObject<HTMLDivElement | null>
   /** 边缘自动滚动的滚动容器 */
   scrollViewportRef: RefObject<HTMLElement | null>
+  /** 仓库拖放排序判定轴：网格视图按水平中线，列表视图按垂直中线 */
+  repoDropAxis?: 'horizontal' | 'vertical'
   disabled?: boolean
   onBeforeDragStart?: () => void
   onAutoExpandGroup: (groupId: string) => void
@@ -82,6 +84,7 @@ export function useSidebarRepoDnd({
   groups,
   treeRef,
   scrollViewportRef,
+  repoDropAxis = 'horizontal',
   disabled = false,
   onBeforeDragStart,
   onAutoExpandGroup,
@@ -97,6 +100,7 @@ export function useSidebarRepoDnd({
 
   const latestRef = useRef({
     groups,
+    repoDropAxis,
     disabled,
     onBeforeDragStart,
     onAutoExpandGroup,
@@ -106,6 +110,7 @@ export function useSidebarRepoDnd({
   })
   latestRef.current = {
     groups,
+    repoDropAxis,
     disabled,
     onBeforeDragStart,
     onAutoExpandGroup,
@@ -133,10 +138,14 @@ export function useSidebarRepoDnd({
           if (!rid || rid === draggedId) continue
           const rect = node.getBoundingClientRect()
           if (isPointInRect(clientX, clientY, rect)) {
+            const isBefore =
+              latestRef.current.repoDropAxis === 'vertical'
+                ? clientY < rect.top + rect.height / 2
+                : clientX < rect.left + rect.width / 2
             return {
               type: 'repo',
               repoId: rid,
-              position: clientX < rect.left + rect.width / 2 ? 'before' : 'after',
+              position: isBefore ? 'before' : 'after',
             }
           }
         }

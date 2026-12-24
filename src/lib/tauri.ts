@@ -4,7 +4,7 @@ import {
   readText as readClipboardTextPlugin,
   writeText as writeClipboardText,
 } from '@tauri-apps/plugin-clipboard-manager'
-import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener'
 import { t } from '@/lib/i18n/locales'
 import type { Locale } from '@/lib/i18n/types'
@@ -61,10 +61,61 @@ export interface StatusFile {
   origPath: string | null
   status: string
   staged: boolean
+  /** 增删行数（二进制、冲突或超大未跟踪文件为 null） */
+  additions?: number | null
+  deletions?: number | null
   /** 内容标识（图片预览缓存使用）：HEAD / 暂存区对象哈希与工作区文件戳 */
   headOid?: string | null
   indexOid?: string | null
   worktreeStamp?: string | null
+}
+
+export type InProgressOpKind = 'merge' | 'cherry-pick' | 'revert' | 'rebase'
+
+export interface RebaseProgress {
+  currentStep: number
+  totalSteps: number
+  onto: string
+  branchName: string | null
+  currentCommit: string | null
+  currentSubject: string | null
+}
+
+export interface InProgressOperation {
+  kind: InProgressOpKind
+  head: string
+  message: string | null
+  rebaseProgress?: RebaseProgress | null
+}
+
+export interface RebasePreview {
+  ontoRef: string
+  ontoHash: string
+  ontoShortHash: string
+  ontoSubject: string
+  currentBranch: string
+  currentHeadShortHash: string
+  isDetached: boolean
+  isSameAsHead: boolean
+  isAlreadyAncestor: boolean
+  commitsToReplay: number
+  pushedCommitsCount: number
+  ontoAheadCount: number
+  dirtyCount: number
+  isProtectedBranch: boolean
+}
+
+export type PullStrategy = 'merge' | 'rebase' | 'ff-only'
+
+export interface HeadCommitInfo {
+  hash: string
+  shortHash: string
+  subject: string
+  body: string
+  parentCount: number
+  isMerge: boolean
+  isPushed: boolean
+  timestamp?: number | null
 }
 
 export interface RepoStatus {
@@ -74,11 +125,43 @@ export interface RepoStatus {
   isMerging: boolean
   mergeHead: string | null
   mergeMessage: string | null
+  inProgressOp?: InProgressOperation | null
+  headCommit?: HeadCommitInfo | null
   upstream: string | null
   ahead: number
   behind: number
   staged: StatusFile[]
   unstaged: StatusFile[]
+}
+
+export interface UndoCommitResult {
+  undoneHash: string
+  undoneShortHash: string
+  message: string
+  wasRootCommit: boolean
+}
+
+export type ResetMode = 'soft' | 'mixed' | 'hard'
+
+export interface ResetPreview {
+  targetHash: string
+  targetShortHash: string
+  targetSubject: string
+  currentBranch: string
+  currentHeadShortHash: string
+  isSameAsHead: boolean
+  isTargetAncestor: boolean
+  commitsToRewind: number
+  pushedCommitsCount: number
+  dirtyCount: number
+}
+
+export interface CommitOpResult {
+  action: string
+  summary: string
+  hasConflicts: boolean
+  conflictedFiles: string[]
+  pendingCommit: boolean
 }
 
 export type DiffLineKind = 'context' | 'add' | 'delete' | 'noNewline'
@@ -113,6 +196,16 @@ export interface FileDiff {
   deletions: number
   fileHeader: string
   hunks: DiffHunk[]
+  oldMode?: string
+  newMode?: string
+  eolChange?: 'lf-to-crlf' | 'crlf-to-lf'
+}
+
+export interface FileLinesRangeResult {
+  lines: string[]
+  totalLines: number
+  startLine: number
+  endLine: number
 }
 
 export interface CommitResult {
@@ -147,12 +240,182 @@ export interface CommitSummary {
   subject: string
   body: string
   refs: CommitRef[]
+  signatureStatus?: string | null
+  signatureSigner?: string | null
+  signatureKey?: string | null
+}
+
+export interface ReflogEntry {
+  index: number
+  selector: string
+  hash: string
+  shortHash: string
+  action: string
+  rawAction: string
+  message: string
+  commitSubject: string
+  authorName: string
+  authorEmail: string
+  authoredAt: number
+  recordedAt: number
+  isCurrentHead: boolean
+  isOrphaned: boolean
+}
+
+export interface ReflogPage {
+  targetRef: string
+  entries: ReflogEntry[]
+  hasMore: boolean
+  nextSkip: number
+}
+
+export interface ConfigValueDetail {
+  local: string | null
+  global: string | null
+  effective: string | null
+  source: 'local' | 'global' | 'system' | 'unset'
+}
+
+export interface RepoGitConfig {
+  userName: ConfigValueDetail
+  userEmail: ConfigValueDetail
+  pullRebase: ConfigValueDetail
+  coreAutocrlf: ConfigValueDetail
+  commitGpgsign: ConfigValueDetail
+  gpgFormat: ConfigValueDetail
+  userSigningkey: ConfigValueDetail
+}
+
+export interface UpdateRepoGitConfigRequest {
+  scope: 'local' | 'global'
+  userName?: string | null
+  userEmail?: string | null
+  pullRebase?: string | null
+  coreAutocrlf?: string | null
+  commitGpgsign?: string | null
+}
+
+export type RawDiffScope =
+  | 'working-file'
+  | 'staged-file'
+  | 'working-all'
+  | 'staged-all'
+  | 'all-changes'
+  | 'commit'
+
+export interface PatchExportResult {
+  outputPath: string
+  byteSize: number
+}
+
+export interface PatchPreviewFile {
+  path: string
+  additions: number | null
+  deletions: number | null
+}
+
+export interface PatchPreviewResult {
+  patchPath: string
+  byteSize: number
+  isMailboxPatch: boolean
+  canApplyCleanly: boolean
+  checkError: string | null
+  files: PatchPreviewFile[]
+}
+
+export interface PatchApplyResult {
+  applied: boolean
+  hasConflicts: boolean
+  summary: string
+}
+
+export interface CommitErrorPayload {
+  exitCode: number | null
+  summary: string
+  stdout: string
+  stderr: string
+  isHookError: boolean
+  canBypassWithNoVerify: boolean
+}
+
+export type CompareMode = 'three-dot' | 'two-dot'
+
+export interface CompareSummary {
+  baseRef: string
+  headRef: string
+  mode: CompareMode
+  baseShortHash: string
+  headShortHash: string
+  mergeBaseHash: string | null
+  mergeBaseShortHash: string | null
+  commits: CommitSummary[]
+  commitsTruncated: boolean
+  files: CommitFileChange[]
 }
 
 export interface CommitLogPage {
   commits: CommitSummary[]
   hasMore: boolean
   nextSkip: number
+}
+
+export type LogSearchMode = 'all' | 'subject' | 'author' | 'path' | 'pickaxe'
+
+export interface FileHistoryEntry {
+  hash: string
+  shortHash: string
+  parents: string[]
+  authorName: string
+  authorEmail: string
+  authoredAt: number
+  subject: string
+  body: string
+  refs: CommitRef[]
+  pathAtCommit: string
+  origPath: string | null
+  status: string
+  additions: number | null
+  deletions: number | null
+}
+
+export interface FileHistoryPage {
+  entries: FileHistoryEntry[]
+  hasMore: boolean
+  nextSkip: number
+}
+
+export interface FileSnapshotResult {
+  hash: string
+  filePath: string
+  content: string
+  lineCount: number
+  byteSize: number
+  isBinary: boolean
+  tooLarge: boolean
+  notFound: boolean
+}
+
+export interface BlameLine {
+  lineNumber: number
+  content: string
+  commitHash: string
+  shortHash: string
+  author: string
+  authorEmail: string
+  authoredAt: number
+  summary: string
+  isUncommitted: boolean
+  previousCommit: string | null
+  previousFilename: string | null
+}
+
+export interface FileBlameResult {
+  filePath: string
+  rev: string | null
+  lines: BlameLine[]
+  isBinary: boolean
+  tooLarge: boolean
+  byteSize: number
 }
 
 export interface CommitFileChange {
@@ -203,6 +466,59 @@ export interface MergePreview {
 
 export type ConflictResolution = 'ours' | 'theirs' | 'mark-resolved'
 
+export interface ConflictContextSegment {
+  kind: 'context'
+  startLine: number
+  endLine: number
+  lines: string[]
+}
+
+export interface ConflictBlockSegment {
+  kind: 'conflict'
+  id: number
+  startLine: number
+  endLine: number
+  oursLabel: string
+  baseLabel: string | null
+  theirsLabel: string
+  oursLines: string[]
+  baseLines: string[] | null
+  theirsLines: string[]
+}
+
+export type ConflictSegment = ConflictContextSegment | ConflictBlockSegment
+
+export interface ConflictFileData {
+  path: string
+  exists: boolean
+  isBinary: boolean
+  tooLarge: boolean
+  byteSize: number
+  lineEnding: string
+  trailingNewline: boolean
+  hasConflictMarkers: boolean
+  hasMalformedMarkers: boolean
+  conflictCount: number
+  totalLines: number
+  oursLabel: string | null
+  theirsLabel: string | null
+  segments: ConflictSegment[]
+}
+
+export interface ExternalToolInfo {
+  id: string
+  name: string
+  kind: 'editor' | 'terminal'
+  available: boolean
+  commandPreview: string
+  executablePath: string | null
+}
+
+export interface DetectedExternalTools {
+  editors: ExternalToolInfo[]
+  terminals: ExternalToolInfo[]
+}
+
 export type WorktreeAgent = 'main' | 'codex' | 'antigravity' | 'claude' | 'cursor' | 'linked'
 export type WorktreeAddMode = 'new-branch' | 'existing-branch' | 'detach'
 
@@ -247,9 +563,31 @@ export interface PushBranchesResult {
 export interface StashEntry {
   index: number
   reference: string
+  hash: string
+  shortHash: string
   message: string
   branch: string
   createdAt: number
+}
+
+export interface StashFileChange extends CommitFileChange {
+  isUntracked: boolean
+}
+
+export type StashPushMode = 'all' | 'keep-index' | 'staged'
+
+export interface StashPushOptions {
+  message?: string
+  includeUntracked?: boolean
+  mode?: StashPushMode
+  paths?: string[]
+}
+
+export interface StashApplyResult {
+  reference: string
+  conflicts: boolean
+  dropped: boolean
+  summary: string
 }
 
 export interface RepoChangedEvent {
@@ -261,6 +599,7 @@ export interface RepoStatusSummary {
   path: string
   branch: string | null
   isDetached: boolean
+  upstream: string | null
   ahead: number
   behind: number
   changeCount: number
@@ -722,6 +1061,8 @@ export async function repoStatus(path: string): Promise<RepoStatus> {
       isMerging: false,
       mergeHead: null,
       mergeMessage: null,
+      inProgressOp: null,
+      headCommit: null,
       upstream: null,
       ahead: 0,
       behind: 0,
@@ -739,6 +1080,7 @@ export async function repoStatusSummary(paths: string[]): Promise<RepoStatusSumm
       path,
       branch: null,
       isDetached: false,
+      upstream: null,
       ahead: 0,
       behind: 0,
       changeCount: 0,
@@ -755,6 +1097,7 @@ export async function repoDiffFile(
   filePath: string,
   staged: boolean,
   isUntracked: boolean,
+  ignoreWhitespace = false,
 ): Promise<FileDiff> {
   if (!isTauriRuntime()) {
     return {
@@ -776,6 +1119,7 @@ export async function repoDiffFile(
     filePath,
     staged,
     isUntracked,
+    ignoreWhitespace,
   })
 }
 
@@ -784,7 +1128,43 @@ export async function repoStage(path: string, paths: string[]): Promise<void> {
   await invoke<void>('repo_stage', { path, paths })
 }
 
-export type FileBlobSource = 'worktree' | 'index' | 'head' | 'commit' | 'parent'
+export type FileBlobSource =
+  | 'worktree'
+  | 'index'
+  | 'head'
+  | 'commit'
+  | 'parent'
+  | 'ref'
+  | 'stash'
+  | 'stash-parent'
+  | 'stash-untracked'
+
+/** 读取指定来源的文本文件区间行（1-indexed 闭区间，单次最多 200 行） */
+export async function repoFileLinesRange(
+  path: string,
+  filePath: string,
+  source: FileBlobSource,
+  startLine: number,
+  endLine: number,
+  hash?: string | null,
+): Promise<FileLinesRangeResult> {
+  if (!isTauriRuntime()) {
+    return {
+      lines: [],
+      totalLines: 0,
+      startLine: 1,
+      endLine: 0,
+    }
+  }
+  return invoke<FileLinesRangeResult>('repo_file_lines_range', {
+    path,
+    filePath,
+    source,
+    hash: hash ?? null,
+    startLine,
+    endLine,
+  })
+}
 
 /** 读取指定来源的文件原始字节（图片预览）；commit / parent 来源需携带提交哈希 */
 export async function repoFileBlob(
@@ -837,11 +1217,243 @@ export async function repoApplyHunk(
   })
 }
 
-export async function repoCommit(path: string, message: string): Promise<CommitResult> {
+export async function repoCommit(
+  path: string,
+  message: string,
+  noVerify = false,
+): Promise<CommitResult> {
   if (!isTauriRuntime()) {
     return { hash: 'preview', branch: 'main' }
   }
-  return invoke<CommitResult>('repo_commit', { path, message })
+  return invoke<CommitResult>('repo_commit', { path, message, noVerify })
+}
+
+export async function repoCommitAmend(
+  path: string,
+  message: string,
+  noVerify = false,
+): Promise<CommitResult> {
+  if (!isTauriRuntime()) {
+    return { hash: 'preview', branch: 'main' }
+  }
+  return invoke<CommitResult>('repo_commit_amend', { path, message, noVerify })
+}
+
+export async function repoReflog(
+  path: string,
+  targetRef: string | null,
+  skip: number,
+  limit = 100,
+): Promise<ReflogPage> {
+  if (!isTauriRuntime()) {
+    return {
+      targetRef: targetRef ?? 'HEAD',
+      entries: [],
+      hasMore: false,
+      nextSkip: 0,
+    }
+  }
+  return invoke<ReflogPage>('repo_reflog', { path, targetRef, skip, limit })
+}
+
+export async function repoGitConfigGet(path: string): Promise<RepoGitConfig> {
+  if (!isTauriRuntime()) {
+    const empty: ConfigValueDetail = {
+      local: null,
+      global: null,
+      effective: null,
+      source: 'unset',
+    }
+    return {
+      userName: empty,
+      userEmail: empty,
+      pullRebase: empty,
+      coreAutocrlf: empty,
+      commitGpgsign: empty,
+      gpgFormat: empty,
+      userSigningkey: empty,
+    }
+  }
+  return invoke<RepoGitConfig>('repo_git_config_get', { path })
+}
+
+export async function repoGitConfigSet(
+  path: string,
+  request: UpdateRepoGitConfigRequest,
+): Promise<RepoGitConfig> {
+  if (!isTauriRuntime()) {
+    return repoGitConfigGet(path)
+  }
+  return invoke<RepoGitConfig>('repo_git_config_set', { path, request })
+}
+
+export async function repoGetRawDiff(
+  path: string,
+  scope: RawDiffScope,
+  filePath?: string | null,
+  hash?: string | null,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return ''
+  }
+  return invoke<string>('repo_get_raw_diff', {
+    path,
+    scope,
+    filePath: filePath ?? null,
+    hash: hash ?? null,
+  })
+}
+
+export async function repoExportPatch(
+  path: string,
+  outputPath: string,
+  scope: RawDiffScope,
+  filePath?: string | null,
+  hash?: string | null,
+): Promise<PatchExportResult> {
+  if (!isTauriRuntime()) {
+    return { outputPath, byteSize: 0 }
+  }
+  return invoke<PatchExportResult>('repo_export_patch', {
+    path,
+    outputPath,
+    scope,
+    filePath: filePath ?? null,
+    hash: hash ?? null,
+  })
+}
+
+export async function repoApplyPatchPreview(
+  path: string,
+  patchPath: string,
+): Promise<PatchPreviewResult> {
+  if (!isTauriRuntime()) {
+    return {
+      patchPath,
+      byteSize: 0,
+      isMailboxPatch: false,
+      canApplyCleanly: false,
+      checkError: null,
+      files: [],
+    }
+  }
+  return invoke<PatchPreviewResult>('repo_apply_patch_preview', { path, patchPath })
+}
+
+export async function repoApplyPatch(
+  path: string,
+  patchPath: string,
+  threeWay = false,
+  reverse = false,
+): Promise<PatchApplyResult> {
+  if (!isTauriRuntime()) {
+    return { applied: false, hasConflicts: false, summary: '' }
+  }
+  return invoke<PatchApplyResult>('repo_apply_patch', {
+    path,
+    patchPath,
+    threeWay,
+    reverse,
+  })
+}
+
+export async function repoUndoLastCommit(path: string): Promise<UndoCommitResult> {
+  if (!isTauriRuntime()) {
+    return {
+      undoneHash: 'preview',
+      undoneShortHash: 'preview',
+      message: '',
+      wasRootCommit: false,
+    }
+  }
+  return invoke<UndoCommitResult>('repo_undo_last_commit', { path })
+}
+
+export async function repoResetPreview(
+  path: string,
+  targetHash: string,
+): Promise<ResetPreview> {
+  if (!isTauriRuntime()) {
+    return {
+      targetHash,
+      targetShortHash: targetHash.slice(0, 7),
+      targetSubject: '',
+      currentBranch: 'main',
+      currentHeadShortHash: 'preview',
+      isSameAsHead: false,
+      isTargetAncestor: true,
+      commitsToRewind: 0,
+      pushedCommitsCount: 0,
+      dirtyCount: 0,
+    }
+  }
+  return invoke<ResetPreview>('repo_reset_preview', { path, targetHash })
+}
+
+export async function repoReset(
+  path: string,
+  targetHash: string,
+  mode: ResetMode,
+): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { action: 'reset', summary: '' }
+  }
+  return invoke<SyncResult>('repo_reset', { path, targetHash, mode })
+}
+
+export async function repoRevert(
+  path: string,
+  hash: string,
+  options?: { mainline?: number | null; noCommit?: boolean },
+): Promise<CommitOpResult> {
+  if (!isTauriRuntime()) {
+    return {
+      action: 'revert',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: Boolean(options?.noCommit),
+    }
+  }
+  return invoke<CommitOpResult>('repo_revert', {
+    path,
+    hash,
+    mainline: options?.mainline ?? null,
+    noCommit: options?.noCommit ?? false,
+  })
+}
+
+export async function repoRevertAbort(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_revert_abort', { path })
+}
+
+export async function repoCherryPick(
+  path: string,
+  hash: string,
+  options?: { mainline?: number | null; noCommit?: boolean; appendOrigin?: boolean },
+): Promise<CommitOpResult> {
+  if (!isTauriRuntime()) {
+    return {
+      action: 'cherry-pick',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: Boolean(options?.noCommit),
+    }
+  }
+  return invoke<CommitOpResult>('repo_cherry_pick', {
+    path,
+    hash,
+    mainline: options?.mainline ?? null,
+    noCommit: options?.noCommit ?? false,
+    appendOrigin: options?.appendOrigin ?? false,
+  })
+}
+
+export async function repoCherryPickAbort(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_cherry_pick_abort', { path })
 }
 
 export async function repoLogPage(
@@ -861,6 +1473,113 @@ export async function repoLogPage(
   })
 }
 
+export interface RepoLogSearchOptions {
+  query: string
+  mode: LogSearchMode
+  sinceDays?: number | null
+  hideMerges?: boolean
+  currentOnly?: boolean
+  skip?: number
+  limit?: number
+}
+
+export async function repoLogSearch(
+  path: string,
+  options: RepoLogSearchOptions,
+): Promise<CommitLogPage> {
+  const skip = options.skip ?? 0
+  const limit = options.limit ?? 100
+  if (!isTauriRuntime()) {
+    return { commits: [], hasMore: false, nextSkip: skip }
+  }
+  return invoke<CommitLogPage>('repo_log_search', {
+    path,
+    query: options.query,
+    mode: options.mode,
+    sinceDays: options.sinceDays ?? null,
+    hideMerges: options.hideMerges ?? false,
+    currentOnly: options.currentOnly ?? false,
+    skip,
+    limit,
+  })
+}
+
+export async function repoFileHistory(
+  path: string,
+  filePath: string,
+  skip = 0,
+  limit = 100,
+): Promise<FileHistoryPage> {
+  if (!isTauriRuntime()) {
+    return { entries: [], hasMore: false, nextSkip: skip }
+  }
+  return invoke<FileHistoryPage>('repo_file_history', {
+    path,
+    filePath,
+    skip,
+    limit,
+  })
+}
+
+export async function repoFileAtCommit(
+  path: string,
+  hash: string,
+  filePath: string,
+): Promise<FileSnapshotResult> {
+  if (!isTauriRuntime()) {
+    return {
+      hash,
+      filePath,
+      content: '',
+      lineCount: 0,
+      byteSize: 0,
+      isBinary: false,
+      tooLarge: false,
+      notFound: false,
+    }
+  }
+  return invoke<FileSnapshotResult>('repo_file_at_commit', {
+    path,
+    hash,
+    filePath,
+  })
+}
+
+export async function repoRestoreFileFromCommit(
+  path: string,
+  hash: string,
+  filePath: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_restore_file_from_commit', {
+    path,
+    hash,
+    filePath,
+  })
+}
+
+export async function repoFileBlame(
+  path: string,
+  filePath: string,
+  rev?: string | null,
+): Promise<FileBlameResult> {
+  if (!isTauriRuntime()) {
+    return {
+      filePath,
+      rev: rev ?? null,
+      lines: [],
+      isBinary: false,
+      tooLarge: false,
+      byteSize: 0,
+    }
+  }
+  return invoke<FileBlameResult>('repo_file_blame', {
+    path,
+    filePath,
+    rev: rev ?? null,
+  })
+}
+
 export async function repoCommitFiles(
   path: string,
   hash: string,
@@ -875,6 +1594,7 @@ export async function repoCommitDiffFile(
   path: string,
   hash: string,
   filePath: string,
+  ignoreWhitespace = false,
 ): Promise<FileDiff> {
   if (!isTauriRuntime()) {
     return {
@@ -891,7 +1611,75 @@ export async function repoCommitDiffFile(
       hunks: [],
     }
   }
-  return invoke<FileDiff>('repo_commit_diff_file', { path, hash, filePath })
+  return invoke<FileDiff>('repo_commit_diff_file', {
+    path,
+    hash,
+    filePath,
+    ignoreWhitespace,
+  })
+}
+
+export async function repoCompareSummary(
+  path: string,
+  baseRef: string,
+  headRef: string,
+  mode: CompareMode = 'three-dot',
+): Promise<CompareSummary> {
+  if (!isTauriRuntime()) {
+    return {
+      baseRef,
+      headRef,
+      mode,
+      baseShortHash: '0000000',
+      headShortHash: '0000000',
+      mergeBaseHash: null,
+      mergeBaseShortHash: null,
+      commits: [],
+      commitsTruncated: false,
+      files: [],
+    }
+  }
+  return invoke<CompareSummary>('repo_compare_summary', {
+    path,
+    baseRef,
+    headRef,
+    mode,
+  })
+}
+
+export async function repoCompareDiffFile(
+  path: string,
+  baseRef: string,
+  headRef: string,
+  filePath: string,
+  mode: CompareMode = 'three-dot',
+  origPath?: string | null,
+  ignoreWhitespace = false,
+): Promise<FileDiff> {
+  if (!isTauriRuntime()) {
+    return {
+      path: filePath,
+      origPath: origPath ?? null,
+      staged: false,
+      isUntracked: false,
+      isBinary: false,
+      tooLarge: false,
+      byteSize: 0,
+      additions: 0,
+      deletions: 0,
+      fileHeader: '',
+      hunks: [],
+    }
+  }
+  return invoke<FileDiff>('repo_compare_diff_file', {
+    path,
+    baseRef,
+    headRef,
+    filePath,
+    mode,
+    origPath: origPath ?? null,
+    ignoreWhitespace,
+  })
 }
 
 export async function repoBranches(path: string): Promise<BranchInfo[]> {
@@ -998,7 +1786,7 @@ export async function repoPushBranch(
 export async function repoPushBranches(
   path: string,
   branches: string[],
-  auth?: RemoteAuthInput | null,
+  options?: RepoPushOptions,
 ): Promise<PushBranchesResult> {
   if (!isTauriRuntime()) {
     return { action: 'push', pushed: [...branches], upToDate: [], failed: [], summary: '' }
@@ -1006,7 +1794,10 @@ export async function repoPushBranches(
   return invoke<PushBranchesResult>('repo_push_branches', {
     path,
     branches,
-    auth: auth ?? null,
+    remote: options?.remote ?? null,
+    setUpstream: options?.setUpstream ?? null,
+    forceWithLease: options?.forceWithLease ?? null,
+    auth: options?.auth ?? null,
   })
 }
 
@@ -1079,9 +1870,200 @@ export async function repoResolveConflict(
   await invoke<void>('repo_resolve_conflict', { path, filePath, resolution })
 }
 
+export async function repoReadConflictBlocks(
+  path: string,
+  filePath: string,
+): Promise<ConflictFileData> {
+  if (!isTauriRuntime()) {
+    return {
+      path: filePath,
+      exists: false,
+      isBinary: false,
+      tooLarge: false,
+      byteSize: 0,
+      lineEnding: '\n',
+      trailingNewline: true,
+      hasConflictMarkers: false,
+      hasMalformedMarkers: false,
+      conflictCount: 0,
+      totalLines: 0,
+      oursLabel: null,
+      theirsLabel: null,
+      segments: [],
+    }
+  }
+  return invoke<ConflictFileData>('repo_read_conflict_blocks', { path, filePath })
+}
+
+export async function repoWriteResolvedFile(
+  path: string,
+  filePath: string,
+  content: string,
+  stageAfter: boolean,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_write_resolved_file', {
+    path,
+    filePath,
+    content,
+    stageAfter,
+  })
+}
+
+export async function detectExternalTools(): Promise<DetectedExternalTools> {
+  if (!isTauriRuntime()) {
+    return {
+      editors: [
+        {
+          id: 'cursor',
+          name: 'Cursor',
+          kind: 'editor',
+          available: true,
+          commandPreview: 'cursor --goto {file}:{line}',
+          executablePath: null,
+        },
+        {
+          id: 'vscode',
+          name: 'VS Code',
+          kind: 'editor',
+          available: true,
+          commandPreview: 'code --goto {file}:{line}',
+          executablePath: null,
+        },
+        {
+          id: 'system',
+          name: 'System Default',
+          kind: 'editor',
+          available: true,
+          commandPreview: 'open {file}',
+          executablePath: null,
+        },
+      ],
+      terminals: [
+        {
+          id: 'iterm2',
+          name: 'iTerm2',
+          kind: 'terminal',
+          available: true,
+          commandPreview: 'open -a iTerm {dir}',
+          executablePath: null,
+        },
+        {
+          id: 'terminal',
+          name: 'Terminal.app',
+          kind: 'terminal',
+          available: true,
+          commandPreview: 'open -a Terminal {dir}',
+          executablePath: null,
+        },
+      ],
+    }
+  }
+  return invoke<DetectedExternalTools>('detect_external_tools')
+}
+
+export async function openInExternalEditor(options: {
+  filePath: string
+  line?: number | null
+  toolId?: string | null
+  customCommand?: string | null
+}): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('open_in_external_editor', {
+    filePath: options.filePath,
+    line: options.line ?? null,
+    toolId: options.toolId ?? null,
+    customCommand: options.customCommand ?? null,
+  })
+}
+
+export async function openInTerminal(options: {
+  dirPath: string
+  toolId?: string | null
+}): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('open_in_terminal', {
+    dirPath: options.dirPath,
+    toolId: options.toolId ?? null,
+  })
+}
+
 export async function repoMergeAbort(path: string): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_merge_abort', { path })
+}
+
+export async function repoRebasePreview(
+  path: string,
+  onto: string,
+): Promise<RebasePreview> {
+  if (!isTauriRuntime()) {
+    return {
+      ontoRef: onto,
+      ontoHash: '',
+      ontoShortHash: onto.slice(0, 7),
+      ontoSubject: '',
+      currentBranch: 'main',
+      currentHeadShortHash: '0000000',
+      isDetached: false,
+      isSameAsHead: false,
+      isAlreadyAncestor: false,
+      commitsToReplay: 0,
+      pushedCommitsCount: 0,
+      ontoAheadCount: 0,
+      dirtyCount: 0,
+      isProtectedBranch: false,
+    }
+  }
+  return invoke<RebasePreview>('repo_rebase_preview', { path, onto })
+}
+
+export async function repoRebase(
+  path: string,
+  onto: string,
+  autostash = false,
+): Promise<CommitOpResult> {
+  if (!isTauriRuntime()) {
+    return {
+      action: 'rebase',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: false,
+    }
+  }
+  return invoke<CommitOpResult>('repo_rebase', { path, onto, autostash })
+}
+
+export async function repoRebaseContinue(path: string): Promise<CommitOpResult> {
+  if (!isTauriRuntime()) {
+    return {
+      action: 'rebase-continue',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: false,
+    }
+  }
+  return invoke<CommitOpResult>('repo_rebase_continue', { path })
+}
+
+export async function repoRebaseSkip(path: string): Promise<CommitOpResult> {
+  if (!isTauriRuntime()) {
+    return {
+      action: 'rebase-skip',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: false,
+    }
+  }
+  return invoke<CommitOpResult>('repo_rebase_skip', { path })
+}
+
+export async function repoRebaseAbort(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_rebase_abort', { path })
 }
 
 export async function repoFetch(
@@ -1098,24 +2080,48 @@ export async function repoFetch(
   })
 }
 
+export interface RepoPullOptions {
+  strategy?: PullStrategy
+  autostash?: boolean
+  auth?: RemoteAuthInput | null
+}
+
 export async function repoPull(
   path: string,
-  auth?: RemoteAuthInput | null,
+  options?: RepoPullOptions,
 ): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'pull', summary: '' }
   }
-  return invoke<SyncResult>('repo_pull', { path, auth: auth ?? null })
+  return invoke<SyncResult>('repo_pull', {
+    path,
+    strategy: options?.strategy ?? null,
+    autostash: options?.autostash ?? null,
+    auth: options?.auth ?? null,
+  })
+}
+
+export interface RepoPushOptions {
+  remote?: string | null
+  setUpstream?: boolean
+  forceWithLease?: boolean
+  auth?: RemoteAuthInput | null
 }
 
 export async function repoPush(
   path: string,
-  auth?: RemoteAuthInput | null,
+  options?: RepoPushOptions,
 ): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'push', summary: '' }
   }
-  return invoke<SyncResult>('repo_push', { path, auth: auth ?? null })
+  return invoke<SyncResult>('repo_push', {
+    path,
+    remote: options?.remote ?? null,
+    setUpstream: options?.setUpstream ?? null,
+    forceWithLease: options?.forceWithLease ?? null,
+    auth: options?.auth ?? null,
+  })
 }
 
 export async function repoStashList(path: string): Promise<StashEntry[]> {
@@ -1127,30 +2133,123 @@ export async function repoStashList(path: string): Promise<StashEntry[]> {
 
 export async function repoStashPush(
   path: string,
-  message?: string,
-  includeUntracked = true,
+  options?: StashPushOptions,
 ): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_stash_push', {
     path,
-    message: message ?? null,
-    includeUntracked,
+    message: options?.message ?? null,
+    includeUntracked: options?.includeUntracked ?? true,
+    mode: options?.mode ?? 'all',
+    paths: options?.paths?.length ? options.paths : null,
   })
 }
 
-export async function repoStashApply(path: string, reference: string): Promise<void> {
-  if (!isTauriRuntime()) return
-  await invoke<void>('repo_stash_apply', { path, reference })
+export async function repoStashApply(
+  path: string,
+  reference: string,
+  restoreIndex = false,
+): Promise<StashApplyResult> {
+  if (!isTauriRuntime()) {
+    return { reference, conflicts: false, dropped: false, summary: '' }
+  }
+  return invoke<StashApplyResult>('repo_stash_apply', {
+    path,
+    reference,
+    restoreIndex,
+  })
 }
 
-export async function repoStashPop(path: string, reference: string): Promise<void> {
-  if (!isTauriRuntime()) return
-  await invoke<void>('repo_stash_pop', { path, reference })
+export async function repoStashPop(
+  path: string,
+  reference: string,
+  restoreIndex = false,
+): Promise<StashApplyResult> {
+  if (!isTauriRuntime()) {
+    return { reference, conflicts: false, dropped: true, summary: '' }
+  }
+  return invoke<StashApplyResult>('repo_stash_pop', {
+    path,
+    reference,
+    restoreIndex,
+  })
 }
 
 export async function repoStashDrop(path: string, reference: string): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_stash_drop', { path, reference })
+}
+
+export async function repoStashClear(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_stash_clear', { path })
+}
+
+export async function repoStashBranch(
+  path: string,
+  reference: string,
+  branchName: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_stash_branch', { path, reference, branchName })
+}
+
+export async function repoStashFiles(
+  path: string,
+  reference: string,
+): Promise<StashFileChange[]> {
+  if (!isTauriRuntime()) {
+    return []
+  }
+  return invoke<StashFileChange[]>('repo_stash_files', { path, reference })
+}
+
+export async function repoStashDiffFile(
+  path: string,
+  reference: string,
+  filePath: string,
+  isUntracked: boolean,
+  origPath?: string | null,
+  ignoreWhitespace = false,
+): Promise<FileDiff> {
+  if (!isTauriRuntime()) {
+    return {
+      path: filePath,
+      origPath: origPath ?? null,
+      staged: false,
+      isUntracked,
+      isBinary: false,
+      tooLarge: false,
+      byteSize: 0,
+      additions: 0,
+      deletions: 0,
+      fileHeader: '',
+      hunks: [],
+    }
+  }
+  return invoke<FileDiff>('repo_stash_diff_file', {
+    path,
+    reference,
+    filePath,
+    isUntracked,
+    origPath: origPath ?? null,
+    ignoreWhitespace,
+  })
+}
+
+export async function repoStashRestoreFile(
+  path: string,
+  reference: string,
+  filePath: string,
+  isUntracked: boolean,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_stash_restore_file', {
+    path,
+    reference,
+    filePath,
+    isUntracked,
+  })
 }
 
 export async function repoWatchStart(path: string): Promise<void> {
@@ -1287,12 +2386,16 @@ export async function repoPushTag(
 
 export async function repoPushTags(
   path: string,
-  auth?: RemoteAuthInput | null,
+  options?: Pick<RepoPushOptions, 'remote' | 'auth'>,
 ): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'push-tags', summary: '' }
   }
-  return invoke<SyncResult>('repo_push_tags', { path, auth: auth ?? null })
+  return invoke<SyncResult>('repo_push_tags', {
+    path,
+    remote: options?.remote ?? null,
+    auth: options?.auth ?? null,
+  })
 }
 
 export async function repoDeleteRemoteTag(
@@ -1451,6 +2554,144 @@ export async function repoCloneCancel(taskId: string): Promise<boolean> {
   return invoke<boolean>('repo_clone_cancel', { taskId })
 }
 
+export type InitPathStatus =
+  | 'empty'
+  | 'existing-files'
+  | 'already-git'
+  | 'not-found'
+  | 'not-a-dir'
+  | 'invalid'
+
+export interface InitPathCheck {
+  path: string
+  status: InitPathStatus
+  fileCount: number
+  hasGitignore: boolean
+  hasReadme: boolean
+  existingRepoId: string | null
+}
+
+export type GitignoreTemplateId = 'none' | 'node' | 'rust' | 'python' | 'swift' | 'macos'
+
+export interface RepoInitRequest {
+  path: string
+  defaultBranch?: string
+  gitignoreTemplate?: GitignoreTemplateId
+  createReadme?: boolean
+  initialCommit?: boolean
+  groupId?: string | null
+}
+
+export type GitignoreRuleKind = 'file' | 'ext' | 'dir' | 'custom'
+export type GitignoreTarget = 'gitignore' | 'exclude'
+
+export interface GitignoreRulePreview {
+  kind: GitignoreRuleKind
+  pattern: string
+  matchCount: number
+  matchedFiles: string[]
+}
+
+export interface GitignorePreviewResult {
+  filePath: string
+  isTracked: boolean
+  totalUntrackedCount: number
+  options: GitignoreRulePreview[]
+}
+
+export interface GitignoreUndoSnapshot {
+  target: GitignoreTarget
+  pattern: string
+  existedBefore: boolean
+  previousByteLen: number
+  appendedText: string
+}
+
+export interface GitignoreAppendResult {
+  target: GitignoreTarget
+  targetDisplayPath: string
+  pattern: string
+  alreadyPresent: boolean
+  snapshot: GitignoreUndoSnapshot
+}
+
+export async function repoInitCheckPath(path: string): Promise<InitPathCheck> {
+  const trimmed = path.trim()
+  if (!isTauriRuntime()) {
+    return {
+      path: trimmed,
+      status: trimmed ? 'empty' : 'invalid',
+      fileCount: 0,
+      hasGitignore: false,
+      hasReadme: false,
+      existingRepoId: null,
+    }
+  }
+  return invoke<InitPathCheck>('repo_init_check_path', { path: trimmed })
+}
+
+export async function repoInit(request: RepoInitRequest): Promise<RepoRecord> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('runtime.browserGitMessage'))
+  }
+  return invoke<RepoRecord>('repo_init', {
+    path: request.path,
+    defaultBranch: request.defaultBranch ?? 'main',
+    gitignoreTemplate: request.gitignoreTemplate ?? 'none',
+    createReadme: request.createReadme ?? false,
+    initialCommit: request.initialCommit ?? false,
+    groupId: request.groupId ?? null,
+  })
+}
+
+export async function repoGitignorePreview(
+  repoPath: string,
+  filePath: string,
+  customPattern?: string | null,
+): Promise<GitignorePreviewResult> {
+  if (!isTauriRuntime()) {
+    return {
+      filePath,
+      isTracked: false,
+      totalUntrackedCount: 0,
+      options: [],
+    }
+  }
+  return invoke<GitignorePreviewResult>('repo_gitignore_preview', {
+    repoPath,
+    filePath,
+    customPattern: customPattern ?? null,
+  })
+}
+
+export async function repoGitignoreAppend(
+  repoPath: string,
+  pattern: string,
+  target: GitignoreTarget,
+): Promise<GitignoreAppendResult> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('runtime.browserGitMessage'))
+  }
+  return invoke<GitignoreAppendResult>('repo_gitignore_append', {
+    repoPath,
+    pattern,
+    target,
+  })
+}
+
+export async function repoGitignoreUndo(
+  repoPath: string,
+  snapshot: GitignoreUndoSnapshot,
+): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('runtime.browserGitMessage'))
+  }
+  await invoke<void>('repo_gitignore_undo', {
+    repoPath,
+    snapshot,
+  })
+}
+
 export async function onCloneProgress(
   handler: (payload: CloneProgressEvent) => void,
 ): Promise<UnlistenFn> {
@@ -1482,6 +2723,15 @@ export async function onOpenSettings(handler: () => void): Promise<UnlistenFn> {
   })
 }
 
+export async function onFlushDrafts(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {}
+  }
+  return listen('monogit://flush-drafts', () => {
+    handler()
+  })
+}
+
 export async function openDirectoryDialog(title?: string): Promise<string | null> {
   if (!isTauriRuntime()) {
     return null
@@ -1490,6 +2740,34 @@ export async function openDirectoryDialog(title?: string): Promise<string | null
     directory: true,
     multiple: false,
     title: title ?? t('dialog.chooseRepoTitle'),
+  })
+  return typeof selected === 'string' ? selected : null
+}
+
+export async function openPatchFileDialog(title?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    title: title ?? t('patch.chooseFileTitle'),
+    filters: [{ name: 'Patch', extensions: ['patch', 'diff'] }],
+  })
+  return typeof selected === 'string' ? selected : null
+}
+
+export async function savePatchFileDialog(
+  defaultName: string,
+  title?: string,
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  const selected = await saveDialog({
+    defaultPath: defaultName,
+    title: title ?? t('patch.saveFileTitle'),
+    filters: [{ name: 'Patch', extensions: ['patch', 'diff'] }],
   })
   return typeof selected === 'string' ? selected : null
 }
@@ -1540,6 +2818,7 @@ export async function copyText(text: string): Promise<void> {
 }
 
 const ERR_TAG_REGEX = /^\[\[MONOGIT_ERR:([a-z-]+)\]\]([\s\S]*)$/
+const COMMIT_ERR_TAG_REGEX = /^\[\[MONOGIT_COMMIT_ERR:([\s\S]+)\]\]$/
 
 function extractRawInvokeMessage(err: unknown): string | null {
   if (typeof err === 'string' && err.trim().length > 0) return err
@@ -1551,11 +2830,37 @@ function extractRawInvokeMessage(err: unknown): string | null {
   return null
 }
 
+/** 解析提交/Hook 结构化错误输出 */
+export function parseCommitInvokeError(err: unknown): CommitErrorPayload | null {
+  const raw = extractRawInvokeMessage(err)
+  if (!raw) return null
+  const match = raw.match(COMMIT_ERR_TAG_REGEX)
+  if (!match) return null
+  try {
+    const parsed = JSON.parse(match[1]) as Partial<CommitErrorPayload>
+    if (typeof parsed.summary !== 'string') return null
+    return {
+      exitCode: typeof parsed.exitCode === 'number' ? parsed.exitCode : null,
+      summary: parsed.summary,
+      stdout: typeof parsed.stdout === 'string' ? parsed.stdout : '',
+      stderr: typeof parsed.stderr === 'string' ? parsed.stderr : '',
+      isHookError: Boolean(parsed.isHookError),
+      canBypassWithNoVerify: Boolean(parsed.canBypassWithNoVerify),
+    }
+  } catch {
+    return null
+  }
+}
+
 /** 解析远端调用错误，剥离结构化错误标签前缀并提取错误类型 */
 export function parseRemoteInvokeError(err: unknown): {
   kind: RemoteErrorKind | null
   message: string
 } {
+  const commitDetail = parseCommitInvokeError(err)
+  if (commitDetail) {
+    return { kind: null, message: commitDetail.summary }
+  }
   const raw = extractRawInvokeMessage(err)
   if (!raw) {
     return { kind: null, message: t('error.actionFailed') }

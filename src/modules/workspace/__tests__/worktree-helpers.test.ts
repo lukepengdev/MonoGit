@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { WorktreeInfo } from '@/lib/tauri'
 import {
+  canReviewWorktreeChanges,
   countWorktreeFilters,
   filterWorktrees,
   formatWorktreeShortLabel,
+  resolveWorktreeReviewBranchLabel,
   sanitizeWorktreeSlug,
   splitWorktreePath,
   suggestWorktreePath,
@@ -128,5 +130,37 @@ describe('worktree-helpers', () => {
     expect(filterWorktrees(items, 'all')).toHaveLength(3)
     expect(filterWorktrees(items, 'agent').map((w) => w.name)).toEqual(['wt-ag', 'wt-cx'])
     expect(filterWorktrees(items, 'dirty').map((w) => w.name)).toEqual(['MonoGit', 'wt-cx'])
+  })
+
+  it('determines whether a worktree can be reviewed and resolves detached branch labels', () => {
+    const base: WorktreeInfo = {
+      path: '/repo',
+      rawPath: '/repo',
+      name: 'MonoGit',
+      agent: 'main',
+      head: 'abcdef1234567',
+      shortHead: 'abcdef1',
+      branch: 'main',
+      isMain: true,
+      isDetached: false,
+      isBare: false,
+      isLocked: false,
+      lockReason: null,
+      isPrunable: false,
+      pruneReason: null,
+      exists: true,
+      changeCount: 0,
+      isDirty: false,
+    }
+
+    expect(canReviewWorktreeChanges(base)).toBe(true)
+    expect(canReviewWorktreeChanges({ ...base, exists: false })).toBe(false)
+    expect(canReviewWorktreeChanges({ ...base, isPrunable: true })).toBe(false)
+    expect(canReviewWorktreeChanges({ ...base, isBare: true })).toBe(false)
+
+    expect(resolveWorktreeReviewBranchLabel('feat/wt', 'abcdef1')).toBe('feat/wt')
+    expect(resolveWorktreeReviewBranchLabel('', 'abcdef1')).toBe('abcdef1')
+    expect(resolveWorktreeReviewBranchLabel('   ', '   ')).toBe('HEAD')
+    expect(resolveWorktreeReviewBranchLabel(null, 'main')).toBe('main')
   })
 })

@@ -14,7 +14,7 @@ export interface TopBarProps {
 }
 
 /**
- * 右侧主内容区 56px 顶栏：
+ * 右侧主内容区 48px 顶栏：
  * 承载 data-tauri-drag-region 窗口拖拽，交互控件严格标记 no-drag。
  */
 export function TopBar({
@@ -31,7 +31,7 @@ export function TopBar({
   return (
     <header
       data-tauri-drag-region
-      className="flex h-[var(--topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg)] px-4 sm:gap-4 sm:px-6"
+      className="flex h-[var(--topbar-height)] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg)] px-4 sm:gap-3"
     >
       <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
         {onOpenMobileSidebar && (

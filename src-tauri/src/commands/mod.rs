@@ -5,19 +5,34 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
-use crate::git::blob::BlobSource;
+use crate::external_tools::{self, DetectedExternalTools};
+use crate::git::blame::{FileBlameResult, FileHistoryPage, FileSnapshotResult};
+use crate::git::blob::{BlobSource, FileLinesRangeResult};
 use crate::git::branch::{
     BranchInfo, ConflictResolution, MergePreview, MergeResult, MergeStrategy, PushBranchesResult,
     SyncResult,
 };
+use crate::git::commit_ops::{
+    CommitOpResult, ResetMode, ResetPreview, UndoCommitResult,
+};
+use crate::git::compare::{CompareMode, CompareSummary};
+use crate::git::config::{RepoGitConfig, UpdateRepoGitConfigRequest};
+use crate::git::conflict::ConflictFileData;
+use crate::git::rebase::{PullStrategy, RebasePreview};
 use crate::git::diff::FileDiff;
-use crate::git::log::{CommitFileChange, CommitLogPage, CommitSummary};
+use crate::git::init_ignore::{
+    GitignoreAppendResult, GitignorePreviewResult, GitignoreTarget, GitignoreTemplate,
+    GitignoreUndoSnapshot, InitPathCheck,
+};
+use crate::git::log::{CommitFileChange, CommitLogPage, CommitSummary, LogSearchMode};
+use crate::git::patch::{PatchApplyResult, PatchExportResult, PatchPreviewResult};
+use crate::git::reflog::ReflogPage;
 use crate::git::remote::{
     ClonePathCheck, CloneProgressPayload, CloneRepoRequest, CloneStartResult, RemoteAuthInput,
     RemoteErrorKind, RemoteInfo, RemoteProbeResult, CLONE_PROGRESS_EVENT,
     DEFAULT_CLONE_DIR_KV_KEY,
 };
-use crate::git::stash::StashEntry;
+use crate::git::stash::{StashApplyResult, StashEntry, StashFileChange, StashPushMode};
 use crate::git::status::{RepoStatus, RepoStatusSummary};
 use crate::git::tag::TagInfo;
 use crate::git::worktree::WorktreeInfo;
@@ -273,10 +288,48 @@ pub async fn repo_diff_file(
     file_path: String,
     staged: bool,
     is_untracked: bool,
+    ignore_whitespace: Option<bool>,
 ) -> Result<FileDiff, String> {
     state
         .git
-        .diff_file(Path::new(path.trim()), &file_path, staged, is_untracked)
+        .diff_file_with_options(
+            Path::new(path.trim()),
+            &file_path,
+            staged,
+            is_untracked,
+            ignore_whitespace.unwrap_or(false),
+        )
+        .await
+}
+
+/// 按 1-indexed 闭区间读取文本上下文行（单次上限 200 行、源文件上限 1 MB）。
+#[tauri::command]
+pub async fn repo_file_lines_range(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+    source: String,
+    hash: Option<String>,
+    start_line: u32,
+    end_line: u32,
+) -> Result<FileLinesRangeResult, String> {
+    let parsed = BlobSource::parse(&source, hash.as_deref()).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的文件来源",
+            "Unsupported file source",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .read_file_lines_range(
+            Path::new(path.trim()),
+            &file_path,
+            &parsed,
+            start_line,
+            end_line,
+        )
         .await
 }
 
@@ -373,13 +426,178 @@ pub async fn repo_commit(
     state: State<'_, AppState>,
     path: String,
     message: String,
+    no_verify: Option<bool>,
 ) -> Result<CommitResult, String> {
     let trimmed = path.trim();
-    let res = state.git.commit(Path::new(trimmed), &message).await?;
+    let res = state
+        .git
+        .commit_with_options(Path::new(trimmed), &message, no_verify.unwrap_or(false))
+        .await?;
     if !res.branch.is_empty() {
         let _ = state.db.repo_update_head(trimmed, &res.branch);
     }
     Ok(res)
+}
+
+#[tauri::command]
+pub async fn repo_commit_amend(
+    state: State<'_, AppState>,
+    path: String,
+    message: String,
+    no_verify: Option<bool>,
+) -> Result<CommitResult, String> {
+    let trimmed = path.trim();
+    let res = state
+        .git
+        .commit_amend_with_options(Path::new(trimmed), &message, no_verify.unwrap_or(false))
+        .await?;
+    if !res.branch.is_empty() {
+        let _ = state.db.repo_update_head(trimmed, &res.branch);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn repo_undo_last_commit(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<UndoCommitResult, String> {
+    state.git.undo_last_commit(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_reset_preview(
+    state: State<'_, AppState>,
+    path: String,
+    target_hash: String,
+) -> Result<ResetPreview, String> {
+    state
+        .git
+        .reset_preview(Path::new(path.trim()), &target_hash)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_reset(
+    state: State<'_, AppState>,
+    path: String,
+    target_hash: String,
+    mode: String,
+) -> Result<SyncResult, String> {
+    let parsed_mode = ResetMode::parse(&mode).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的重置模式",
+            "Unsupported reset mode",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .reset_branch(Path::new(path.trim()), &target_hash, parsed_mode)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_revert(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+    mainline: Option<u32>,
+    no_commit: Option<bool>,
+) -> Result<CommitOpResult, String> {
+    state
+        .git
+        .revert_commit(
+            Path::new(path.trim()),
+            &hash,
+            mainline,
+            no_commit.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_revert_abort(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    state.git.revert_abort(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_cherry_pick(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+    mainline: Option<u32>,
+    no_commit: Option<bool>,
+    append_origin: Option<bool>,
+) -> Result<CommitOpResult, String> {
+    state
+        .git
+        .cherry_pick(
+            Path::new(path.trim()),
+            &hash,
+            mainline,
+            no_commit.unwrap_or(false),
+            append_origin.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_cherry_pick_abort(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    state.git.cherry_pick_abort(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_rebase_preview(
+    state: State<'_, AppState>,
+    path: String,
+    onto: String,
+) -> Result<RebasePreview, String> {
+    state
+        .git
+        .rebase_preview(Path::new(path.trim()), &onto)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_rebase(
+    state: State<'_, AppState>,
+    path: String,
+    onto: String,
+    autostash: Option<bool>,
+) -> Result<CommitOpResult, String> {
+    state
+        .git
+        .rebase(Path::new(path.trim()), &onto, autostash.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_rebase_continue(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<CommitOpResult, String> {
+    state.git.rebase_continue(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_rebase_skip(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<CommitOpResult, String> {
+    state.git.rebase_skip(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_rebase_abort(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    state.git.rebase_abort(Path::new(path.trim())).await
 }
 
 #[tauri::command]
@@ -402,6 +620,95 @@ pub async fn repo_log_page(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn repo_log_search(
+    state: State<'_, AppState>,
+    path: String,
+    query: String,
+    mode: String,
+    since_days: Option<u32>,
+    hide_merges: Option<bool>,
+    current_only: Option<bool>,
+    skip: u32,
+    limit: u32,
+) -> Result<CommitLogPage, String> {
+    let parsed_mode = LogSearchMode::parse(&mode).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的历史检索维度",
+            "Unsupported history search mode",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .log_search(
+            Path::new(path.trim()),
+            &query,
+            parsed_mode,
+            since_days,
+            hide_merges.unwrap_or(false),
+            current_only.unwrap_or(false),
+            skip,
+            limit,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_file_history(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+    skip: u32,
+    limit: u32,
+) -> Result<FileHistoryPage, String> {
+    state
+        .git
+        .file_history(Path::new(path.trim()), &file_path, skip, limit)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_file_at_commit(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+    file_path: String,
+) -> Result<FileSnapshotResult, String> {
+    state
+        .git
+        .file_at_commit(Path::new(path.trim()), &hash, &file_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_restore_file_from_commit(
+    state: State<'_, AppState>,
+    path: String,
+    hash: String,
+    file_path: String,
+) -> Result<(), String> {
+    state
+        .git
+        .restore_file_from_commit(Path::new(path.trim()), &hash, &file_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_file_blame(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+    rev: Option<String>,
+) -> Result<FileBlameResult, String> {
+    state
+        .git
+        .file_blame(Path::new(path.trim()), &file_path, rev.as_deref())
+        .await
+}
+
+#[tauri::command]
 pub async fn repo_commit_files(
     state: State<'_, AppState>,
     path: String,
@@ -419,10 +726,16 @@ pub async fn repo_commit_diff_file(
     path: String,
     hash: String,
     file_path: String,
+    ignore_whitespace: Option<bool>,
 ) -> Result<FileDiff, String> {
     state
         .git
-        .commit_diff_file(Path::new(path.trim()), &hash, &file_path)
+        .commit_diff_file_with_options(
+            Path::new(path.trim()),
+            &hash,
+            &file_path,
+            ignore_whitespace.unwrap_or(false),
+        )
         .await
 }
 
@@ -558,11 +871,21 @@ pub async fn repo_push_branches(
     state: State<'_, AppState>,
     path: String,
     branches: Vec<String>,
+    remote: Option<String>,
+    set_upstream: Option<bool>,
+    force_with_lease: Option<bool>,
     auth: Option<RemoteAuthInput>,
 ) -> Result<PushBranchesResult, String> {
     state
         .git
-        .push_branches_with_auth(Path::new(path.trim()), &branches, auth.as_ref())
+        .push_branches_with_force_options(
+            Path::new(path.trim()),
+            &branches,
+            remote.as_deref(),
+            set_upstream,
+            force_with_lease.unwrap_or(false),
+            auth.as_ref(),
+        )
         .await
 }
 
@@ -656,6 +979,66 @@ pub async fn repo_resolve_conflict(
 }
 
 #[tauri::command]
+pub async fn repo_read_conflict_blocks(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+) -> Result<ConflictFileData, String> {
+    state
+        .git
+        .read_conflict_blocks(Path::new(path.trim()), &file_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_write_resolved_file(
+    state: State<'_, AppState>,
+    path: String,
+    file_path: String,
+    content: String,
+    stage_after: bool,
+) -> Result<(), String> {
+    state
+        .git
+        .write_resolved_file(Path::new(path.trim()), &file_path, &content, stage_after)
+        .await
+}
+
+#[tauri::command]
+pub async fn detect_external_tools() -> Result<DetectedExternalTools, String> {
+    tokio::task::spawn_blocking(external_tools::detect_external_tools)
+        .await
+        .map_err(|err| format!("Failed to detect external tools: {err}"))
+}
+
+#[tauri::command]
+pub async fn open_in_external_editor(
+    state: State<'_, AppState>,
+    file_path: String,
+    line: Option<u32>,
+    tool_id: Option<String>,
+    custom_command: Option<String>,
+) -> Result<(), String> {
+    external_tools::open_in_external_editor(
+        &file_path,
+        line,
+        tool_id.as_deref(),
+        custom_command.as_deref(),
+        state.locale.current(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn open_in_terminal(
+    state: State<'_, AppState>,
+    dir_path: String,
+    tool_id: Option<String>,
+) -> Result<(), String> {
+    external_tools::open_in_terminal(&dir_path, tool_id.as_deref(), state.locale.current()).await
+}
+
+#[tauri::command]
 pub async fn repo_merge_abort(state: State<'_, AppState>, path: String) -> Result<(), String> {
     state.git.merge_abort(Path::new(path.trim())).await
 }
@@ -689,11 +1072,26 @@ pub async fn repo_fetch(
 pub async fn repo_pull(
     state: State<'_, AppState>,
     path: String,
+    strategy: Option<String>,
+    autostash: Option<bool>,
     auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
+    let parsed_strategy = PullStrategy::parse(strategy.as_deref()).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的拉取策略",
+            "Unsupported pull strategy",
+        )
+        .to_string()
+    })?;
     state
         .git
-        .pull_with_auth(Path::new(path.trim()), auth.as_ref())
+        .pull_with_options(
+            Path::new(path.trim()),
+            parsed_strategy,
+            autostash.unwrap_or(false),
+            auth.as_ref(),
+        )
         .await
 }
 
@@ -701,11 +1099,20 @@ pub async fn repo_pull(
 pub async fn repo_push(
     state: State<'_, AppState>,
     path: String,
+    remote: Option<String>,
+    set_upstream: Option<bool>,
+    force_with_lease: Option<bool>,
     auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
     state
         .git
-        .push_with_auth(Path::new(path.trim()), auth.as_ref())
+        .push_with_force_options(
+            Path::new(path.trim()),
+            remote.as_deref(),
+            set_upstream,
+            force_with_lease.unwrap_or(false),
+            auth.as_ref(),
+        )
         .await
 }
 
@@ -723,10 +1130,27 @@ pub async fn repo_stash_push(
     path: String,
     message: Option<String>,
     include_untracked: bool,
+    mode: Option<String>,
+    paths: Option<Vec<String>>,
 ) -> Result<(), String> {
+    let parsed_mode = StashPushMode::parse(mode.as_deref()).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的储藏模式",
+            "Unsupported stash mode",
+        )
+        .to_string()
+    })?;
+    let path_list = paths.unwrap_or_default();
     state
         .git
-        .stash_push(Path::new(path.trim()), message.as_deref(), include_untracked)
+        .stash_push(
+            Path::new(path.trim()),
+            message.as_deref(),
+            include_untracked,
+            parsed_mode,
+            &path_list,
+        )
         .await
 }
 
@@ -735,10 +1159,15 @@ pub async fn repo_stash_apply(
     state: State<'_, AppState>,
     path: String,
     reference: String,
-) -> Result<(), String> {
+    restore_index: Option<bool>,
+) -> Result<StashApplyResult, String> {
     state
         .git
-        .stash_apply(Path::new(path.trim()), &reference)
+        .stash_apply(
+            Path::new(path.trim()),
+            &reference,
+            restore_index.unwrap_or(false),
+        )
         .await
 }
 
@@ -747,10 +1176,15 @@ pub async fn repo_stash_pop(
     state: State<'_, AppState>,
     path: String,
     reference: String,
-) -> Result<(), String> {
+    restore_index: Option<bool>,
+) -> Result<StashApplyResult, String> {
     state
         .git
-        .stash_pop(Path::new(path.trim()), &reference)
+        .stash_pop(
+            Path::new(path.trim()),
+            &reference,
+            restore_index.unwrap_or(false),
+        )
         .await
 }
 
@@ -763,6 +1197,73 @@ pub async fn repo_stash_drop(
     state
         .git
         .stash_drop(Path::new(path.trim()), &reference)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_stash_clear(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    state.git.stash_clear(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_stash_branch(
+    state: State<'_, AppState>,
+    path: String,
+    reference: String,
+    branch_name: String,
+) -> Result<(), String> {
+    state
+        .git
+        .stash_branch(Path::new(path.trim()), &reference, &branch_name)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_stash_files(
+    state: State<'_, AppState>,
+    path: String,
+    reference: String,
+) -> Result<Vec<StashFileChange>, String> {
+    state
+        .git
+        .stash_files(Path::new(path.trim()), &reference)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_stash_diff_file(
+    state: State<'_, AppState>,
+    path: String,
+    reference: String,
+    file_path: String,
+    is_untracked: bool,
+    orig_path: Option<String>,
+    ignore_whitespace: Option<bool>,
+) -> Result<FileDiff, String> {
+    state
+        .git
+        .stash_diff_file_with_options(
+            Path::new(path.trim()),
+            &reference,
+            &file_path,
+            is_untracked,
+            orig_path.as_deref(),
+            ignore_whitespace.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_stash_restore_file(
+    state: State<'_, AppState>,
+    path: String,
+    reference: String,
+    file_path: String,
+    is_untracked: bool,
+) -> Result<(), String> {
+    state
+        .git
+        .stash_restore_file(Path::new(path.trim()), &reference, &file_path, is_untracked)
         .await
 }
 
@@ -887,11 +1388,12 @@ pub async fn repo_push_tag(
 pub async fn repo_push_tags(
     state: State<'_, AppState>,
     path: String,
+    remote: Option<String>,
     auth: Option<RemoteAuthInput>,
 ) -> Result<SyncResult, String> {
     state
         .git
-        .push_tags_with_auth(Path::new(path.trim()), auth.as_ref())
+        .push_tags_with_options(Path::new(path.trim()), remote.as_deref(), auth.as_ref())
         .await
 }
 
@@ -1161,4 +1663,264 @@ pub fn repo_clone_start(
 #[tauri::command]
 pub fn repo_clone_cancel(state: State<'_, AppState>, task_id: String) -> bool {
     state.clone_manager.cancel(task_id.trim())
+}
+
+#[tauri::command]
+pub fn repo_init_check_path(state: State<'_, AppState>, path: String) -> InitPathCheck {
+    state.git.check_init_path(&path, |canonical| {
+        state.db.repo_find_id_by_path(canonical).ok().flatten()
+    })
+}
+
+#[tauri::command]
+pub async fn repo_init(
+    state: State<'_, AppState>,
+    path: String,
+    default_branch: Option<String>,
+    gitignore_template: Option<String>,
+    create_readme: Option<bool>,
+    initial_commit: Option<bool>,
+    group_id: Option<String>,
+) -> Result<RepoRecord, String> {
+    let template = GitignoreTemplate::parse(gitignore_template.as_deref().unwrap_or("none"))
+        .ok_or_else(|| {
+            pick(
+                state.locale.current(),
+                "不支持的 .gitignore 模板类型",
+                "Unsupported .gitignore template",
+            )
+            .to_string()
+        })?;
+
+    let inspection = state
+        .git
+        .init_repo(
+            &path,
+            default_branch.as_deref().unwrap_or("main"),
+            template,
+            create_readme.unwrap_or(false),
+            initial_commit.unwrap_or(false),
+        )
+        .await?;
+
+    state
+        .db
+        .repo_upsert_in_group(
+            &inspection.root_path,
+            &inspection.name,
+            &inspection.head_label,
+            group_id.as_deref(),
+        )
+        .map_err(|e| e.to_localized_string(state.locale.current()))
+}
+
+#[tauri::command]
+pub async fn repo_gitignore_preview(
+    state: State<'_, AppState>,
+    repo_path: String,
+    file_path: String,
+    custom_pattern: Option<String>,
+) -> Result<GitignorePreviewResult, String> {
+    state
+        .git
+        .gitignore_preview(
+            Path::new(repo_path.trim()),
+            &file_path,
+            custom_pattern.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_gitignore_append(
+    state: State<'_, AppState>,
+    repo_path: String,
+    pattern: String,
+    target: String,
+) -> Result<GitignoreAppendResult, String> {
+    let parsed_target = GitignoreTarget::parse(&target).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的忽略目标类型",
+            "Unsupported ignore target",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .gitignore_append(Path::new(repo_path.trim()), &pattern, parsed_target)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_gitignore_undo(
+    state: State<'_, AppState>,
+    repo_path: String,
+    snapshot: GitignoreUndoSnapshot,
+) -> Result<(), String> {
+    state
+        .git
+        .gitignore_undo(Path::new(repo_path.trim()), &snapshot)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_compare_summary(
+    state: State<'_, AppState>,
+    path: String,
+    base_ref: String,
+    head_ref: String,
+    mode: Option<String>,
+) -> Result<CompareSummary, String> {
+    let parsed_mode = CompareMode::parse(mode.as_deref().unwrap_or("")).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的对比模式（仅支持 three-dot 或 two-dot）",
+            "Unsupported compare mode (expected three-dot or two-dot)",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .compare_summary(Path::new(path.trim()), &base_ref, &head_ref, parsed_mode)
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn repo_compare_diff_file(
+    state: State<'_, AppState>,
+    path: String,
+    base_ref: String,
+    head_ref: String,
+    file_path: String,
+    mode: Option<String>,
+    orig_path: Option<String>,
+    ignore_whitespace: Option<bool>,
+) -> Result<FileDiff, String> {
+    let parsed_mode = CompareMode::parse(mode.as_deref().unwrap_or("")).ok_or_else(|| {
+        pick(
+            state.locale.current(),
+            "不支持的对比模式（仅支持 three-dot 或 two-dot）",
+            "Unsupported compare mode (expected three-dot or two-dot)",
+        )
+        .to_string()
+    })?;
+    state
+        .git
+        .compare_diff_file(
+            Path::new(path.trim()),
+            &base_ref,
+            &head_ref,
+            parsed_mode,
+            &file_path,
+            orig_path.as_deref(),
+            ignore_whitespace.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_reflog(
+    state: State<'_, AppState>,
+    path: String,
+    target_ref: Option<String>,
+    skip: u32,
+    limit: u32,
+) -> Result<ReflogPage, String> {
+    state
+        .git
+        .list_reflog(Path::new(path.trim()), target_ref.as_deref(), skip, limit)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_git_config_get(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<RepoGitConfig, String> {
+    state.git.get_repo_git_config(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_git_config_set(
+    state: State<'_, AppState>,
+    path: String,
+    request: UpdateRepoGitConfigRequest,
+) -> Result<RepoGitConfig, String> {
+    state
+        .git
+        .update_repo_git_config(Path::new(path.trim()), request)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_get_raw_diff(
+    state: State<'_, AppState>,
+    path: String,
+    scope: String,
+    file_path: Option<String>,
+    hash: Option<String>,
+) -> Result<String, String> {
+    state
+        .git
+        .get_raw_diff(
+            Path::new(path.trim()),
+            &scope,
+            file_path.as_deref(),
+            hash.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_export_patch(
+    state: State<'_, AppState>,
+    path: String,
+    output_path: String,
+    scope: String,
+    file_path: Option<String>,
+    hash: Option<String>,
+) -> Result<PatchExportResult, String> {
+    state
+        .git
+        .export_patch(
+            Path::new(path.trim()),
+            &output_path,
+            &scope,
+            file_path.as_deref(),
+            hash.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_apply_patch_preview(
+    state: State<'_, AppState>,
+    path: String,
+    patch_path: String,
+) -> Result<PatchPreviewResult, String> {
+    state
+        .git
+        .preview_apply_patch(Path::new(path.trim()), &patch_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_apply_patch(
+    state: State<'_, AppState>,
+    path: String,
+    patch_path: String,
+    three_way: Option<bool>,
+    reverse: Option<bool>,
+) -> Result<PatchApplyResult, String> {
+    state
+        .git
+        .apply_patch(
+            Path::new(path.trim()),
+            &patch_path,
+            three_way.unwrap_or(false),
+            reverse.unwrap_or(false),
+        )
+        .await
 }

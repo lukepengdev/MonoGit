@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Download, FolderPlus } from 'lucide-react'
+import { Archive, Download, FolderPlus } from 'lucide-react'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
-import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd } from '@/components/ui'
+import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import { useShortcuts } from '@/lib/shortcuts'
+import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
+import { cn } from '@/lib/utils'
 import type {
   BranchInfo,
   CommitFileChange,
@@ -12,6 +13,8 @@ import type {
   DiffHunk,
   FileDiff,
   GitEnvironment,
+  InProgressOpKind,
+  RemoteInfo,
   RepoRecord,
   RepoStatus,
   StashEntry,
@@ -22,19 +25,24 @@ import type {
 } from '@/lib/tauri'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import type { CreateTagDialogRequest } from './TagDialogs'
-import { ChangesListPane } from './ChangesListPane'
+import { ChangesListPane, type ChangeDirContextTarget } from './ChangesListPane'
+import type { ChangesReviewDisplayMode } from './changes-review-helpers'
+import type { ChangesViewMode } from './changes-tree-helpers'
 import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
-import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
+import type { LinePatchPayload } from './diff-line-patch'
+import { DiffViewerPane, type DiffFileDescriptor, type DiffViewMode } from './DiffViewerPane'
+import type { FileHistoryDisplayMode, HistorySearchFilters } from './file-history-helpers'
 import { HistoryView, type HistoryScrollRequest } from './HistoryView'
 import { isImagePath, resolveWorkingImageSources, stepIndex } from './image-helpers'
 import type { ImageNav } from './ImageCompareCanvas'
 import { ImageGalleryPane } from './ImageGalleryPane'
-import { StashPopover } from './StashPopover'
 import { WorktreesView } from './WorktreesView'
 
 export type PendingDiscard =
-  | { type: 'file'; file: StatusFile }
-  | { type: 'hunk'; diff: FileDiff; hunk: DiffHunk }
+  | { type: 'file'; file: StatusFile; repoPath?: string }
+  | { type: 'files'; files: StatusFile[]; label?: string; repoPath?: string }
+  | { type: 'hunk'; diff: FileDiff; hunk: DiffHunk; repoPath?: string }
+  | { type: 'lines'; patch: LinePatchPayload; repoPath?: string }
 
 export interface WorkspaceViewProps {
   activeRepo: RepoRecord | null
@@ -51,15 +59,17 @@ export interface WorkspaceViewProps {
   activeDiff: FileDiff | null
   loadingDiff: boolean
   diffMode: DiffViewMode
+  diffIgnoreWhitespace?: boolean
+  diffWordWrap?: boolean
   pendingDiscard: PendingDiscard | null
   stashes: readonly StashEntry[]
-  loadingStashes: boolean
   pendingDropStash: StashEntry | null
   worktrees: readonly WorktreeInfo[]
   loadingWorktrees: boolean
   pendingRemoveWorktree: WorktreeInfo | null
   branches: readonly BranchInfo[]
   tags?: readonly TagInfo[]
+  remotes?: readonly RemoteInfo[]
   commits: readonly CommitSummary[]
   historyHasMore: boolean
   loadingHistory: boolean
@@ -70,6 +80,7 @@ export interface WorkspaceViewProps {
   onHistoryScrollRequestHandled?: (seq: number) => void
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
+  changesShortcutsEnabled?: boolean
   historyShortcutsEnabled?: boolean
   historyVisible?: boolean
   onOpenRepo: () => void
@@ -78,25 +89,61 @@ export interface WorkspaceViewProps {
   onRefreshStatus: () => void
   onSelectFile: (file: StatusFile) => void
   onDiffModeChange: (mode: DiffViewMode) => void
+  onDiffIgnoreWhitespaceChange?: (next: boolean) => void
+  onDiffWordWrapChange?: (next: boolean) => void
+  onOpenChangesReview?: (mode: ChangesReviewDisplayMode, file?: StatusFile | null) => void
   onOpenHistoryReview: (mode: CommitReviewDisplayMode, fileIndex: number) => void
   onStagePaths: (paths: string[]) => void
   onUnstagePaths: (paths: string[]) => void
   onRequestDiscardFile: (file: StatusFile) => void
+  onRequestDiscardFiles?: (files: StatusFile[], label?: string) => void
+  onRequestStashPaths?: (paths: string[]) => void
+  changesViewMode?: ChangesViewMode
+  onChangesViewModeChange?: (mode: ChangesViewMode) => void
+  initialCommitDraft?: string
+  onCommitDraftChange?: (repoPath: string, text: string) => void
   onStageHunk: (diff: FileDiff, hunk: DiffHunk) => void
   onUnstageHunk: (diff: FileDiff, hunk: DiffHunk) => void
   onRequestDiscardHunk: (diff: FileDiff, hunk: DiffHunk) => void
+  onStageLines?: (patch: LinePatchPayload) => void
+  onUnstageLines?: (patch: LinePatchPayload) => void
+  onRequestDiscardLines?: (patch: LinePatchPayload) => void
   onResolveConflict?: (path: string, resolution: ConflictResolution) => void
+  onSaveResolvedConflict?: (path: string, content: string) => Promise<void>
+  onOpenInEditor?: (filePath: string, line?: number, toolId?: string) => void
+  onOpenInTerminal?: (dirPath: string) => void
   onConfirmDiscard: () => Promise<void>
   onCancelDiscard: () => void
-  onCommit: (message: string) => Promise<boolean>
-  onOpenStashPopover: () => void
-  onStashPush: (message: string, includeUntracked: boolean) => Promise<boolean>
-  onStashApply: (reference: string) => Promise<boolean>
-  onStashPop: (reference: string) => Promise<boolean>
-  onRequestDropStash: (entry: StashEntry) => void
+  onCommit: (message: string, options?: { noVerify?: boolean }) => Promise<boolean>
+  onAmendCommit?: (message: string, options?: { noVerify?: boolean }) => Promise<boolean>
+  onRequestUndoLastCommit?: () => void
+  onRequestRevertHead?: () => void
+  onOpenRepoConfig?: () => void
+  onCopyAllDiff?: () => void
+  onExportWorkspacePatch?: () => void
+  onOpenApplyPatch?: () => void
+  onCopyFileDiff?: (file: DiffFileDescriptor) => void
+  commitDraftSeed?: { text: string; seq: number } | null
+  onRequestCreateStash: () => void
+  onInspectLatestStash: () => void
+  onOpenChangeFileMenu?: (
+    file: StatusFile,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+    selectedFiles?: StatusFile[],
+  ) => void
+  onOpenChangeDirMenu?: (
+    dir: ChangeDirContextTarget,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
   onConfirmDropStash: () => Promise<void>
   onCancelDropStash: () => void
-  onRequestAbortMerge: () => void
+  onRequestAbortOperation: (kind: InProgressOpKind) => void
+  onContinueRebase?: () => void
+  onRequestSkipRebase?: () => void
   onRefreshWorktrees: () => void
   onSelectWorktree: (worktreePath: string) => void
   onCreateWorktree: (params: {
@@ -135,8 +182,28 @@ export interface WorkspaceViewProps {
   ) => void
   onCopyHash: (hash: string) => void
   onCopyEmail?: (email: string) => void
+  onOpenReflog?: () => void
+  onOpenCommitInBrowser?: (url: string) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
+  historySearchFilters?: HistorySearchFilters
+  onHistorySearchFiltersChange?: (filters: HistorySearchFilters) => void
+  onOpenFileHistory?: (
+    filePath: string,
+    mode: FileHistoryDisplayMode,
+    rev?: string | null,
+  ) => void
+  onOpenCommitFileMenu?: (
+    commit: CommitSummary,
+    file: CommitFileChange,
+    fileIndex: number,
+    clientX: number,
+    clientY: number,
+    triggerEl: HTMLElement | null,
+  ) => void
+  onCompareCommits?: (baseCommit: CommitSummary, headCommit: CommitSummary) => void
+  onCompareWorktree?: (wt: WorktreeInfo) => void
+  onReviewWorktreeChanges?: (wt: WorktreeInfo) => void
 }
 
 /**
@@ -159,15 +226,17 @@ export function WorkspaceView({
   activeDiff,
   loadingDiff,
   diffMode,
+  diffIgnoreWhitespace,
+  diffWordWrap,
   pendingDiscard,
   stashes,
-  loadingStashes,
   pendingDropStash,
   worktrees,
   loadingWorktrees,
   pendingRemoveWorktree,
   branches,
   tags = [],
+  remotes = [],
   commits,
   historyHasMore,
   loadingHistory,
@@ -178,6 +247,7 @@ export function WorkspaceView({
   onHistoryScrollRequestHandled,
   commitFiles,
   loadingCommitFiles,
+  changesShortcutsEnabled = true,
   historyShortcutsEnabled = true,
   historyVisible = true,
   onOpenRepo,
@@ -186,25 +256,50 @@ export function WorkspaceView({
   onRefreshStatus,
   onSelectFile,
   onDiffModeChange,
+  onDiffIgnoreWhitespaceChange,
+  onDiffWordWrapChange,
+  onOpenChangesReview,
   onOpenHistoryReview,
   onStagePaths,
   onUnstagePaths,
   onRequestDiscardFile,
+  onRequestDiscardFiles,
+  onRequestStashPaths,
+  changesViewMode,
+  onChangesViewModeChange,
+  initialCommitDraft,
+  onCommitDraftChange,
   onStageHunk,
   onUnstageHunk,
   onRequestDiscardHunk,
+  onStageLines,
+  onUnstageLines,
+  onRequestDiscardLines,
   onResolveConflict,
+  onSaveResolvedConflict,
+  onOpenInEditor,
+  onOpenInTerminal,
   onConfirmDiscard,
   onCancelDiscard,
   onCommit,
-  onOpenStashPopover,
-  onStashPush,
-  onStashApply,
-  onStashPop,
-  onRequestDropStash,
+  onAmendCommit,
+  onRequestUndoLastCommit,
+  onRequestRevertHead,
+  onOpenRepoConfig,
+  onCopyAllDiff,
+  onExportWorkspacePatch,
+  onOpenApplyPatch,
+  onCopyFileDiff,
+  commitDraftSeed = null,
+  onRequestCreateStash,
+  onInspectLatestStash,
+  onOpenChangeFileMenu,
+  onOpenChangeDirMenu,
   onConfirmDropStash,
   onCancelDropStash,
-  onRequestAbortMerge,
+  onRequestAbortOperation,
+  onContinueRebase,
+  onRequestSkipRebase,
   onRefreshWorktrees,
   onSelectWorktree,
   onCreateWorktree,
@@ -224,19 +319,26 @@ export function WorkspaceView({
   onOpenTagMenu,
   onCopyHash,
   onCopyEmail,
+  onOpenReflog,
+  onOpenCommitInBrowser,
   onCopyPath,
   onRevealPath,
+  historySearchFilters,
+  onHistorySearchFiltersChange,
+  onOpenFileHistory,
+  onOpenCommitFileMenu,
+  onCompareCommits,
+  onCompareWorktree,
+  onReviewWorktreeChanges,
 }: WorkspaceViewProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const shortcuts = useShortcuts()
   const openRepoHint = shortcuts.format('openRepo')
   const cloneRepoHint = shortcuts.format('cloneRepo')
-  const [stashOpen, setStashOpen] = useState(false)
   const [galleryOpen, setGalleryOpen] = useState(false)
   const [returnToGallery, setReturnToGallery] = useState(false)
 
   useEffect(() => {
-    setStashOpen(false)
     setGalleryOpen(false)
     setReturnToGallery(false)
   }, [effectiveRepoPath, activeView])
@@ -350,13 +452,22 @@ export function WorkspaceView({
     (status?.staged.length ?? 0) + (status?.unstaged.length ?? 0) > 0
   const isCleanWorkspace = status !== null && !hasLocalChanges
   const currentBranchLabel = status?.branch ?? activeRepo.headLabel ?? 'HEAD'
+  const stashShortcut = shortcuts.format('stashChanges')
+  const stashButtonTooltip = hasLocalChanges
+    ? appendShortcutHint(t('workspace.changes.stashActionTooltipPlain'), stashShortcut, locale)
+    : stashes.length > 0
+      ? t('workspace.changes.stashInspectTooltip', { count: stashes.length })
+      : t('shell.sidebar.newStashDisabledTooltip')
+  const canClickStashButton = hasLocalChanges || stashes.length > 0
 
   return (
     <>
       {activeView === 'history' ? (
         <HistoryView
+          repoPath={effectiveRepoPath}
           branches={branches}
           tags={tags}
+          remotes={remotes}
           currentBranch={currentBranchLabel}
           isDetached={Boolean(status?.isDetached)}
           commits={commits}
@@ -385,6 +496,13 @@ export function WorkspaceView({
           onOpenTagMenu={onOpenTagMenu}
           onCopyHash={onCopyHash}
           onCopyEmail={onCopyEmail}
+          onOpenReflog={onOpenReflog}
+          onOpenCommitInBrowser={onOpenCommitInBrowser}
+          searchFilters={historySearchFilters}
+          onSearchFiltersChange={onHistorySearchFiltersChange}
+          onOpenFileHistory={onOpenFileHistory}
+          onOpenCommitFileMenu={onOpenCommitFileMenu}
+          onCompareCommits={onCompareCommits}
         />
       ) : activeView === 'worktrees' ? (
         <WorktreesView
@@ -401,6 +519,10 @@ export function WorkspaceView({
           onPruneWorktrees={onPruneWorktrees}
           onCopyPath={onCopyPath}
           onRevealPath={onRevealPath}
+          onOpenInEditor={onOpenInEditor ? (path) => onOpenInEditor(path) : undefined}
+          onOpenInTerminal={onOpenInTerminal}
+          onCompareWorktree={onCompareWorktree}
+          onReviewWorktreeChanges={onReviewWorktreeChanges}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
@@ -418,20 +540,45 @@ export function WorkspaceView({
               setGalleryOpen((prev) => !prev)
               setReturnToGallery(false)
             }}
+            onOpenReview={
+              onOpenChangesReview
+                ? (mode) => onOpenChangesReview(mode, selectedFile)
+                : undefined
+            }
             headerSlot={
-              <StashPopover
-                stashes={stashes}
-                hasLocalChanges={hasLocalChanges}
-                loading={loadingStashes}
-                mutating={mutating}
-                open={stashOpen}
-                onOpenChange={setStashOpen}
-                onOpenPopover={onOpenStashPopover}
-                onStashPush={onStashPush}
-                onStashApply={onStashApply}
-                onStashPop={onStashPop}
-                onRequestDropStash={onRequestDropStash}
-              />
+              <Tooltip content={stashButtonTooltip} side="bottom">
+                <Button
+                  variant={hasLocalChanges || stashes.length === 0 ? 'ghost' : 'secondary'}
+                  size={stashes.length > 0 ? 'sm' : 'icon-sm'}
+                  disabled={!canClickStashButton || mutating}
+                  aria-label={stashButtonTooltip}
+                  leftIcon={
+                    stashes.length > 0 ? (
+                      <Archive
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 text-[var(--text-secondary)]"
+                        strokeWidth={1.65}
+                      />
+                    ) : undefined
+                  }
+                  onClick={() => {
+                    if (hasLocalChanges) {
+                      onRequestCreateStash()
+                    } else if (stashes.length > 0) {
+                      onInspectLatestStash()
+                    }
+                  }}
+                  className={cn('h-7', stashes.length > 0 ? 'gap-1.5 px-2' : 'w-7')}
+                >
+                  {stashes.length > 0 ? (
+                    <span className="type-meta-mono tabular-nums text-[var(--text-primary)]">
+                      {stashes.length}
+                    </span>
+                  ) : (
+                    <Archive aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
+                  )}
+                </Button>
+              </Tooltip>
             }
             onSelectFile={(file) => {
               setGalleryOpen(false)
@@ -442,8 +589,26 @@ export function WorkspaceView({
             onStagePaths={onStagePaths}
             onUnstagePaths={onUnstagePaths}
             onRequestDiscardFile={onRequestDiscardFile}
-            onRequestAbortMerge={onRequestAbortMerge}
+            onRequestDiscardFiles={onRequestDiscardFiles}
+            onRequestStashPaths={onRequestStashPaths}
+            viewMode={changesViewMode}
+            onViewModeChange={onChangesViewModeChange}
+            initialDraft={initialCommitDraft}
+            onCommitDraftChange={onCommitDraftChange}
+            onRequestAbortOperation={onRequestAbortOperation}
+            onContinueRebase={onContinueRebase}
+            onRequestSkipRebase={onRequestSkipRebase}
+            onOpenFileMenu={onOpenChangeFileMenu}
+            onOpenDirMenu={onOpenChangeDirMenu}
             onCommit={onCommit}
+            onAmendCommit={onAmendCommit}
+            onRequestUndoLastCommit={onRequestUndoLastCommit}
+            onRequestRevertHead={onRequestRevertHead}
+            onOpenRepoConfig={onOpenRepoConfig}
+            onCopyAllDiff={onCopyAllDiff}
+            onExportWorkspacePatch={onExportWorkspacePatch}
+            onOpenApplyPatch={onOpenApplyPatch}
+            commitDraftSeed={commitDraftSeed}
           />
 
           {galleryOpen ? (
@@ -464,30 +629,49 @@ export function WorkspaceView({
           ) : (
             <DiffViewerPane
               repoPath={effectiveRepoPath}
+              shortcutsEnabled={changesShortcutsEnabled}
               selectedFile={selectedFile}
               diff={activeDiff}
               loading={loadingDiff}
               mutating={mutating}
               diffMode={diffMode}
+              ignoreWhitespace={diffIgnoreWhitespace}
+              wordWrap={diffWordWrap}
               isCleanWorkspace={isCleanWorkspace}
               cleanBranchLabel={currentBranchLabel}
               cleanHeadShortHash={commits[0]?.shortHash ?? null}
               cleanStashCount={stashes.length}
               onDiffModeChange={onDiffModeChange}
+              onIgnoreWhitespaceChange={onDiffIgnoreWhitespaceChange}
+              onWordWrapChange={onDiffWordWrapChange}
               onOpenHistory={onOpenHistory}
-              onOpenStashes={() => {
-                setStashOpen(true)
-                onOpenStashPopover()
-              }}
+              onOpenStashes={onInspectLatestStash}
               onStageFile={(path) => onStagePaths([path])}
               onUnstageFile={(path) => onUnstagePaths([path])}
               onRequestDiscardFile={onRequestDiscardFile}
               onStageHunk={onStageHunk}
               onUnstageHunk={onUnstageHunk}
               onRequestDiscardHunk={onRequestDiscardHunk}
+              onStageLines={onStageLines}
+              onUnstageLines={onUnstageLines}
+              onRequestDiscardLines={onRequestDiscardLines}
               onResolveConflict={onResolveConflict}
+              onSaveResolvedConflict={onSaveResolvedConflict}
+              onOpenInEditor={onOpenInEditor}
+              onOpenInTerminal={onOpenInTerminal}
               onCopyPath={onCopyPath}
               onRevealPath={onRevealPath}
+              onOpenDedicatedReview={
+                onOpenChangesReview && selectedFile
+                  ? () => onOpenChangesReview('single', selectedFile)
+                  : undefined
+              }
+              onOpenFileHistory={
+                onOpenFileHistory
+                  ? (filePath, mode) => onOpenFileHistory(filePath, mode)
+                  : undefined
+              }
+              onCopyFileDiff={onCopyFileDiff}
               imageSources={selectedImageSources}
               imageNav={imageNav}
               onBackToGallery={returnToGallery ? () => setGalleryOpen(true) : undefined}
@@ -496,26 +680,46 @@ export function WorkspaceView({
         </div>
       )}
 
-      {/* 丢弃文件/Hunk 确认弹窗 */}
+      {/* 丢弃文件/Hunk/选中行确认弹窗 */}
       <ConfirmDialog
         open={pendingDiscard !== null}
         onOpenChange={(open) => {
           if (!open && !mutating) onCancelDiscard()
         }}
         title={
-          pendingDiscard?.type === 'hunk'
-            ? t('workspace.discard.hunkTitle')
-            : t('workspace.discard.fileTitle')
+          pendingDiscard?.type === 'lines'
+            ? t('workspace.discard.linesTitle')
+            : pendingDiscard?.type === 'files'
+              ? t('workspace.discard.filesTitle')
+              : pendingDiscard?.type === 'hunk'
+                ? t('workspace.discard.hunkTitle')
+                : t('workspace.discard.fileTitle')
         }
         description={
-          pendingDiscard?.type === 'hunk'
-            ? t('workspace.discard.hunkDesc', {
-                path: pendingDiscard.diff.path,
-                header: pendingDiscard.hunk.header,
+          pendingDiscard?.type === 'lines'
+            ? t('workspace.discard.linesDesc', {
+                path: pendingDiscard.patch.path,
+                count: pendingDiscard.patch.selectedCount,
+                additions: pendingDiscard.patch.additions,
+                deletions: pendingDiscard.patch.deletions,
               })
-            : pendingDiscard?.type === 'file'
-              ? t('workspace.discard.fileDesc', { path: pendingDiscard.file.path })
-              : ''
+            : pendingDiscard?.type === 'files'
+              ? pendingDiscard.label
+                ? t('workspace.discard.dirFilesDesc', {
+                    dir: pendingDiscard.label,
+                    count: pendingDiscard.files.length,
+                  })
+                : t('workspace.discard.filesDesc', {
+                    count: pendingDiscard.files.length,
+                  })
+              : pendingDiscard?.type === 'hunk'
+                ? t('workspace.discard.hunkDesc', {
+                    path: pendingDiscard.diff.path,
+                    header: pendingDiscard.hunk.header,
+                  })
+                : pendingDiscard?.type === 'file'
+                  ? t('workspace.discard.fileDesc', { path: pendingDiscard.file.path })
+                  : ''
         }
         confirmText={t('workspace.discard.confirmAction')}
         destructive

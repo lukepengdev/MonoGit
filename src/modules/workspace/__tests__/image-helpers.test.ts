@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { CommitFileChange, StatusFile } from '@/lib/tauri'
+import type { CommitFileChange, StashFileChange, StatusFile } from '@/lib/tauri'
 import {
   computeFitScale,
   formatDimensionChange,
@@ -11,6 +11,7 @@ import {
   isImagePath,
   isVectorImage,
   resolveCommitImageSources,
+  resolveStashImageSources,
   resolveWorkingImageSources,
   stepIndex,
 } from '../image-helpers'
@@ -98,6 +99,48 @@ describe('image-helpers', () => {
         { path: 'README.md', origPath: null, status: 'M', additions: 1, deletions: 0 },
         'abc1234',
       ),
+    ).toBeNull()
+  })
+
+  it('resolves stash sources for tracked modifications, renames, additions, deletions and untracked files', () => {
+    const stashFile = (overrides: Partial<StashFileChange>): StashFileChange => ({
+      path: 'img/shot.png',
+      origPath: null,
+      status: 'M',
+      additions: null,
+      deletions: null,
+      isUntracked: false,
+      ...overrides,
+    })
+
+    expect(resolveStashImageSources(stashFile({}), 'stash@{0}', 'hash123')).toEqual({
+      before: { kind: 'stash-parent', path: 'img/shot.png', hash: 'stash@{0}', contentKey: 'hash123' },
+      after: { kind: 'stash', path: 'img/shot.png', hash: 'stash@{0}', contentKey: 'hash123' },
+    })
+    expect(
+      resolveStashImageSources(stashFile({ status: 'R', origPath: 'img/old.png' }), 'stash@{1}', 'h2')
+        ?.before,
+    ).toEqual({
+      kind: 'stash-parent',
+      path: 'img/old.png',
+      hash: 'stash@{1}',
+      contentKey: 'h2',
+    })
+    expect(resolveStashImageSources(stashFile({ status: 'A' }), 'stash@{0}', 'h3')?.before).toBeNull()
+    expect(resolveStashImageSources(stashFile({ status: 'D' }), 'stash@{0}', 'h4')?.after).toBeNull()
+    expect(
+      resolveStashImageSources(stashFile({ status: '?', isUntracked: true }), 'stash@{0}', ''),
+    ).toEqual({
+      before: null,
+      after: {
+        kind: 'stash-untracked',
+        path: 'img/shot.png',
+        hash: 'stash@{0}',
+        contentKey: 'stash@{0}',
+      },
+    })
+    expect(
+      resolveStashImageSources(stashFile({ path: 'src/index.ts' }), 'stash@{0}', 'h5'),
     ).toBeNull()
   })
 

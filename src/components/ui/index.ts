@@ -14,7 +14,9 @@ export { EmptyState, type EmptyStateProps, type EmptyStateVariant } from './empt
 export { Kbd, type KbdProps } from './kbd'
 export {
   useFloatingPopover,
+  type PopoverAlign,
   type PopoverPositionResult,
+  type PopoverSide,
   type UseFloatingPopoverOptions,
 } from './popover'
 export {
@@ -35,5 +37,11 @@ export { OverlayScrollArea, type OverlayScrollAreaProps } from './scroll-area'
 export { Select, type SelectOption, type SelectProps } from './select'
 export { Switch, type SwitchProps } from './switch'
 export { Textarea, type TextareaProps } from './textarea'
-export { ToastProvider, useToast, type ToastOptions, type ToastVariant } from './toast'
+export {
+  ToastProvider,
+  useToast,
+  type ToastAction,
+  type ToastOptions,
+  type ToastVariant,
+} from './toast'
 export { Tooltip, type TooltipProps } from './tooltip'

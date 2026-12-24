@@ -9,8 +9,26 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
-import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
-import { ChevronDown, Copy, FolderGit2, FolderOpen, LayoutGrid, Plus, Settings, X } from 'lucide-react'
+import {
+  AnimatePresence,
+  animate,
+  motion,
+  motionValue,
+  useReducedMotion,
+  type AnimationPlaybackControlsWithThen,
+  type MotionValue,
+} from 'framer-motion'
+import {
+  ChevronDown,
+  Copy,
+  FolderGit2,
+  FolderOpen,
+  LayoutGrid,
+  Plus,
+  Settings,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react'
 import { Tooltip, useFloatingPopover } from '@/components/ui'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
@@ -18,14 +36,27 @@ import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import { isTauriRuntime, type RepoRecord, type RepoStatusSummary } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import {
+  applyTabDragBounds,
+  computeDragBounds,
+  computeDragSlotLefts,
+  computeNeighborShiftX,
+  resolveCommitOpenIndex,
+  resolveDragTargetIndex,
+  samplePointerVelocity,
+  type PointerSample,
+  type TabDragSlot,
+} from './repo-tab-drag-core'
 import { computeTabOverflow } from './repo-tabs-core'
 
 const TAB_GAP = 2
 const OVERFLOW_TRIGGER_WIDTH = 48
 const NEW_TAB_WIDTH = 30
 const DRAG_THRESHOLD_PX = 5
+const SETTLE_FALLBACK_TIMEOUT_MS = 600
+const POINTER_HISTORY_LIMIT = 12
 const TAB_MENU_WIDTH = 208
-const TAB_MENU_HEIGHT = 168
+const TAB_MENU_HEIGHT = 204
 
 export interface RepoTabStripProps {
   repos: readonly RepoRecord[]
@@ -41,6 +72,7 @@ export interface RepoTabStripProps {
   onMoveRepo: (id: string, targetIndex: number) => void
   onNewTab: () => void
   onOpenSettings: () => void
+  onOpenRepoGitConfig?: (repo: RepoRecord) => void
   onRevealRepoPath: (path: string) => void
   onCopyRepoPath: (path: string) => void
 }
@@ -50,6 +82,37 @@ interface TabMenuState {
   left: number
   top: number
   triggerEl: HTMLElement | null
+}
+
+interface TabDragUiState {
+  id: string
+  phase: 'dragging' | 'settling'
+  frozenVisibleIndices: number[]
+}
+
+interface DragSession {
+  id: string
+  pointerId: number
+  captureEl: HTMLElement | null
+  pressX: number
+  grabOriginX: number
+  phase: 'pending' | 'dragging' | 'settling'
+  slots: TabDragSlot[]
+  visibleIds: string[]
+  slotLefts: number[]
+  fromIdx: number
+  currentIdx: number
+  minDelta: number
+  maxDelta: number
+  dragStepWidth: number
+  neighborTargets: Map<string, number>
+  samples: PointerSample[]
+  prevUserSelect: string
+  prevBodyCursor: string
+  stylesApplied: boolean
+  settleTimer: number | null
+  settleToken: number
+  pendingCommitOpenIdx: number | null
 }
 
 const MENU_ITEM_CLASS =
@@ -62,7 +125,7 @@ function sameWidths(a: readonly number[], b: readonly number[]): boolean {
 /**
  * 顶部仓库标签栏（占据 macOS 标题栏区域，登记于 tokens.css 例外 #1 / #7）：
  * 总览标签常驻最左；仓库标签宽度随完整名称自适应，放不下的收进溢出菜单；
- * 支持拖拽重排、中键关闭、右键菜单与方向键切换焦点。
+ * 支持 1:1 跟手拖拽、弹簧让位与弹性落位、中键关闭、右键菜单与方向键切换焦点。
  */
 export function RepoTabStrip({
   repos,
@@ -77,6 +140,7 @@ export function RepoTabStrip({
   onMoveRepo,
   onNewTab,
   onOpenSettings,
+  onOpenRepoGitConfig,
   onRevealRepoPath,
   onCopyRepoPath,
 }: RepoTabStripProps) {
@@ -96,7 +160,7 @@ export function RepoTabStrip({
   const [widths, setWidths] = useState<number[]>([])
   const [overflowOpen, setOverflowOpen] = useState(false)
   const [tabMenu, setTabMenu] = useState<TabMenuState | null>(null)
-  const [draggingId, setDraggingId] = useState<string | null>(null)
+  const [dragUi, setDragUi] = useState<TabDragUiState | null>(null)
 
   const tabs = useMemo(() => {
     const byId = new Map(repos.map((repo) => [repo.id, repo]))
@@ -140,6 +204,9 @@ export function RepoTabStrip({
     widths.length === tabs.length && available > 0
       ? computeTabOverflow(widths, available, activeIndex, OVERFLOW_TRIGGER_WIDTH)
       : { visible: tabs.map((_, idx) => idx), hidden: [] as number[] }
+  const renderedVisible = dragUi
+    ? dragUi.frozenVisibleIndices.filter((idx) => idx >= 0 && idx < tabs.length)
+    : visible
   const hiddenTabs = hidden.map((idx) => tabs[idx])
 
   useEffect(() => {
@@ -171,60 +238,451 @@ export function RepoTabStrip({
     return () => window.clearTimeout(timer)
   }, [overflowOpen])
 
-  // ---- 拖拽重排（5px 起拖阈值，拖过相邻标签中线即交换位置） ----
-  const dragRef = useRef<{ id: string; pointerId: number; startX: number; active: boolean } | null>(
-    null,
-  )
+  // ---- 物理拖拽重排（MotionValue 1:1 跟手 + 弹簧让位 + 边界橡胶阻尼 + 速度继承落位） ----
+  const tabXMapRef = useRef<Map<string, MotionValue<number>>>(new Map())
+  const tabAnimMapRef = useRef<Map<string, AnimationPlaybackControlsWithThen>>(new Map())
+  const tabElMapRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const dragSessionRef = useRef<DragSession | null>(null)
+  const pendingDomResetRef = useRef(false)
   const suppressClickRef = useRef(false)
-  const latestRef = useRef({ openRepoIds, onMoveRepo })
-  latestRef.current = { openRepoIds, onMoveRepo }
+  const suppressTimerRef = useRef<number | null>(null)
+
+  const latestRef = useRef({
+    openRepoIds,
+    onMoveRepo,
+    reducedMotion: Boolean(reducedMotion),
+    visible,
+    tabs,
+  })
+  latestRef.current = {
+    openRepoIds,
+    onMoveRepo,
+    reducedMotion: Boolean(reducedMotion),
+    visible,
+    tabs,
+  }
+
+  const getTabMotionX = useCallback((id: string): MotionValue<number> => {
+    let mv = tabXMapRef.current.get(id)
+    if (!mv) {
+      mv = motionValue(0)
+      tabXMapRef.current.set(id, mv)
+    }
+    return mv
+  }, [])
+
+  const stopAllTabAnimations = useCallback(() => {
+    for (const ctrl of tabAnimMapRef.current.values()) {
+      ctrl.stop()
+    }
+    tabAnimMapRef.current.clear()
+  }, [])
+
+  const restoreBodyDragStyles = useCallback((session: DragSession) => {
+    if (session.stylesApplied) {
+      document.body.style.userSelect = session.prevUserSelect
+      document.body.style.cursor = session.prevBodyCursor
+      session.stylesApplied = false
+    }
+    if (session.captureEl) {
+      try {
+        if (session.captureEl.hasPointerCapture(session.pointerId)) {
+          session.captureEl.releasePointerCapture(session.pointerId)
+        }
+      } catch {
+        // 忽略释放捕获异常（元素已卸载或非活动指针）
+      }
+      session.captureEl = null
+    }
+  }, [])
+
+  const resetAllMotionX = useCallback(() => {
+    stopAllTabAnimations()
+    for (const mv of tabXMapRef.current.values()) {
+      mv.jump(0)
+    }
+    for (const el of tabElMapRef.current.values()) {
+      el.style.transform = ''
+    }
+  }, [stopAllTabAnimations])
+
+  const clearTrailingClickSuppression = useCallback(() => {
+    suppressClickRef.current = false
+    if (suppressTimerRef.current !== null) {
+      window.clearTimeout(suppressTimerRef.current)
+      suppressTimerRef.current = null
+    }
+  }, [])
+
+  const markTrailingClickSuppressed = useCallback(() => {
+    suppressClickRef.current = true
+    if (suppressTimerRef.current !== null) {
+      window.clearTimeout(suppressTimerRef.current)
+    }
+    suppressTimerRef.current = window.setTimeout(() => {
+      suppressClickRef.current = false
+      suppressTimerRef.current = null
+    }, 60)
+  }, [])
+
+  const finishSessionAndCommit = useCallback(
+    (session: DragSession, commitOpenIdx: number | null) => {
+      if (session.settleTimer !== null) {
+        window.clearTimeout(session.settleTimer)
+        session.settleTimer = null
+      }
+      session.settleToken += 1
+      if (dragSessionRef.current === session) {
+        dragSessionRef.current = null
+      }
+      restoreBodyDragStyles(session)
+
+      if (commitOpenIdx !== null) {
+        stopAllTabAnimations()
+        pendingDomResetRef.current = true
+        latestRef.current.onMoveRepo(session.id, commitOpenIdx)
+      } else {
+        resetAllMotionX()
+      }
+      setDragUi(null)
+    },
+    [resetAllMotionX, restoreBodyDragStyles, stopAllTabAnimations],
+  )
+
+  const abortDragSession = useCallback(() => {
+    const session = dragSessionRef.current
+    if (!session) return
+    finishSessionAndCommit(session, null)
+  }, [finishSessionAndCommit])
+
+  const flushSettlingNow = useCallback(() => {
+    const session = dragSessionRef.current
+    if (!session || session.phase !== 'settling') return
+    finishSessionAndCommit(session, session.pendingCommitOpenIdx)
+  }, [finishSessionAndCommit])
+
+  const startSettle = useCallback(
+    (session: DragSession, cancelled: boolean) => {
+      if (session.phase === 'settling') return
+      restoreBodyDragStyles(session)
+      markTrailingClickSuppressed()
+
+      const isReduced = latestRef.current.reducedMotion
+      let targetDeltaX = 0
+      let velocity = 0
+      let commitOpenIdx: number | null = null
+
+      if (cancelled) {
+        for (const [id, shift] of session.neighborTargets.entries()) {
+          if (shift === 0) continue
+          session.neighborTargets.set(id, 0)
+          if (isReduced) {
+            getTabMotionX(id).jump(0)
+          } else {
+            const ctrl = animate(getTabMotionX(id), 0, motionTransitions.springReorder)
+            tabAnimMapRef.current.set(id, ctrl)
+          }
+        }
+      } else {
+        const finalIdx = session.currentIdx
+        targetDeltaX = session.slotLefts[finalIdx] - session.slots[session.fromIdx].left
+        velocity = samplePointerVelocity(session.samples, performance.now())
+        commitOpenIdx = resolveCommitOpenIndex(
+          session.visibleIds,
+          latestRef.current.openRepoIds,
+          session.fromIdx,
+          finalIdx,
+        )
+      }
+
+      if (isReduced) {
+        finishSessionAndCommit(session, commitOpenIdx)
+        return
+      }
+
+      session.phase = 'settling'
+      session.pendingCommitOpenIdx = commitOpenIdx
+      const token = ++session.settleToken
+
+      setDragUi((prev) => (prev ? { ...prev, phase: 'settling' } : null))
+
+      const dragCtrl = animate(getTabMotionX(session.id), targetDeltaX, {
+        ...motionTransitions.springDragSettle,
+        velocity,
+      })
+      tabAnimMapRef.current.set(session.id, dragCtrl)
+
+      const pendingPromises = Array.from(tabAnimMapRef.current.values()).map((ctrl) =>
+        ctrl.then(
+          () => undefined,
+          () => undefined,
+        ),
+      )
+
+      const completeIfCurrent = () => {
+        if (dragSessionRef.current !== session || session.settleToken !== token) return
+        finishSessionAndCommit(session, commitOpenIdx)
+      }
+
+      session.settleTimer = window.setTimeout(completeIfCurrent, SETTLE_FALLBACK_TIMEOUT_MS)
+      void Promise.all(pendingPromises).then(completeIfCurrent)
+    },
+    [
+      finishSessionAndCommit,
+      getTabMotionX,
+      markTrailingClickSuppressed,
+      restoreBodyDragStyles,
+    ],
+  )
+
+  // 提交重排后在浏览器绘制前同帧归零所有 MotionValue 与 DOM transform，消除帧闪烁
+  useLayoutEffect(() => {
+    if (dragUi !== null || !pendingDomResetRef.current) return
+    pendingDomResetRef.current = false
+    resetAllMotionX()
+  }, [dragUi, openRepoIds, resetAllMotionX])
+
+  // 外部增删标签时安全中止当前拖拽，避免基于过期布局快照提交错误下标
+  const openRepoIdsSetKey = useMemo(() => [...openRepoIds].sort().join('\u0000'), [openRepoIds])
+  const prevOpenRepoIdsSetKeyRef = useRef(openRepoIdsSetKey)
+
+  useEffect(() => {
+    if (prevOpenRepoIdsSetKeyRef.current === openRepoIdsSetKey) return
+    prevOpenRepoIdsSetKeyRef.current = openRepoIdsSetKey
+    abortDragSession()
+  }, [abortDragSession, openRepoIdsSetKey])
+
+  // 清理已关闭标签的 MotionValue
+  useEffect(() => {
+    if (dragUi !== null) return
+    const activeSet = new Set(openRepoIds)
+    for (const [id, mv] of tabXMapRef.current.entries()) {
+      if (!activeSet.has(id)) {
+        tabAnimMapRef.current.get(id)?.stop()
+        tabAnimMapRef.current.delete(id)
+        mv.destroy()
+        tabXMapRef.current.delete(id)
+      }
+    }
+  }, [dragUi, openRepoIds])
 
   useEffect(() => {
     const handleMove = (event: PointerEvent) => {
-      const session = dragRef.current
+      const session = dragSessionRef.current
       if (!session || session.pointerId !== event.pointerId) return
-      if (!session.active) {
-        if (Math.abs(event.clientX - session.startX) <= DRAG_THRESHOLD_PX) return
-        session.active = true
-        setDraggingId(session.id)
-      }
-      const nodes = containerRef.current?.querySelectorAll<HTMLElement>('[data-tab-id]') ?? []
-      const { openRepoIds: ids, onMoveRepo: move } = latestRef.current
-      for (const node of nodes) {
-        const targetId = node.dataset.tabId
-        if (!targetId || targetId === session.id) continue
-        const rect = node.getBoundingClientRect()
-        if (event.clientX < rect.left || event.clientX > rect.right) continue
-        const from = ids.indexOf(session.id)
-        const to = ids.indexOf(targetId)
-        const mid = rect.left + rect.width / 2
-        if ((from < to && event.clientX > mid) || (from > to && event.clientX < mid)) {
-          move(session.id, to)
+
+      if (session.phase === 'pending') {
+        if (Math.abs(event.clientX - session.pressX) <= DRAG_THRESHOLD_PX) return
+
+        const { visible: currentVisible, tabs: currentTabs } = latestRef.current
+        if (currentVisible.length <= 1) {
+          dragSessionRef.current = null
+          return
         }
-        break
+
+        const slots: TabDragSlot[] = []
+        const visibleIds: string[] = []
+        for (const idx of currentVisible) {
+          const repo = currentTabs[idx]
+          const el = repo ? tabElMapRef.current.get(repo.id) : undefined
+          if (!repo || !el) {
+            dragSessionRef.current = null
+            return
+          }
+          const rect = el.getBoundingClientRect()
+          slots.push({ id: repo.id, left: rect.left, width: rect.width })
+          visibleIds.push(repo.id)
+        }
+
+        const fromIdx = visibleIds.indexOf(session.id)
+        if (fromIdx === -1 || slots.length <= 1) {
+          dragSessionRef.current = null
+          return
+        }
+
+        const bounds = computeDragBounds(slots, fromIdx, TAB_GAP)
+        const slotLefts = computeDragSlotLefts(slots, fromIdx, TAB_GAP)
+        const now = performance.now()
+
+        session.phase = 'dragging'
+        session.slots = slots
+        session.visibleIds = visibleIds
+        session.slotLefts = slotLefts
+        session.fromIdx = fromIdx
+        session.currentIdx = fromIdx
+        session.minDelta = bounds.minDelta
+        session.maxDelta = bounds.maxDelta
+        session.dragStepWidth = bounds.dragWidth + TAB_GAP
+        session.grabOriginX = event.clientX
+        session.samples = [{ x: event.clientX, t: now }]
+        session.neighborTargets = new Map(visibleIds.map((id) => [id, 0]))
+
+        setTabMenu(null)
+        setOverflowOpen(false)
+
+        if (session.captureEl) {
+          try {
+            session.captureEl.setPointerCapture(session.pointerId)
+          } catch {
+            // 忽略不支持指针捕获的运行环境
+          }
+        }
+        session.prevUserSelect = document.body.style.userSelect
+        session.prevBodyCursor = document.body.style.cursor
+        document.body.style.userSelect = 'none'
+        document.body.style.cursor = 'grabbing'
+        session.stylesApplied = true
+
+        setDragUi({
+          id: session.id,
+          phase: 'dragging',
+          frozenVisibleIndices: [...currentVisible],
+        })
+        return
+      }
+
+      if (session.phase !== 'dragging') return
+
+      const now = performance.now()
+      session.samples.push({ x: event.clientX, t: now })
+      if (session.samples.length > POINTER_HISTORY_LIMIT) {
+        session.samples.splice(0, session.samples.length - POINTER_HISTORY_LIMIT)
+      }
+
+      const isReduced = latestRef.current.reducedMotion
+      const rawDeltaX = event.clientX - session.grabOriginX
+      const visualDeltaX = applyTabDragBounds(rawDeltaX, session.minDelta, session.maxDelta, {
+        reducedMotion: isReduced,
+      })
+
+      getTabMotionX(session.id).set(visualDeltaX)
+
+      const dragLeft = session.slots[session.fromIdx].left + visualDeltaX
+      const nextIdx = resolveDragTargetIndex(dragLeft, session.currentIdx, session.slotLefts)
+
+      if (nextIdx !== session.currentIdx) {
+        session.currentIdx = nextIdx
+        for (let i = 0; i < session.slots.length; i += 1) {
+          if (i === session.fromIdx) continue
+          const slot = session.slots[i]
+          const shiftX = computeNeighborShiftX(i, session.fromIdx, nextIdx, session.dragStepWidth)
+          if (session.neighborTargets.get(slot.id) === shiftX) continue
+          session.neighborTargets.set(slot.id, shiftX)
+          if (isReduced) {
+            getTabMotionX(slot.id).jump(shiftX)
+          } else {
+            const ctrl = animate(getTabMotionX(slot.id), shiftX, motionTransitions.springReorder)
+            tabAnimMapRef.current.set(slot.id, ctrl)
+          }
+        }
       }
     }
+
     const handleUp = (event: PointerEvent) => {
-      const session = dragRef.current
+      const session = dragSessionRef.current
       if (!session || session.pointerId !== event.pointerId) return
-      dragRef.current = null
-      if (session.active) {
-        suppressClickRef.current = true
-        window.setTimeout(() => {
-          suppressClickRef.current = false
-        }, 0)
-        setDraggingId(null)
+      if (session.phase === 'pending') {
+        dragSessionRef.current = null
+        return
+      }
+      if (session.phase === 'dragging') {
+        startSettle(session, false)
       }
     }
+
+    const handleCancel = (event: PointerEvent) => {
+      const session = dragSessionRef.current
+      if (!session || session.pointerId !== event.pointerId) return
+      if (session.phase === 'pending') {
+        dragSessionRef.current = null
+        return
+      }
+      if (session.phase === 'dragging') {
+        startSettle(session, true)
+      }
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const session = dragSessionRef.current
+      if (!session || session.phase !== 'dragging') return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        startSettle(session, true)
+      }
+    }
+
+    const handleBlur = () => {
+      const session = dragSessionRef.current
+      if (!session) return
+      if (session.phase === 'pending') {
+        dragSessionRef.current = null
+        return
+      }
+      if (session.phase === 'dragging') {
+        startSettle(session, true)
+      }
+    }
+
+    const handleResize = () => {
+      const session = dragSessionRef.current
+      if (!session) return
+      if (session.phase === 'pending') {
+        dragSessionRef.current = null
+        return
+      }
+      if (session.phase === 'dragging') {
+        abortDragSession()
+        return
+      }
+      if (session.phase === 'settling') {
+        flushSettlingNow()
+      }
+    }
+
     window.addEventListener('pointermove', handleMove)
     window.addEventListener('pointerup', handleUp)
-    window.addEventListener('pointercancel', handleUp)
+    window.addEventListener('pointercancel', handleCancel)
+    window.addEventListener('keydown', handleKeyDown, true)
+    window.addEventListener('blur', handleBlur)
+    window.addEventListener('resize', handleResize, { passive: true })
+
     return () => {
       window.removeEventListener('pointermove', handleMove)
       window.removeEventListener('pointerup', handleUp)
-      window.removeEventListener('pointercancel', handleUp)
+      window.removeEventListener('pointercancel', handleCancel)
+      window.removeEventListener('keydown', handleKeyDown, true)
+      window.removeEventListener('blur', handleBlur)
+      window.removeEventListener('resize', handleResize)
     }
-  }, [])
+  }, [abortDragSession, flushSettlingNow, getTabMotionX, startSettle])
+
+  useEffect(() => {
+    const motionValues = tabXMapRef.current
+    const animControls = tabAnimMapRef.current
+    return () => {
+      const session = dragSessionRef.current
+      if (session) {
+        if (session.settleTimer !== null) {
+          window.clearTimeout(session.settleTimer)
+        }
+        restoreBodyDragStyles(session)
+        dragSessionRef.current = null
+      }
+      for (const ctrl of animControls.values()) {
+        ctrl.stop()
+      }
+      animControls.clear()
+      for (const mv of motionValues.values()) {
+        mv.destroy()
+      }
+      motionValues.clear()
+      if (suppressTimerRef.current !== null) {
+        window.clearTimeout(suppressTimerRef.current)
+        suppressTimerRef.current = null
+      }
+    }
+  }, [restoreBodyDragStyles])
 
   // ---- 标签右键菜单 ----
   const openTabMenu = useCallback(
@@ -322,22 +780,27 @@ export function RepoTabStrip({
     )
   }
 
+  const tabToneClass = (active: boolean) =>
+    active
+      ? 'bg-[var(--surface)] text-[var(--text-primary)]'
+      : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+
   const tabShellClass = (active: boolean) =>
     cn(
       'group relative flex h-[30px] shrink-0 items-center rounded-[var(--radius-sm)]',
-      'transition-[color,background-color,opacity] duration-150',
-      active
-        ? 'bg-[var(--surface)] text-[var(--text-primary)]'
-        : 'bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+      'transition-[color,background-color,box-shadow,opacity] duration-150',
+      tabToneClass(active),
     )
 
-  const tabButtonClass = (active: boolean) =>
+  const tabButtonClass = (active: boolean, grabbing = false) =>
     cn(
-      'no-drag focus-ring flex h-full items-center gap-1.5 rounded-[var(--radius-sm)] pl-2.5 pr-7 cursor-pointer',
+      'no-drag focus-ring flex h-full items-center gap-1.5 rounded-[var(--radius-sm)] pl-2.5 pr-7',
+      grabbing ? 'cursor-grabbing' : 'cursor-pointer',
       active ? 'type-compact-medium' : 'type-compact',
     )
 
   const overviewActive = activeRepoTabId === null
+  const isDraggingAny = dragUi?.phase === 'dragging'
   const iconButtonClass =
     'no-drag focus-ring inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer'
 
@@ -381,6 +844,21 @@ export function RepoTabStrip({
             <span className="truncate">{t('tabs.closeOthers')}</span>
           </button>
           <div className="my-1 border-t border-[var(--border-subtle)]" />
+          {onOpenRepoGitConfig && (
+            <button
+              type="button"
+              role="menuitem"
+              className={MENU_ITEM_CLASS}
+              onClick={() => {
+                const target = tabMenu.repo
+                setTabMenu(null)
+                onOpenRepoGitConfig(target)
+              }}
+            >
+              <SlidersHorizontal aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+              <span className="truncate">{t('repoConfig.openAction')}</span>
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -495,13 +973,17 @@ export function RepoTabStrip({
     <div
       ref={stripRef}
       data-tauri-drag-region
-      className="relative flex h-[var(--tabbar-height)] shrink-0 items-center gap-0.5 border-b border-[var(--border)] bg-[var(--surface-raised)] pr-2.5"
+      className={cn(
+        'relative flex h-[var(--tabbar-height)] shrink-0 items-center gap-0.5 border-b border-[var(--border)] bg-[var(--surface-raised)] pr-4',
+        dragUi !== null && 'z-30',
+      )}
       style={{ paddingLeft: desktopRuntime ? 'var(--traffic-light-safe-width)' : '12px' }}
     >
       <Tooltip
         content={appendShortcutHint(t('tabs.overviewTooltip'), shortcuts.format('openOverview'), locale)}
         side="bottom"
-        className="no-drag shrink-0"
+        disabled={isDraggingAny}
+        className={cn('no-drag shrink-0', isDraggingAny && 'pointer-events-none')}
       >
         <button
           type="button"
@@ -528,30 +1010,88 @@ export function RepoTabStrip({
         data-tauri-drag-region
         role="tablist"
         aria-label={t('tabs.ariaLabel')}
-        className="flex h-full min-w-0 flex-1 items-center gap-0.5 overflow-hidden"
+        className={cn(
+          'flex h-full min-w-0 flex-1 items-center gap-0.5',
+          dragUi !== null ? 'overflow-visible' : 'overflow-hidden',
+        )}
       >
-        {visible.map((idx) => {
+        {renderedVisible.map((idx) => {
           const repo = tabs[idx]
           const active = repo.id === activeRepoTabId
+          const isDragged = dragUi?.id === repo.id
+          const isLifted = isDragged && dragUi?.phase === 'dragging'
+
+          const shellToneClass = isLifted
+            ? 'z-20 bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-elevated)]'
+            : isDragged
+              ? cn(
+                  'z-20',
+                  active
+                    ? 'bg-[var(--surface)] text-[var(--text-primary)]'
+                    : 'bg-transparent text-[var(--text-secondary)]',
+                )
+              : isDraggingAny
+                ? cn(
+                    'pointer-events-none',
+                    active
+                      ? 'bg-[var(--surface)] text-[var(--text-primary)]'
+                      : 'bg-transparent text-[var(--text-secondary)]',
+                  )
+                : tabToneClass(active)
+
           return (
-            <div
+            <motion.div
               key={repo.id}
+              ref={(node) => {
+                if (node) tabElMapRef.current.set(repo.id, node)
+                else tabElMapRef.current.delete(repo.id)
+              }}
               data-tab-id={repo.id}
-              className={cn(tabShellClass(active), draggingId === repo.id && 'opacity-60')}
+              style={{ x: getTabMotionX(repo.id) }}
+              animate={reducedMotion ? undefined : { y: isLifted ? -1 : 0, scale: isLifted ? 1.02 : 1 }}
+              transition={reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy}
+              className={cn(
+                'group no-drag relative flex h-[30px] shrink-0 items-center rounded-[var(--radius-sm)] transition-[color,background-color,box-shadow,opacity] duration-150',
+                dragUi !== null && 'will-change-transform',
+                shellToneClass,
+              )}
             >
               <button
                 type="button"
                 role="tab"
                 aria-selected={active}
                 tabIndex={active ? 0 : -1}
-                title={repo.path}
+                title={dragUi ? undefined : repo.path}
                 onPointerDown={(event: ReactPointerEvent<HTMLButtonElement>) => {
                   if (event.button !== 0) return
-                  dragRef.current = {
+                  clearTrailingClickSuppression()
+                  if (dragSessionRef.current?.phase === 'settling') {
+                    flushSettlingNow()
+                  }
+                  if (latestRef.current.visible.length <= 1) return
+                  dragSessionRef.current = {
                     id: repo.id,
                     pointerId: event.pointerId,
-                    startX: event.clientX,
-                    active: false,
+                    captureEl: event.currentTarget,
+                    pressX: event.clientX,
+                    grabOriginX: event.clientX,
+                    phase: 'pending',
+                    slots: [],
+                    visibleIds: [],
+                    slotLefts: [],
+                    fromIdx: -1,
+                    currentIdx: -1,
+                    minDelta: 0,
+                    maxDelta: 0,
+                    dragStepWidth: 0,
+                    neighborTargets: new Map(),
+                    samples: [],
+                    prevUserSelect: '',
+                    prevBodyCursor: '',
+                    stylesApplied: false,
+                    settleTimer: null,
+                    settleToken: 0,
+                    pendingCommitOpenIdx: null,
                   }
                 }}
                 onMouseDown={(event) => {
@@ -580,7 +1120,7 @@ export function RepoTabStrip({
                   }
                   handleTabKeyDown(event)
                 }}
-                className={tabButtonClass(active)}
+                className={tabButtonClass(active, isLifted)}
               >
                 {renderTabBody(repo)}
               </button>
@@ -591,17 +1131,26 @@ export function RepoTabStrip({
                 onClick={() => onCloseRepo(repo.id)}
                 className={cn(
                   'no-drag focus-ring absolute right-1.5 inline-flex h-[18px] w-[18px] items-center justify-center rounded-[var(--radius-2xs)] text-[var(--text-tertiary)] transition-[opacity,color,background-color] duration-150 hover:bg-[var(--selected-strong)] hover:text-[var(--text-primary)] cursor-pointer',
-                  active ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100',
+                  isDragged
+                    ? 'pointer-events-none opacity-0'
+                    : active
+                      ? 'opacity-100'
+                      : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100',
                 )}
               >
                 <X className="h-3 w-3" strokeWidth={1.75} />
               </button>
-            </div>
+            </motion.div>
           )
         })}
 
         {hiddenTabs.length > 0 && (
-          <Tooltip content={t('tabs.more', { count: hiddenTabs.length })} side="bottom" className="no-drag shrink-0">
+          <Tooltip
+            content={t('tabs.more', { count: hiddenTabs.length })}
+            side="bottom"
+            disabled={isDraggingAny}
+            className={cn('no-drag shrink-0', isDraggingAny && 'pointer-events-none')}
+          >
             <button
               ref={overflowTriggerRef}
               type="button"
@@ -625,7 +1174,8 @@ export function RepoTabStrip({
         <Tooltip
           content={appendShortcutHint(t('tabs.newTab'), shortcuts.format('openOverview'), locale)}
           side="bottom"
-          className="no-drag shrink-0"
+          disabled={isDraggingAny}
+          className={cn('no-drag shrink-0', isDraggingAny && 'pointer-events-none')}
         >
           <button
             type="button"
@@ -641,7 +1191,8 @@ export function RepoTabStrip({
       <Tooltip
         content={appendShortcutHint(t('shell.settings.ariaLabel'), shortcuts.format('openSettings'), locale)}
         side="bottom"
-        className="no-drag shrink-0"
+        disabled={isDraggingAny}
+        className={cn('no-drag shrink-0', isDraggingAny && 'pointer-events-none')}
       >
         <button
           type="button"

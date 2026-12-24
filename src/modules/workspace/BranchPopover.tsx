@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
@@ -11,13 +21,21 @@ import {
   Plus,
   Search,
 } from 'lucide-react'
-import { Button, Kbd, Tooltip, useFloatingPopover } from '@/components/ui'
+import { Button, Kbd, Tooltip, useFloatingPopover, type PopoverSide } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import type { BranchInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { partitionBranches, validateBranchNameClient } from './branch-helpers'
 import type { CreateBranchDialogRequest } from './BranchDialogs'
+
+export interface BranchPopoverRenderTriggerContext {
+  triggerRef: RefObject<HTMLButtonElement>
+  open: boolean
+  panelId: string
+  mutating: boolean
+  onToggle: () => void
+}
 
 export interface BranchPopoverProps {
   branchLabel: string
@@ -26,6 +44,8 @@ export interface BranchPopoverProps {
   branches: readonly BranchInfo[]
   loading: boolean
   mutating: boolean
+  preferredSide?: PopoverSide
+  renderTrigger?: (ctx: BranchPopoverRenderTriggerContext) => ReactNode
   onOpenPopover?: () => void
   onRequestSwitchBranch: (branch: BranchInfo) => void
   onCreateBranch: (name: string) => Promise<boolean>
@@ -50,6 +70,8 @@ export function BranchPopover({
   branches,
   loading,
   mutating,
+  preferredSide = 'bottom',
+  renderTrigger,
   onOpenPopover,
   onRequestSwitchBranch,
   onCreateBranch,
@@ -80,7 +102,7 @@ export function BranchPopover({
     triggerRef,
     panelRef,
     align: 'start',
-    preferredSide: 'bottom',
+    preferredSide,
     sideOffset: 8,
     preferredWidth: 348,
     estimatedHeight: 380,
@@ -166,7 +188,13 @@ export function BranchPopover({
     }
   }
 
+  const isRightSide = position?.side === 'right'
   const slideOffset = position?.side === 'top' ? 4 : -4
+  const initialMotion = reducedMotion
+    ? { opacity: 0 }
+    : isRightSide
+      ? { opacity: 0, x: -4, scale: 0.98 }
+      : { opacity: 0, y: slideOffset, scale: 0.98 }
 
   const popoverTree = (
     <AnimatePresence>
@@ -176,9 +204,9 @@ export function BranchPopover({
           id={panelId}
           role="dialog"
           aria-label={t('branch.switcherAria')}
-          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: slideOffset, scale: 0.98 }}
-          animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
-          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: slideOffset, scale: 0.98 }}
+          initial={initialMotion}
+          animate={reducedMotion ? { opacity: 1 } : { opacity: 1, x: 0, y: 0, scale: 1 }}
+          exit={initialMotion}
           transition={
             reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy
           }
@@ -404,6 +432,21 @@ export function BranchPopover({
       )}
     </AnimatePresence>
   )
+
+  if (renderTrigger) {
+    return (
+      <>
+        {renderTrigger({
+          triggerRef,
+          open,
+          panelId,
+          mutating,
+          onToggle: handleToggle,
+        })}
+        {typeof document !== 'undefined' ? createPortal(popoverTree, document.body) : popoverTree}
+      </>
+    )
+  }
 
   return (
     <div className="no-drag relative min-w-0 shrink">

@@ -1,5 +1,5 @@
 export type PopoverAlign = 'start' | 'end'
-export type PopoverSide = 'bottom' | 'top'
+export type PopoverSide = 'bottom' | 'top' | 'right'
 
 export interface PopoverRect {
   top: number
@@ -77,6 +77,45 @@ export function computePopoverPosition({
   const effectiveWidth = matchAnchorWidth
     ? Math.min(anchor.width, maxWidth)
     : Math.min(floating.width, maxWidth)
+
+  if (preferredSide === 'right') {
+    const rawLeft = anchorRight + sideOffset
+    const maxLeft = Math.max(
+      viewportMargin,
+      viewport.width - effectiveWidth - viewportMargin,
+    )
+    const left = Math.round(clamp(rawLeft, viewportMargin, maxLeft))
+
+    const maxHeight = Math.max(
+      POPOVER_MIN_MAX_HEIGHT,
+      Math.floor(viewport.height - viewportMargin * 2),
+    )
+    const renderedHeight = Math.min(floating.height, maxHeight)
+
+    const rawTop =
+      align === 'end' ? anchorBottom - renderedHeight : anchor.top
+    const maxTop = Math.max(
+      viewportMargin,
+      viewport.height - renderedHeight - viewportMargin,
+    )
+    const top = Math.round(clamp(rawTop, viewportMargin, maxTop))
+
+    const anchorCenterY = anchor.top + anchor.height / 2
+    const originY = Math.round(
+      clamp(anchorCenterY - top, 0, Math.max(0, renderedHeight)),
+    )
+    const transformOrigin = `0% ${originY}px`
+
+    return {
+      top,
+      left,
+      width: matchAnchorWidth ? Math.round(effectiveWidth) : undefined,
+      maxWidth: Math.round(maxWidth),
+      maxHeight,
+      side: 'right',
+      transformOrigin,
+    }
+  }
 
   const rawLeft =
     align === 'end' ? anchorRight - effectiveWidth : anchor.left

@@ -21,6 +21,7 @@ import type { CommitFileChange, CommitSummary } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import { formatCommitDate } from './commit-graph'
+import { CommitSignatureBadge } from './CommitSignatureBadge'
 import {
   activeFileIndexAt,
   autoCollapseReason,
@@ -32,7 +33,11 @@ import {
   resolveReviewFileStep,
   type CollapseReason,
 } from './commit-review-helpers'
+import { resolveCommitContextSource } from './diff-context-expand'
+import { DiffFileMetaBadges } from './DiffDisplayOptions'
+import { DiffFindBar } from './DiffFindBar'
 import {
+  ContextExpandRow,
   HunkHeaderText,
   SplitLineRow,
   STATUS_BADGE_CLASSES,
@@ -51,9 +56,11 @@ import { SegmentedControl } from './ImagePreviewParts'
 import { ReviewOutline } from './ReviewOutline'
 import { detectLanguage } from './syntax'
 import { useCommitFileDiffs } from './useCommitFileDiffs'
+import { useDiffContextExpand, useDiffFindController } from './useDiffEnhancements'
 
 const FILE_HEADER_HEIGHT = 44
 const HUNK_HEADER_HEIGHT = 32
+const CONTEXT_EXPAND_HEIGHT = 28
 const NOTICE_HEIGHT = 44
 const IMAGE_PREVIEW_HEIGHT = 360
 const FILE_GAP_HEIGHT = 20
@@ -66,6 +73,9 @@ export interface CommitReviewPaneProps {
   commitFiles: readonly CommitFileChange[]
   loadingCommitFiles: boolean
   diffMode: DiffViewMode
+  ignoreWhitespace?: boolean
+  wordWrap?: boolean
+  findRequest?: { seq: number } | null
   isVisible?: boolean
   hideOutline?: boolean
   jumpFileRequest?: { fileIndex: number; seq: number } | null
@@ -136,6 +146,9 @@ export function CommitReviewPane({
   commitFiles,
   loadingCommitFiles,
   diffMode,
+  ignoreWhitespace = false,
+  wordWrap = false,
+  findRequest = null,
   isVisible = true,
   hideOutline = false,
   jumpFileRequest = null,
@@ -194,7 +207,13 @@ export function CommitReviewPane({
     [],
   )
 
-  const { diffs, ensureLoaded, retryFile } = useCommitFileDiffs(repoPath, commit.hash)
+  const { diffs, ensureLoaded, retryFile } = useCommitFileDiffs(
+    repoPath,
+    commit.hash,
+    ignoreWhitespace,
+  )
+  const expandResetKey = `${repoPath}\0${commit.hash}\0${ignoreWhitespace ? '1' : '0'}`
+  const { entries: expandedByFile, expandGap } = useDiffContextExpand(expandResetKey, repoPath)
   const [compareMode, setCompareMode] = useImageCompareMode()
 
   const [expandedOverride, setExpandedOverride] = useState<{
@@ -240,8 +259,19 @@ export function CommitReviewPane({
         svgSourcePaths,
         diffs,
         mode: diffMode,
+        canExpandContext: commit.parents.length > 0,
+        expandedByFile,
       }),
-    [commit.hash, commitFiles, expanded, svgSourcePaths, diffs, diffMode],
+    [
+      commit.hash,
+      commit.parents.length,
+      commitFiles,
+      expanded,
+      svgSourcePaths,
+      diffs,
+      diffMode,
+      expandedByFile,
+    ],
   )
 
   const allExpanded =
@@ -265,6 +295,8 @@ export function CommitReviewPane({
           return FILE_HEADER_HEIGHT
         case 'hunk-header':
           return HUNK_HEADER_HEIGHT
+        case 'context-expand':
+          return CONTEXT_EXPAND_HEIGHT
         case 'image-preview':
           return IMAGE_PREVIEW_HEIGHT
         case 'notice':
@@ -281,14 +313,33 @@ export function CommitReviewPane({
     overscan: 16,
   })
 
+  const allFind = useDiffFindController({
+    diffMode,
+    unifiedRows: diffMode === 'unified' ? rows : [],
+    splitRows: diffMode === 'split' ? rows : [],
+    resetKey: expandResetKey,
+    enabled: isVisible && rows.length > 0,
+    scrollToRow: (rowIndex) => {
+      lockedActiveRef.current = null
+      virtualizer.scrollToIndex(rowIndex, { align: 'center' })
+    },
+  })
+
+  const handledFindSeqRef = useRef(0)
+  useEffect(() => {
+    if (!findRequest || findRequest.seq === handledFindSeqRef.current) return
+    handledFindSeqRef.current = findRequest.seq
+    allFind.openFind()
+  }, [allFind, findRequest])
+
   const virtualItems = virtualizer.getVirtualItems()
   const totalListSize = virtualizer.getTotalSize()
 
-  // 仅当行高或分栏模式变更时重算虚拟行缓存，容器缩放不触发 measure()
+  // 仅当行高或分栏模式或软换行变更时重算虚拟行缓存，容器缩放不触发 measure()
   useLayoutEffect(() => {
     virtualizer.measure()
     virtualizer.getTotalSize()
-  }, [virtualizer, codeFontSize, diffMode])
+  }, [virtualizer, codeFontSize, diffMode, wordWrap, rows.length])
 
   // 切换提交时在首帧前清空位置状态
   useLayoutEffect(() => {
@@ -787,6 +838,13 @@ export function CommitReviewPane({
     const svgShowSource = isSvg && svgSourcePaths.has(file.path)
     const showImageControls = isExpanded && isImage
     const hasStats = file.additions !== null || file.deletions !== null
+    const fileDiffState = diffs.get(file.path)
+    const readyFileDiff =
+      fileDiffState?.status === 'ready' &&
+      !fileDiffState.diff.isBinary &&
+      !fileDiffState.diff.tooLarge
+        ? fileDiffState.diff
+        : null
     const collapseLabel = !isExpanded ? formatCollapseLabel(file, collapseReason) : null
 
     return (
@@ -869,6 +927,7 @@ export function CommitReviewPane({
               {collapseLabel}
             </CapsuleBadge>
           )}
+          <DiffFileMetaBadges diff={readyFileDiff} />
         </button>
 
         <div className="flex shrink-0 items-center gap-1.5">
@@ -927,9 +986,16 @@ export function CommitReviewPane({
     <div className="w-full px-4 pb-4 pt-5 sm:px-6">
       <article className="flex flex-wrap items-start justify-between gap-4 rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)] p-4">
         <div className="min-w-0 flex-1">
-          <h2 className="type-panel-title break-words text-[var(--text-primary)]">
-            {commit.subject}
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="type-panel-title break-words text-[var(--text-primary)]">
+              {commit.subject}
+            </h2>
+            <CommitSignatureBadge
+              signatureStatus={commit.signatureStatus}
+              signatureSigner={commit.signatureSigner}
+              signatureKey={commit.signatureKey}
+            />
+          </div>
           {bodyBlocks.length > 0 && (
             <div className="mt-1.5 space-y-1">
               {bodyBlocks.map((block, index) =>
@@ -1060,6 +1126,22 @@ export function CommitReviewPane({
     <div ref={paneRootRef} className="flex min-h-0 min-w-0 flex-1 bg-[var(--bg)]">
       {/* 主审阅滚动区 + 吸顶文件头覆盖层 */}
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        {allFind.open && rows.length > 0 && (
+          <div className="absolute right-4 top-3 z-30">
+            <DiffFindBar
+              query={allFind.query}
+              caseSensitive={allFind.caseSensitive}
+              activeIndex={allFind.activeIndex}
+              totalMatches={allFind.totalMatches}
+              focusToken={allFind.focusToken}
+              onQueryChange={allFind.setQuery}
+              onCaseSensitiveChange={allFind.setCaseSensitive}
+              onNext={allFind.goNext}
+              onPrev={allFind.goPrev}
+              onClose={allFind.closeFind}
+            />
+          </div>
+        )}
         <div
           style={{ right: `${scrollbarWidth}px` }}
           className="pointer-events-none absolute left-0 top-0 z-20"
@@ -1176,7 +1258,8 @@ export function CommitReviewPane({
                 }
 
                 const bodyCardClass = cn(
-                  'h-full overflow-hidden border-x border-[var(--border)] bg-[var(--surface-raised)]',
+                  wordWrap ? 'min-h-full' : 'h-full',
+                  'overflow-hidden border-x border-[var(--border)] bg-[var(--surface-raised)]',
                   row.isLastInFile && 'rounded-b-[var(--radius-subpanel)] border-b',
                 )
 
@@ -1252,6 +1335,49 @@ export function CommitReviewPane({
                   )
                 }
 
+                if (row.type === 'context-expand') {
+                  const fileDiffState = diffs.get(file.path)
+                  const readyFileDiff =
+                    fileDiffState?.status === 'ready' ? fileDiffState.diff : null
+                  const contextSource = readyFileDiff
+                    ? resolveCommitContextSource(
+                        commit.hash,
+                        commit.parents.length,
+                        file,
+                        readyFileDiff,
+                      )
+                    : null
+                  return (
+                    <div
+                      key={row.key}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vItem.size}px`,
+                        transform: `translateY(${translateY}px)`,
+                      }}
+                    >
+                      <div className={cardWrapClass}>
+                        <div className={bodyCardClass}>
+                          <ContextExpandRow
+                            gap={row.gap}
+                            onExpand={(gap, direction) =>
+                              void expandGap({
+                                fileKey: file.path,
+                                source: contextSource,
+                                gap,
+                                direction,
+                              })
+                            }
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )
+                }
+
                 if (row.type === 'hunk-header') {
                   const isFirstContentRow = rows[vItem.index - 1]?.type === 'file-header'
                   return (
@@ -1297,25 +1423,32 @@ export function CommitReviewPane({
                 return (
                   <div
                     key={row.key}
+                    ref={wordWrap ? virtualizer.measureElement : undefined}
+                    data-index={wordWrap ? vItem.index : undefined}
                     style={{
                       position: 'absolute',
                       top: 0,
                       left: 0,
                       width: '100%',
-                      height: `${vItem.size}px`,
+                      height: wordWrap ? undefined : `${vItem.size}px`,
+                      minHeight: wordWrap ? `${lineHeight}px` : undefined,
                       transform: `translateY(${translateY}px)`,
                     }}
                   >
                     <div className={cardWrapClass}>
                       <div
                         className={bodyCardClass}
-                        onWheel={(event) => handleCodeWheel(scrollKey, isSplit, event)}
+                        onWheel={
+                          wordWrap ? undefined : (event) => handleCodeWheel(scrollKey, isSplit, event)
+                        }
                       >
                         {row.type === 'line' ? (
                           <UnifiedLineRow
                             row={row.row}
                             language={language}
-                            scrollInsideCell
+                            wordWrap={wordWrap}
+                            findHighlight={allFind.getUnifiedHighlight(vItem.index)}
+                            scrollInsideCell={!wordWrap}
                             codeScrollKey={scrollKey}
                             initialScrollLeft={initialScrollLeft}
                             onCodeScroll={handleCodeScroll}
@@ -1324,7 +1457,10 @@ export function CommitReviewPane({
                           <SplitLineRow
                             row={row.row}
                             language={language}
-                            scrollInsideCell
+                            wordWrap={wordWrap}
+                            leftFindHighlight={allFind.getSplitHighlight(vItem.index, 'left')}
+                            rightFindHighlight={allFind.getSplitHighlight(vItem.index, 'right')}
+                            scrollInsideCell={!wordWrap}
                             codeScrollKey={scrollKey}
                             initialScrollLeft={initialScrollLeft}
                             initialScrollLeftRight={initialScrollLeftRight}

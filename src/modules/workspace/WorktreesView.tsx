@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   Check,
+  Code2,
   Copy,
   FolderOpen,
   FolderPlus,
   FolderTree,
   GitBranch,
+  GitCompareArrows,
   Lock,
+  Maximize2,
   Plus,
   RefreshCw,
+  Terminal,
   Trash2,
 } from 'lucide-react'
 import {
@@ -18,6 +22,11 @@ import {
   Tooltip,
   type SelectOption,
 } from '@/components/ui'
+import {
+  resolvePreferredEditor,
+  resolvePreferredTerminal,
+  useExternalTools,
+} from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import {
@@ -31,6 +40,7 @@ import {
 import { cn } from '@/lib/utils'
 import {
   WORKTREE_FILTERS,
+  canReviewWorktreeChanges,
   countWorktreeFilters,
   filterWorktrees,
   sanitizeWorktreeSlug,
@@ -63,6 +73,10 @@ export interface WorktreesViewProps {
   onPruneWorktrees: () => Promise<void>
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
+  onOpenInEditor?: (path: string) => void
+  onOpenInTerminal?: (path: string) => void
+  onCompareWorktree?: (wt: WorktreeInfo) => void
+  onReviewWorktreeChanges?: (wt: WorktreeInfo) => void
 }
 
 function agentBadgeKey(agent: WorktreeAgent) {
@@ -326,8 +340,27 @@ export function WorktreesView({
   onPruneWorktrees,
   onCopyPath,
   onRevealPath,
+  onOpenInEditor,
+  onOpenInTerminal,
+  onCompareWorktree,
+  onReviewWorktreeChanges,
 }: WorktreesViewProps) {
   const { locale, t } = useI18n()
+  const { detected, editorPref, terminalPref } = useExternalTools()
+  const preferredEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        detected.editors,
+        editorPref,
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [detected.editors, editorPref, t],
+  )
+  const preferredTerminal = useMemo(
+    () => resolvePreferredTerminal(detected.terminals, terminalPref),
+    [detected.terminals, terminalPref],
+  )
   const shortcuts = useShortcuts()
   const refreshTooltip = appendShortcutHint(
     t('worktree.refreshTooltip'),
@@ -358,7 +391,7 @@ export function WorktreesView({
             </span>
           </div>
         ) : (
-          <div className="flex w-full flex-1 flex-col gap-4 p-5 sm:p-6">
+          <div className="flex w-full flex-1 flex-col gap-4 p-4">
             {/* 无重复大标题；顶部行左侧筛选分段 + 右侧统一描边按钮 */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div
@@ -437,6 +470,8 @@ export function WorktreesView({
                 visibleWorktrees.map((wt) => {
                   const isActive = wt.path === activeWorktreePath
                   const isMissing = wt.isPrunable || !wt.exists
+                  const hasChanges = wt.isDirty || wt.changeCount > 0
+                  const canReview = canReviewWorktreeChanges(wt) && Boolean(onReviewWorktreeChanges)
                   const canSwitch = wt.exists && !wt.isBare && !isActive
                   const canRemove = !wt.isMain && !wt.isLocked
                   const { parent, name } = splitWorktreePath(wt.path)
@@ -522,8 +557,67 @@ export function WorktreesView({
                       </div>
 
                       <div className="ml-auto flex shrink-0 items-center gap-3">
-                        {/* 左侧 3×28px 悬停图标槽（空槽占位以保证纵向对齐） */}
+                        {/* 左侧悬停图标槽（空槽占位以保证纵向对齐） */}
                         <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+                          {!wt.isMain && !isMissing && !wt.isBare && onCompareWorktree ? (
+                            <Tooltip content={t('worktree.compareMainTooltip')} side="top">
+                              <button
+                                type="button"
+                                aria-label={t('worktree.compareMainTooltip')}
+                                onClick={() => onCompareWorktree(wt)}
+                                className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <GitCompareArrows className="h-3.5 w-3.5" strokeWidth={1.65} />
+                              </button>
+                            </Tooltip>
+                          ) : (
+                            <span aria-hidden="true" className="h-7 w-7 shrink-0" />
+                          )}
+
+                          {!isMissing && onOpenInEditor ? (
+                            <Tooltip
+                              content={t('externalTools.openInEditor', {
+                                editor: preferredEditor.name,
+                              })}
+                              side="top"
+                            >
+                              <button
+                                type="button"
+                                aria-label={t('externalTools.openInEditor', {
+                                  editor: preferredEditor.name,
+                                })}
+                                onClick={() => onOpenInEditor(wt.path)}
+                                className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <Code2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+                              </button>
+                            </Tooltip>
+                          ) : (
+                            <span aria-hidden="true" className="h-7 w-7 shrink-0" />
+                          )}
+
+                          {!isMissing && onOpenInTerminal ? (
+                            <Tooltip
+                              content={t('externalTools.openInTerminal', {
+                                terminal: preferredTerminal.name,
+                              })}
+                              side="top"
+                            >
+                              <button
+                                type="button"
+                                aria-label={t('externalTools.openInTerminal', {
+                                  terminal: preferredTerminal.name,
+                                })}
+                                onClick={() => onOpenInTerminal(wt.path)}
+                                className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <Terminal className="h-3.5 w-3.5" strokeWidth={1.65} />
+                              </button>
+                            </Tooltip>
+                          ) : (
+                            <span aria-hidden="true" className="h-7 w-7 shrink-0" />
+                          )}
+
                           <Tooltip content={t('topbar.copyPath')} side="top">
                             <button
                               type="button"
@@ -567,32 +661,55 @@ export function WorktreesView({
                           )}
                         </div>
 
-                        {/* 最右 84px 固定主操作/状态列 */}
-                        <div className="flex w-[84px] shrink-0 items-center justify-center">
-                          {isActive ? (
-                            <span className="type-meta inline-flex h-7 w-full items-center justify-center gap-1 font-medium text-[var(--text-primary)]">
-                              <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
-                              <span>{t('worktree.currentShort')}</span>
-                            </span>
-                          ) : isMissing ? (
-                            <span className="type-meta inline-flex h-7 w-full items-center justify-center text-[var(--danger)]">
-                              {t('worktree.prunableBadge')}
-                            </span>
-                          ) : wt.isBare ? (
-                            <span className="type-meta inline-flex h-7 w-full items-center justify-center text-[var(--text-tertiary)]">
-                              Bare
-                            </span>
-                          ) : canSwitch ? (
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              disabled={mutating}
-                              onClick={() => onSelectWorktree(wt.path)}
-                              className="h-7 w-full justify-center px-2 type-meta font-medium"
-                            >
-                              {t('worktree.switchAction')}
-                            </Button>
-                          ) : null}
+                        {/* 全幅审阅入口 + 最右 84px 固定主操作/状态列 */}
+                        <div className="flex shrink-0 items-center gap-2">
+                          {canReview ? (
+                            <Tooltip content={t('worktree.reviewChangesTooltip')} side="top">
+                              <button
+                                type="button"
+                                aria-label={t('worktree.reviewChangesTooltip')}
+                                onClick={() => onReviewWorktreeChanges?.(wt)}
+                                className={cn(
+                                  'focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border cursor-pointer',
+                                  'transition-[opacity,color,background-color,border-color] duration-150',
+                                  hasChanges
+                                    ? 'opacity-100 border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] hover:border-[var(--border-hover)] hover:bg-[var(--selected)]'
+                                    : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 border-transparent text-[var(--text-tertiary)] hover:bg-[var(--selected)] hover:text-[var(--text-primary)]',
+                                )}
+                              >
+                                <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+                              </button>
+                            </Tooltip>
+                          ) : (
+                            <span aria-hidden="true" className="h-7 w-7 shrink-0" />
+                          )}
+
+                          <div className="flex w-[84px] shrink-0 items-center justify-center">
+                            {isActive ? (
+                              <span className="type-meta inline-flex h-7 w-full items-center justify-center gap-1 font-medium text-[var(--text-primary)]">
+                                <Check aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
+                                <span>{t('worktree.currentShort')}</span>
+                              </span>
+                            ) : isMissing ? (
+                              <span className="type-meta inline-flex h-7 w-full items-center justify-center text-[var(--danger)]">
+                                {t('worktree.prunableBadge')}
+                              </span>
+                            ) : wt.isBare ? (
+                              <span className="type-meta inline-flex h-7 w-full items-center justify-center text-[var(--text-tertiary)]">
+                                Bare
+                              </span>
+                            ) : canSwitch ? (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={mutating}
+                                onClick={() => onSelectWorktree(wt.path)}
+                                className="h-7 w-full justify-center px-2 type-meta font-medium"
+                              >
+                                {t('worktree.switchAction')}
+                              </Button>
+                            ) : null}
+                          </div>
                         </div>
                       </div>
                     </div>

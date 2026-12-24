@@ -60,9 +60,6 @@ describe('shortcuts core normalization and matching', () => {
 
   it('keeps fallback defaults active unless customized or claimed by another action', () => {
     expect(
-      matchesShortcutAction('quickSwitchRepo', { key: 'k', metaKey: true }, {}, true),
-    ).toBe(true)
-    expect(
       matchesShortcutAction(
         'nextTab',
         { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true },
@@ -71,19 +68,34 @@ describe('shortcuts core normalization and matching', () => {
       ),
     ).toBe(true)
 
-    // Once user customizes quickSwitchRepo, fallback ⌘K stops matching quickSwitchRepo
-    const customOverrides = { quickSwitchRepo: { mod: true, key: 'G' } }
+    // Once user customizes nextTab, fallback ⌘⇧] stops matching nextTab
+    const customOverrides = { nextTab: { mod: true, key: 'G' } }
     expect(
-      matchesShortcutAction('quickSwitchRepo', { key: 'k', metaKey: true }, customOverrides, true),
+      matchesShortcutAction(
+        'nextTab',
+        { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true },
+        customOverrides,
+        true,
+      ),
     ).toBe(false)
 
-    // If user assigns ⌘K to refresh, fallback ⌘K yields to refresh
-    const reassigned = { refresh: { mod: true, key: 'K' } }
+    // If user assigns ⌘⇧] to refresh, fallback ⌘⇧] yields to refresh
+    const reassigned = { refresh: { mod: true, shift: true, key: ']' } }
     expect(
-      matchesShortcutAction('quickSwitchRepo', { key: 'k', metaKey: true }, reassigned, true),
+      matchesShortcutAction(
+        'nextTab',
+        { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true },
+        reassigned,
+        true,
+      ),
     ).toBe(false)
     expect(
-      matchesShortcutAction('refresh', { key: 'k', metaKey: true }, reassigned, true),
+      matchesShortcutAction(
+        'refresh',
+        { key: '}', code: 'BracketRight', metaKey: true, shiftKey: true },
+        reassigned,
+        true,
+      ),
     ).toBe(true)
   })
 })
@@ -114,10 +126,11 @@ describe('shortcuts validation, conflict scopes, formatting, and persistence', (
       'historyNextCommit',
     ])
 
-    // Settings-only F5/⌘B does not conflict with review-only ⌘B
+    // Settings-only F5/⌘B does not conflict with review-only ⌘B, and diffFind ⌘F does not conflict with settingsSearch ⌘F
     expect(findShortcutConflicts('settingsSearch', { mod: true, key: 'B' }, resolved, true)).toEqual(
       [],
     )
+    expect(findShortcutConflicts('diffFind', { mod: true, key: 'F' }, resolved, true)).toEqual([])
     // But settingsSearch ⌘R conflicts with global refresh
     expect(findShortcutConflicts('settingsSearch', { mod: true, key: 'R' }, resolved, true)).toEqual(
       ['refresh'],
@@ -164,6 +177,15 @@ describe('shortcuts validation, conflict scopes, formatting, and persistence', (
     expect(parseShortcutOverrides(noisy)).toEqual({
       historyNextCommit: { key: 'N' },
     })
-    expect(SHORTCUT_DEFINITIONS).toHaveLength(21)
+    expect(SHORTCUT_DEFINITIONS).toHaveLength(25)
+    expect(DEFAULT_SHORTCUT_BINDINGS.openCommandPalette).toEqual({
+      mod: true,
+      key: 'K',
+    })
+    expect(DEFAULT_SHORTCUT_BINDINGS.stashChanges).toEqual({
+      mod: true,
+      shift: true,
+      key: 'S',
+    })
   })
 })

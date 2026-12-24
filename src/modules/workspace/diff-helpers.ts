@@ -1,4 +1,12 @@
 import type { DiffHunk, DiffLine, DiffLineKind, FileDiff } from '@/lib/tauri'
+import {
+  buildGapRenderSegments,
+  hunkGapEndBefore,
+  hunkGapStartAfter,
+  hunkPostOffset,
+  type ContextGapControl,
+  type ExpandedContextEntry,
+} from './diff-context-expand'
 
 export interface WordSegment {
   text: string
@@ -12,16 +20,26 @@ export type UnifiedRow =
       hunk: DiffHunk
     }
   | {
+      type: 'context-expand'
+      key: string
+      gap: ContextGapControl
+    }
+  | {
       type: 'line'
       key: string
+      hunkId: string
+      lineIndex: number
       kind: DiffLineKind
       oldLine: number | null
       newLine: number | null
       content: string
       segments?: WordSegment[]
+      isExpandedContext?: boolean
     }
 
 export interface SplitCell {
+  hunkId: string
+  lineIndex: number
   kind: DiffLineKind
   lineNumber: number | null
   content: string
@@ -35,10 +53,17 @@ export type SplitRow =
       hunk: DiffHunk
     }
   | {
+      type: 'context-expand'
+      key: string
+      gap: ContextGapControl
+    }
+  | {
       type: 'split-line'
       key: string
+      hunkId: string
       left: SplitCell | null
       right: SplitCell | null
+      isExpandedContext?: boolean
     }
 
 const MAX_WORD_DIFF_CHARS = 500
@@ -161,11 +186,92 @@ function consumeChangeBlocks(lines: readonly DiffLine[], startIndex: number): Pa
   return { deleteLines, addLines, nextIndex: idx }
 }
 
-/** 将结构化 FileDiff 展平为虚拟滚动统一视图行序列（含相邻删改行的词级高亮）。 */
-export function buildUnifiedRows(diff: FileDiff): UnifiedRow[] {
+/** 将结构化 FileDiff 展平为虚拟滚动统一视图行序列（含相邻删改行词级高亮与可选上下文展开）。 */
+export function buildUnifiedRows(
+  diff: FileDiff,
+  options?: {
+    supportsContextExpand?: boolean
+    expandedContext?: ExpandedContextEntry | null
+  },
+): UnifiedRow[] {
   const rows: UnifiedRow[] = []
+  const allowExpand = Boolean(options?.supportsContextExpand && diff.hunks.length > 0)
+  const expandedEntry = options?.expandedContext ?? null
 
-  for (const hunk of diff.hunks) {
+  const pushGapUnified = (
+    gapId: string,
+    position: 'top' | 'between' | 'bottom',
+    rawStart: number,
+    rawEnd: number | null,
+    newOffset: number,
+  ) => {
+    const { prefixLines, control, suffixLines } = buildGapRenderSegments({
+      gapId,
+      position,
+      rawStart,
+      rawEnd,
+      newOffset,
+      entry: expandedEntry,
+    })
+    for (const item of prefixLines) {
+      rows.push({
+        type: 'line',
+        key: `ctx-${gapId}-${item.oldLine}`,
+        hunkId: `ctx:${gapId}`,
+        lineIndex: -1,
+        kind: 'context',
+        oldLine: item.oldLine,
+        newLine: item.newLine,
+        content: item.content,
+        isExpandedContext: true,
+      })
+    }
+    if (control) {
+      rows.push({
+        type: 'context-expand',
+        key: `expand-${gapId}`,
+        gap: control,
+      })
+    }
+    for (const item of suffixLines) {
+      rows.push({
+        type: 'line',
+        key: `ctx-${gapId}-${item.oldLine}`,
+        hunkId: `ctx:${gapId}`,
+        lineIndex: -1,
+        kind: 'context',
+        oldLine: item.oldLine,
+        newLine: item.newLine,
+        content: item.content,
+        isExpandedContext: true,
+      })
+    }
+  }
+
+  for (let hunkIdx = 0; hunkIdx < diff.hunks.length; hunkIdx += 1) {
+    const hunk = diff.hunks[hunkIdx]
+    if (allowExpand) {
+      if (hunkIdx === 0) {
+        const topEnd = hunkGapEndBefore(hunk)
+        if (topEnd >= 1) {
+          pushGapUnified('top', 'top', 1, topEnd, 0)
+        }
+      } else {
+        const prevHunk = diff.hunks[hunkIdx - 1]
+        const betweenStart = hunkGapStartAfter(prevHunk)
+        const betweenEnd = hunkGapEndBefore(hunk)
+        if (betweenStart <= betweenEnd) {
+          pushGapUnified(
+            `between-${hunkIdx}`,
+            'between',
+            betweenStart,
+            betweenEnd,
+            hunkPostOffset(prevHunk),
+          )
+        }
+      }
+    }
+
     rows.push({
       type: 'hunk-header',
       key: `${hunk.id}-header`,
@@ -195,6 +301,8 @@ export function buildUnifiedRows(diff: FileDiff): UnifiedRow[] {
           rows.push({
             type: 'line',
             key: `${hunk.id}-d-${idx}-${d}`,
+            hunkId: hunk.id,
+            lineIndex: idx + d,
             kind: dl.kind,
             oldLine: dl.oldLine,
             newLine: dl.newLine,
@@ -208,6 +316,8 @@ export function buildUnifiedRows(diff: FileDiff): UnifiedRow[] {
           rows.push({
             type: 'line',
             key: `${hunk.id}-a-${idx}-${a}`,
+            hunkId: hunk.id,
+            lineIndex: idx + block.deleteLines.length + a,
             kind: al.kind,
             oldLine: al.oldLine,
             newLine: al.newLine,
@@ -223,6 +333,8 @@ export function buildUnifiedRows(diff: FileDiff): UnifiedRow[] {
       rows.push({
         type: 'line',
         key: `${hunk.id}-c-${idx}`,
+        hunkId: hunk.id,
+        lineIndex: idx,
         kind: line.kind,
         oldLine: line.oldLine,
         newLine: line.newLine,
@@ -232,14 +344,119 @@ export function buildUnifiedRows(diff: FileDiff): UnifiedRow[] {
     }
   }
 
+  if (allowExpand) {
+    const lastHunk = diff.hunks[diff.hunks.length - 1]
+    const bottomStart = hunkGapStartAfter(lastHunk)
+    pushGapUnified('bottom', 'bottom', bottomStart, null, hunkPostOffset(lastHunk))
+  }
+
   return rows
 }
 
-/** 将结构化 FileDiff 展平为虚拟滚动左右分栏视图行序列。 */
-export function buildSplitRows(diff: FileDiff): SplitRow[] {
+/** 将结构化 FileDiff 展平为虚拟滚动左右分栏视图行序列（含可选上下文展开）。 */
+export function buildSplitRows(
+  diff: FileDiff,
+  options?: {
+    supportsContextExpand?: boolean
+    expandedContext?: ExpandedContextEntry | null
+  },
+): SplitRow[] {
   const rows: SplitRow[] = []
+  const allowExpand = Boolean(options?.supportsContextExpand && diff.hunks.length > 0)
+  const expandedEntry = options?.expandedContext ?? null
 
-  for (const hunk of diff.hunks) {
+  const pushGapSplit = (
+    gapId: string,
+    position: 'top' | 'between' | 'bottom',
+    rawStart: number,
+    rawEnd: number | null,
+    newOffset: number,
+  ) => {
+    const { prefixLines, control, suffixLines } = buildGapRenderSegments({
+      gapId,
+      position,
+      rawStart,
+      rawEnd,
+      newOffset,
+      entry: expandedEntry,
+    })
+    for (const item of prefixLines) {
+      rows.push({
+        type: 'split-line',
+        key: `ctx-${gapId}-${item.oldLine}`,
+        hunkId: `ctx:${gapId}`,
+        isExpandedContext: true,
+        left: {
+          hunkId: `ctx:${gapId}`,
+          lineIndex: -1,
+          kind: 'context',
+          lineNumber: item.oldLine,
+          content: item.content,
+        },
+        right: {
+          hunkId: `ctx:${gapId}`,
+          lineIndex: -1,
+          kind: 'context',
+          lineNumber: item.newLine,
+          content: item.content,
+        },
+      })
+    }
+    if (control) {
+      rows.push({
+        type: 'context-expand',
+        key: `expand-${gapId}`,
+        gap: control,
+      })
+    }
+    for (const item of suffixLines) {
+      rows.push({
+        type: 'split-line',
+        key: `ctx-${gapId}-${item.oldLine}`,
+        hunkId: `ctx:${gapId}`,
+        isExpandedContext: true,
+        left: {
+          hunkId: `ctx:${gapId}`,
+          lineIndex: -1,
+          kind: 'context',
+          lineNumber: item.oldLine,
+          content: item.content,
+        },
+        right: {
+          hunkId: `ctx:${gapId}`,
+          lineIndex: -1,
+          kind: 'context',
+          lineNumber: item.newLine,
+          content: item.content,
+        },
+      })
+    }
+  }
+
+  for (let hunkIdx = 0; hunkIdx < diff.hunks.length; hunkIdx += 1) {
+    const hunk = diff.hunks[hunkIdx]
+    if (allowExpand) {
+      if (hunkIdx === 0) {
+        const topEnd = hunkGapEndBefore(hunk)
+        if (topEnd >= 1) {
+          pushGapSplit('top', 'top', 1, topEnd, 0)
+        }
+      } else {
+        const prevHunk = diff.hunks[hunkIdx - 1]
+        const betweenStart = hunkGapStartAfter(prevHunk)
+        const betweenEnd = hunkGapEndBefore(hunk)
+        if (betweenStart <= betweenEnd) {
+          pushGapSplit(
+            `between-${hunkIdx}`,
+            'between',
+            betweenStart,
+            betweenEnd,
+            hunkPostOffset(prevHunk),
+          )
+        }
+      }
+    }
+
     rows.push({
       type: 'hunk-header',
       key: `${hunk.id}-header`,
@@ -268,8 +485,11 @@ export function buildSplitRows(diff: FileDiff): SplitRow[] {
           rows.push({
             type: 'split-line',
             key: `${hunk.id}-s-${idx}-${k}`,
+            hunkId: hunk.id,
             left: dl
               ? {
+                  hunkId: hunk.id,
+                  lineIndex: idx + k,
                   kind: dl.kind,
                   lineNumber: dl.oldLine,
                   content: dl.content,
@@ -278,6 +498,8 @@ export function buildSplitRows(diff: FileDiff): SplitRow[] {
               : null,
             right: al
               ? {
+                  hunkId: hunk.id,
+                  lineIndex: idx + block.deleteLines.length + k,
                   kind: al.kind,
                   lineNumber: al.newLine,
                   content: al.content,
@@ -295,7 +517,10 @@ export function buildSplitRows(diff: FileDiff): SplitRow[] {
         rows.push({
           type: 'split-line',
           key: `${hunk.id}-nn-${idx}`,
+          hunkId: hunk.id,
           left: {
+            hunkId: hunk.id,
+            lineIndex: idx,
             kind: 'noNewline',
             lineNumber: null,
             content: line.content,
@@ -306,12 +531,17 @@ export function buildSplitRows(diff: FileDiff): SplitRow[] {
         rows.push({
           type: 'split-line',
           key: `${hunk.id}-c-${idx}`,
+          hunkId: hunk.id,
           left: {
+            hunkId: hunk.id,
+            lineIndex: idx,
             kind: line.kind,
             lineNumber: line.oldLine,
             content: line.content,
           },
           right: {
+            hunkId: hunk.id,
+            lineIndex: idx,
             kind: line.kind,
             lineNumber: line.newLine,
             content: line.content,
@@ -320,6 +550,12 @@ export function buildSplitRows(diff: FileDiff): SplitRow[] {
       }
       idx += 1
     }
+  }
+
+  if (allowExpand) {
+    const lastHunk = diff.hunks[diff.hunks.length - 1]
+    const bottomStart = hunkGapStartAfter(lastHunk)
+    pushGapSplit('bottom', 'bottom', bottomStart, null, hunkPostOffset(lastHunk))
   }
 
   return rows

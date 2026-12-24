@@ -10,10 +10,13 @@ import {
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
+  AlertTriangle,
   ArrowRight,
+  ArrowUpRight,
   Check,
   Copy,
   Cpu,
+  GitBranch,
   Keyboard,
   RefreshCw,
   Search,
@@ -47,6 +50,12 @@ import {
   writeLocalBoolPreference,
 } from '@/lib/desktop-behavior'
 import {
+  formatCommandTemplatePreview,
+  resolvePreferredEditor,
+  resolvePreferredTerminal,
+  useExternalTools,
+} from '@/lib/external-tools'
+import {
   SUPPORTED_LOCALES,
   useI18n,
   type Locale,
@@ -66,14 +75,26 @@ import {
   isTauriRuntime,
   kvGet,
   kvSet,
+  repoGitConfigGet,
+  repoGitConfigSet,
   type AppInfo,
   type GitEnvironment,
+  type RepoGitConfig,
 } from '@/lib/tauri'
 import { CODE_FONT_SIZES, UI_FONT_SIZES, useTheme, type ThemeMode } from '@/lib/theme'
 import { cn } from '@/lib/utils'
+import { GitConfigForm } from '@/modules/workspace/GitConfigForm'
+import {
+  buildUpdateConfigRequest,
+  countDirtyConfigFields,
+  countRepoConfigOverrides,
+  EMPTY_CONFIG_FORM_VALUES,
+  extractFormValuesForScope,
+  type RepoConfigFormValues,
+} from '@/modules/workspace/repo-config-helpers'
 import { ShortcutsSection } from './ShortcutsSection'
 
-export type SettingsSectionId = 'general' | 'shortcuts' | 'environment'
+export type SettingsSectionId = 'general' | 'git' | 'shortcuts' | 'environment'
 
 export interface SettingsDialogProps {
   open: boolean
@@ -82,6 +103,10 @@ export interface SettingsDialogProps {
   onSectionChange: (section: SettingsSectionId) => void
   gitEnv: GitEnvironment | null
   onGitEnvRefresh: () => Promise<void>
+  activeRepoName?: string | null
+  activeRepoConfig?: RepoGitConfig | null
+  onOpenActiveRepoConfig?: () => void
+  onGlobalGitConfigSaved?: (config: RepoGitConfig) => void
 }
 
 interface SettingsSearchItem {
@@ -95,13 +120,14 @@ interface SettingsSearchItem {
 
 const SECTION_ICONS: Record<SettingsSectionId, LucideIcon> = {
   general: SlidersHorizontal,
+  git: GitBranch,
   shortcuts: Keyboard,
   environment: Cpu,
 }
 
 /**
  * MonoGit 居中双栏设置弹窗（⌘,）：
- * 左栏搜索与分类导航，右栏承载通用设置（主题 / 语言 / 桌面驻留）与环境诊断。
+ * 左栏搜索与分类导航，右栏承载通用设置、全局 Git 配置（~/.gitconfig）、快捷键与环境诊断。
  */
 export function SettingsDialog({
   open,
@@ -110,6 +136,10 @@ export function SettingsDialog({
   onSectionChange,
   gitEnv,
   onGitEnvRefresh,
+  activeRepoName = null,
+  activeRepoConfig = null,
+  onOpenActiveRepoConfig,
+  onGlobalGitConfigSaved,
 }: SettingsDialogProps) {
   const {
     preference,
@@ -121,6 +151,8 @@ export function SettingsDialog({
   const { mode, setMode, uiFontSize, setUiFontSize, codeFontSize, setCodeFontSize } = useTheme()
   const shortcuts = useShortcuts()
   const { toast } = useToast()
+  const tRef = useRef(t)
+  tRef.current = t
   const reducedMotion = useReducedMotion()
   const desktopRuntime = isTauriRuntime()
   const macDesktop = isMacDesktopPlatform()
@@ -141,6 +173,42 @@ export function SettingsDialog({
   const [refreshingGit, setRefreshingGit] = useState(false)
   const [localGitEnv, setLocalGitEnv] = useState<GitEnvironment | null>(gitEnv)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const [globalConfig, setGlobalConfig] = useState<RepoGitConfig | null>(null)
+  const [globalInitial, setGlobalInitial] = useState<RepoConfigFormValues>(
+    EMPTY_CONFIG_FORM_VALUES,
+  )
+  const [globalValues, setGlobalValues] = useState<RepoConfigFormValues>(
+    EMPTY_CONFIG_FORM_VALUES,
+  )
+  const [loadingGlobalConfig, setLoadingGlobalConfig] = useState(false)
+  const [savingGlobalConfig, setSavingGlobalConfig] = useState(false)
+  const [bridgeGuardOpen, setBridgeGuardOpen] = useState(false)
+  const {
+    detected: externalTools,
+    editorPref,
+    terminalPref,
+    loading: loadingExternalTools,
+    refreshTools: refreshExternalTools,
+    setEditorPref,
+    setTerminalPref,
+  } = useExternalTools()
+  const [customEditorInput, setCustomEditorInput] = useState(() => editorPref.customCommand)
+
+  useEffect(() => {
+    setCustomEditorInput(editorPref.customCommand)
+  }, [editorPref.customCommand])
+
+  useEffect(() => {
+    if (editorPref.toolId !== 'custom') return
+    if (customEditorInput.trim() === editorPref.customCommand.trim()) return
+    const timer = window.setTimeout(() => {
+      void setEditorPref({
+        toolId: 'custom',
+        customCommand: customEditorInput,
+      })
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [customEditorInput, editorPref.customCommand, editorPref.toolId, setEditorPref])
 
   useEffect(() => {
     setLocalGitEnv(gitEnv)
@@ -188,6 +256,39 @@ export function SettingsDialog({
     }
   }, [open, desktopRuntime])
 
+  useEffect(() => {
+    if (!open) {
+      setBridgeGuardOpen(false)
+      return
+    }
+    let active = true
+    setLoadingGlobalConfig(true)
+    void repoGitConfigGet('')
+      .then((res) => {
+        if (!active) return
+        setGlobalConfig(res)
+        const next = extractFormValuesForScope(res, 'global')
+        setGlobalInitial(next)
+        setGlobalValues(next)
+      })
+      .catch((err) => {
+        if (active) {
+          toast({
+            title: tRef.current('error.actionFailed'),
+            description: formatInvokeError(err),
+            variant: 'danger',
+          })
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingGlobalConfig(false)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [open, toast])
+
   useLayoutEffect(() => {
     if (!open) return
     return registerOpenDialog(dialogId)
@@ -222,7 +323,7 @@ export function SettingsDialog({
         event.preventDefault()
         if (searchQuery.trim() !== '') {
           setSearchQuery('')
-        } else {
+        } else if (!savingGlobalConfig) {
           onOpenChange(false)
         }
         return
@@ -239,7 +340,7 @@ export function SettingsDialog({
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [open, dialogId, searchQuery, onOpenChange, shortcuts])
+  }, [open, dialogId, searchQuery, savingGlobalConfig, onOpenChange, shortcuts])
 
   const handleCloseToTrayChange = useCallback((enabled: boolean) => {
     setCloseToTray(enabled)
@@ -283,6 +384,62 @@ export function SettingsDialog({
     }
   }
 
+  const globalDirtyCount = useMemo(
+    () => countDirtyConfigFields(globalInitial, globalValues),
+    [globalInitial, globalValues],
+  )
+  const activeRepoOverrideCount = useMemo(
+    () => countRepoConfigOverrides(activeRepoConfig),
+    [activeRepoConfig],
+  )
+
+  const handleDiscardGlobalConfig = () => {
+    setGlobalValues(globalInitial)
+    setBridgeGuardOpen(false)
+  }
+
+  const persistGlobalConfig = async (afterSave?: () => void) => {
+    const req = buildUpdateConfigRequest('global', globalInitial, globalValues)
+    if (!req) {
+      afterSave?.()
+      return
+    }
+    setSavingGlobalConfig(true)
+    try {
+      const updated = await repoGitConfigSet('', req)
+      setGlobalConfig(updated)
+      const next = extractFormValuesForScope(updated, 'global')
+      setGlobalInitial(next)
+      setGlobalValues(next)
+      setBridgeGuardOpen(false)
+      toast({
+        title: t('settings.git.globalSavedToast'),
+        variant: 'success',
+        duration: 2400,
+      })
+      onGlobalGitConfigSaved?.(updated)
+      afterSave?.()
+    } catch (err) {
+      toast({
+        title: t('error.actionFailed'),
+        description: formatInvokeError(err),
+        variant: 'danger',
+      })
+    } finally {
+      setSavingGlobalConfig(false)
+    }
+  }
+
+  const handleTryOpenActiveRepoConfig = () => {
+    if (!onOpenActiveRepoConfig) return
+    if (globalDirtyCount > 0) {
+      setBridgeGuardOpen(true)
+      return
+    }
+    onOpenChange(false)
+    onOpenActiveRepoConfig()
+  }
+
   const sections = useMemo<
     readonly { id: SettingsSectionId; label: string; description: string }[]
   >(
@@ -291,6 +448,11 @@ export function SettingsDialog({
         id: 'general',
         label: t('settings.cat.general.label'),
         description: t('settings.cat.general.desc'),
+      },
+      {
+        id: 'git',
+        label: t('settings.cat.git.label'),
+        description: t('settings.cat.git.desc'),
       },
       {
         id: 'shortcuts',
@@ -333,12 +495,98 @@ export function SettingsDialog({
         keywords: ['language', 'chinese', 'english', '语言', '中文', '英文'],
       },
       {
+        id: 'externalTools',
+        section: 'general',
+        sectionLabel: t('settings.cat.general.label'),
+        title: t('settings.externalTools.sectionTitle'),
+        description: t('settings.externalTools.editorDesc'),
+        keywords: [
+          'external',
+          'editor',
+          'ide',
+          'cursor',
+          'vscode',
+          'zed',
+          'winc',
+          'xcode',
+          'sublime',
+          'terminal',
+          'iterm',
+          'warp',
+          'ghostty',
+          '外部工具',
+          '编辑器',
+          '终端',
+          '自定义命令',
+        ],
+      },
+      {
         id: 'closeToTray',
         section: 'general',
         sectionLabel: t('settings.cat.general.label'),
         title: t('settings.desktop.closeToTrayTitle'),
         description: t('settings.desktop.closeToTrayDesc'),
         keywords: ['tray', 'close', 'background', '托盘', '后台', '关闭'],
+      },
+      {
+        id: 'gitIdentity',
+        section: 'git',
+        sectionLabel: t('settings.cat.git.label'),
+        title: `${t('repoConfig.identitySection')} (${t('repoConfig.nameLabel')} / ${t('repoConfig.emailLabel')})`,
+        description: t('settings.git.searchIdentityDesc'),
+        keywords: [
+          'git',
+          'global',
+          'user.name',
+          'user.email',
+          'author',
+          'identity',
+          'email',
+          'name',
+          '全局',
+          '身份',
+          '署名',
+          '邮箱',
+          '用户名',
+        ],
+      },
+      {
+        id: 'gitWorkflow',
+        section: 'git',
+        sectionLabel: t('settings.cat.git.label'),
+        title: `${t('repoConfig.pullRebaseLabel')} · ${t('repoConfig.autocrlfLabel')}`,
+        description: t('settings.git.searchWorkflowDesc'),
+        keywords: [
+          'git',
+          'pull.rebase',
+          'rebase',
+          'merge',
+          'core.autocrlf',
+          'autocrlf',
+          'crlf',
+          'lf',
+          '拉取',
+          '变基',
+          '换行',
+          '行尾',
+        ],
+      },
+      {
+        id: 'gitSigning',
+        section: 'git',
+        sectionLabel: t('settings.cat.git.label'),
+        title: t('repoConfig.gpgsignLabel'),
+        description: t('settings.git.searchSigningDesc'),
+        keywords: [
+          'git',
+          'commit.gpgsign',
+          'gpg',
+          'ssh',
+          'signing',
+          'signingkey',
+          '签名',
+          '密钥',
+        ],
       },
       {
         id: 'shortcutsOverview',
@@ -429,6 +677,80 @@ export function SettingsDialog({
       })),
     ],
     [t],
+  )
+
+  const autoResolvedEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        externalTools.editors,
+        { toolId: 'auto', customCommand: '' },
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [externalTools.editors, t],
+  )
+
+  const activeResolvedEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        externalTools.editors,
+        { toolId: editorPref.toolId, customCommand: customEditorInput },
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [customEditorInput, editorPref.toolId, externalTools.editors, t],
+  )
+
+  const autoResolvedTerminal = useMemo(
+    () => resolvePreferredTerminal(externalTools.terminals, { toolId: 'auto' }),
+    [externalTools.terminals],
+  )
+
+  const editorOptions = useMemo(
+    () => [
+      {
+        value: 'auto',
+        label: t('settings.externalTools.autoOption', { name: autoResolvedEditor.name }),
+      },
+      ...externalTools.editors.map((tool) => ({
+        value: tool.id,
+        label: tool.id === 'system' ? t('settings.externalTools.systemDefault') : tool.name,
+        description: tool.available
+          ? t('settings.externalTools.detectedSuffix')
+          : t('settings.externalTools.notInstalledSuffix'),
+      })),
+      {
+        value: 'custom',
+        label: t('settings.externalTools.customOption'),
+      },
+    ],
+    [autoResolvedEditor.name, externalTools.editors, t],
+  )
+
+  const terminalOptions = useMemo(
+    () => [
+      {
+        value: 'auto',
+        label: t('settings.externalTools.autoOption', { name: autoResolvedTerminal.name }),
+      },
+      ...externalTools.terminals.map((tool) => ({
+        value: tool.id,
+        label: tool.name,
+        description: tool.available
+          ? t('settings.externalTools.detectedSuffix')
+          : t('settings.externalTools.notInstalledSuffix'),
+      })),
+    ],
+    [autoResolvedTerminal.name, externalTools.terminals, t],
+  )
+
+  const activeEditorCommandTemplate =
+    editorPref.toolId === 'custom'
+      ? customEditorInput.trim()
+      : activeResolvedEditor.commandPreview
+  const expandedCommandExample = useMemo(
+    () => formatCommandTemplatePreview(activeEditorCommandTemplate),
+    [activeEditorCommandTemplate],
   )
 
   const activeDescriptor = sections.find((s) => s.id === activeSection) ?? sections[0]
@@ -564,6 +886,108 @@ export function SettingsDialog({
           </div>
 
           <div>
+            <SectionHeader
+              eyebrow="EXTERNAL TOOLS"
+              title={t('settings.externalTools.sectionTitle')}
+              action={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  isLoading={loadingExternalTools}
+                  leftIcon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                  onClick={() => void refreshExternalTools()}
+                >
+                  {t('settings.externalTools.rescan')}
+                </Button>
+              }
+            />
+            <SettingCard className="rounded-[var(--radius-subpanel)]">
+              <SettingRow
+                label={t('settings.externalTools.editorLabel')}
+                description={t('settings.externalTools.editorDesc')}
+              >
+                <Select
+                  value={editorPref.toolId}
+                  options={editorOptions}
+                  ariaLabel={t('settings.externalTools.editorLabel')}
+                  onChange={(next) => {
+                    void setEditorPref({
+                      toolId: next,
+                      customCommand: customEditorInput,
+                    })
+                  }}
+                  className="w-full sm:w-52"
+                />
+              </SettingRow>
+
+              {editorPref.toolId === 'custom' && (
+                <>
+                  <CardDivider inset />
+                  <SettingRow
+                    label={t('settings.externalTools.customCommandLabel')}
+                    description={t('settings.externalTools.customCommandDesc')}
+                  >
+                    <input
+                      type="text"
+                      value={customEditorInput}
+                      onChange={(event) => {
+                        const nextValue = event.target.value
+                        setCustomEditorInput(nextValue)
+                      }}
+                      onBlur={() => {
+                        void setEditorPref({
+                          toolId: 'custom',
+                          customCommand: customEditorInput,
+                        })
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') {
+                          void setEditorPref({
+                            toolId: 'custom',
+                            customCommand: customEditorInput,
+                          })
+                        }
+                      }}
+                      aria-label={t('settings.externalTools.customCommandLabel')}
+                      placeholder={t('settings.externalTools.customCommandPlaceholder')}
+                      spellCheck={false}
+                      className="type-meta-mono focus-ring h-9 w-full rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] px-3 text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-quaternary)] transition-[border-color] duration-150 hover:border-[var(--border-hover)] sm:w-64"
+                    />
+                  </SettingRow>
+                </>
+              )}
+
+              <CardDivider inset />
+
+              <SettingRow
+                label={t('settings.externalTools.terminalLabel')}
+                description={t('settings.externalTools.terminalDesc')}
+              >
+                <Select
+                  value={terminalPref.toolId}
+                  options={terminalOptions}
+                  ariaLabel={t('settings.externalTools.terminalLabel')}
+                  onChange={(next) => {
+                    void setTerminalPref({ toolId: next })
+                  }}
+                  className="w-full sm:w-52"
+                />
+              </SettingRow>
+
+              <CardDivider inset />
+
+              <SettingRow label={t('settings.externalTools.previewLabel')}>
+                <span
+                  title={expandedCommandExample || undefined}
+                  className="type-meta-mono min-w-0 max-w-full truncate text-[var(--text-secondary)] sm:max-w-[300px]"
+                >
+                  {activeEditorCommandTemplate || t('settings.externalTools.previewEmpty')}
+                </span>
+              </SettingRow>
+            </SettingCard>
+          </div>
+
+          <div>
             <SectionHeader eyebrow="DESKTOP BEHAVIOR" title={t('settings.desktop.sectionTitle')} />
             <SettingCard className="rounded-[var(--radius-subpanel)]">
               <SettingRow
@@ -598,6 +1022,152 @@ export function SettingsDialog({
                 </>
               )}
             </SettingCard>
+          </div>
+        </div>
+      )
+    }
+
+    if (activeSection === 'git') {
+      return (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="flex-1 space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
+            {activeRepoName && onOpenActiveRepoConfig && (
+              <div className="space-y-3 rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--bg)] p-4">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Eyebrow>ACTIVE REPO</Eyebrow>
+                      <span className="type-compact-medium text-[var(--text-primary)]">
+                        {activeRepoName}
+                      </span>
+                      <CapsuleBadge
+                        variant={activeRepoOverrideCount > 0 ? 'info' : 'subtle'}
+                      >
+                        {activeRepoOverrideCount > 0
+                          ? t('repoConfig.overrideCountBadge', {
+                              count: activeRepoOverrideCount,
+                            })
+                          : t('repoConfig.inheritAllBadge')}
+                      </CapsuleBadge>
+                    </div>
+                    <p className="type-meta text-[var(--text-tertiary)]">
+                      {t('settings.git.bridgeDesc', { name: activeRepoName })}
+                    </p>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={savingGlobalConfig}
+                    onClick={handleTryOpenActiveRepoConfig}
+                    className="shrink-0"
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      <span>{t('settings.git.bridgeAction')}</span>
+                      <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.65} />
+                    </span>
+                  </Button>
+                </div>
+
+                {bridgeGuardOpen && globalDirtyCount > 0 && (
+                  <div className="flex flex-col gap-3 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex min-w-0 items-start gap-2.5">
+                      <AlertTriangle
+                        aria-hidden="true"
+                        className="mt-0.5 h-4 w-4 shrink-0 text-[var(--warning)]"
+                        strokeWidth={1.75}
+                      />
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="type-compact-medium text-[var(--text-primary)]">
+                          {t('settings.git.unsavedBridgeGuardTitle', {
+                            count: globalDirtyCount,
+                          })}
+                        </p>
+                        <p className="type-meta text-[var(--text-secondary)]">
+                          {t('settings.git.unsavedBridgeGuardDesc')}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={savingGlobalConfig}
+                        onClick={() => setBridgeGuardOpen(false)}
+                      >
+                        {t('repoConfig.guardContinue')}
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={savingGlobalConfig}
+                        onClick={() => {
+                          handleDiscardGlobalConfig()
+                          onOpenChange(false)
+                          onOpenActiveRepoConfig()
+                        }}
+                      >
+                        {t('repoConfig.guardDiscardAndGo')}
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        isLoading={savingGlobalConfig}
+                        onClick={() =>
+                          void persistGlobalConfig(() => {
+                            onOpenChange(false)
+                            onOpenActiveRepoConfig()
+                          })
+                        }
+                      >
+                        {t('repoConfig.guardSaveAndGo')}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <GitConfigForm
+              scope="global"
+              config={globalConfig}
+              values={globalValues}
+              disabled={savingGlobalConfig}
+              loading={loadingGlobalConfig && !globalConfig}
+              onChange={setGlobalValues}
+            />
+          </div>
+
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg)] px-4 py-3 sm:px-6">
+            <div>
+              {globalDirtyCount > 0 ? (
+                <CapsuleBadge variant="warning">
+                  {t('settings.git.unsavedCount', { count: globalDirtyCount })}
+                </CapsuleBadge>
+              ) : (
+                <span className="type-meta text-[var(--text-tertiary)]">
+                  {t('settings.git.globalSynced')}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={globalDirtyCount === 0 || savingGlobalConfig}
+                onClick={handleDiscardGlobalConfig}
+              >
+                {t('settings.git.discardChanges')}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                isLoading={savingGlobalConfig}
+                disabled={loadingGlobalConfig || globalDirtyCount === 0}
+                onClick={() => void persistGlobalConfig()}
+              >
+                {t('settings.git.saveGlobalAction')}
+              </Button>
+            </div>
           </div>
         </div>
       )
@@ -726,7 +1296,9 @@ export function SettingsDialog({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={transition}
-            onClick={() => onOpenChange(false)}
+            onClick={() => {
+              if (!savingGlobalConfig) onOpenChange(false)
+            }}
             className="fixed inset-0 bg-[var(--overlay-backdrop)] backdrop-blur-[6px]"
           />
 
@@ -813,7 +1385,12 @@ export function SettingsDialog({
                               active ? 'text-[var(--text-primary)]' : 'text-[var(--text-tertiary)]',
                             )}
                           />
-                          <span className="truncate">{item.label}</span>
+                          <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                          {item.id === 'git' && globalDirtyCount > 0 && (
+                            <CapsuleBadge variant="warning" mono>
+                              {globalDirtyCount}
+                            </CapsuleBadge>
+                          )}
                         </button>
                       </li>
                     )
@@ -876,7 +1453,12 @@ export function SettingsDialog({
                           : 'type-meta border-transparent bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                       )}
                     >
-                      {item.label}
+                      <span>{item.label}</span>
+                      {item.id === 'git' && globalDirtyCount > 0 && (
+                        <CapsuleBadge variant="warning" mono className="ml-1.5">
+                          {globalDirtyCount}
+                        </CapsuleBadge>
+                      )}
                     </button>
                   )
                 })}
@@ -944,9 +1526,10 @@ export function SettingsDialog({
                 <Tooltip content={t('settings.closeTooltip')} side="left">
                   <button
                     type="button"
+                    disabled={savingGlobalConfig}
                     onClick={() => onOpenChange(false)}
                     aria-label={t('settings.closeAria')}
-                    className="focus-ring inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                    className="focus-ring inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <X className="h-4 w-4" strokeWidth={1.65} />
                   </button>
