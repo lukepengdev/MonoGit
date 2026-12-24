@@ -851,7 +851,7 @@ export async function appInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
       name: 'MonoGit',
-      version: '0.2.0',
+      version: '0.3.0',
       dbPath: t('runtime.browserDbPath'),
       dataDir: t('runtime.browserDataDir'),
     }
