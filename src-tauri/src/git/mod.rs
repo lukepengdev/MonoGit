@@ -6,6 +6,7 @@ pub mod compare;
 pub mod config;
 pub mod conflict;
 pub mod diff;
+pub mod import;
 pub mod init_ignore;
 pub mod log;
 pub mod patch;

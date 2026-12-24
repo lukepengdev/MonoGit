@@ -4,7 +4,9 @@ use std::path::Path;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
+use crate::db::{
+    KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord, ResolvedBatchImportItem,
+};
 use crate::external_tools::{self, DetectedExternalTools};
 use crate::git::blame::{FileBlameResult, FileHistoryPage, FileSnapshotResult};
 use crate::git::blob::{BlobSource, FileLinesRangeResult};
@@ -20,6 +22,10 @@ use crate::git::config::{RepoGitConfig, UpdateRepoGitConfigRequest};
 use crate::git::conflict::ConflictFileData;
 use crate::git::rebase::{PullStrategy, RebasePreview};
 use crate::git::diff::FileDiff;
+use crate::git::import::{
+    scan_folder_for_repos, scan_sourcetree_repos, BatchImportFailure, BatchImportItem,
+    BatchImportResult, ScanFolderResult, SourceTreeScanResult, DEFAULT_SCAN_DEPTH,
+};
 use crate::git::init_ignore::{
     GitignoreAppendResult, GitignorePreviewResult, GitignoreTarget, GitignoreTemplate,
     GitignoreUndoSnapshot, InitPathCheck,
@@ -1925,4 +1931,161 @@ pub async fn repo_apply_patch(
             reverse.unwrap_or(false),
         )
         .await
+}
+
+const MAX_IMPORT_BATCH_ITEMS: usize = 500;
+const IMPORT_INSPECT_CONCURRENCY: usize = 6;
+
+fn build_existing_repo_map(db: &crate::db::Database) -> Result<HashMap<String, String>, String> {
+    let locale = db.locale();
+    let repos = db.repo_list().map_err(|e| e.to_localized_string(locale))?;
+    let mut map = HashMap::with_capacity(repos.len() * 2);
+    for repo in repos {
+        map.insert(repo.path.clone(), repo.id.clone());
+        if let Ok(canon) = std::fs::canonicalize(&repo.path) {
+            map.entry(canon.to_string_lossy().into_owned())
+                .or_insert_with(|| repo.id.clone());
+        }
+    }
+    Ok(map)
+}
+
+#[tauri::command]
+pub async fn repo_scan_folder(
+    state: State<'_, AppState>,
+    root_path: String,
+    max_depth: Option<usize>,
+) -> Result<ScanFolderResult, String> {
+    let locale = state.locale.current();
+    let existing = build_existing_repo_map(&state.db)?;
+    let trimmed = root_path.trim().to_string();
+    let depth = max_depth.unwrap_or(DEFAULT_SCAN_DEPTH);
+    tokio::task::spawn_blocking(move || {
+        scan_folder_for_repos(Path::new(&trimmed), depth, &existing, locale)
+    })
+    .await
+    .map_err(|e| match locale {
+        crate::i18n::AppLocale::ZhCn => format!("扫描文件夹任务异常终止: {e}"),
+        crate::i18n::AppLocale::En => format!("Folder scan task failed: {e}"),
+    })?
+}
+
+#[tauri::command]
+pub async fn repo_scan_sourcetree(
+    state: State<'_, AppState>,
+    plist_path: Option<String>,
+) -> Result<SourceTreeScanResult, String> {
+    let locale = state.locale.current();
+    let existing = build_existing_repo_map(&state.db)?;
+    let custom_path = plist_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    tokio::task::spawn_blocking(move || {
+        scan_sourcetree_repos(custom_path.as_deref().map(Path::new), &existing, locale)
+    })
+    .await
+    .map_err(|e| match locale {
+        crate::i18n::AppLocale::ZhCn => format!("读取 SourceTree 书签任务异常终止: {e}"),
+        crate::i18n::AppLocale::En => format!("SourceTree scan task failed: {e}"),
+    })?
+}
+
+#[tauri::command]
+pub async fn repo_import_batch(
+    state: State<'_, AppState>,
+    items: Vec<BatchImportItem>,
+) -> Result<BatchImportResult, String> {
+    let locale = state.locale.current();
+    if items.is_empty() {
+        return Ok(BatchImportResult::default());
+    }
+    if items.len() > MAX_IMPORT_BATCH_ITEMS {
+        return Err(match locale {
+            crate::i18n::AppLocale::ZhCn => {
+                format!("单次最多导入 {MAX_IMPORT_BATCH_ITEMS} 个仓库")
+            }
+            crate::i18n::AppLocale::En => {
+                format!("At most {MAX_IMPORT_BATCH_ITEMS} repositories can be imported at once")
+            }
+        });
+    }
+
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(IMPORT_INSPECT_CONCURRENCY));
+    let mut handles = Vec::with_capacity(items.len());
+
+    for item in items {
+        let permit = semaphore.clone().acquire_owned().await.map_err(|_| {
+            pick(
+                locale,
+                "导入并发队列异常",
+                "Import concurrency queue closed",
+            )
+            .to_string()
+        })?;
+        let git = GitService::with_locale(state.locale.clone());
+        let raw_path = item.path.clone();
+        let trimmed = raw_path.trim().to_string();
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            if trimmed.is_empty() {
+                return Err(BatchImportFailure {
+                    path: raw_path,
+                    reason: pick(
+                        locale,
+                        "仓库路径不能为空",
+                        "Repository path cannot be empty",
+                    )
+                    .to_string(),
+                });
+            }
+            match git.inspect_repo(Path::new(&trimmed)).await {
+                Ok(inspection) => {
+                    let custom_name = item
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or(inspection.name);
+                    Ok(ResolvedBatchImportItem {
+                        root_path: inspection.root_path,
+                        name: custom_name,
+                        head_label: inspection.head_label,
+                        group_id: item.group_id,
+                        group_name: item.group_name,
+                    })
+                }
+                Err(reason) => Err(BatchImportFailure {
+                    path: trimmed,
+                    reason,
+                }),
+            }
+        });
+        handles.push(handle);
+    }
+
+    let mut resolved = Vec::new();
+    let mut failed = Vec::new();
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(item)) => resolved.push(item),
+            Ok(Err(failure)) => failed.push(failure),
+            Err(join_err) => failed.push(BatchImportFailure {
+                path: String::new(),
+                reason: join_err.to_string(),
+            }),
+        }
+    }
+
+    let db_res = state
+        .db
+        .repo_import_batch(&resolved)
+        .map_err(|e| e.to_localized_string(locale))?;
+
+    Ok(BatchImportResult {
+        imported_repos: db_res.imported_repos,
+        created_groups: db_res.created_groups,
+        skipped_existing_count: db_res.skipped_existing_count,
+        failed,
+    })
 }

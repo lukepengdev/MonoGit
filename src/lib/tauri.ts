@@ -682,6 +682,53 @@ export interface ClonePathCheck {
   existingRepoId: string | null
 }
 
+export type ImportCandidateStatus = 'available' | 'already-added' | 'missing' | 'not-git'
+
+export interface DiscoveredRepo {
+  path: string
+  name: string
+  branch: string | null
+  primaryRemoteName: string | null
+  primaryRemoteUrl: string | null
+  hasRemote: boolean
+  sourceGroup: string | null
+  status: ImportCandidateStatus
+  existingRepoId: string | null
+}
+
+export interface ScanFolderResult {
+  rootPath: string
+  maxDepth: number
+  truncated: boolean
+  items: DiscoveredRepo[]
+}
+
+export interface SourceTreeScanResult {
+  detected: boolean
+  plistPath: string
+  items: DiscoveredRepo[]
+  skippedNonGitCount: number
+}
+
+export interface BatchImportItem {
+  path: string
+  name?: string | null
+  groupId?: string | null
+  groupName?: string | null
+}
+
+export interface BatchImportFailure {
+  path: string
+  reason: string
+}
+
+export interface BatchImportResult {
+  importedRepos: RepoRecord[]
+  createdGroups: RepoGroupRecord[]
+  skippedExistingCount: number
+  failed: BatchImportFailure[]
+}
+
 const BROWSER_KV_PREFIX = 'monogit.kv.'
 const BROWSER_REPOS_KEY = 'monogit.repos'
 const BROWSER_REPO_GROUPS_KEY = 'monogit.repoGroups'
@@ -916,6 +963,59 @@ export async function repoAdd(path: string, groupId?: string | null): Promise<Re
     return record
   }
   return invoke<RepoRecord>('repo_add', { path, groupId: groupId ?? null })
+}
+
+export async function repoScanFolder(
+  rootPath: string,
+  maxDepth?: number,
+): Promise<ScanFolderResult> {
+  if (!isTauriRuntime()) {
+    return {
+      rootPath,
+      maxDepth: maxDepth ?? 4,
+      truncated: false,
+      items: [],
+    }
+  }
+  return invoke<ScanFolderResult>('repo_scan_folder', {
+    rootPath,
+    maxDepth: maxDepth ?? null,
+  })
+}
+
+export async function repoScanSourcetree(
+  plistPath?: string | null,
+): Promise<SourceTreeScanResult> {
+  if (!isTauriRuntime()) {
+    return {
+      detected: false,
+      plistPath: plistPath ?? '~/Library/Application Support/SourceTree/browser.plist',
+      items: [],
+      skippedNonGitCount: 0,
+    }
+  }
+  return invoke<SourceTreeScanResult>('repo_scan_sourcetree', {
+    plistPath: plistPath ?? null,
+  })
+}
+
+export async function repoImportBatch(
+  items: readonly BatchImportItem[],
+): Promise<BatchImportResult> {
+  if (!isTauriRuntime()) {
+    const importedRepos: RepoRecord[] = []
+    for (const item of items) {
+      const added = await repoAdd(item.path, item.groupId ?? null)
+      importedRepos.push(added)
+    }
+    return {
+      importedRepos,
+      createdGroups: [],
+      skippedExistingCount: 0,
+      failed: [],
+    }
+  }
+  return invoke<BatchImportResult>('repo_import_batch', { items })
 }
 
 export async function repoRemove(id: string): Promise<void> {
@@ -2741,6 +2841,19 @@ export async function openDirectoryDialog(title?: string): Promise<string | null
     directory: true,
     multiple: false,
     title: title ?? t('dialog.chooseRepoTitle'),
+  })
+  return typeof selected === 'string' ? selected : null
+}
+
+export async function openPlistFileDialog(title?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    title: title ?? t('overview.import.choosePlistTitle'),
+    filters: [{ name: 'SourceTree Bookmarks', extensions: ['plist'] }],
   })
   return typeof selected === 'string' ? selected : null
 }

@@ -141,6 +141,7 @@ import {
   repoWriteResolvedFile,
   revealInFileManager,
   savePatchFileDialog,
+  type BatchImportResult,
   type BranchInfo,
   type CommitFileChange,
   type CommitOpResult,
@@ -177,6 +178,7 @@ import {
 import { ThemeProvider, useTheme } from '@/lib/theme'
 import { ShortcutsProvider, isRecordingShortcut, useShortcuts } from '@/lib/shortcuts'
 import { BatchPushDialog } from '@/modules/overview/BatchPushDialog'
+import { ImportReposDialog } from '@/modules/overview/ImportReposDialog'
 import {
   resolveBatchPushTargetRemotes,
   type BatchPushCandidate,
@@ -431,6 +433,7 @@ function MonoGitWorkspace() {
   const [focusSearchToken, setFocusSearchToken] = useState(0)
   const [fetchingAll, setFetchingAll] = useState(false)
   const [batchPushScope, setBatchPushScope] = useState<BatchPushScope | null>(null)
+  const [importDialogOpen, setImportDialogOpen] = useState(false)
   const [pendingRemoveRepo, setPendingRemoveRepo] = useState<RepoRecord | null>(null)
   const [removingRepo, setRemovingRepo] = useState(false)
   const [pendingDeleteGroup, setPendingDeleteGroup] = useState<RepoGroupRecord | null>(null)
@@ -5146,6 +5149,65 @@ function MonoGitWorkspace() {
     [registerRepo, refreshSummaries, t, toast],
   )
 
+  const handleReposImported = useCallback(
+    async (result: BatchImportResult) => {
+      const [nextRepos, nextGroups] = await Promise.all([repoList(), repoGroupList()])
+      setRepos(nextRepos)
+      setGroups(nextGroups)
+
+      if (result.importedRepos.length > 0) {
+        void refreshSummaries(result.importedRepos.map((r) => r.path))
+      }
+
+      const importedCount = result.importedRepos.length
+      const groupCount = result.createdGroups.length
+      const failedCount = result.failed.length
+      const skippedCount = result.skippedExistingCount
+
+      if (importedCount > 0 && failedCount === 0) {
+        toast({
+          title:
+            groupCount > 0
+              ? t('overview.import.toastSuccessWithGroups', {
+                  count: importedCount,
+                  groups: groupCount,
+                })
+              : t('overview.import.toastSuccess', { count: importedCount }),
+          description:
+            skippedCount > 0
+              ? t('overview.import.toastSkippedDetail', { skipped: skippedCount })
+              : undefined,
+          variant: 'success',
+          duration: 3200,
+        })
+      } else if (importedCount > 0 && failedCount > 0) {
+        toast({
+          title: t('overview.import.toastPartial', {
+            imported: importedCount,
+            failed: failedCount,
+          }),
+          description: result.failed[0]?.reason,
+          variant: 'warning',
+          duration: 4200,
+        })
+      } else if (failedCount > 0) {
+        toast({
+          title: t('overview.import.toastAllFailed', { count: failedCount }),
+          description: result.failed[0]?.reason,
+          variant: 'danger',
+          duration: 4200,
+        })
+      } else if (skippedCount > 0) {
+        toast({
+          title: t('overview.import.toastAllSkipped', { count: skippedCount }),
+          variant: 'neutral',
+          duration: 2400,
+        })
+      }
+    },
+    [refreshSummaries, t, toast],
+  )
+
   const handleUndoGitignore = useCallback(
     async (repoPath: string, snapshot: GitignoreUndoSnapshot) => {
       try {
@@ -6438,6 +6500,12 @@ function MonoGitWorkspace() {
         onExecute: () => handleOpenInitDialog(null),
       },
       {
+        id: 'import-repos',
+        title: t('commandPalette.action.importRepos'),
+        keywords: ['import', 'sourcetree', 'scan', 'folder', 'batch', '导入', '批量', '扫描'],
+        onExecute: () => setImportDialogOpen(true),
+      },
+      {
         id: 'open-terminal',
         title: t('commandPalette.action.openTerminal'),
         keywords: ['terminal', 'shell', 'iterm', '终端'],
@@ -6587,6 +6655,7 @@ function MonoGitWorkspace() {
             onAddRepo={(groupId) => void handleOpenRepo(groupId, { openTab: false })}
             onCloneRepo={handleOpenCloneDialog}
             onInitRepo={handleOpenInitDialog}
+            onImportRepos={() => setImportDialogOpen(true)}
             onConfigureRemotes={(repo) => void handleConfigureOverviewRemotes(repo)}
             onOpenRepoGitConfig={(repo) => handleOpenRepoGitConfigFor(repo)}
             onRemoveRepo={setPendingRemoveRepo}
@@ -7589,6 +7658,13 @@ function MonoGitWorkspace() {
         onRefreshScope={(paths) => refreshSummaries(paths)}
         onPushRepo={handlePushRepoForBatch}
         onAfterBatchPush={handleAfterBatchPush}
+      />
+
+      <ImportReposDialog
+        open={importDialogOpen}
+        onOpenChange={setImportDialogOpen}
+        groups={groups}
+        onImported={handleReposImported}
       />
 
       <CredentialPromptDialog

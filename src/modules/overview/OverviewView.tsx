@@ -17,6 +17,7 @@ import {
   Code2,
   Download,
   FolderGit2,
+  FolderInput,
   FolderOpen,
   FolderPlus,
   Folders,
@@ -88,6 +89,7 @@ export interface OverviewViewProps {
   onAddRepo: (groupId?: string | null) => void
   onCloneRepo: (groupId?: string | null) => void
   onInitRepo: (groupId?: string | null) => void
+  onImportRepos?: () => void
   onConfigureRemotes: (repo: RepoRecord) => void
   onOpenRepoGitConfig?: (repo: RepoRecord) => void
   onRemoveRepo: (repo: RepoRecord) => void
@@ -176,6 +178,7 @@ export function OverviewView({
   onAddRepo,
   onCloneRepo,
   onInitRepo,
+  onImportRepos,
   onConfigureRemotes,
   onOpenRepoGitConfig,
   onRemoveRepo,
@@ -256,7 +259,7 @@ export function OverviewView({
     preferredSide: 'bottom',
     sideOffset: 6,
     preferredWidth: 236,
-    estimatedHeight: 120,
+    estimatedHeight: 168,
   })
 
   useEffect(() => {
@@ -1189,6 +1192,16 @@ export function OverviewView({
                       {cloneRepoHint && <Kbd>{cloneRepoHint}</Kbd>}
                     </span>
                   </Button>
+                  {onImportRepos && (
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      leftIcon={<FolderInput className="h-4 w-4" strokeWidth={1.65} />}
+                      onClick={onImportRepos}
+                    >
+                      {t('workspace.empty.importAction')}
+                    </Button>
+                  )}
                 </div>
               }
             />
@@ -1596,6 +1609,29 @@ export function OverviewView({
                     <span className="truncate">{t('shell.sidebar.initNewRepo')}</span>
                   </span>
                 </button>
+                {onImportRepos && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeAddMenu(false)
+                        onImportRepos()
+                      }}
+                      className="type-compact focus-ring flex h-8 w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]"
+                    >
+                      <span className="inline-flex min-w-0 items-center gap-2">
+                        <FolderInput
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('shell.sidebar.importRepos')}</span>
+                      </span>
+                    </button>
+                  </>
+                )}
               </motion.div>
             )}
           </AnimatePresence>,
