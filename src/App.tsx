@@ -321,7 +321,11 @@ import {
 } from '@/modules/workspace/StashDialogs'
 import { StashDedicatedReviewView } from '@/modules/workspace/StashDedicatedReviewView'
 import { WorktreePopover } from '@/modules/workspace/WorktreePopover'
-import { WorkspaceView, type PendingDiscard } from '@/modules/workspace/WorkspaceView'
+import {
+  WorkspaceView,
+  type DiscardConfirmOptions,
+  type PendingDiscard,
+} from '@/modules/workspace/WorkspaceView'
 import type { LinePatchPayload } from '@/modules/workspace/diff-line-patch'
 import {
   MAX_BRANCH_LOCATE_PAGES,
@@ -2159,56 +2163,84 @@ function MonoGitWorkspace() {
     [t, toast],
   )
 
-  const handleConfirmDiscard = useCallback(async () => {
-    if (!pendingDiscard) return
-    const targetPath = pendingDiscard.repoPath ?? effectiveRepoPath
-    if (!targetPath) return
-    setMutating(true)
-    try {
-      if (pendingDiscard.type === 'file') {
-        const { file } = pendingDiscard
-        if (file.status === '?') {
-          await repoDiscard(targetPath, [], [file.path])
+  const handleConfirmDiscard = useCallback(
+    async (options?: DiscardConfirmOptions) => {
+      if (!pendingDiscard) return
+      const targetPath = pendingDiscard.repoPath ?? effectiveRepoPath
+      if (!targetPath) return
+      const includeUntracked = options?.includeUntracked ?? true
+      let didMutate = false
+      setMutating(true)
+      try {
+        if (pendingDiscard.type === 'file') {
+          const { file } = pendingDiscard
+          if (file.status === '?') {
+            await repoDiscard(targetPath, [], [file.path])
+          } else {
+            await repoDiscard(targetPath, [file.path], [])
+          }
+          didMutate = true
+        } else if (pendingDiscard.type === 'files') {
+          if (pendingDiscard.scope === 'all-workspace') {
+            await repoUnstage(targetPath, [])
+            didMutate = true
+            const postStatus = await repoStatus(targetPath)
+            const { trackedPaths, untrackedPaths } = partitionDiscardFiles(
+              postStatus.unstaged,
+            )
+            const finalUntracked = includeUntracked ? untrackedPaths : []
+            if (trackedPaths.length > 0 || finalUntracked.length > 0) {
+              await repoDiscard(targetPath, trackedPaths, finalUntracked)
+            }
+          } else {
+            const { trackedPaths, untrackedPaths } = partitionDiscardFiles(
+              pendingDiscard.files,
+            )
+            const finalUntracked = includeUntracked ? untrackedPaths : []
+            if (trackedPaths.length > 0 || finalUntracked.length > 0) {
+              await repoDiscard(targetPath, trackedPaths, finalUntracked)
+              didMutate = true
+            }
+          }
+        } else if (pendingDiscard.type === 'lines') {
+          await repoApplyHunk(
+            targetPath,
+            pendingDiscard.patch.fileHeader,
+            pendingDiscard.patch.hunkRawPatch,
+            'discard',
+          )
+          didMutate = true
         } else {
-          await repoDiscard(targetPath, [file.path], [])
+          await repoApplyHunk(
+            targetPath,
+            pendingDiscard.diff.fileHeader,
+            pendingDiscard.hunk.rawPatch,
+            'discard',
+          )
+          didMutate = true
         }
-      } else if (pendingDiscard.type === 'files') {
-        const { trackedPaths, untrackedPaths } = partitionDiscardFiles(pendingDiscard.files)
-        if (trackedPaths.length > 0 || untrackedPaths.length > 0) {
-          await repoDiscard(targetPath, trackedPaths, untrackedPaths)
+        setPendingDiscard(null)
+        toast({
+          title: t('workspace.toast.discardSuccess'),
+          variant: 'neutral',
+          duration: 2200,
+        })
+        await refreshAfterWorkingTreeMutation(targetPath)
+      } catch (err) {
+        if (didMutate) {
+          await refreshAfterWorkingTreeMutation(targetPath).catch(() => {})
         }
-      } else if (pendingDiscard.type === 'lines') {
-        await repoApplyHunk(
-          targetPath,
-          pendingDiscard.patch.fileHeader,
-          pendingDiscard.patch.hunkRawPatch,
-          'discard',
-        )
-      } else {
-        await repoApplyHunk(
-          targetPath,
-          pendingDiscard.diff.fileHeader,
-          pendingDiscard.hunk.rawPatch,
-          'discard',
-        )
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setMutating(false)
       }
-      setPendingDiscard(null)
-      toast({
-        title: t('workspace.toast.discardSuccess'),
-        variant: 'neutral',
-        duration: 2200,
-      })
-      await refreshAfterWorkingTreeMutation(targetPath)
-    } catch (err) {
-      toast({
-        title: t('workspace.toast.operationFailed'),
-        description: formatInvokeError(err),
-        variant: 'danger',
-      })
-    } finally {
-      setMutating(false)
-    }
-  }, [effectiveRepoPath, pendingDiscard, refreshAfterWorkingTreeMutation, t, toast])
+    },
+    [effectiveRepoPath, pendingDiscard, refreshAfterWorkingTreeMutation, t, toast],
+  )
 
   const submitCommit = useCallback(
     async (message: string, isAmend: boolean, noVerify = false): Promise<boolean> => {
@@ -7585,8 +7617,8 @@ function MonoGitWorkspace() {
           onStagePaths={(paths) => void handleStagePaths(paths)}
           onUnstagePaths={(paths) => void handleUnstagePaths(paths)}
           onRequestDiscardFile={(file) => setPendingDiscard({ type: 'file', file })}
-          onRequestDiscardFiles={(files, label) =>
-            setPendingDiscard({ type: 'files', files, label })
+          onRequestDiscardFiles={(files, label, scope) =>
+            setPendingDiscard({ type: 'files', files, label, scope })
           }
           onRequestStashPaths={(paths) => setCreateStashRequest({ paths })}
           changesViewMode={changesViewMode}
@@ -7617,7 +7649,9 @@ function MonoGitWorkspace() {
           onOpenApplyPatch={() => setApplyPatchOpen(true)}
           onCopyFileDiff={handleCopyFileDiff}
           commitDraftSeed={commitDraftSeed}
-          onRequestCreateStash={() => setCreateStashRequest({})}
+          onRequestCreateStash={(defaultMode) =>
+            setCreateStashRequest(defaultMode ? { defaultMode } : {})
+          }
           onInspectLatestStash={handleInspectLatestStash}
           onOpenChangeFileMenu={openChangeFileContextMenu}
           onOpenChangeDirMenu={openChangeDirContextMenu}
@@ -7751,7 +7785,12 @@ function MonoGitWorkspace() {
         onRequestIgnoreFile={(file) => setGitignoreTargetFile(file)}
         onRequestDiscardFile={(file) => setPendingDiscard({ type: 'file', file })}
         onRequestDiscardFiles={(files, label) =>
-          setPendingDiscard({ type: 'files', files, label })
+          setPendingDiscard({
+            type: 'files',
+            files,
+            label,
+            scope: label ? 'dir' : 'selection',
+          })
         }
         onCopyFilePath={(path) => void handleCopyPath(path)}
         onRevealFilePath={(path) => void handleRevealPath(path)}

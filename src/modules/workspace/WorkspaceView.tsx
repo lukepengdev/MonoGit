@@ -20,6 +20,7 @@ import type {
   RepoStatus,
   RunSessionSnapshot,
   StashEntry,
+  StashPushMode,
   StatusFile,
   TagInfo,
   WorktreeAddMode,
@@ -29,10 +30,17 @@ import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDial
 import type { CreateTagDialogRequest } from './TagDialogs'
 import { ChangesListPane, type ChangeDirContextTarget } from './ChangesListPane'
 import type { ChangesReviewDisplayMode } from './changes-review-helpers'
-import type { ChangesViewMode } from './changes-tree-helpers'
+import { collectStashablePaths, type ChangesViewMode } from './changes-tree-helpers'
 import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
+import { resolveInProgressOp } from './commit-ops-helpers'
 import type { LinePatchPayload } from './diff-line-patch'
 import { DiffViewerPane, type DiffFileDescriptor, type DiffViewMode } from './DiffViewerPane'
+import {
+  DiscardConfirmDialog,
+  type DiscardConfirmOptions,
+  type DiscardFilesScope,
+  type PendingDiscard,
+} from './DiscardConfirmDialog'
 import type { FileHistoryDisplayMode, HistorySearchFilters } from './file-history-helpers'
 import { HistoryView, type HistoryScrollRequest } from './HistoryView'
 import { isImagePath, resolveWorkingImageSources, stepIndex } from './image-helpers'
@@ -40,11 +48,7 @@ import type { ImageNav } from './ImageCompareCanvas'
 import { ImageGalleryPane } from './ImageGalleryPane'
 import { WorktreesView } from './WorktreesView'
 
-export type PendingDiscard =
-  | { type: 'file'; file: StatusFile; repoPath?: string }
-  | { type: 'files'; files: StatusFile[]; label?: string; repoPath?: string }
-  | { type: 'hunk'; diff: FileDiff; hunk: DiffHunk; repoPath?: string }
-  | { type: 'lines'; patch: LinePatchPayload; repoPath?: string }
+export type { DiscardConfirmOptions, DiscardFilesScope, PendingDiscard }
 
 export interface WorkspaceViewProps {
   activeRepo: RepoRecord | null
@@ -98,7 +102,11 @@ export interface WorkspaceViewProps {
   onStagePaths: (paths: string[]) => void
   onUnstagePaths: (paths: string[]) => void
   onRequestDiscardFile: (file: StatusFile) => void
-  onRequestDiscardFiles?: (files: StatusFile[], label?: string) => void
+  onRequestDiscardFiles?: (
+    files: StatusFile[],
+    label?: string,
+    scope?: DiscardFilesScope,
+  ) => void
   onRequestStashPaths?: (paths: string[]) => void
   changesViewMode?: ChangesViewMode
   onChangesViewModeChange?: (mode: ChangesViewMode) => void
@@ -114,7 +122,7 @@ export interface WorkspaceViewProps {
   onSaveResolvedConflict?: (path: string, content: string) => Promise<void>
   onOpenInEditor?: (filePath: string, line?: number, toolId?: string) => void
   onOpenInTerminal?: (dirPath: string) => void
-  onConfirmDiscard: () => Promise<void>
+  onConfirmDiscard: (options?: DiscardConfirmOptions) => Promise<void>
   onCancelDiscard: () => void
   onCommit: (message: string, options?: { noVerify?: boolean }) => Promise<boolean>
   onAmendCommit?: (message: string, options?: { noVerify?: boolean }) => Promise<boolean>
@@ -126,7 +134,7 @@ export interface WorkspaceViewProps {
   onOpenApplyPatch?: () => void
   onCopyFileDiff?: (file: DiffFileDescriptor) => void
   commitDraftSeed?: { text: string; seq: number } | null
-  onRequestCreateStash: () => void
+  onRequestCreateStash: (defaultMode?: StashPushMode) => void
   onInspectLatestStash: () => void
   onOpenChangeFileMenu?: (
     file: StatusFile,
@@ -470,6 +478,43 @@ export function WorkspaceView({
     (status?.staged.length ?? 0) + (status?.unstaged.length ?? 0) > 0
   const isCleanWorkspace = status !== null && !hasLocalChanges
   const currentBranchLabel = status?.branch ?? activeRepo.headLabel ?? 'HEAD'
+  const unresolvedCount = (status?.unstaged ?? []).filter(
+    (file) => file.status === 'U',
+  ).length
+  const canStashInstead =
+    !resolveInProgressOp(status) &&
+    unresolvedCount === 0 &&
+    !pendingDiscard?.repoPath
+
+  const handleStashInstead = canStashInstead
+    ? (pending: PendingDiscard) => {
+        if (pending.type === 'files') {
+          if (pending.scope === 'all-workspace') {
+            onCancelDiscard()
+            onRequestCreateStash('all')
+            return
+          }
+          if (pending.scope === 'all-unstaged' && !pending.label) {
+            onCancelDiscard()
+            onRequestCreateStash((status?.staged.length ?? 0) > 0 ? 'keep-index' : 'all')
+            return
+          }
+          const paths = collectStashablePaths(pending.files)
+          if (paths.length > 0 && onRequestStashPaths) {
+            onCancelDiscard()
+            onRequestStashPaths(paths)
+          }
+          return
+        }
+        if (pending.type === 'file') {
+          const paths = collectStashablePaths([pending.file])
+          if (paths.length > 0 && onRequestStashPaths) {
+            onCancelDiscard()
+            onRequestStashPaths(paths)
+          }
+        }
+      }
+    : undefined
   const stashShortcut = shortcuts.format('stashChanges')
   const stashButtonTooltip = hasLocalChanges
     ? appendShortcutHint(t('workspace.changes.stashActionTooltipPlain'), stashShortcut, locale)
@@ -614,9 +659,9 @@ export function WorkspaceView({
             onRefresh={onRefreshStatus}
             onStagePaths={onStagePaths}
             onUnstagePaths={onUnstagePaths}
-            onRequestDiscardFile={onRequestDiscardFile}
             onRequestDiscardFiles={onRequestDiscardFiles}
             onRequestStashPaths={onRequestStashPaths}
+            onRequestCreateStash={onRequestCreateStash}
             viewMode={changesViewMode}
             onViewModeChange={onChangesViewModeChange}
             initialDraft={initialCommitDraft}
@@ -706,51 +751,14 @@ export function WorkspaceView({
         </div>
       )}
 
-      {/* 丢弃文件/Hunk/选中行确认弹窗 */}
-      <ConfirmDialog
-        open={pendingDiscard !== null}
-        onOpenChange={(open) => {
-          if (!open && !mutating) onCancelDiscard()
-        }}
-        title={
-          pendingDiscard?.type === 'lines'
-            ? t('workspace.discard.linesTitle')
-            : pendingDiscard?.type === 'files'
-              ? t('workspace.discard.filesTitle')
-              : pendingDiscard?.type === 'hunk'
-                ? t('workspace.discard.hunkTitle')
-                : t('workspace.discard.fileTitle')
-        }
-        description={
-          pendingDiscard?.type === 'lines'
-            ? t('workspace.discard.linesDesc', {
-                path: pendingDiscard.patch.path,
-                count: pendingDiscard.patch.selectedCount,
-                additions: pendingDiscard.patch.additions,
-                deletions: pendingDiscard.patch.deletions,
-              })
-            : pendingDiscard?.type === 'files'
-              ? pendingDiscard.label
-                ? t('workspace.discard.dirFilesDesc', {
-                    dir: pendingDiscard.label,
-                    count: pendingDiscard.files.length,
-                  })
-                : t('workspace.discard.filesDesc', {
-                    count: pendingDiscard.files.length,
-                  })
-              : pendingDiscard?.type === 'hunk'
-                ? t('workspace.discard.hunkDesc', {
-                    path: pendingDiscard.diff.path,
-                    header: pendingDiscard.hunk.header,
-                  })
-                : pendingDiscard?.type === 'file'
-                  ? t('workspace.discard.fileDesc', { path: pendingDiscard.file.path })
-                  : ''
-        }
-        confirmText={t('workspace.discard.confirmAction')}
-        destructive
-        isLoading={mutating}
+      {/* 丢弃文件/批量/Hunk/选中行确认弹窗 */}
+      <DiscardConfirmDialog
+        pendingDiscard={pendingDiscard}
+        stagedCount={status?.staged.length ?? 0}
+        mutating={mutating}
+        onCancel={onCancelDiscard}
         onConfirm={onConfirmDiscard}
+        onStashInstead={handleStashInstead}
       />
 
       {/* 删除储藏确认弹窗 */}

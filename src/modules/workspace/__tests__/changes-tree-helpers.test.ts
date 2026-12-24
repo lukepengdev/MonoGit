@@ -3,12 +3,14 @@ import type { StatusFile } from '@/lib/tauri'
 import {
   buildCompressedDirTree,
   collectStashablePaths,
+  computeChangesStagedLayout,
   computeRangeSelection,
   countChangesStatusFilters,
   filterStatusFiles,
   flattenChangesRows,
   partitionDiscardFiles,
   pruneSelectionKeys,
+  summarizeDiscardFiles,
 } from '../changes-tree-helpers'
 
 function makeFile(
@@ -159,5 +161,84 @@ describe('changes-tree-helpers', () => {
       trackedPaths: ['src/renamed.ts'],
       untrackedPaths: ['src/untracked.ts'],
     })
+  })
+
+  it('summarizes discard files across staged/unstaged with MM deduplication and conflict exclusion', () => {
+    const files = [
+      makeFile('src/mm.ts', { staged: true, status: 'M' }),
+      makeFile('src/mm.ts', { staged: false, status: 'M' }),
+      makeFile('src/new-staged.ts', { staged: true, status: 'A' }),
+      makeFile('src/untracked.ts', { staged: false, status: '?' }),
+      makeFile('src/conflict.ts', { staged: false, status: 'U' }),
+    ]
+
+    const unstagedSummary = summarizeDiscardFiles(files, false)
+    expect(unstagedSummary.trackedFiles.map((f) => f.path)).toEqual(['src/mm.ts'])
+    expect(unstagedSummary.untrackedOrNewFiles.map((f) => f.path)).toEqual(['src/untracked.ts'])
+    expect(unstagedSummary.skippedConflictCount).toBe(1)
+
+    const workspaceSummary = summarizeDiscardFiles(files, true)
+    expect(workspaceSummary.trackedFiles.map((f) => f.path)).toEqual(['src/mm.ts'])
+    expect(workspaceSummary.trackedFiles[0]?.staged).toBe(true)
+    expect(workspaceSummary.untrackedOrNewFiles.map((f) => f.path)).toEqual([
+      'src/new-staged.ts',
+      'src/untracked.ts',
+    ])
+    expect(workspaceSummary.skippedConflictCount).toBe(1)
+  })
+
+  it('computes staged card layout row count, padding heights, and collapsed state', () => {
+    const staged = [makeFile('src/s1.ts', { staged: true }), makeFile('src/s2.ts', { staged: true })]
+    const unstaged = [makeFile('src/u1.ts')]
+
+    const expandedRows = flattenChangesRows({
+      staged,
+      unstaged,
+      viewMode: 'flat',
+      stagedCollapsed: false,
+      unstagedCollapsed: false,
+      collapsedDirs: new Set(),
+      stagedStats: { additions: 4, deletions: 2 },
+      unstagedStats: { additions: 2, deletions: 1 },
+    })
+
+    const expandedLayout = computeChangesStagedLayout(expandedRows, false)
+    expect(expandedLayout.stagedRowCount).toBe(3)
+    // header(36) + first(32+4) + last(32+4) = 108
+    expect(expandedLayout.stagedCardHeight).toBe(108)
+    expect(expandedLayout.getRowHeight(0)).toBe(36)
+    expect(expandedLayout.getRowHeight(1)).toBe(36)
+    expect(expandedLayout.getRowHeight(2)).toBe(36)
+    expect(expandedLayout.getRowHeight(3)).toBe(44)
+
+    const collapsedRows = flattenChangesRows({
+      staged,
+      unstaged,
+      viewMode: 'flat',
+      stagedCollapsed: true,
+      unstagedCollapsed: false,
+      collapsedDirs: new Set(),
+      stagedStats: { additions: 4, deletions: 2 },
+      unstagedStats: { additions: 2, deletions: 1 },
+    })
+    const collapsedLayout = computeChangesStagedLayout(collapsedRows, true)
+    expect(collapsedLayout.stagedRowCount).toBe(1)
+    expect(collapsedLayout.stagedCardHeight).toBe(36)
+    expect(collapsedLayout.getRowHeight(1)).toBe(44)
+
+    const unstagedOnlyRows = flattenChangesRows({
+      staged: [],
+      unstaged,
+      viewMode: 'flat',
+      stagedCollapsed: false,
+      unstagedCollapsed: false,
+      collapsedDirs: new Set(),
+      stagedStats: { additions: 0, deletions: 0 },
+      unstagedStats: { additions: 2, deletions: 1 },
+    })
+    const unstagedOnlyLayout = computeChangesStagedLayout(unstagedOnlyRows, false)
+    expect(unstagedOnlyLayout.stagedRowCount).toBe(0)
+    expect(unstagedOnlyLayout.stagedCardHeight).toBe(0)
+    expect(unstagedOnlyLayout.getRowHeight(0)).toBe(32)
   })
 })

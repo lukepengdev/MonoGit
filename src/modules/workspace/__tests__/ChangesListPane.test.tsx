@@ -213,6 +213,7 @@ function installMinimalDom(): MinimalDomHandle {
       return false
     }
 
+    // Mock scrollHeight/boundingRect for popover anchoring
     getBoundingClientRect() {
       return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 }
     }
@@ -436,7 +437,6 @@ describe('ChangesListPane', () => {
       onRefresh: vi.fn(),
       onStagePaths: vi.fn(),
       onUnstagePaths: vi.fn(),
-      onRequestDiscardFile: vi.fn(),
       onCommit: vi.fn(async () => true),
       ...overrides,
     }
@@ -469,7 +469,7 @@ describe('ChangesListPane', () => {
     expect(container.textContent).toContain('暂无未提交变更')
   })
 
-  it('renders top summary bar and per-file stats without duplicating single group stats', () => {
+  it('renders total summary in compact header while keeping rows free of per-file stats', () => {
     renderPane({
       status: makeStatus({
         unstaged: [
@@ -479,27 +479,27 @@ describe('ChangesListPane', () => {
       }),
     })
 
+    expect(container.textContent).toContain('变更')
     const summaryBar = findSummaryBar()
     expect(summaryBar).toBeDefined()
     expect(summaryBar?.textContent).toContain('+9')
     expect(summaryBar?.textContent).toContain('−3')
 
-    // 单分组时，分组头仅显示文件计数，不重复显示 +9 −3
     const groupButtons = Array.from(container.querySelectorAll('button')).filter((btn) =>
-      (btn.textContent ?? '').includes('更改'),
+      (btn.textContent ?? '').includes('未暂存'),
     )
     expect(groupButtons).toHaveLength(1)
     expect(groupButtons[0].textContent).not.toContain('+9')
     expect(groupButtons[0].textContent).not.toContain('−3')
 
-    // 单文件行显示各自增删数
-    expect(container.textContent).toContain('+5')
-    expect(container.textContent).toContain('−2')
-    expect(container.textContent).toContain('+4')
-    expect(container.textContent).toContain('−1')
+    // 仅总计模式：文件行不渲染各自 +5/-2 数字
+    expect(container.textContent).not.toContain('+5')
+    expect(container.textContent).not.toContain('−2')
+    expect(container.textContent).not.toContain('+4')
+    expect(container.textContent).not.toContain('−1')
   })
 
-  it('renders total summary, per-group subtotals, and per-file stats when both groups exist while skipping binary stats', () => {
+  it('renders independent staged card and combined total summary with group breakdown aria without per-row stats', () => {
     renderPane({
       status: makeStatus({
         staged: [
@@ -516,23 +516,29 @@ describe('ChangesListPane', () => {
     expect(summaryBar).toBeDefined()
     expect(summaryBar?.textContent).toContain('+15')
     expect(summaryBar?.textContent).toContain('−5')
+    expect(summaryBar?.getAttribute('aria-label')).toContain('+10/−2')
+    expect(summaryBar?.getAttribute('aria-label')).toContain('+5/−3')
+
+    const stagedCard = Array.from(container.querySelectorAll('div')).find(
+      (div) => div.getAttribute('data-staged-card') === 'true',
+    )
+    expect(stagedCard).toBeDefined()
 
     const buttons = Array.from(container.querySelectorAll('button'))
-    const stagedGroupBtn = buttons.find((btn) => (btn.textContent ?? '').startsWith('已暂存'))
-    const unstagedGroupBtn = buttons.find((btn) => (btn.textContent ?? '').startsWith('更改'))
-    expect(stagedGroupBtn?.textContent).toContain('+10')
-    expect(stagedGroupBtn?.textContent).toContain('−2')
-    expect(unstagedGroupBtn?.textContent).toContain('+5')
-    expect(unstagedGroupBtn?.textContent).toContain('−3')
+    const stagedGroupBtn = buttons.find((btn) => (btn.textContent ?? '').includes('已暂存'))
+    const unstagedGroupBtn = buttons.find((btn) => (btn.textContent ?? '').includes('未暂存'))
+    expect(stagedGroupBtn).toBeDefined()
+    expect(unstagedGroupBtn).toBeDefined()
+    expect(stagedGroupBtn?.textContent).not.toContain('+10')
+    expect(unstagedGroupBtn?.textContent).not.toContain('+5')
 
-    // 二进制/无统计文件不误显示 +0 −0
     const binaryRowBtn = buttons.find((btn) => (btn.textContent ?? '').includes('font.woff2'))
     expect(binaryRowBtn).toBeDefined()
     expect(binaryRowBtn?.textContent).not.toContain('+0')
     expect(binaryRowBtn?.textContent).not.toContain('−0')
   })
 
-  it('keeps clean workspace free of persistent last-commit bar while exposing header commit-actions trigger', () => {
+  it('keeps clean workspace free of persistent last-commit bar while exposing header workspace-actions trigger', () => {
     renderPane({
       status: makeStatus({
         headCommit: {
@@ -552,7 +558,7 @@ describe('ChangesListPane', () => {
     // 干净工作区不常驻展示上次提交文案与提交输入框
     expect(container.textContent).not.toContain('feat: latest local')
     const menuTrigger = Array.from(container.querySelectorAll('button')).find(
-      (btn) => btn.getAttribute('aria-label') === '上次提交操作',
+      (btn) => btn.getAttribute('aria-label') === '更多工作区操作',
     )
     expect(menuTrigger).toBeDefined()
   })
@@ -677,16 +683,16 @@ describe('ChangesListPane', () => {
     return key ? (Reflect.get(el, key) as T) : null
   }
 
-  it('filters files with search query, shows matched/total badge, and renders compressed directory tree with dir actions', () => {
+  it('filters files with search query, shows matched/total badge, and renders compressed directory tree with safe dir actions', () => {
     const stageSpy = vi.fn()
-    const discardFilesSpy = vi.fn()
+    const openDirMenuSpy = vi.fn()
     const toggleViewSpy = vi.fn()
 
     renderPane({
       viewMode: 'tree',
       onViewModeChange: toggleViewSpy,
       onStagePaths: stageSpy,
-      onRequestDiscardFiles: discardFilesSpy,
+      onOpenDirMenu: openDirMenuSpy,
       status: makeStatus({
         unstaged: [
           makeStatusFile('src/deep/nested/a.ts'),
@@ -696,13 +702,15 @@ describe('ChangesListPane', () => {
       }),
     })
 
-    // Compressed folder 'src/deep/nested' renders alongside directory stage/discard buttons
+    // Compressed folder 'src/deep/nested' renders alongside directory stage & more-actions buttons
     expect(container.textContent).toContain('src/deep/nested')
 
     const findButtonByAria = (label: string) =>
       Array.from(container.querySelectorAll('button')).find(
         (btn) => btn.getAttribute('aria-label') === label,
       ) ?? null
+
+    expect(findButtonByAria('丢弃目录')).toBeNull()
 
     const stageDirBtn = findButtonByAria('暂存目录')
     expect(stageDirBtn).not.toBeNull()
@@ -714,17 +722,21 @@ describe('ChangesListPane', () => {
     // Conflict file is excluded from directory stage
     expect(stageSpy).toHaveBeenCalledWith(['src/deep/nested/a.ts', 'src/deep/nested/b.ts'])
 
-    const discardDirBtn = findButtonByAria('丢弃目录')
-    expect(discardDirBtn).not.toBeNull()
+    const moreDirBtn = findButtonByAria('更多目录操作')
+    expect(moreDirBtn).not.toBeNull()
     act(() => {
-      getReactProps<{ onClick?: (e: { stopPropagation: () => void }) => void }>(
-        discardDirBtn,
-      )?.onClick?.({ stopPropagation: () => {} })
+      getReactProps<{
+        onClick?: (e: { stopPropagation: () => void; currentTarget: HTMLButtonElement }) => void
+      }>(moreDirBtn)?.onClick?.({
+        stopPropagation: () => {},
+        currentTarget: moreDirBtn as HTMLButtonElement,
+      })
     })
-    expect(discardFilesSpy).toHaveBeenCalledTimes(1)
-    expect(discardFilesSpy.mock.calls[0]?.[0].map((f: StatusFile) => f.path)).toEqual([
+    expect(openDirMenuSpy).toHaveBeenCalledTimes(1)
+    expect(openDirMenuSpy.mock.calls[0]?.[0].files.map((f: StatusFile) => f.path)).toEqual([
       'src/deep/nested/a.ts',
       'src/deep/nested/b.ts',
+      'src/deep/nested/conflict.ts',
     ])
 
     // Filter input updates matched/total ratio in header badge
@@ -907,5 +919,143 @@ describe('ChangesListPane', () => {
       getReactProps<{ onClick?: () => void }>(disabledStageAllBtn ?? null)?.onClick?.()
     })
     expect(stageSpy).not.toHaveBeenCalled()
+  })
+
+  it('uses safe stage + more-menu row actions without exposed discard icon', () => {
+    const openFileMenuSpy = vi.fn()
+    const fileA = makeStatusFile('src/a.ts')
+    renderPane({
+      onOpenFileMenu: openFileMenuSpy,
+      status: makeStatus({ unstaged: [fileA] }),
+    })
+
+    const findButtonByAria = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find(
+        (btn) => btn.getAttribute('aria-label') === label,
+      ) ?? null
+
+    expect(findButtonByAria('丢弃更改')).toBeNull()
+    expect(findButtonByAria('暂存文件')).not.toBeNull()
+    const moreBtn = findButtonByAria('更多文件操作')
+    expect(moreBtn).not.toBeNull()
+    act(() => {
+      getReactProps<{
+        onClick?: (e: { stopPropagation: () => void; currentTarget: HTMLButtonElement }) => void
+      }>(moreBtn)?.onClick?.({
+        stopPropagation: () => {},
+        currentTarget: moreBtn as HTMLButtonElement,
+      })
+    })
+    expect(openFileMenuSpy).toHaveBeenCalledTimes(1)
+    expect(openFileMenuSpy.mock.calls[0]?.[0]).toEqual(fileA)
+  })
+
+  it('opens unstaged group menu and triggers all-unstaged and filtered discard requests', () => {
+    const discardFilesSpy = vi.fn()
+    const fileA = makeStatusFile('src/a.ts')
+    const fileB = makeStatusFile('src/b.ts')
+    const fileConflict = makeStatusFile('src/conflict.ts', { status: 'U' })
+
+    renderPane({
+      onRequestDiscardFiles: discardFilesSpy,
+      status: makeStatus({
+        staged: [makeStatusFile('src/staged.ts', { staged: true })],
+        unstaged: [fileA, fileB, fileConflict],
+      }),
+    })
+
+    const groupMenuBtn = Array.from(container.querySelectorAll('button')).find(
+      (btn) => btn.getAttribute('aria-label') === '未暂存批量操作',
+    )
+    expect(groupMenuBtn).toBeDefined()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(groupMenuBtn ?? null)?.onClick?.()
+    })
+
+    const discardAllBtn = Array.from(document.body.querySelectorAll('button')).find((btn) =>
+      (btn.textContent ?? '').includes('丢弃全部未暂存 (2)…'),
+    )
+    expect(discardAllBtn).toBeDefined()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(discardAllBtn ?? null)?.onClick?.()
+    })
+    expect(discardFilesSpy).toHaveBeenCalledWith([fileA, fileB], undefined, 'all-unstaged')
+
+    // With search filter active, discards only matching non-conflict unstaged files
+    discardFilesSpy.mockClear()
+    const searchInput = container.querySelector('input')
+    act(() => {
+      getReactProps<{ onChange?: (e: { target: { value: string } }) => void }>(
+        searchInput,
+      )?.onChange?.({ target: { value: 'a.ts' } })
+    })
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(groupMenuBtn ?? null)?.onClick?.()
+    })
+    const discardFilteredBtn = Array.from(document.body.querySelectorAll('button')).find((btn) =>
+      (btn.textContent ?? '').includes('丢弃筛选结果 (1)…'),
+    )
+    expect(discardFilteredBtn).toBeDefined()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(discardFilteredBtn ?? null)?.onClick?.()
+    })
+    expect(discardFilesSpy).toHaveBeenCalledWith([fileA], '当前筛选范围', 'all-unstaged')
+  })
+
+  it('exposes review-all, all-unstaged discard, and full-workspace discard inside workspace more menu', () => {
+    const openReviewSpy = vi.fn()
+    const discardFilesSpy = vi.fn()
+    const stagedFile = makeStatusFile('src/staged.ts', { staged: true })
+    const unstagedFile = makeStatusFile('src/unstaged.ts')
+
+    renderPane({
+      onOpenReview: openReviewSpy,
+      onRequestDiscardFiles: discardFilesSpy,
+      status: makeStatus({
+        staged: [stagedFile],
+        unstaged: [unstagedFile],
+      }),
+    })
+
+    // Standalone review icon button removed from header
+    const standaloneReviewBtn = Array.from(container.querySelectorAll('button')).find(
+      (btn) => btn.getAttribute('aria-label') === '审阅全部',
+    )
+    expect(standaloneReviewBtn).toBeUndefined()
+
+    const workspaceMenuBtn = Array.from(container.querySelectorAll('button')).find(
+      (btn) => btn.getAttribute('aria-label') === '更多工作区操作',
+    )
+    expect(workspaceMenuBtn).toBeDefined()
+
+    // Open menu -> Review All
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(workspaceMenuBtn ?? null)?.onClick?.()
+    })
+    const reviewMenuItem = Array.from(document.body.querySelectorAll('button')).find((btn) =>
+      (btn.textContent ?? '').includes('进入全幅变更审阅'),
+    )
+    expect(reviewMenuItem).toBeDefined()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(reviewMenuItem ?? null)?.onClick?.()
+    })
+    expect(openReviewSpy).toHaveBeenCalledWith('all')
+
+    // Reopen menu -> Discard entire working tree
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(workspaceMenuBtn ?? null)?.onClick?.()
+    })
+    const discardAllWsItem = Array.from(document.body.querySelectorAll('button')).find((btn) =>
+      (btn.textContent ?? '').includes('清空整个工作区（含已暂存）…'),
+    )
+    expect(discardAllWsItem).toBeDefined()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(discardAllWsItem ?? null)?.onClick?.()
+    })
+    expect(discardFilesSpy).toHaveBeenCalledWith(
+      [stagedFile, unstagedFile],
+      undefined,
+      'all-workspace',
+    )
   })
 })

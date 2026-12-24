@@ -7,6 +7,7 @@ import { validateBranchNameClient } from './branch-helpers'
 
 export interface CreateStashDialogRequest {
   paths?: string[]
+  defaultMode?: StashPushMode
 }
 
 export interface CreateStashDialogProps {
@@ -71,7 +72,7 @@ export function CreateStashDialog({
     if (!request) return
     setMessage('')
     setIncludeUntracked(true)
-    setMode('all')
+    setMode(request.defaultMode ?? 'all')
     const timer = window.setTimeout(() => {
       inputRef.current?.focus()
     }, 10)
