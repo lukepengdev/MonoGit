@@ -14,7 +14,7 @@
 
 - **多仓库标签与总览台**：顶部自适应仓库标签栏支持拖拽重排、溢出菜单与 `⌘P / ⌘K` 快速切换器；总览台支持分组、置顶、拖拽排序、按变更/待推送/待拉取筛选与批量「全部获取」。
 - **高信噪比变更审阅**：支持 Unified / Split 虚拟化 Diff、18 种语言按需子集离线语法高亮、词级差异高亮、文件 / Hunk / 单行（含 Shift 连选）级暂存/取消暂存/丢弃、工作区全幅专职审阅，以及图片对比画布（并排 / 滑动 / 叠加、棋盘与固定浅深底色、SVG 源码切换）与图片画廊。
-- **冲突块裁决与外部工具联动**：内联/双栏块级冲突裁决画布支持两路与 diff3 冲突标记，提供逐块 Ours / Theirs / Both / 自定义编辑与批量裁决；自动探测 Cursor、VS Code、Zed、Antigravity、Xcode、Sublime Text 等编辑器（含自定义命令模板）及 iTerm2、Terminal.app、Warp、Ghostty 等终端，支持定位行号打开并在保存后借 400ms 文件监听自动回流复检。
+- **冲突块裁决与外部工具联动**：内联/双栏块级冲突裁决画布支持两路与 diff3 冲突标记，提供逐块 Ours / Theirs / Both / 自定义编辑与批量裁决；自动探测 Cursor、VS Code、Zed、Antigravity、Winc、Xcode、Sublime Text 等编辑器（含自定义命令模板）及 iTerm2、Terminal.app、Warp、Ghostty 等终端，支持定位行号打开并在保存后借 400ms 文件监听自动回流复检。
 - **分支、历史检索与代码追溯**：提供多泳道 Commit Graph、5 模式全仓库历史检索（综合 / 提交说明 / 作者 / 路径 / 代码变更 `-S`，支持时间范围、隐藏合并与仅当前分支过滤）、单文件历史（`--follow` 追踪重命名、快照查看与恢复）与逐行 Blame 穿透追溯；覆盖分支与标签完整管理、主动选节点合并与预检、变基工作流、提交补救（Amend / Undo / Reset / Revert / Cherry-pick）以及精细储藏与全幅储藏审阅。
 - **远端同步、克隆与初始化**：支持多远端配置与并行推送（主远端 upstream 保护与目标记忆）、Pull 策略选择（`merge` / `rebase` / `ff-only` 与 `--autostash`）、受保护主分支（`main` / `master`）`--force-with-lease` 后端硬拦截、一次性 `GIT_ASKPASS` HTTPS 凭据窗（支持可选交由系统钥匙串托管）、可取消流式克隆、本地仓库初始化（含多语言 `.gitignore` 模板）与快捷忽略规则闭环。
 - **多 Agent Worktree 协同**：自动识别主工作树与 Codex / Antigravity / Claude / Cursor 等外部 Agent 工作树，支持无冲突切换工作区上下文、新建、移除与失效元数据清理。

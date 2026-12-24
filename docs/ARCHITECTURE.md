@@ -252,7 +252,7 @@ flowchart LR
 | `repo_worktree_add` | `path, targetPath, mode, branchName?, startPoint?` | `WorktreeInfo` | 创建工作树（`mode` 支持 `new-branch` / `existing-branch` / `detached`） |
 | `repo_worktree_remove` | `path, worktreePath, force` | `()` | 安全移除工作树（禁止主工作树，拒绝锁定工作树，脏目录支持确认后 `--force`） |
 | `repo_worktree_prune` | `path` | `()` | 清理已丢失磁盘目录的失效 Worktree 元数据 |
-| `detect_external_tools` | 无 | `DetectedExternalTools` | 探测本机已安装代码编辑器（Cursor/VS Code/Zed/Antigravity/Xcode/Sublime Text/System Default）与终端（iTerm2/Terminal.app/Warp/Ghostty） |
+| `detect_external_tools` | 无 | `DetectedExternalTools` | 探测本机已安装代码编辑器（Cursor/VS Code/Zed/Antigravity/Winc/Xcode/Sublime Text/System Default）与终端（iTerm2/Terminal.app/Warp/Ghostty） |
 | `open_in_external_editor` | `filePath, line?, toolId?, customCommand?` | `()` | 参数数组安全拉起外部编辑器并按需定位行号（零 Shell 拼接注入） |
 | `open_in_terminal` | `dirPath, toolId?` | `()` | 参数数组安全在指定仓库或 Worktree 目录打开外部终端 |
 
