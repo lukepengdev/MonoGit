@@ -4,7 +4,7 @@ import {
   readText as readClipboardTextPlugin,
   writeText as writeClipboardText,
 } from '@tauri-apps/plugin-clipboard-manager'
-import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener'
 import { t } from '@/lib/i18n/locales'
 import type { Locale } from '@/lib/i18n/types'
@@ -229,6 +229,102 @@ export interface CommitSummary {
   subject: string
   body: string
   refs: CommitRef[]
+  signatureStatus?: string | null
+  signatureSigner?: string | null
+  signatureKey?: string | null
+}
+
+export interface ReflogEntry {
+  index: number
+  selector: string
+  hash: string
+  shortHash: string
+  action: string
+  rawAction: string
+  message: string
+  commitSubject: string
+  authorName: string
+  authorEmail: string
+  authoredAt: number
+  recordedAt: number
+  isCurrentHead: boolean
+  isOrphaned: boolean
+}
+
+export interface ReflogPage {
+  targetRef: string
+  entries: ReflogEntry[]
+  hasMore: boolean
+  nextSkip: number
+}
+
+export interface ConfigValueDetail {
+  local: string | null
+  global: string | null
+  effective: string | null
+  source: 'local' | 'global' | 'system' | 'unset'
+}
+
+export interface RepoGitConfig {
+  userName: ConfigValueDetail
+  userEmail: ConfigValueDetail
+  pullRebase: ConfigValueDetail
+  coreAutocrlf: ConfigValueDetail
+  commitGpgsign: ConfigValueDetail
+  gpgFormat: ConfigValueDetail
+  userSigningkey: ConfigValueDetail
+}
+
+export interface UpdateRepoGitConfigRequest {
+  scope: 'local' | 'global'
+  userName?: string | null
+  userEmail?: string | null
+  pullRebase?: string | null
+  coreAutocrlf?: string | null
+  commitGpgsign?: string | null
+}
+
+export type RawDiffScope =
+  | 'working-file'
+  | 'staged-file'
+  | 'working-all'
+  | 'staged-all'
+  | 'all-changes'
+  | 'commit'
+
+export interface PatchExportResult {
+  outputPath: string
+  byteSize: number
+}
+
+export interface PatchPreviewFile {
+  path: string
+  additions: number | null
+  deletions: number | null
+}
+
+export interface PatchPreviewResult {
+  patchPath: string
+  byteSize: number
+  isMailboxPatch: boolean
+  canApplyCleanly: boolean
+  checkError: string | null
+  files: PatchPreviewFile[]
+}
+
+export interface PatchApplyResult {
+  applied: boolean
+  hasConflicts: boolean
+  summary: string
+}
+
+export interface CommitErrorPayload {
+  exitCode: number | null
+  summary: string
+  stdout: string
+  stderr: string
+  isHookError: boolean
+  canBypassWithNoVerify: boolean
 }
 
 export interface CommitLogPage {
@@ -1063,18 +1159,144 @@ export async function repoApplyHunk(
   })
 }
 
-export async function repoCommit(path: string, message: string): Promise<CommitResult> {
+export async function repoCommit(
+  path: string,
+  message: string,
+  noVerify = false,
+): Promise<CommitResult> {
   if (!isTauriRuntime()) {
     return { hash: 'preview', branch: 'main' }
   }
-  return invoke<CommitResult>('repo_commit', { path, message })
+  return invoke<CommitResult>('repo_commit', { path, message, noVerify })
 }
 
-export async function repoCommitAmend(path: string, message: string): Promise<CommitResult> {
+export async function repoCommitAmend(
+  path: string,
+  message: string,
+  noVerify = false,
+): Promise<CommitResult> {
   if (!isTauriRuntime()) {
     return { hash: 'preview', branch: 'main' }
   }
-  return invoke<CommitResult>('repo_commit_amend', { path, message })
+  return invoke<CommitResult>('repo_commit_amend', { path, message, noVerify })
+}
+
+export async function repoReflog(
+  path: string,
+  targetRef: string | null,
+  skip: number,
+  limit = 100,
+): Promise<ReflogPage> {
+  if (!isTauriRuntime()) {
+    return {
+      targetRef: targetRef ?? 'HEAD',
+      entries: [],
+      hasMore: false,
+      nextSkip: 0,
+    }
+  }
+  return invoke<ReflogPage>('repo_reflog', { path, targetRef, skip, limit })
+}
+
+export async function repoGitConfigGet(path: string): Promise<RepoGitConfig> {
+  if (!isTauriRuntime()) {
+    const empty: ConfigValueDetail = {
+      local: null,
+      global: null,
+      effective: null,
+      source: 'unset',
+    }
+    return {
+      userName: empty,
+      userEmail: empty,
+      pullRebase: empty,
+      coreAutocrlf: empty,
+      commitGpgsign: empty,
+      gpgFormat: empty,
+      userSigningkey: empty,
+    }
+  }
+  return invoke<RepoGitConfig>('repo_git_config_get', { path })
+}
+
+export async function repoGitConfigSet(
+  path: string,
+  request: UpdateRepoGitConfigRequest,
+): Promise<RepoGitConfig> {
+  if (!isTauriRuntime()) {
+    return repoGitConfigGet(path)
+  }
+  return invoke<RepoGitConfig>('repo_git_config_set', { path, request })
+}
+
+export async function repoGetRawDiff(
+  path: string,
+  scope: RawDiffScope,
+  filePath?: string | null,
+  hash?: string | null,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    return ''
+  }
+  return invoke<string>('repo_get_raw_diff', {
+    path,
+    scope,
+    filePath: filePath ?? null,
+    hash: hash ?? null,
+  })
+}
+
+export async function repoExportPatch(
+  path: string,
+  outputPath: string,
+  scope: RawDiffScope,
+  filePath?: string | null,
+  hash?: string | null,
+): Promise<PatchExportResult> {
+  if (!isTauriRuntime()) {
+    return { outputPath, byteSize: 0 }
+  }
+  return invoke<PatchExportResult>('repo_export_patch', {
+    path,
+    outputPath,
+    scope,
+    filePath: filePath ?? null,
+    hash: hash ?? null,
+  })
+}
+
+export async function repoApplyPatchPreview(
+  path: string,
+  patchPath: string,
+): Promise<PatchPreviewResult> {
+  if (!isTauriRuntime()) {
+    return {
+      patchPath,
+      byteSize: 0,
+      isMailboxPatch: false,
+      canApplyCleanly: false,
+      checkError: null,
+      files: [],
+    }
+  }
+  return invoke<PatchPreviewResult>('repo_apply_patch_preview', { path, patchPath })
+}
+
+export async function repoApplyPatch(
+  path: string,
+  patchPath: string,
+  threeWay = false,
+  reverse = false,
+): Promise<PatchApplyResult> {
+  if (!isTauriRuntime()) {
+    return { applied: false, hasConflicts: false, summary: '' }
+  }
+  return invoke<PatchApplyResult>('repo_apply_patch', {
+    path,
+    patchPath,
+    threeWay,
+    reverse,
+  })
 }
 
 export async function repoUndoLastCommit(path: string): Promise<UndoCommitResult> {
@@ -2384,6 +2606,34 @@ export async function openDirectoryDialog(title?: string): Promise<string | null
   return typeof selected === 'string' ? selected : null
 }
 
+export async function openPatchFileDialog(title?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    title: title ?? t('patch.chooseFileTitle'),
+    filters: [{ name: 'Patch', extensions: ['patch', 'diff'] }],
+  })
+  return typeof selected === 'string' ? selected : null
+}
+
+export async function savePatchFileDialog(
+  defaultName: string,
+  title?: string,
+): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  const selected = await saveDialog({
+    defaultPath: defaultName,
+    title: title ?? t('patch.saveFileTitle'),
+    filters: [{ name: 'Patch', extensions: ['patch', 'diff'] }],
+  })
+  return typeof selected === 'string' ? selected : null
+}
+
 export async function revealInFileManager(path: string): Promise<void> {
   if (!isTauriRuntime()) return
   await revealItemInDir(path)
@@ -2430,6 +2680,7 @@ export async function copyText(text: string): Promise<void> {
 }
 
 const ERR_TAG_REGEX = /^\[\[MONOGIT_ERR:([a-z-]+)\]\]([\s\S]*)$/
+const COMMIT_ERR_TAG_REGEX = /^\[\[MONOGIT_COMMIT_ERR:([\s\S]+)\]\]$/
 
 function extractRawInvokeMessage(err: unknown): string | null {
   if (typeof err === 'string' && err.trim().length > 0) return err
@@ -2441,11 +2692,37 @@ function extractRawInvokeMessage(err: unknown): string | null {
   return null
 }
 
+/** 解析提交/Hook 结构化错误输出 */
+export function parseCommitInvokeError(err: unknown): CommitErrorPayload | null {
+  const raw = extractRawInvokeMessage(err)
+  if (!raw) return null
+  const match = raw.match(COMMIT_ERR_TAG_REGEX)
+  if (!match) return null
+  try {
+    const parsed = JSON.parse(match[1]) as Partial<CommitErrorPayload>
+    if (typeof parsed.summary !== 'string') return null
+    return {
+      exitCode: typeof parsed.exitCode === 'number' ? parsed.exitCode : null,
+      summary: parsed.summary,
+      stdout: typeof parsed.stdout === 'string' ? parsed.stdout : '',
+      stderr: typeof parsed.stderr === 'string' ? parsed.stderr : '',
+      isHookError: Boolean(parsed.isHookError),
+      canBypassWithNoVerify: Boolean(parsed.canBypassWithNoVerify),
+    }
+  } catch {
+    return null
+  }
+}
+
 /** 解析远端调用错误，剥离结构化错误标签前缀并提取错误类型 */
 export function parseRemoteInvokeError(err: unknown): {
   kind: RemoteErrorKind | null
   message: string
 } {
+  const commitDetail = parseCommitInvokeError(err)
+  if (commitDetail) {
+    return { kind: null, message: commitDetail.summary }
+  }
   const raw = extractRawInvokeMessage(err)
   if (!raw) {
     return { kind: null, message: t('error.actionFailed') }

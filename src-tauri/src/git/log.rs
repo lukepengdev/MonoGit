@@ -21,6 +21,12 @@ pub struct CommitSummary {
     pub subject: String,
     pub body: String,
     pub refs: Vec<CommitRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_signer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -195,6 +201,20 @@ pub fn parse_decorate_refs(raw: &str) -> Vec<CommitRef> {
     refs
 }
 
+/// 归一化 `git log` 的 `%G?` 签名校验码；未签名（`N` 或空）返回 `None`。
+pub fn normalize_signature_status(code: &str) -> Option<String> {
+    match code.trim() {
+        "G" => Some("good".to_string()),
+        "U" => Some("untrusted".to_string()),
+        "B" => Some("bad".to_string()),
+        "X" => Some("expired".to_string()),
+        "Y" => Some("expired-key".to_string()),
+        "R" => Some("revoked".to_string()),
+        "E" => Some("no-key".to_string()),
+        _ => None,
+    }
+}
+
 /// 解析 `--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b%x1e` 输出。
 pub fn parse_log_output(raw: &str) -> Vec<CommitSummary> {
     let mut commits = Vec::new();
@@ -238,6 +258,82 @@ pub fn parse_log_output(raw: &str) -> Vec<CommitSummary> {
             subject,
             body,
             refs,
+            signature_status: None,
+            signature_signer: None,
+            signature_key: None,
+        });
+    }
+
+    commits
+}
+
+/// 解析含 GPG/SSH 签名字段的 12 列格式：`%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%G?%x1f%GS%x1f%GK%x1f%s%x1f%b%x1e`。
+pub fn parse_log_output_with_signature(raw: &str) -> Vec<CommitSummary> {
+    let mut commits = Vec::new();
+
+    for raw_record in raw.split('\x1e') {
+        let record = raw_record.trim_start_matches(['\r', '\n']);
+        if record.trim().is_empty() {
+            continue;
+        }
+
+        let fields: Vec<&str> = record.split('\x1f').collect();
+        if fields.len() < 12 {
+            continue;
+        }
+
+        let hash = fields[0].trim().to_string();
+        if hash.is_empty() {
+            continue;
+        }
+
+        let short_hash = fields[1].trim().to_string();
+        let parents: Vec<String> = fields[2]
+            .split_whitespace()
+            .filter(|p| !p.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let author_name = fields[3].trim().to_string();
+        let author_email = fields[4].trim().to_string();
+        let authored_at = fields[5].trim().parse::<i64>().unwrap_or(0);
+        let refs = parse_decorate_refs(fields[6]);
+        let signature_status = normalize_signature_status(fields[7]);
+        let signature_signer = if signature_status.is_some() {
+            let s = fields[8].trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        } else {
+            None
+        };
+        let signature_key = if signature_status.is_some() {
+            let k = fields[9].trim();
+            if k.is_empty() {
+                None
+            } else {
+                Some(k.to_string())
+            }
+        } else {
+            None
+        };
+        let subject = fields[10].trim().to_string();
+        let body = fields[11..].join("\x1f").trim_end().to_string();
+
+        commits.push(CommitSummary {
+            hash,
+            short_hash,
+            parents,
+            author_name,
+            author_email,
+            authored_at,
+            subject,
+            body,
+            refs,
+            signature_status,
+            signature_signer,
+            signature_key,
         });
     }
 
@@ -524,5 +620,33 @@ mod tests {
         assert_eq!(files[2].deletions, None);
         assert_eq!(files[3].additions, Some(4));
         assert_eq!(files[3].deletions, Some(2));
+    }
+
+    #[test]
+    fn parses_signature_status_and_12_field_commit_detail() {
+        assert_eq!(normalize_signature_status("G").as_deref(), Some("good"));
+        assert_eq!(normalize_signature_status("U").as_deref(), Some("untrusted"));
+        assert_eq!(normalize_signature_status("B").as_deref(), Some("bad"));
+        assert_eq!(normalize_signature_status("X").as_deref(), Some("expired"));
+        assert_eq!(normalize_signature_status("Y").as_deref(), Some("expired-key"));
+        assert_eq!(normalize_signature_status("R").as_deref(), Some("revoked"));
+        assert_eq!(normalize_signature_status("E").as_deref(), Some("no-key"));
+        assert_eq!(normalize_signature_status("N"), None);
+
+        let raw = concat!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1faaaaaaa\x1fbbbbbbb\x1fDawn\x1fdawn@dev\x1f1766000000\x1fHEAD -> refs/heads/main\x1fG\x1fDeveloperDawn\x1fKEY123456\x1ffeat: signed\x1fBody text\x1e\n",
+            "cccccccccccccccccccccccccccccccccccccccc\x1fccccccc\x1f\x1fDawn\x1fdawn@dev\x1f1766000001\x1f\x1fN\x1f\x1f\x1ffeat: unsigned\x1f\x1e"
+        );
+        let parsed = parse_log_output_with_signature(raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].signature_status.as_deref(), Some("good"));
+        assert_eq!(parsed[0].signature_signer.as_deref(), Some("DeveloperDawn"));
+        assert_eq!(parsed[0].signature_key.as_deref(), Some("KEY123456"));
+        assert_eq!(parsed[0].subject, "feat: signed");
+        assert_eq!(parsed[0].body, "Body text");
+
+        assert_eq!(parsed[1].signature_status, None);
+        assert_eq!(parsed[1].signature_signer, None);
+        assert_eq!(parsed[1].signature_key, None);
     }
 }

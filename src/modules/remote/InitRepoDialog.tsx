@@ -45,6 +45,7 @@ export interface InitRepoDialogProps {
   onInitialized: (repo: RepoRecord, openImmediately: boolean) => void
   onOpenExistingRepo: (repoId: string) => void
   onAddExistingRepo: (path: string, groupId: string | null, openTab: boolean) => Promise<void>
+  onOpenGlobalGitConfig?: () => void
 }
 
 const TEMPLATE_LABEL_KEYS: Record<
@@ -81,6 +82,7 @@ export function InitRepoDialog({
   onInitialized,
   onOpenExistingRepo,
   onAddExistingRepo,
+  onOpenGlobalGitConfig,
 }: InitRepoDialogProps) {
   const { t } = useI18n()
   const pathInputRef = useRef<HTMLInputElement>(null)
@@ -547,9 +549,23 @@ export function InitRepoDialog({
         )}
 
         {errorMessage && (
-          <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5">
+          <div className="space-y-2 rounded-[var(--radius-control)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5">
             <Eyebrow className="text-[var(--danger)]">ERROR</Eyebrow>
             <p className="type-compact text-[var(--text-primary)]">{errorMessage}</p>
+            {onOpenGlobalGitConfig && /user\.name|user\.email|Author identity/i.test(errorMessage) && (
+              <div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setErrorMessage(null)
+                    onOpenGlobalGitConfig()
+                  }}
+                >
+                  {t('repoConfig.openGlobalFromInit')}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </div>

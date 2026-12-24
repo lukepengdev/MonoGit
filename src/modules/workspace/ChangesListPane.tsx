@@ -11,9 +11,13 @@ import { createPortal } from 'react-dom'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
+  Check,
   CheckCheck,
   ChevronDown,
   ChevronRight,
+  ClipboardCopy,
+  Download,
+  FileUp,
   GitCommitHorizontal,
   History,
   Images,
@@ -24,6 +28,8 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ShieldAlert,
+  SlidersHorizontal,
   Undo2,
 } from 'lucide-react'
 import {
@@ -89,10 +95,14 @@ export interface ChangesListPaneProps {
     clientY: number,
     triggerEl: HTMLElement | null,
   ) => void
-  onCommit: (message: string) => Promise<boolean>
-  onAmendCommit?: (message: string) => Promise<boolean>
+  onCommit: (message: string, options?: { noVerify?: boolean }) => Promise<boolean>
+  onAmendCommit?: (message: string, options?: { noVerify?: boolean }) => Promise<boolean>
   onRequestUndoLastCommit?: () => void
   onRequestRevertHead?: () => void
+  onOpenRepoConfig?: () => void
+  onCopyAllDiff?: () => void
+  onExportWorkspacePatch?: () => void
+  onOpenApplyPatch?: () => void
   commitDraftSeed?: { text: string; seq: number } | null
 }
 
@@ -168,6 +178,10 @@ export function ChangesListPane({
   onAmendCommit,
   onRequestUndoLastCommit,
   onRequestRevertHead,
+  onOpenRepoConfig,
+  onCopyAllDiff,
+  onExportWorkspacePatch,
+  onOpenApplyPatch,
   commitDraftSeed = null,
 }: ChangesListPaneProps) {
   const { locale, t } = useI18n()
@@ -183,6 +197,7 @@ export function ChangesListPane({
   const [unstagedCollapsed, setUnstagedCollapsed] = useState(false)
   const [commitMessage, setCommitMessage] = useState('')
   const [amendMode, setAmendMode] = useState(false)
+  const [noVerify, setNoVerify] = useState(false)
   const [commitMenuOpen, setCommitMenuOpen] = useState(false)
   const draftBeforeAmendRef = useRef('')
   const handledDraftSeqRef = useRef(0)
@@ -222,6 +237,7 @@ export function ChangesListPane({
 
   useEffect(() => {
     setAmendMode(false)
+    setNoVerify(false)
     setCommitMenuOpen(false)
     draftBeforeAmendRef.current = ''
   }, [repoPath])
@@ -275,10 +291,13 @@ export function ChangesListPane({
     if (!commitDraftSeed || commitDraftSeed.seq === handledDraftSeqRef.current) return
     handledDraftSeqRef.current = commitDraftSeed.seq
     setAmendMode(false)
+    setNoVerify(false)
     setCommitMessage(commitDraftSeed.text)
-    window.setTimeout(() => {
-      commitTextareaRef.current?.focus()
-    }, 0)
+    if (commitDraftSeed.text.trim().length > 0) {
+      window.setTimeout(() => {
+        commitTextareaRef.current?.focus()
+      }, 0)
+    }
   }, [commitDraftSeed])
 
   useEffect(() => {
@@ -392,17 +411,23 @@ export function ChangesListPane({
   const handleCommitSubmit = async () => {
     if (!canCommit) return
     if (amendMode && onAmendCommit) {
-      const ok = await onAmendCommit(commitMessage)
+      const ok = noVerify
+        ? await onAmendCommit(commitMessage, { noVerify: true })
+        : await onAmendCommit(commitMessage)
       if (ok) {
         setAmendMode(false)
+        setNoVerify(false)
         draftBeforeAmendRef.current = ''
         setCommitMessage('')
       }
       return
     }
-    const ok = await onCommit(commitMessage)
+    const ok = noVerify
+      ? await onCommit(commitMessage, { noVerify: true })
+      : await onCommit(commitMessage)
     if (ok) {
       setCommitMessage('')
+      setNoVerify(false)
     }
   }
 
@@ -423,10 +448,13 @@ export function ChangesListPane({
     draftBeforeAmendRef.current = ''
   }
 
-  const showCommitActionsMenu =
+  const hasHeadCommitMenuItems =
     Boolean(headCommit) &&
-    !inProgressOp &&
     Boolean(onAmendCommit || onRequestUndoLastCommit || onRequestRevertHead)
+  const hasPatchMenuItems = Boolean(
+    onCopyAllDiff || onExportWorkspacePatch || onOpenApplyPatch,
+  )
+  const showCommitActionsMenu = !inProgressOp
 
   const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (shortcuts.matches('commitStaged', event)) {
@@ -452,7 +480,7 @@ export function ChangesListPane({
     typeof document !== 'undefined'
       ? createPortal(
           <AnimatePresence>
-            {commitMenuOpen && headCommit && commitMenuPosition && (
+            {commitMenuOpen && commitMenuPosition && (
               <motion.div
                 ref={commitMenuPanelRef}
                 role="menu"
@@ -476,96 +504,218 @@ export function ChangesListPane({
                 }}
                 className="z-[75] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
               >
-                <div className="mb-1 space-y-0.5 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="type-meta-mono font-medium text-[var(--text-primary)]">
-                      {t('workspace.changes.lastCommitLabel')} · {headCommit.shortHash}
-                    </span>
-                    {headCommit.isPushed && (
-                      <CapsuleBadge variant="warning">
-                        {t('workspace.changes.pushedBadge')}
-                      </CapsuleBadge>
+                {headCommit && hasHeadCommitMenuItems && (
+                  <>
+                    <div className="mb-1 space-y-0.5 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="type-meta-mono font-medium text-[var(--text-primary)]">
+                          {t('workspace.changes.lastCommitLabel')} · {headCommit.shortHash}
+                        </span>
+                        {headCommit.isPushed && (
+                          <CapsuleBadge variant="warning">
+                            {t('workspace.changes.pushedBadge')}
+                          </CapsuleBadge>
+                        )}
+                      </div>
+                      <p className="type-meta truncate text-[var(--text-tertiary)]">
+                        {headCommit.subject}
+                      </p>
+                    </div>
+
+                    {rewriteGuard.reason === 'pushed' && (
+                      <div className="mx-1 mb-1 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-2">
+                        <p className="type-meta text-[var(--text-primary)]">
+                          {t('workspace.changes.amendLockedPushed')}
+                        </p>
+                      </div>
                     )}
-                  </div>
-                  <p className="type-meta truncate text-[var(--text-tertiary)]">
-                    {headCommit.subject}
-                  </p>
-                </div>
 
-                {rewriteGuard.reason === 'pushed' && (
-                  <div className="mx-1 mb-1 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-2">
-                    <p className="type-meta text-[var(--text-primary)]">
-                      {t('workspace.changes.amendLockedPushed')}
-                    </p>
-                  </div>
+                    {rewriteGuard.reason === 'detached' && (
+                      <div className="mx-1 mb-1 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-2">
+                        <p className="type-meta text-[var(--text-primary)]">
+                          {t('workspace.changes.amendLockedDetached')}
+                        </p>
+                      </div>
+                    )}
+
+                    {onAmendCommit && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating || committing || !rewriteGuard.allowed}
+                        onClick={handleEnterAmendMode}
+                        className={menuItemClass}
+                      >
+                        <Pencil
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('workspace.changes.amendAction')}</span>
+                      </button>
+                    )}
+
+                    {onRequestUndoLastCommit && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating || committing || !rewriteGuard.allowed}
+                        onClick={() => {
+                          closeCommitMenu(false)
+                          onRequestUndoLastCommit()
+                        }}
+                        className={menuItemClass}
+                      >
+                        <Undo2
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('workspace.changes.undoLastAction')}</span>
+                      </button>
+                    )}
+
+                    {rewriteGuard.reason === 'pushed' && onRequestRevertHead && (
+                      <>
+                        <div className="my-1 border-t border-[var(--border-subtle)]" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={mutating || committing}
+                          onClick={() => {
+                            closeCommitMenu(false)
+                            onRequestRevertHead()
+                          }}
+                          className={menuItemClass}
+                        >
+                          <History
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--success)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('workspace.changes.goRevertInHistory')}
+                          </span>
+                        </button>
+                      </>
+                    )}
+
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                  </>
                 )}
 
-                {rewriteGuard.reason === 'detached' && (
-                  <div className="mx-1 mb-1 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-2">
-                    <p className="type-meta text-[var(--text-primary)]">
-                      {t('workspace.changes.amendLockedDetached')}
-                    </p>
-                  </div>
-                )}
-
-                {onAmendCommit && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={mutating || committing || !rewriteGuard.allowed}
-                    onClick={handleEnterAmendMode}
-                    className={menuItemClass}
-                  >
-                    <Pencil
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={noVerify}
+                  disabled={committing}
+                  onClick={() => {
+                    setNoVerify((prev) => !prev)
+                    closeCommitMenu(false)
+                  }}
+                  className={cn(menuItemClass, 'justify-between')}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <ShieldAlert
                       aria-hidden="true"
-                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      className={cn(
+                        'h-3.5 w-3.5 shrink-0',
+                        noVerify ? 'text-[var(--warning)]' : 'text-[var(--text-tertiary)]',
+                      )}
                       strokeWidth={1.65}
                     />
-                    <span className="truncate">{t('workspace.changes.amendAction')}</span>
-                  </button>
-                )}
-
-                {onRequestUndoLastCommit && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={mutating || committing || !rewriteGuard.allowed}
-                    onClick={() => {
-                      closeCommitMenu(false)
-                      onRequestUndoLastCommit()
-                    }}
-                    className={menuItemClass}
-                  >
-                    <Undo2
+                    <span className="truncate">{t('commitOptions.noVerifyToggle')}</span>
+                  </span>
+                  {noVerify && (
+                    <Check
                       aria-hidden="true"
-                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                      strokeWidth={1.65}
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]"
+                      strokeWidth={1.75}
                     />
-                    <span className="truncate">{t('workspace.changes.undoLastAction')}</span>
-                  </button>
+                  )}
+                </button>
+
+                {hasPatchMenuItems && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    {onCopyAllDiff && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={totalCount === 0}
+                        onClick={() => {
+                          closeCommitMenu(false)
+                          onCopyAllDiff()
+                        }}
+                        className={menuItemClass}
+                      >
+                        <ClipboardCopy
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('patch.copyAllDiff')}</span>
+                      </button>
+                    )}
+                    {onExportWorkspacePatch && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={totalCount === 0}
+                        onClick={() => {
+                          closeCommitMenu(false)
+                          onExportWorkspacePatch()
+                        }}
+                        className={menuItemClass}
+                      >
+                        <Download
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('patch.exportWorkspace')}</span>
+                      </button>
+                    )}
+                    {onOpenApplyPatch && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={mutating || committing}
+                        onClick={() => {
+                          closeCommitMenu(false)
+                          onOpenApplyPatch()
+                        }}
+                        className={menuItemClass}
+                      >
+                        <FileUp
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                        <span className="truncate">{t('patch.applyAction')}</span>
+                      </button>
+                    )}
+                  </>
                 )}
 
-                {rewriteGuard.reason === 'pushed' && onRequestRevertHead && (
+                {onOpenRepoConfig && (
                   <>
                     <div className="my-1 border-t border-[var(--border-subtle)]" />
                     <button
                       type="button"
                       role="menuitem"
-                      disabled={mutating || committing}
                       onClick={() => {
                         closeCommitMenu(false)
-                        onRequestRevertHead()
+                        onOpenRepoConfig()
                       }}
                       className={menuItemClass}
                     >
-                      <History
+                      <SlidersHorizontal
                         aria-hidden="true"
-                        className="h-3.5 w-3.5 shrink-0 text-[var(--success)]"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
                         strokeWidth={1.65}
                       />
-                      <span className="truncate">
-                        {t('workspace.changes.goRevertInHistory')}
-                      </span>
+                      <span className="truncate">{t('repoConfig.openAction')}</span>
                     </button>
                   </>
                 )}
@@ -627,7 +777,7 @@ export function ChangesListPane({
             <Tooltip content={t('workspace.changes.moreCommitActions')} side="bottom">
               <Button
                 ref={commitMenuTriggerRef}
-                variant={amendMode ? 'secondary' : 'ghost'}
+                variant={amendMode || noVerify ? 'secondary' : 'ghost'}
                 size="icon-sm"
                 aria-haspopup="menu"
                 aria-expanded={commitMenuOpen}
@@ -1090,6 +1240,28 @@ export function ChangesListPane({
       {isRebase ||
       (totalCount === 0 && !isMerging && !amendMode && commitMessage.trim().length === 0) ? null : (
         <div className="shrink-0 space-y-2 border-t border-[var(--border-subtle)] p-3">
+          {noVerify && (
+            <div className="space-y-1 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <CapsuleBadge variant="warning">SKIP HOOKS</CapsuleBadge>
+                  <span className="type-meta truncate font-medium text-[var(--text-primary)]">
+                    {t('commitOptions.noVerifyActiveTitle')}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setNoVerify(false)}
+                  className="type-meta focus-ring shrink-0 cursor-pointer rounded-[var(--radius-xs)] px-1 text-[var(--text-secondary)] underline underline-offset-2 transition-[color] duration-150 hover:text-[var(--text-primary)]"
+                >
+                  {t('commitOptions.noVerifyCancel')}
+                </button>
+              </div>
+              <p className="type-meta text-[var(--text-secondary)]">
+                {t('commitOptions.noVerifyActiveDesc')}
+              </p>
+            </div>
+          )}
           {amendMode && headCommit && (
             <div className="space-y-1 rounded-[var(--radius-control)] border border-[var(--info-border)] bg-[var(--info-soft)] px-3 py-2">
               <div className="flex items-center justify-between gap-2">

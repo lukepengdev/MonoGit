@@ -13,6 +13,7 @@ import type {
   FileDiff,
   GitEnvironment,
   InProgressOpKind,
+  RemoteInfo,
   RepoRecord,
   RepoStatus,
   StashEntry,
@@ -27,7 +28,7 @@ import { ChangesListPane } from './ChangesListPane'
 import type { ChangesReviewDisplayMode } from './changes-review-helpers'
 import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
 import type { LinePatchPayload } from './diff-line-patch'
-import { DiffViewerPane, type DiffViewMode } from './DiffViewerPane'
+import { DiffViewerPane, type DiffFileDescriptor, type DiffViewMode } from './DiffViewerPane'
 import type { FileHistoryDisplayMode, HistorySearchFilters } from './file-history-helpers'
 import { HistoryView, type HistoryScrollRequest } from './HistoryView'
 import { isImagePath, resolveWorkingImageSources, stepIndex } from './image-helpers'
@@ -63,6 +64,7 @@ export interface WorkspaceViewProps {
   pendingRemoveWorktree: WorktreeInfo | null
   branches: readonly BranchInfo[]
   tags?: readonly TagInfo[]
+  remotes?: readonly RemoteInfo[]
   commits: readonly CommitSummary[]
   historyHasMore: boolean
   loadingHistory: boolean
@@ -99,10 +101,15 @@ export interface WorkspaceViewProps {
   onOpenInTerminal?: (dirPath: string) => void
   onConfirmDiscard: () => Promise<void>
   onCancelDiscard: () => void
-  onCommit: (message: string) => Promise<boolean>
-  onAmendCommit?: (message: string) => Promise<boolean>
+  onCommit: (message: string, options?: { noVerify?: boolean }) => Promise<boolean>
+  onAmendCommit?: (message: string, options?: { noVerify?: boolean }) => Promise<boolean>
   onRequestUndoLastCommit?: () => void
   onRequestRevertHead?: () => void
+  onOpenRepoConfig?: () => void
+  onCopyAllDiff?: () => void
+  onExportWorkspacePatch?: () => void
+  onOpenApplyPatch?: () => void
+  onCopyFileDiff?: (file: DiffFileDescriptor) => void
   commitDraftSeed?: { text: string; seq: number } | null
   onRequestCreateStash: () => void
   onInspectLatestStash: () => void
@@ -155,6 +162,8 @@ export interface WorkspaceViewProps {
   ) => void
   onCopyHash: (hash: string) => void
   onCopyEmail?: (email: string) => void
+  onOpenReflog?: () => void
+  onOpenCommitInBrowser?: (url: string) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
   historySearchFilters?: HistorySearchFilters
@@ -202,6 +211,7 @@ export function WorkspaceView({
   pendingRemoveWorktree,
   branches,
   tags = [],
+  remotes = [],
   commits,
   historyHasMore,
   loadingHistory,
@@ -242,6 +252,11 @@ export function WorkspaceView({
   onAmendCommit,
   onRequestUndoLastCommit,
   onRequestRevertHead,
+  onOpenRepoConfig,
+  onCopyAllDiff,
+  onExportWorkspacePatch,
+  onOpenApplyPatch,
+  onCopyFileDiff,
   commitDraftSeed = null,
   onRequestCreateStash,
   onInspectLatestStash,
@@ -270,6 +285,8 @@ export function WorkspaceView({
   onOpenTagMenu,
   onCopyHash,
   onCopyEmail,
+  onOpenReflog,
+  onOpenCommitInBrowser,
   onCopyPath,
   onRevealPath,
   historySearchFilters,
@@ -410,8 +427,10 @@ export function WorkspaceView({
     <>
       {activeView === 'history' ? (
         <HistoryView
+          repoPath={effectiveRepoPath}
           branches={branches}
           tags={tags}
+          remotes={remotes}
           currentBranch={currentBranchLabel}
           isDetached={Boolean(status?.isDetached)}
           commits={commits}
@@ -440,6 +459,8 @@ export function WorkspaceView({
           onOpenTagMenu={onOpenTagMenu}
           onCopyHash={onCopyHash}
           onCopyEmail={onCopyEmail}
+          onOpenReflog={onOpenReflog}
+          onOpenCommitInBrowser={onOpenCommitInBrowser}
           searchFilters={historySearchFilters}
           onSearchFiltersChange={onHistorySearchFiltersChange}
           onOpenFileHistory={onOpenFileHistory}
@@ -536,6 +557,10 @@ export function WorkspaceView({
             onAmendCommit={onAmendCommit}
             onRequestUndoLastCommit={onRequestUndoLastCommit}
             onRequestRevertHead={onRequestRevertHead}
+            onOpenRepoConfig={onOpenRepoConfig}
+            onCopyAllDiff={onCopyAllDiff}
+            onExportWorkspacePatch={onExportWorkspacePatch}
+            onOpenApplyPatch={onOpenApplyPatch}
             commitDraftSeed={commitDraftSeed}
           />
 
@@ -595,6 +620,7 @@ export function WorkspaceView({
                   ? (filePath, mode) => onOpenFileHistory(filePath, mode)
                   : undefined
               }
+              onCopyFileDiff={onCopyFileDiff}
               imageSources={selectedImageSources}
               imageNav={imageNav}
               onBackToGallery={returnToGallery ? () => setGalleryOpen(true) : undefined}

@@ -131,7 +131,7 @@ export function SettingCard({ className, children, ...props }: SettingCardProps)
 }
 
 export interface SettingRowProps {
-  label: string
+  label: ReactNode
   description?: string
   children: ReactNode
   className?: string

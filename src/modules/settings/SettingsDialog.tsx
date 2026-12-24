@@ -88,6 +88,8 @@ export interface SettingsDialogProps {
   onSectionChange: (section: SettingsSectionId) => void
   gitEnv: GitEnvironment | null
   onGitEnvRefresh: () => Promise<void>
+  activeRepoName?: string | null
+  onOpenRepoConfig?: (scope: 'local' | 'global') => void
 }
 
 interface SettingsSearchItem {
@@ -116,6 +118,8 @@ export function SettingsDialog({
   onSectionChange,
   gitEnv,
   onGitEnvRefresh,
+  activeRepoName = null,
+  onOpenRepoConfig,
 }: SettingsDialogProps) {
   const {
     preference,
@@ -894,6 +898,41 @@ export function SettingsDialog({
                 {localGitEnv?.executablePath ?? t('settings.env.unknown')}
               </span>
             </SettingRow>
+
+            {onOpenRepoConfig && (
+              <>
+                <CardDivider inset />
+                <SettingRow
+                  label={t('repoConfig.title')}
+                  description={activeRepoName ?? undefined}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        onOpenChange(false)
+                        onOpenRepoConfig('global')
+                      }}
+                    >
+                      {t('repoConfig.scopeGlobal')}
+                    </Button>
+                    {activeRepoName && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          onOpenChange(false)
+                          onOpenRepoConfig('local')
+                        }}
+                      >
+                        {t('repoConfig.openFromEnv')}
+                      </Button>
+                    )}
+                  </div>
+                </SettingRow>
+              </>
+            )}
           </SettingCard>
         </div>
 

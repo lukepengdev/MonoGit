@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  ExternalLink,
   Filter,
   GitBranch,
   GitCommitHorizontal,
@@ -31,15 +32,18 @@ import {
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
-import type {
-  BranchInfo,
-  CommitFileChange,
-  CommitRef,
-  CommitSummary,
-  LogSearchMode,
-  TagInfo,
+import {
+  repoCommitDetail,
+  type BranchInfo,
+  type CommitFileChange,
+  type CommitRef,
+  type CommitSummary,
+  type LogSearchMode,
+  type RemoteInfo,
+  type TagInfo,
 } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import { buildCommitWebLink, resolveRemoteForCommit } from '@/modules/remote/hosting-links'
 import { computeCommitAncestors, resolveHeadCommitHash } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import type { CreateTagDialogRequest } from './TagDialogs'
@@ -63,6 +67,7 @@ import {
   sumCommitStats,
 } from './commit-review-helpers'
 import { CommitRefPill } from './CommitRefPill'
+import { CommitSignatureBadge } from './CommitSignatureBadge'
 import type { CommitReviewDisplayMode } from './CommitDedicatedReviewView'
 import { STATUS_BADGE_CLASSES } from './diff-rows'
 import {
@@ -84,8 +89,10 @@ export interface HistoryScrollRequest {
 }
 
 export interface HistoryViewProps {
+  repoPath?: string
   branches: readonly BranchInfo[]
   tags?: readonly TagInfo[]
+  remotes?: readonly RemoteInfo[]
   currentBranch: string
   isDetached: boolean
   commits: readonly CommitSummary[]
@@ -129,6 +136,8 @@ export interface HistoryViewProps {
   ) => void
   onCopyHash: (hash: string) => void
   onCopyEmail?: (email: string) => void
+  onOpenReflog?: () => void
+  onOpenCommitInBrowser?: (url: string) => void
   searchFilters?: HistorySearchFilters
   onSearchFiltersChange?: (filters: HistorySearchFilters) => void
   onOpenFileHistory?: (
@@ -281,8 +290,10 @@ function DayHeaderLabel({ bucket }: { bucket: CommitDayBucket }) {
  * - 右窄栏（344px）：提交说明摘要 + 文件清单，点击任意文件或「审阅全部」即进入全幅专职 Diff 审阅模式
  */
 export function HistoryView({
+  repoPath,
   branches,
   tags = [],
+  remotes = [],
   currentBranch,
   isDetached,
   commits,
@@ -311,6 +322,8 @@ export function HistoryView({
   onOpenTagMenu,
   onCopyHash,
   onCopyEmail,
+  onOpenReflog,
+  onOpenCommitInBrowser,
   searchFilters,
   onSearchFiltersChange,
   onOpenFileHistory,
@@ -327,6 +340,12 @@ export function HistoryView({
   )
   const scrollRef = useRef<HTMLDivElement>(null)
   const filesScrollRef = useRef<HTMLDivElement>(null)
+  const detailCacheRef = useRef<Map<string, CommitSummary>>(new Map())
+  const detailSeqRef = useRef(0)
+  const [loadedDetail, setLoadedDetail] = useState<{
+    key: string
+    detail: CommitSummary
+  } | null>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
   const modeTriggerRef = useRef<HTMLButtonElement>(null)
   const modePanelRef = useRef<HTMLUListElement>(null)
@@ -355,6 +374,30 @@ export function HistoryView({
   isVisibleRef.current = isVisible
   const wasVisibleRef = useRef(isVisible)
   const hiddenCommitHashRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!repoPath || !selectedCommit?.hash || selectedCommit.signatureStatus !== undefined) {
+      return
+    }
+    const cacheKey = `${repoPath}:${selectedCommit.hash}`
+    const cached = detailCacheRef.current.get(cacheKey)
+    if (cached) {
+      setLoadedDetail({ key: cacheKey, detail: cached })
+      return
+    }
+    const seq = ++detailSeqRef.current
+    void repoCommitDetail(repoPath, selectedCommit.hash)
+      .then((detail) => {
+        if (!detail) return
+        detailCacheRef.current.set(cacheKey, detail)
+        if (detailSeqRef.current === seq) {
+          setLoadedDetail({ key: cacheKey, detail })
+        }
+      })
+      .catch(() => {
+        // 签名查询失败不影响主面板
+      })
+  }, [repoPath, selectedCommit?.hash, selectedCommit?.signatureStatus])
 
   // 外部重置搜索条件（例如切换仓库）时同步输入框草稿
   useEffect(() => {
@@ -1053,6 +1096,20 @@ export function HistoryView({
             )}
           </span>
 
+          {onOpenReflog && (
+            <Tooltip content={t('reflog.entryTooltip')} side="bottom">
+              <Button
+                variant="secondary"
+                size="sm"
+                className="h-7 shrink-0 px-2.5 type-meta"
+                leftIcon={<History className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                onClick={onOpenReflog}
+              >
+                {t('reflog.entryButton')}
+              </Button>
+            </Tooltip>
+          )}
+
           <Tooltip content={refreshTooltip} side="bottom">
             <Button
               variant="secondary"
@@ -1502,39 +1559,95 @@ export function HistoryView({
                   </span>
                 )}
 
-                <Tooltip
-                  content={t('workspace.history.copyHash')}
-                  side="bottom"
-                  className={
-                    selectedCommit.refs.length > 0 || selectedCommit.parents.length > 1
-                      ? 'ml-auto'
-                      : undefined
+                <CommitSignatureBadge
+                  signatureStatus={
+                    loadedDetail?.key === `${repoPath ?? ''}:${selectedCommit.hash}`
+                      ? loadedDetail.detail.signatureStatus
+                      : selectedCommit.signatureStatus
                   }
-                >
-                  <button
-                    type="button"
-                    aria-label={t('workspace.history.copyHash')}
-                    onClick={() => {
-                      onCopyHash(selectedCommit.hash)
-                      setCopiedHash(true)
-                      if (copiedTimerRef.current !== null) {
-                        window.clearTimeout(copiedTimerRef.current)
-                      }
-                      copiedTimerRef.current = window.setTimeout(() => {
-                        copiedTimerRef.current = null
-                        setCopiedHash(false)
-                      }, 1400)
-                    }}
-                    className="focus-ring type-meta-mono inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <span>{selectedCommit.shortHash}</span>
-                    {copiedHash ? (
-                      <Check className="h-3 w-3 text-[var(--success)]" strokeWidth={1.75} />
-                    ) : (
-                      <Copy className="h-3 w-3" strokeWidth={1.65} />
-                    )}
-                  </button>
-                </Tooltip>
+                  signatureSigner={
+                    loadedDetail?.key === `${repoPath ?? ''}:${selectedCommit.hash}`
+                      ? loadedDetail.detail.signatureSigner
+                      : selectedCommit.signatureSigner
+                  }
+                  signatureKey={
+                    loadedDetail?.key === `${repoPath ?? ''}:${selectedCommit.hash}`
+                      ? loadedDetail.detail.signatureKey
+                      : selectedCommit.signatureKey
+                  }
+                />
+
+                {(() => {
+                  const activeSigStatus =
+                    loadedDetail?.key === `${repoPath ?? ''}:${selectedCommit.hash}`
+                      ? loadedDetail.detail.signatureStatus
+                      : selectedCommit.signatureStatus
+                  const hasLeadingBadges =
+                    selectedCommit.refs.length > 0 ||
+                    selectedCommit.parents.length > 1 ||
+                    Boolean(activeSigStatus)
+                  const commitWebLink =
+                    remotes.length > 0
+                      ? buildCommitWebLink(
+                          resolveRemoteForCommit(selectedCommit, remotes),
+                          selectedCommit.hash,
+                        )
+                      : null
+
+                  return (
+                    <>
+                      <Tooltip
+                        content={t('workspace.history.copyHash')}
+                        side="bottom"
+                        className={hasLeadingBadges ? 'ml-auto' : undefined}
+                      >
+                        <button
+                          type="button"
+                          aria-label={t('workspace.history.copyHash')}
+                          onClick={() => {
+                            onCopyHash(selectedCommit.hash)
+                            setCopiedHash(true)
+                            if (copiedTimerRef.current !== null) {
+                              window.clearTimeout(copiedTimerRef.current)
+                            }
+                            copiedTimerRef.current = window.setTimeout(() => {
+                              copiedTimerRef.current = null
+                              setCopiedHash(false)
+                            }, 1400)
+                          }}
+                          className="focus-ring type-meta-mono inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <span>{selectedCommit.shortHash}</span>
+                          {copiedHash ? (
+                            <Check className="h-3 w-3 text-[var(--success)]" strokeWidth={1.75} />
+                          ) : (
+                            <Copy className="h-3 w-3" strokeWidth={1.65} />
+                          )}
+                        </button>
+                      </Tooltip>
+
+                      {commitWebLink && onOpenCommitInBrowser && (
+                        <Tooltip
+                          content={t('hosting.viewCommit', {
+                            provider: commitWebLink.provider.label,
+                          })}
+                          side="bottom"
+                        >
+                          <button
+                            type="button"
+                            aria-label={t('hosting.viewCommit', {
+                              provider: commitWebLink.provider.label,
+                            })}
+                            onClick={() => onOpenCommitInBrowser(commitWebLink.url)}
+                            className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            <ExternalLink className="h-3 w-3" strokeWidth={1.65} />
+                          </button>
+                        </Tooltip>
+                      )}
+                    </>
+                  )
+                })()}
               </div>
 
               <h2 className="type-panel-title mt-2.5 text-[var(--text-primary)] [overflow-wrap:anywhere]">

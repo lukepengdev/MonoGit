@@ -15,6 +15,7 @@ use crate::git::branch::{
 use crate::git::commit_ops::{
     CommitOpResult, ResetMode, ResetPreview, UndoCommitResult,
 };
+use crate::git::config::{RepoGitConfig, UpdateRepoGitConfigRequest};
 use crate::git::conflict::ConflictFileData;
 use crate::git::rebase::{PullStrategy, RebasePreview};
 use crate::git::diff::FileDiff;
@@ -23,6 +24,8 @@ use crate::git::init_ignore::{
     GitignoreUndoSnapshot, InitPathCheck,
 };
 use crate::git::log::{CommitFileChange, CommitLogPage, CommitSummary, LogSearchMode};
+use crate::git::patch::{PatchApplyResult, PatchExportResult, PatchPreviewResult};
+use crate::git::reflog::ReflogPage;
 use crate::git::remote::{
     ClonePathCheck, CloneProgressPayload, CloneRepoRequest, CloneStartResult, RemoteAuthInput,
     RemoteErrorKind, RemoteInfo, RemoteProbeResult, CLONE_PROGRESS_EVENT,
@@ -384,9 +387,13 @@ pub async fn repo_commit(
     state: State<'_, AppState>,
     path: String,
     message: String,
+    no_verify: Option<bool>,
 ) -> Result<CommitResult, String> {
     let trimmed = path.trim();
-    let res = state.git.commit(Path::new(trimmed), &message).await?;
+    let res = state
+        .git
+        .commit_with_options(Path::new(trimmed), &message, no_verify.unwrap_or(false))
+        .await?;
     if !res.branch.is_empty() {
         let _ = state.db.repo_update_head(trimmed, &res.branch);
     }
@@ -398,9 +405,13 @@ pub async fn repo_commit_amend(
     state: State<'_, AppState>,
     path: String,
     message: String,
+    no_verify: Option<bool>,
 ) -> Result<CommitResult, String> {
     let trimmed = path.trim();
-    let res = state.git.commit_amend(Path::new(trimmed), &message).await?;
+    let res = state
+        .git
+        .commit_amend_with_options(Path::new(trimmed), &message, no_verify.unwrap_or(false))
+        .await?;
     if !res.branch.is_empty() {
         let _ = state.db.repo_update_head(trimmed, &res.branch);
     }
@@ -1703,5 +1714,110 @@ pub async fn repo_gitignore_undo(
     state
         .git
         .gitignore_undo(Path::new(repo_path.trim()), &snapshot)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_reflog(
+    state: State<'_, AppState>,
+    path: String,
+    target_ref: Option<String>,
+    skip: u32,
+    limit: u32,
+) -> Result<ReflogPage, String> {
+    state
+        .git
+        .list_reflog(Path::new(path.trim()), target_ref.as_deref(), skip, limit)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_git_config_get(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<RepoGitConfig, String> {
+    state.git.get_repo_git_config(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_git_config_set(
+    state: State<'_, AppState>,
+    path: String,
+    request: UpdateRepoGitConfigRequest,
+) -> Result<RepoGitConfig, String> {
+    state
+        .git
+        .update_repo_git_config(Path::new(path.trim()), request)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_get_raw_diff(
+    state: State<'_, AppState>,
+    path: String,
+    scope: String,
+    file_path: Option<String>,
+    hash: Option<String>,
+) -> Result<String, String> {
+    state
+        .git
+        .get_raw_diff(
+            Path::new(path.trim()),
+            &scope,
+            file_path.as_deref(),
+            hash.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_export_patch(
+    state: State<'_, AppState>,
+    path: String,
+    output_path: String,
+    scope: String,
+    file_path: Option<String>,
+    hash: Option<String>,
+) -> Result<PatchExportResult, String> {
+    state
+        .git
+        .export_patch(
+            Path::new(path.trim()),
+            &output_path,
+            &scope,
+            file_path.as_deref(),
+            hash.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_apply_patch_preview(
+    state: State<'_, AppState>,
+    path: String,
+    patch_path: String,
+) -> Result<PatchPreviewResult, String> {
+    state
+        .git
+        .preview_apply_patch(Path::new(path.trim()), &patch_path)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_apply_patch(
+    state: State<'_, AppState>,
+    path: String,
+    patch_path: String,
+    three_way: Option<bool>,
+    reverse: Option<bool>,
+) -> Result<PatchApplyResult, String> {
+    state
+        .git
+        .apply_patch(
+            Path::new(path.trim()),
+            &patch_path,
+            three_way.unwrap_or(false),
+            reverse.unwrap_or(false),
+        )
         .await
 }

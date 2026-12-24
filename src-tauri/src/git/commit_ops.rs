@@ -1,6 +1,21 @@
 use serde::Serialize;
 
 use crate::git::rebase::RebaseProgress;
+use crate::i18n::{pick, AppLocale};
+
+pub const COMMIT_ERR_PREFIX: &str = "[[MONOGIT_COMMIT_ERR:";
+pub const COMMIT_ERR_SUFFIX: &str = "]]";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitErrorPayload {
+    pub exit_code: Option<i32>,
+    pub summary: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub is_hook_error: bool,
+    pub can_bypass_with_no_verify: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,6 +150,93 @@ pub fn parse_head_commit_output(raw: &str, is_pushed: bool) -> Option<HeadCommit
     })
 }
 
+/// 剥离终端 ANSI 颜色与光标控制转义码，确保 Hook 输出在等宽日志框中干净可读。
+pub fn strip_ansi_codes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 将提交失败输出格式化为前端可解析的结构化错误（Hook 失败或多行诊断输出带完整 stdout/stderr）。
+pub fn format_commit_failure(
+    exit_code: Option<i32>,
+    raw_stdout: &str,
+    raw_stderr: &str,
+    was_no_verify: bool,
+    locale: AppLocale,
+) -> String {
+    let stdout = strip_ansi_codes(raw_stdout).trim().to_string();
+    let stderr = strip_ansi_codes(raw_stderr).trim().to_string();
+
+    if stdout.is_empty() && stderr.is_empty() {
+        return pick(locale, "Git 提交失败", "Git commit failed").to_string();
+    }
+
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stderr}\n{stdout}"),
+        (true, false) => stderr.clone(),
+        (false, true) => stdout.clone(),
+        (true, true) => String::new(),
+    };
+    let lower = combined.to_ascii_lowercase();
+
+    let is_hook_error = lower.contains("hook")
+        || lower.contains("husky")
+        || lower.contains("lefthook")
+        || lower.contains("pre-commit")
+        || lower.contains("commit-msg")
+        || lower.contains("prepare-commit-msg")
+        || lower.contains("lint-staged");
+
+    let line_count = combined.lines().count();
+    let is_detailed = is_hook_error || (!stdout.is_empty() && !stderr.is_empty()) || line_count >= 3;
+
+    if !is_detailed {
+        return combined;
+    }
+
+    let summary_line = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_else(|| pick(locale, "Git 提交失败", "Git commit failed"));
+    let summary = if summary_line.chars().count() > 180 {
+        let head: String = summary_line.chars().take(177).collect();
+        format!("{head}...")
+    } else {
+        summary_line.to_string()
+    };
+
+    let payload = CommitErrorPayload {
+        exit_code,
+        summary: summary.clone(),
+        stdout,
+        stderr,
+        is_hook_error,
+        can_bypass_with_no_verify: !was_no_verify && is_hook_error,
+    };
+
+    match serde_json::to_string(&payload) {
+        Ok(json) => format!("{COMMIT_ERR_PREFIX}{json}{COMMIT_ERR_SUFFIX}"),
+        Err(_) => summary,
+    }
+}
+
 /// 从 `.git/MERGE_MSG` 原文剥离 `#` 注释行并保留有效提交说明。
 pub fn clean_git_commit_msg_text(raw: &str) -> Option<String> {
     let cleaned: String = raw
@@ -200,5 +302,39 @@ mod tests {
             Some("Revert \"init\"\n\nThis reverts commit 1234.")
         );
         assert_eq!(clean_git_commit_msg_text("# only comments\n"), None);
+    }
+
+    #[test]
+    fn strips_ansi_and_encodes_hook_failures() {
+        let stripped = strip_ansi_codes("\x1b[31merror\x1b[0m: lint failed");
+        assert_eq!(stripped, "error: lint failed");
+
+        let encoded = format_commit_failure(
+            Some(1),
+            "\x1b[31mESLint error on line 12\x1b[0m\n",
+            "husky - pre-commit script failed (code 1)",
+            false,
+            AppLocale::ZhCn,
+        );
+        assert!(encoded.starts_with(COMMIT_ERR_PREFIX));
+        assert!(encoded.ends_with(COMMIT_ERR_SUFFIX));
+        let json_str = encoded
+            .strip_prefix(COMMIT_ERR_PREFIX)
+            .and_then(|s| s.strip_suffix(COMMIT_ERR_SUFFIX))
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        assert_eq!(parsed["exitCode"], 1);
+        assert_eq!(parsed["isHookError"], true);
+        assert_eq!(parsed["canBypassWithNoVerify"], true);
+        assert_eq!(parsed["stdout"], "ESLint error on line 12");
+
+        let simple = format_commit_failure(
+            Some(1),
+            "",
+            "nothing to commit, working tree clean",
+            false,
+            AppLocale::En,
+        );
+        assert!(!simple.starts_with(COMMIT_ERR_PREFIX));
     }
 }

@@ -17,6 +17,7 @@ export type ShortcutScope =
 export type ShortcutId =
   | 'openSettings'
   | 'quickSwitchRepo'
+  | 'openCommandPalette'
   | 'openOverview'
   | 'openRepo'
   | 'cloneRepo'
@@ -96,8 +97,15 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     scope: 'global',
     requireModifier: true,
     defaultBinding: { mod: true, key: 'P' },
-    fallbackDefaults: [{ mod: true, key: 'K' }],
     labelKey: 'shortcuts.action.quickSwitchRepo',
+  },
+  {
+    id: 'openCommandPalette',
+    group: 'navigation',
+    scope: 'global',
+    requireModifier: true,
+    defaultBinding: { mod: true, key: 'K' },
+    labelKey: 'shortcuts.action.openCommandPalette',
   },
   {
     id: 'openOverview',

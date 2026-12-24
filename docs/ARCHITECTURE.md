@@ -15,8 +15,8 @@ flowchart LR
   end
 
   subgraph Backend["Backend (Tauri 2 + Rust)"]
-    Commands["commands/mod.rs\n109 个 IPC Commands"]
-    Git["git/{mod,status,diff,log,blame,branch,commit_ops,rebase,conflict,init_ignore,remote,stash,tag,worktree}.rs\nGitService (tokio::process)"]
+    Commands["commands/mod.rs\n116 个 IPC Commands"]
+    Git["git/{mod,status,diff,log,blame,branch,commit_ops,config,patch,rebase,reflog,conflict,init_ignore,remote,stash,tag,worktree}.rs\nGitService (tokio::process)"]
     ExtTools["external_tools.rs\nIDE 与终端安全探测/拉起"]
     Watcher["git/watcher.rs\nnotify-debouncer-mini (400ms)"]
     DB["db/mod.rs\nSQLite WAL + schema_migrations"]
@@ -107,7 +107,7 @@ flowchart LR
 | `repo_unstage` | `path, paths` | `()` | 取消暂存（兼容无初始提交的 unborn HEAD 仓库） |
 | `repo_discard` | `path, trackedPaths, untrackedPaths` | `()` | 还原工作区已跟踪文件或删除经安全校验的未跟踪路径 |
 | `repo_apply_hunk` | `path, fileHeader, hunkRawPatch, action` | `()` | 通过 `git apply` 按 Hunk 执行 `stage / unstage / discard` |
-| `repo_commit` | `path, message` | `CommitResult` | 通过标准输入流提交并更新仓库 HEAD 记录 |
+| `repo_commit` | `path, message, noVerify?` | `CommitResult` | 通过标准输入流提交（支持 `--no-verify`、120s 超时与结构化 `CommitErrorPayload`）并更新仓库 HEAD 记录 |
 | `repo_log_page` | `path, skip, limit` | `CommitLogPage` | 分页拉取 `--all --topo-order --date-order --decorate=full` 提交历史 |
 | `repo_commit_files` | `path, hash` | `Vec<CommitFileChange>` | 解析单条提交（含根提交与合并提交）的文件变更清单及 `--numstat` 增删行数 |
 | `repo_commit_diff_file` | `path, hash, filePath` | `FileDiff` | 读取单条提交中指定文件的只读 Diff |
@@ -156,10 +156,17 @@ flowchart LR
 | `repo_read_conflict_blocks` | `path, filePath` | `ConflictFileData` | 安全校验路径并结构化解析两路/diff3 冲突块（含二进制与过大保护） |
 | `repo_write_resolved_file` | `path, filePath, content, stageAfter` | `()` | 拦截路径穿越、悬空符号链接与残留冲突标记，写回净文本并按需暂存 |
 | `detect_external_tools` | 无 | `DetectedExternalTools` | 探测本机已安装代码编辑器（Cursor/VS Code/Zed/Antigravity/Xcode/Sublime Text）与终端 |
+| `repo_reflog` | `path, targetRef?, skip, limit` | `ReflogPage` | 读取 `HEAD` 或指定本地分支指针移动轨迹，并经 `name-rev --annotate-stdin` 标出可抢救孤立提交 |
+| `repo_git_config_get` | `path: String` | `RepoGitConfig` | 读取仓库局部（`.git/config`）、全局（`~/.gitconfig`）与最终生效的签名身份、拉取与换行符配置及来源标注 |
+| `repo_git_config_set` | `path, request` | `RepoGitConfig` | 按作用域修改或清除 Git 配置项并防注入校验枚举值与控制字符 |
+| `repo_get_raw_diff` | `path, scope, filePath?, hash?` | `String` | 读取单文件/全工作区/暂存区/指定提交的原始统一 Diff 文本 |
+| `repo_export_patch` | `path, outputPath, scope, filePath?, hash?` | `PatchExportResult` | 导出 `.patch` 补丁文件至用户选择路径 |
+| `repo_apply_patch_preview` | `path, patchPath` | `PatchPreviewResult` | 预检补丁受影响文件与增删行数、`format-patch` 邮件格式识别及干跑冲突检测 |
+| `repo_apply_patch` | `path, patchPath, threeWay, reverse` | `PatchApplyResult` | 应用本地 `.patch`/`.diff` 补丁文件（支持 `--3way` 与 `--reverse`） |
 | `open_in_external_editor` | `filePath, line?, toolId?, customCommand?` | `()` | 参数数组安全拉起外部编辑器并按需定位行号（零 Shell 拼接注入） |
 | `open_in_terminal` | `dirPath, toolId?` | `()` | 参数数组安全在指定仓库或 Worktree 目录打开外部终端 |
 
-> 当前 `src-tauri/src/lib.rs` 共注册 **109 个 IPC Commands**（除上表外还涵盖仓库分组排序、提交补救 `amend/undo/reset/revert/cherry-pick`、完整分支/标签/储藏操作及多远端 `push_branches`/`push_tags` 鉴权与 `--force-with-lease` 扩展）。
+> 当前 `src-tauri/src/lib.rs` 共注册 **116 个 IPC Commands**（除上表外还涵盖仓库分组排序、提交补救 `amend/undo/reset/revert/cherry-pick`、完整分支/标签/储藏操作及多远端 `push_branches`/`push_tags` 鉴权与 `--force-with-lease` 扩展）。
 
 ### 5.2 M3 后续预留扩展接口（规划）
 - **M3 后续**：本地 AI 提交摘要与变更审阅命令

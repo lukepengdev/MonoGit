@@ -2,11 +2,14 @@ pub mod blame;
 pub mod blob;
 pub mod branch;
 pub mod commit_ops;
+pub mod config;
 pub mod conflict;
 pub mod diff;
 pub mod init_ignore;
 pub mod log;
+pub mod patch;
 pub mod rebase;
+pub mod reflog;
 pub mod remote;
 pub mod stash;
 pub mod status;
@@ -36,8 +39,14 @@ use branch::{
     MergeResult, MergeStrategy, PushBranchFailure, PushBranchesResult, PushRefOutcome, SyncResult,
 };
 use commit_ops::{
-    clean_git_commit_msg_text, compose_commit_message, parse_head_commit_output, CommitOpResult,
-    HeadCommitInfo, InProgressOperation, ResetMode, ResetPreview, UndoCommitResult,
+    clean_git_commit_msg_text, compose_commit_message, format_commit_failure,
+    parse_head_commit_output, CommitOpResult, HeadCommitInfo, InProgressOperation, ResetMode,
+    ResetPreview, UndoCommitResult,
+};
+use config::{
+    build_repo_git_config, has_invalid_config_chars, parse_git_config_list_z,
+    validate_autocrlf_value, validate_bool_config_value, validate_pull_rebase_value,
+    GitConfigScope, RepoGitConfig, UpdateRepoGitConfigRequest,
 };
 use conflict::{
     has_residual_conflict_markers, parse_conflict_content, ConflictFileData,
@@ -47,11 +56,19 @@ use diff::{
     build_hunk_patch, build_untracked_file_diff, parse_unified_diff, FileDiff, MAX_DIFF_BYTES,
 };
 use log::{
-    merge_numstat, parse_commit_files_z, parse_log_output, parse_numstat_z, validate_commit_hash,
-    CommitFileChange, CommitLogPage, CommitSummary,
+    merge_numstat, parse_commit_files_z, parse_log_output, parse_log_output_with_signature,
+    parse_numstat_z, validate_commit_hash, CommitFileChange, CommitLogPage, CommitSummary,
+};
+use patch::{
+    build_untracked_raw_patch, detect_mailbox_patch, parse_apply_numstat_z, PatchApplyResult,
+    PatchExportResult, PatchPreviewResult, RawDiffScope, MAX_IMPORT_PATCH_BYTES, MAX_PATCH_BYTES,
 };
 use rebase::{
     is_protected_branch_name, read_rebase_progress_from_git_dir, PullStrategy, RebasePreview,
+};
+use reflog::{
+    parse_name_rev_orphans, parse_reflog_output, validate_reflog_target, ReflogPage,
+    MAX_REFLOG_LIMIT,
 };
 use remote::{
     classify_remote_error, encode_tagged_error, extract_http_credential_target,
@@ -74,6 +91,7 @@ use worktree::{count_porcelain_v1_z_changes, parse_worktree_list_porcelain_z, Wo
 
 pub(super) const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const GIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
 const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REFSPECS_PER_PUSH: usize = 50;
 const STATUS_SUMMARY_CONCURRENCY: usize = 4;
@@ -597,6 +615,15 @@ impl GitService {
     }
 
     pub async fn commit(&self, repo_path: &Path, message: &str) -> Result<CommitResult, String> {
+        self.commit_with_options(repo_path, message, false).await
+    }
+
+    pub async fn commit_with_options(
+        &self,
+        repo_path: &Path,
+        message: &str,
+        no_verify: bool,
+    ) -> Result<CommitResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let trimmed = message.trim();
@@ -609,16 +636,26 @@ impl GitService {
             .to_string());
         }
 
-        if let Err(err) = self
-            .run_git_raw(
+        let mut args = vec!["commit"];
+        if no_verify {
+            args.push("--no-verify");
+        }
+        args.extend(["-F", "-"]);
+
+        let output = self
+            .run_git_output_inner(
                 Some(repo_path),
-                &["commit", "-F", "-"],
+                false,
+                &args,
                 Some(trimmed.as_bytes()),
-                GIT_IO_TIMEOUT,
+                GIT_COMMIT_TIMEOUT,
             )
-            .await
-        {
-            let lower = err.to_ascii_lowercase();
+            .await?;
+
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let lower = format!("{stderr}\n{stdout}").to_ascii_lowercase();
             if lower.contains("now empty") || lower.contains("nothing to commit") {
                 if let Some(op) = self.read_in_progress_operation(repo_path).await {
                     if op.kind == "cherry-pick" || op.kind == "revert" {
@@ -639,7 +676,13 @@ impl GitService {
                     }
                 }
             }
-            return Err(err);
+            return Err(format_commit_failure(
+                output.status.code(),
+                &stdout,
+                &stderr,
+                no_verify,
+                locale,
+            ));
         }
 
         let hash = self
@@ -661,6 +704,16 @@ impl GitService {
         &self,
         repo_path: &Path,
         message: &str,
+    ) -> Result<CommitResult, String> {
+        self.commit_amend_with_options(repo_path, message, false)
+            .await
+    }
+
+    pub async fn commit_amend_with_options(
+        &self,
+        repo_path: &Path,
+        message: &str,
+        no_verify: bool,
     ) -> Result<CommitResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
@@ -684,13 +737,33 @@ impl GitService {
             .to_string());
         }
 
-        self.run_git_raw(
-            Some(repo_path),
-            &["commit", "--amend", "-F", "-"],
-            Some(trimmed.as_bytes()),
-            GIT_IO_TIMEOUT,
-        )
-        .await?;
+        let mut args = vec!["commit", "--amend"];
+        if no_verify {
+            args.push("--no-verify");
+        }
+        args.extend(["-F", "-"]);
+
+        let output = self
+            .run_git_output_inner(
+                Some(repo_path),
+                false,
+                &args,
+                Some(trimmed.as_bytes()),
+                GIT_COMMIT_TIMEOUT,
+            )
+            .await?;
+
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format_commit_failure(
+                output.status.code(),
+                &stdout,
+                &stderr,
+                no_verify,
+                locale,
+            ));
+        }
 
         let hash = self
             .run_git(
@@ -4465,14 +4538,14 @@ impl GitService {
                     "log",
                     "-1",
                     "--decorate=full",
-                    "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b%x1e",
+                    "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%G?%x1f%GS%x1f%GK%x1f%s%x1f%b%x1e",
                     trimmed,
                 ],
                 GIT_PROBE_TIMEOUT,
             )
             .await?;
         let raw = String::from_utf8_lossy(&bytes);
-        Ok(parse_log_output(&raw).into_iter().next())
+        Ok(parse_log_output_with_signature(&raw).into_iter().next())
     }
 
     pub async fn list_tags(&self, repo_path: &Path) -> Result<Vec<TagInfo>, String> {
@@ -6080,6 +6153,730 @@ impl GitService {
                 AppLocale::ZhCn => format!("等待 git 进程失败: {err}"),
                 AppLocale::En => format!("Failed waiting on git process: {err}"),
             })
+    }
+
+    /// 分页查询 Reflog 指针移动历史并探测孤立提交（`isOrphaned`）。
+    pub async fn list_reflog(
+        &self,
+        repo_path: &Path,
+        target_ref: Option<&str>,
+        skip: u32,
+        limit: u32,
+    ) -> Result<ReflogPage, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let target = target_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("HEAD");
+        if !validate_reflog_target(target) {
+            return Err(pick(locale, "非法的 Reflog 目标引用", "Invalid reflog target").to_string());
+        }
+
+        if target != "HEAD" {
+            let full_ref = format!("refs/heads/{target}");
+            if self
+                .run_git_raw_no_locks(
+                    Some(repo_path),
+                    &["show-ref", "--verify", "--quiet", &full_ref],
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await
+                .is_err()
+            {
+                return Err(match locale {
+                    AppLocale::ZhCn => format!("未找到本地分支 “{target}”"),
+                    AppLocale::En => format!("Local branch '{target}' not found"),
+                });
+            }
+        }
+
+        let head_hash = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let clamped_limit = limit.clamp(1, MAX_REFLOG_LIMIT);
+        let fetch_limit = clamped_limit + 1;
+        let skip_arg = format!("--skip={skip}");
+        let max_arg = format!("--max-count={fetch_limit}");
+
+        let output = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &[
+                    "log",
+                    "-g",
+                    "--date=unix",
+                    &skip_arg,
+                    &max_arg,
+                    "--format=%gd%x1f%H%x1f%h%x1f%gs%x1f%s%x1f%an%x1f%ae%x1f%at%x1e",
+                    target,
+                    "--",
+                ],
+                GIT_IO_TIMEOUT,
+            )
+            .await;
+
+        let raw = match output {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(err) => {
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("does not have any commits yet")
+                    || lower.contains("bad default revision")
+                    || lower.contains("does not have a reflog")
+                    || lower.contains("no reflog")
+                    || lower.contains("unknown revision")
+                {
+                    return Ok(ReflogPage {
+                        target_ref: target.to_string(),
+                        entries: Vec::new(),
+                        has_more: false,
+                        next_skip: skip,
+                    });
+                }
+                return Err(err);
+            }
+        };
+
+        let mut entries = parse_reflog_output(&raw, target, skip, head_hash.as_deref());
+        let has_more = entries.len() > clamped_limit as usize;
+        if has_more {
+            entries.truncate(clamped_limit as usize);
+        }
+        let next_skip = skip.saturating_add(entries.len() as u32);
+
+        if !entries.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            let mut unique_hashes = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                if seen.insert(entry.hash.clone()) {
+                    unique_hashes.push(entry.hash.clone());
+                }
+            }
+            let stdin_payload = format!("{}\n", unique_hashes.join("\n"));
+            if let Ok(out) = self
+                .run_git_output_inner(
+                    Some(repo_path),
+                    true,
+                    &[
+                        "name-rev",
+                        "--name-only",
+                        "--refs=refs/heads/*",
+                        "--refs=refs/remotes/*",
+                        "--refs=refs/tags/*",
+                        "--annotate-stdin",
+                    ],
+                    Some(stdin_payload.as_bytes()),
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let orphaned = parse_name_rev_orphans(&unique_hashes, &stdout);
+                    for entry in &mut entries {
+                        entry.is_orphaned = orphaned.contains(&entry.hash);
+                    }
+                }
+            }
+        }
+
+        Ok(ReflogPage {
+            target_ref: target.to_string(),
+            entries,
+            has_more,
+            next_skip,
+        })
+    }
+
+    /// 读取当前仓库（`--local`）、全局（`--global`）与最终生效的 Git 配置快照（空路径仅读取全局配置）。
+    pub async fn get_repo_git_config(&self, repo_path: &Path) -> Result<RepoGitConfig, String> {
+        let has_repo = !repo_path.as_os_str().is_empty();
+        if has_repo {
+            self.ensure_repo_dir(repo_path)?;
+        }
+        let cwd = has_repo.then_some(repo_path);
+        let (local_res, global_res, effective_res) = tokio::join!(
+            async {
+                if has_repo {
+                    self.run_git_raw_no_locks(
+                        cwd,
+                        &["config", "--local", "--list", "-z"],
+                        GIT_PROBE_TIMEOUT,
+                    )
+                    .await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            self.run_git_raw_no_locks(
+                cwd,
+                &["config", "--global", "--list", "-z"],
+                GIT_PROBE_TIMEOUT,
+            ),
+            async {
+                if has_repo {
+                    self.run_git_raw_no_locks(cwd, &["config", "--list", "-z"], GIT_PROBE_TIMEOUT)
+                        .await
+                } else {
+                    self.run_git_raw_no_locks(
+                        None,
+                        &["config", "--global", "--list", "-z"],
+                        GIT_PROBE_TIMEOUT,
+                    )
+                    .await
+                }
+            },
+        );
+
+        let local_map = local_res
+            .ok()
+            .map(|b| parse_git_config_list_z(&b))
+            .unwrap_or_default();
+        let global_map = global_res
+            .ok()
+            .map(|b| parse_git_config_list_z(&b))
+            .unwrap_or_default();
+        let effective_map = effective_res
+            .ok()
+            .map(|b| parse_git_config_list_z(&b))
+            .unwrap_or_default();
+
+        Ok(build_repo_git_config(&local_map, &global_map, &effective_map))
+    }
+
+    /// 更新当前仓库或全局白名单 Git 配置；传入空字符串时自动 `--unset-all` 恢复继承。
+    pub async fn update_repo_git_config(
+        &self,
+        repo_path: &Path,
+        req: UpdateRepoGitConfigRequest,
+    ) -> Result<RepoGitConfig, String> {
+        let locale = self.locale.current();
+        let scope = GitConfigScope::parse(&req.scope).ok_or_else(|| {
+            pick(locale, "不支持的配置作用域", "Unsupported config scope").to_string()
+        })?;
+        let has_repo = !repo_path.as_os_str().is_empty();
+        if has_repo {
+            self.ensure_repo_dir(repo_path)?;
+        } else if scope == GitConfigScope::Local {
+            return Err(pick(
+                locale,
+                "未打开本地仓库，仅支持修改全局 Git 配置",
+                "No active repository; only global Git config can be updated",
+            )
+            .to_string());
+        }
+        let cwd = has_repo.then_some(repo_path);
+
+        for val in [
+            req.user_name.as_deref(),
+            req.user_email.as_deref(),
+            req.pull_rebase.as_deref(),
+            req.core_autocrlf.as_deref(),
+            req.commit_gpgsign.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if has_invalid_config_chars(val) {
+                return Err(pick(
+                    locale,
+                    "配置值包含非法的换行或控制字符",
+                    "Configuration value contains invalid control characters",
+                )
+                .to_string());
+            }
+        }
+
+        if let Some(val) = req.pull_rebase.as_deref() {
+            if !validate_pull_rebase_value(val) {
+                return Err(pick(
+                    locale,
+                    "不支持的 pull.rebase 配置值",
+                    "Unsupported pull.rebase value",
+                )
+                .to_string());
+            }
+        }
+        if let Some(val) = req.core_autocrlf.as_deref() {
+            if !validate_autocrlf_value(val) {
+                return Err(pick(
+                    locale,
+                    "不支持的 core.autocrlf 配置值",
+                    "Unsupported core.autocrlf value",
+                )
+                .to_string());
+            }
+        }
+        if let Some(val) = req.commit_gpgsign.as_deref() {
+            if !validate_bool_config_value(val) {
+                return Err(pick(
+                    locale,
+                    "不支持的 commit.gpgsign 配置值",
+                    "Unsupported commit.gpgsign value",
+                )
+                .to_string());
+            }
+        }
+
+        let pairs: [(&str, Option<&str>); 5] = [
+            ("user.name", req.user_name.as_deref()),
+            ("user.email", req.user_email.as_deref()),
+            ("pull.rebase", req.pull_rebase.as_deref()),
+            ("core.autocrlf", req.core_autocrlf.as_deref()),
+            ("commit.gpgsign", req.commit_gpgsign.as_deref()),
+        ];
+
+        for (key, value_opt) in pairs {
+            if let Some(raw_val) = value_opt {
+                self.apply_git_config_field(cwd, scope, key, raw_val)
+                    .await?;
+            }
+        }
+
+        self.get_repo_git_config(repo_path).await
+    }
+
+    async fn apply_git_config_field(
+        &self,
+        cwd: Option<&Path>,
+        scope: GitConfigScope,
+        key: &str,
+        raw_value: &str,
+    ) -> Result<(), String> {
+        let locale = self.locale.current();
+        let trimmed = raw_value.trim();
+        let scope_flag = scope.flag();
+
+        if trimmed.is_empty() {
+            let output = self
+                .run_git_output_inner(
+                    cwd,
+                    false,
+                    &["config", scope_flag, "--unset-all", "--", key],
+                    None,
+                    GIT_IO_TIMEOUT,
+                )
+                .await?;
+            if !output.status.success() {
+                // Git `config --unset-all` 在键不存在时返回退出码 5，全局文件尚不存在时返回无法读取提示
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let lower = stderr.to_ascii_lowercase();
+                if output.status.code() == Some(5)
+                    || lower.contains("no such file")
+                    || lower.contains("unable to read config file")
+                {
+                    return Ok(());
+                }
+                let detail = stderr.trim();
+                return Err(if detail.is_empty() {
+                    pick(locale, "清除 Git 配置失败", "Failed to unset Git config").to_string()
+                } else {
+                    detail.to_string()
+                });
+            }
+            return Ok(());
+        }
+
+        self.run_git_raw(
+            cwd,
+            &["config", scope_flag, "--replace-all", "--", key, trimmed],
+            None,
+            GIT_IO_TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 读取指定范围（单文件/工作区/暂存区/全部改动/历史提交）的原始统一 Diff 或格式补丁文本。
+    pub async fn get_raw_diff(
+        &self,
+        repo_path: &Path,
+        scope: &str,
+        file_path: Option<&str>,
+        hash: Option<&str>,
+    ) -> Result<String, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let parsed_scope = RawDiffScope::parse(scope).ok_or_else(|| {
+            pick(locale, "不支持的 Diff 导出范围", "Unsupported diff scope").to_string()
+        })?;
+
+        let raw_text = match parsed_scope {
+            RawDiffScope::WorkingFile => {
+                let rel = file_path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        pick(locale, "文件路径不能为空", "File path cannot be empty").to_string()
+                    })?;
+                let abs = self.resolve_safe_repo_subpath(repo_path, rel)?;
+                let is_tracked = self
+                    .run_git_raw_no_locks(
+                        Some(repo_path),
+                        &["ls-files", "--error-unmatch", "--", rel],
+                        GIT_PROBE_TIMEOUT,
+                    )
+                    .await
+                    .is_ok();
+                if !is_tracked && abs.exists() && abs.is_file() {
+                    let meta = std::fs::metadata(&abs).map_err(|err| match locale {
+                        AppLocale::ZhCn => format!("读取文件信息失败: {err}"),
+                        AppLocale::En => format!("Failed to inspect file: {err}"),
+                    })?;
+                    if meta.len() as usize > MAX_PATCH_BYTES {
+                        return Err(pick(
+                            locale,
+                            "差异内容超过 4 MB 限制，无法生成补丁",
+                            "Diff exceeds 4 MB limit",
+                        )
+                        .to_string());
+                    }
+                    let bytes = std::fs::read(&abs).map_err(|err| match locale {
+                        AppLocale::ZhCn => format!("读取文件内容失败: {err}"),
+                        AppLocale::En => format!("Failed to read file contents: {err}"),
+                    })?;
+                    build_untracked_raw_patch(&bytes, rel).ok_or_else(|| {
+                        pick(
+                            locale,
+                            "二进制或超大未跟踪文件无法生成文本补丁",
+                            "Cannot build text patch for binary or oversized untracked file",
+                        )
+                        .to_string()
+                    })?
+                } else {
+                    let bytes = self
+                        .run_git_raw_no_locks(
+                            Some(repo_path),
+                            &["diff", "--no-ext-diff", "--no-color", "--", rel],
+                            GIT_IO_TIMEOUT,
+                        )
+                        .await?;
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+            }
+            RawDiffScope::StagedFile => {
+                let rel = file_path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        pick(locale, "文件路径不能为空", "File path cannot be empty").to_string()
+                    })?;
+                self.resolve_safe_repo_subpath(repo_path, rel)?;
+                let bytes = self
+                    .run_git_raw_no_locks(
+                        Some(repo_path),
+                        &["diff", "--cached", "--no-ext-diff", "--no-color", "--", rel],
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await?;
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            RawDiffScope::WorkingAll => {
+                let bytes = self
+                    .run_git_raw_no_locks(
+                        Some(repo_path),
+                        &["diff", "--no-ext-diff", "--no-color"],
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await?;
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            RawDiffScope::StagedAll => {
+                let bytes = self
+                    .run_git_raw_no_locks(
+                        Some(repo_path),
+                        &["diff", "--cached", "--no-ext-diff", "--no-color"],
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await?;
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            RawDiffScope::AllChanges => {
+                let has_head = self
+                    .run_git_raw_no_locks(
+                        Some(repo_path),
+                        &["rev-parse", "--verify", "--quiet", "HEAD"],
+                        GIT_PROBE_TIMEOUT,
+                    )
+                    .await
+                    .is_ok();
+                let args: &[&str] = if has_head {
+                    &["diff", "HEAD", "--no-ext-diff", "--no-color"]
+                } else {
+                    &["diff", "--cached", "--no-ext-diff", "--no-color"]
+                };
+                let bytes = self
+                    .run_git_raw_no_locks(Some(repo_path), args, GIT_IO_TIMEOUT)
+                    .await?;
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            RawDiffScope::Commit => {
+                let raw_hash = hash
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        pick(locale, "无效的提交哈希", "Invalid commit hash").to_string()
+                    })?;
+                if !validate_commit_hash(raw_hash) {
+                    return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
+                }
+                let formatted = self
+                    .run_git_raw_no_locks(
+                        Some(repo_path),
+                        &["format-patch", "-1", "--stdout", raw_hash],
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                if !formatted.trim().is_empty() {
+                    formatted
+                } else {
+                    let fallback = self
+                        .run_git_raw_no_locks(
+                            Some(repo_path),
+                            &[
+                                "show",
+                                "-m",
+                                "--first-parent",
+                                "--no-ext-diff",
+                                "--no-color",
+                                raw_hash,
+                            ],
+                            GIT_IO_TIMEOUT,
+                        )
+                        .await?;
+                    String::from_utf8_lossy(&fallback).into_owned()
+                }
+            }
+        };
+
+        if raw_text.len() > MAX_PATCH_BYTES {
+            return Err(pick(
+                locale,
+                "差异内容超过 4 MB 限制，已跳过导出",
+                "Diff exceeds 4 MB limit",
+            )
+            .to_string());
+        }
+        if raw_text.trim().is_empty() {
+            return Err(pick(
+                locale,
+                "当前范围没有可复制或导出的文本差异（未跟踪或二进制文件请先暂存或单独处理）",
+                "No text diff available for the selected scope",
+            )
+            .to_string());
+        }
+
+        Ok(raw_text)
+    }
+
+    /// 将指定范围差异导出为本地 `.patch` 文件。
+    pub async fn export_patch(
+        &self,
+        repo_path: &Path,
+        output_path: &str,
+        scope: &str,
+        file_path: Option<&str>,
+        hash: Option<&str>,
+    ) -> Result<PatchExportResult, String> {
+        let locale = self.locale.current();
+        let trimmed_out = output_path.trim();
+        if trimmed_out.is_empty() {
+            return Err(pick(locale, "导出路径不能为空", "Output path cannot be empty").to_string());
+        }
+        let target = Path::new(trimmed_out);
+        if target
+            .components()
+            .any(|c| matches!(c, Component::Normal(seg) if seg == ".git"))
+        {
+            return Err(pick(
+                locale,
+                "禁止写入仓库 .git 元数据目录",
+                "Writing into .git metadata directory is forbidden",
+            )
+            .to_string());
+        }
+
+        let patch_text = self.get_raw_diff(repo_path, scope, file_path, hash).await?;
+        let byte_size = patch_text.len();
+        tokio::fs::write(target, patch_text.as_bytes())
+            .await
+            .map_err(|err| match locale {
+                AppLocale::ZhCn => format!("写入补丁文件失败: {err}"),
+                AppLocale::En => format!("Failed to write patch file: {err}"),
+            })?;
+
+        Ok(PatchExportResult {
+            output_path: target.to_string_lossy().into_owned(),
+            byte_size,
+        })
+    }
+
+    /// 预检本地 `.patch` / `.diff` 文件：统计影响文件列表并校验是否可干净应用。
+    pub async fn preview_apply_patch(
+        &self,
+        repo_path: &Path,
+        patch_path: &str,
+    ) -> Result<PatchPreviewResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = patch_path.trim();
+        if trimmed.is_empty() {
+            return Err(pick(locale, "请选择补丁文件", "Please select a patch file").to_string());
+        }
+        let patch_file = Path::new(trimmed);
+        let meta = std::fs::metadata(patch_file).map_err(|err| match locale {
+            AppLocale::ZhCn => format!("无法读取补丁文件: {err}"),
+            AppLocale::En => format!("Failed to access patch file: {err}"),
+        })?;
+        if !meta.is_file() {
+            return Err(pick(locale, "请选择普通补丁文件", "Selected path is not a file").to_string());
+        }
+        let byte_size = meta.len() as usize;
+        if byte_size == 0 {
+            return Err(pick(locale, "补丁文件内容为空", "Patch file is empty").to_string());
+        }
+        if byte_size > MAX_IMPORT_PATCH_BYTES {
+            return Err(pick(
+                locale,
+                "补丁文件超过 10 MB 限制",
+                "Patch file exceeds 10 MB limit",
+            )
+            .to_string());
+        }
+
+        let raw_bytes = tokio::fs::read(patch_file).await.map_err(|err| match locale {
+            AppLocale::ZhCn => format!("读取补丁文件失败: {err}"),
+            AppLocale::En => format!("Failed to read patch file: {err}"),
+        })?;
+        let is_mailbox_patch = detect_mailbox_patch(&raw_bytes);
+
+        let numstat_args = ["apply", "--numstat", "-z", "--", trimmed];
+        let check_args = ["apply", "--check", "--", trimmed];
+        let (numstat_res, check_res) = tokio::join!(
+            self.run_git_raw_no_locks(Some(repo_path), &numstat_args, GIT_IO_TIMEOUT),
+            self.run_git_output_inner(Some(repo_path), true, &check_args, None, GIT_IO_TIMEOUT),
+        );
+
+        let files = numstat_res
+            .ok()
+            .map(|b| parse_apply_numstat_z(&b))
+            .unwrap_or_default();
+
+        let (can_apply_cleanly, check_error) = match check_res {
+            Ok(out) if out.status.success() => (true, None),
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let fallback = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let msg = if !err.is_empty() { err } else { fallback };
+                (false, if msg.is_empty() { None } else { Some(msg) })
+            }
+            Err(err) => (false, Some(err)),
+        };
+
+        Ok(PatchPreviewResult {
+            patch_path: patch_file.to_string_lossy().into_owned(),
+            byte_size,
+            is_mailbox_patch,
+            can_apply_cleanly,
+            check_error,
+            files,
+        })
+    }
+
+    /// 将本地 `.patch` / `.diff` 文件应用至当前工作区（支持 `--3way` 容错与 `--reverse` 撤回）。
+    pub async fn apply_patch(
+        &self,
+        repo_path: &Path,
+        patch_path: &str,
+        three_way: bool,
+        reverse: bool,
+    ) -> Result<PatchApplyResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = patch_path.trim();
+        if trimmed.is_empty() {
+            return Err(pick(locale, "请选择补丁文件", "Please select a patch file").to_string());
+        }
+        let meta = std::fs::metadata(trimmed).map_err(|err| match locale {
+            AppLocale::ZhCn => format!("无法读取补丁文件: {err}"),
+            AppLocale::En => format!("Failed to access patch file: {err}"),
+        })?;
+        if !meta.is_file() || meta.len() as usize > MAX_IMPORT_PATCH_BYTES {
+            return Err(pick(
+                locale,
+                "补丁文件无效或超过 10 MB 限制",
+                "Patch file is invalid or exceeds 10 MB limit",
+            )
+            .to_string());
+        }
+
+        let mut args = vec!["apply"];
+        if three_way {
+            args.push("--3way");
+        }
+        if reverse {
+            args.push("--reverse");
+        }
+        args.push("--");
+        args.push(trimmed);
+
+        let output = self
+            .run_git_output_inner(Some(repo_path), false, &args, None, GIT_IO_TIMEOUT)
+            .await?;
+
+        if output.status.success() {
+            let summary = if reverse {
+                pick(locale, "已反向撤回补丁变更", "Reversed patch changes").to_string()
+            } else {
+                pick(locale, "已将补丁应用到工作区", "Applied patch to working tree").to_string()
+            };
+            return Ok(PatchApplyResult {
+                applied: true,
+                has_conflicts: false,
+                summary,
+            });
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if three_way {
+            let has_conflict_hint = stderr.to_ascii_lowercase().contains("with conflicts");
+            let has_unmerged = self
+                .status(repo_path)
+                .await
+                .map(|s| s.unstaged.iter().any(|f| f.status == "U"))
+                .unwrap_or(false);
+            if has_conflict_hint || has_unmerged {
+                return Ok(PatchApplyResult {
+                    applied: true,
+                    has_conflicts: true,
+                    summary: pick(
+                        locale,
+                        "补丁已应用，但部分文件存在冲突，请在工作区解决冲突",
+                        "Patch applied with conflicts; resolve conflicts in Changes",
+                    )
+                    .to_string(),
+                });
+            }
+        }
+
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        Err(if detail.is_empty() {
+            pick(locale, "应用补丁失败", "Failed to apply patch").to_string()
+        } else {
+            detail
+        })
     }
 }
 
@@ -9444,5 +10241,201 @@ export function build(items: Item[]) {
         let st = git.status(dir.path()).await.unwrap();
         assert!(st.unstaged.iter().all(|f| f.status != "U"));
         assert!(st.staged.iter().any(|f| f.path == "config.ts"));
+    }
+
+    #[tokio::test]
+    async fn reflog_tracks_reset_amend_and_orphaned_commits() {
+        let dir = init_temp_repo();
+
+        std::fs::write(dir.path().join("a.txt"), "v1\n").unwrap();
+        assert!(StdCommand::new("git")
+            .args(["add", "-A"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["commit", "-m", "c1"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        std::fs::write(dir.path().join("a.txt"), "v2\n").unwrap();
+        assert!(StdCommand::new("git")
+            .args(["add", "-A"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["commit", "-m", "c2-will-be-orphaned"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let out = StdCommand::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let orphaned_hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+        assert!(StdCommand::new("git")
+            .args(["reset", "--hard", "HEAD~1"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let page = git
+            .list_reflog(dir.path(), Some("HEAD"), 0, 20)
+            .await
+            .unwrap();
+        assert_eq!(page.target_ref, "HEAD");
+        assert!(page.entries.len() >= 3);
+        assert_eq!(page.entries[0].action, "reset");
+        assert!(page.entries[0].is_current_head);
+        assert!(!page.entries[0].is_orphaned);
+
+        let lost = page
+            .entries
+            .iter()
+            .find(|e| e.hash == orphaned_hash)
+            .expect("orphaned commit should remain in reflog");
+        assert!(lost.is_orphaned);
+        assert!(!lost.is_current_head);
+    }
+
+    #[tokio::test]
+    async fn repo_git_config_reads_overrides_and_unsets_local_fields() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+
+        let initial = git.get_repo_git_config(dir.path()).await.unwrap();
+        assert_eq!(initial.user_name.source, "local");
+        assert_eq!(initial.user_name.local.as_deref(), Some("MonoGit Test"));
+
+        let updated = git
+            .update_repo_git_config(
+                dir.path(),
+                UpdateRepoGitConfigRequest {
+                    scope: "local".to_string(),
+                    user_name: Some("Custom Author".to_string()),
+                    user_email: Some("custom@monogit.dev".to_string()),
+                    pull_rebase: Some("merges".to_string()),
+                    core_autocrlf: Some("input".to_string()),
+                    commit_gpgsign: Some("false".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.user_name.local.as_deref(), Some("Custom Author"));
+        assert_eq!(updated.user_email.local.as_deref(), Some("custom@monogit.dev"));
+        assert_eq!(updated.pull_rebase.local.as_deref(), Some("merges"));
+        assert_eq!(updated.core_autocrlf.local.as_deref(), Some("input"));
+        assert_eq!(updated.commit_gpgsign.local.as_deref(), Some("false"));
+
+        // 传入空串时 unset 本地配置（包含本来不存在的键值，退出码 5 也应视为成功）
+        let cleared = git
+            .update_repo_git_config(
+                dir.path(),
+                UpdateRepoGitConfigRequest {
+                    scope: "local".to_string(),
+                    user_name: Some(String::new()),
+                    user_email: None,
+                    pull_rebase: Some(String::new()),
+                    core_autocrlf: Some(String::new()),
+                    commit_gpgsign: Some(String::new()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.user_name.local, None);
+        assert_eq!(cleared.pull_rebase.local, None);
+    }
+
+    #[tokio::test]
+    async fn patch_export_preview_and_apply_roundtrip() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+
+        std::fs::write(dir.path().join("demo.txt"), "one\ntwo\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "chore: init").await.unwrap();
+
+        std::fs::write(dir.path().join("demo.txt"), "one\ntwo-edited\n").unwrap();
+        let patch_path = dir.path().join("change.patch");
+        let patch_path_str = patch_path.to_string_lossy().into_owned();
+
+        let exported = git
+            .export_patch(dir.path(), &patch_path_str, "working-file", Some("demo.txt"), None)
+            .await
+            .unwrap();
+        assert!(exported.byte_size > 0);
+        assert!(patch_path.exists());
+
+        git.discard_paths(dir.path(), &["demo.txt".to_string()], &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("demo.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+
+        let preview = git
+            .preview_apply_patch(dir.path(), &patch_path_str)
+            .await
+            .unwrap();
+        assert!(preview.can_apply_cleanly);
+        assert!(!preview.is_mailbox_patch);
+        assert_eq!(preview.files.len(), 1);
+        assert_eq!(preview.files[0].path, "demo.txt");
+
+        let applied = git
+            .apply_patch(dir.path(), &patch_path_str, false, false)
+            .await
+            .unwrap();
+        assert!(applied.applied);
+        assert!(!applied.has_conflicts);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("demo.txt")).unwrap(),
+            "one\ntwo-edited\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_captures_hook_stdout_stderr_and_allows_no_verify() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+
+        let hook_path = dir.path().join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook_path,
+            "#!/bin/sh\necho \"lint error on line 42\"\necho \"pre-commit hook aborted\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(dir.path().join("hello.txt"), "hello\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+
+        let err = git
+            .commit_with_options(dir.path(), "feat: blocked by hook", false)
+            .await
+            .unwrap_err();
+        assert!(err.starts_with(commit_ops::COMMIT_ERR_PREFIX));
+        assert!(err.contains("lint error on line 42"));
+        assert!(err.contains("canBypassWithNoVerify\":true"));
+
+        let res = git
+            .commit_with_options(dir.path(), "feat: bypass hook", true)
+            .await
+            .unwrap();
+        assert!(!res.hash.is_empty());
     }
 }

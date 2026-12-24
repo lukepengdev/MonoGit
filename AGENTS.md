@@ -35,13 +35,13 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
   - 严禁将万级提交历史或大文件 Diff 全量渲染进 DOM；M1/M2 起历史列表与 Diff 行必须采用前端虚拟滚动（`@tanstack/react-virtual`）配合后端分页/按文件懒加载。
   - 工作区文件监听（`notify` + `notify-debouncer-mini`）采用 `400ms` 防抖、高频元数据过滤与窗口失焦降频策略，避免 AI 高频修改工作区时后台空转飙升 CPU。
   - 多仓库标签只监听当前仓库；其余标签与总览台状态仅在总览可见、标签变化与窗口重新聚焦时经 `repo_status_summary` 批量刷新，禁止为后台仓库开启常驻监听或轮询。
-- **Rust / Tauri 后端（109 个 Commands）**：
+- **Rust / Tauri 后端（116 个 Commands）**：
   - 应用、托盘与键值配置：`app_info`、`set_app_locale`、`set_tray_settings_accelerator`、`kv_get`、`kv_set`、`kv_get_all`、`kv_delete`。
   - Git 环境、仓库书签与分组排序：`git_environment`、`repo_list`、`repo_add`、`repo_remove`、`repo_set_pinned`、`repo_group_list`、`repo_group_create`、`repo_group_rename`、`repo_group_toggle_collapse`、`repo_group_delete`、`repo_reorder`。
   - 仓库初始化与快捷忽略：`repo_init_check_path`、`repo_init`、`repo_gitignore_preview`、`repo_gitignore_append`、`repo_gitignore_undo`。
-  - 工作区变更、行/块级暂存与提交补救：`repo_status`、`repo_status_summary`、`repo_diff_file`、`repo_file_blob`、`repo_stage`、`repo_unstage`、`repo_discard`、`repo_apply_hunk`、`repo_commit`、`repo_commit_amend`、`repo_undo_last_commit`、`repo_reset_preview`、`repo_reset`、`repo_revert`、`repo_revert_abort`、`repo_cherry_pick`、`repo_cherry_pick_abort`。
+  - 工作区变更、行/块级暂存与提交补救：`repo_status`、`repo_status_summary`、`repo_diff_file`、`repo_file_blob`、`repo_stage`、`repo_unstage`、`repo_discard`、`repo_apply_hunk`、`repo_commit`、`repo_commit_amend`、`repo_undo_last_commit`、`repo_reset_preview`、`repo_reset`、`repo_revert`、`repo_revert_abort`、`repo_cherry_pick`、`repo_cherry_pick_abort`、`repo_get_raw_diff`、`repo_export_patch`、`repo_apply_patch_preview`、`repo_apply_patch`。
   - 变基、分支、合并与冲突裁决：`repo_rebase_preview`、`repo_rebase`、`repo_rebase_continue`、`repo_rebase_skip`、`repo_rebase_abort`、`repo_branches`、`repo_checkout`、`repo_create_branch`、`repo_rename_branch`、`repo_delete_branch`、`repo_checkout_remote_branch`、`repo_delete_remote_branch`、`repo_push_branch`、`repo_push_branches`、`repo_checkout_commit`、`repo_merge`、`repo_merge_preview`、`repo_merge_candidates`、`repo_merge_abort`、`repo_merge_branch`、`repo_resolve_conflict`、`repo_read_conflict_blocks`、`repo_write_resolved_file`。
-  - 历史图谱、全仓检索、单文件历史与 Blame：`repo_log_page`、`repo_log_search`、`repo_file_history`、`repo_file_at_commit`、`repo_restore_file_from_commit`、`repo_file_blame`、`repo_commit_files`、`repo_commit_diff_file`、`repo_commit_detail`。
+  - 历史图谱、Reflog 恢复、全仓检索、单文件历史与 Blame：`repo_log_page`、`repo_log_search`、`repo_reflog`、`repo_file_history`、`repo_file_at_commit`、`repo_restore_file_from_commit`、`repo_file_blame`、`repo_commit_files`、`repo_commit_diff_file`、`repo_commit_detail`、`repo_git_config_get`、`repo_git_config_set`。
   - 远端同步、远端配置与可取消克隆：`repo_fetch`、`repo_pull`、`repo_push`、`repo_remotes`、`repo_remote_add`、`repo_remote_update`、`repo_remote_remove`、`repo_remote_probe`、`repo_clone_check_path`、`repo_clone_start`、`repo_clone_cancel`、`default_clone_dir`。
   - 标签、储藏、文件监听、多 Agent Worktree 与外部工具：`repo_tags`、`repo_create_tag`、`repo_delete_tag`、`repo_push_tag`、`repo_push_tags`、`repo_delete_remote_tag`、`repo_stash_list`、`repo_stash_push`、`repo_stash_apply`、`repo_stash_pop`、`repo_stash_drop`、`repo_stash_clear`、`repo_stash_branch`、`repo_stash_files`、`repo_stash_diff_file`、`repo_stash_restore_file`、`repo_watch_start`、`repo_watch_stop`、`repo_worktrees`、`repo_worktree_add`、`repo_worktree_remove`、`repo_worktree_prune`、`detect_external_tools`、`open_in_external_editor`、`open_in_terminal`。
 - **无外网 CDN 与无 Node 桥接**：字体（`src/assets/fonts/JetBrainsMono-*.woff2`）与前端库均通过本地依赖打包，禁止在 `index.html` 或源码中引入外网 CDN；Vite 开发服务器固定端口 **`1421`**。
@@ -54,12 +54,12 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
 | `LICENSE`、`CHANGELOG.md`、`README.md`、`docs/` | MIT 协议、更新日志、项目说明、产品设计文档（`PRODUCT_DESIGN.md`）与架构文档（`ARCHITECTURE.md`） |
 | `DevelopDocument` | 相对软链接至 `../SharedDevelopDocument`，提供共享设计指南与版本号管理规范 |
 | `src/styles/tokens.css`、`src/index.css` | Mono 2.0 桌面端设计令牌（含 Git 例外登记表）与 14 档桌面字阶样式 |
-| `src/components/layout/`、`src/components/ui/` | 标签式壳层（`AppShell`/`RepoTabStrip`/`RepoSwitcher`/`Sidebar`/`TopBar`/`repo-tabs-core`/`repo-switcher-core`/`repo-sidebar-core`/`useSidebarRepoDnd`）与精简 Mono 2.0 共享组件库 |
+| `src/components/layout/`、`src/components/ui/` | 标签式壳层（`AppShell`/`RepoTabStrip`/`CommandPalette`/`Sidebar`/`TopBar`/`repo-tabs-core`/`command-palette-core`/`repo-switcher-core`/`repo-sidebar-core`/`useSidebarRepoDnd`）与精简 Mono 2.0 共享组件库 |
 | `src/lib/`、`src/lib/i18n/` | Tauri IPC 封装、外部编辑器/终端偏好（`external-tools.ts`）、主题、动效曲线与前后端同步双语 i18n |
-| `src/modules/overview/`、`src/modules/remote/` | 仓库总览台（`OverviewView`/`OverviewContextMenu`/`overview-helpers`/`useRepoSummaries`）与远端/克隆/仓库初始化弹窗（`InitRepoDialog`/`CloneRepoDialog`/`RemoteManagerDialog`） |
-| `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台（含变更/行级暂存 `diff-line-patch`、冲突块裁决 `ConflictResolverCanvas`/`conflict-parser`、快捷忽略 `GitignoreDialog`、变基 `RebaseDialog`、历史检索与专职单文件历史/Blame `FileHistoryDedicatedView`、`CommitDedicatedReviewView`、`WorktreesView`、`ImageCompareCanvas` 等）与居中双栏设置弹窗 |
-| `src-tauri/src/lib.rs`、`commands/mod.rs`、`tray.rs`、`external_tools.rs` | Tauri 2 应用启动、原生插件注册、109 个 IPC Commands、状态栏/窗口驻留生命周期与外部编辑器/终端安全拉起 |
-| `src-tauri/src/db/mod.rs`、`git/{mod,blame,blob,branch,commit_ops,conflict,diff,init_ignore,log,rebase,remote,stash,status,tag,watcher,worktree}.rs`、`i18n.rs` | SQLite WAL 持久化与迁移、异步 Git CLI（状态/Diff/行与块补丁/提交补救/变基/冲突块解析/历史检索与 Blame/初始化与快捷忽略/远端与克隆/储藏/标签/多 Agent Worktree）、防抖文件监听与 Rust 双语本地化 |
+| `src/modules/overview/`、`src/modules/remote/` | 仓库总览台（`OverviewView`/`OverviewContextMenu`/`overview-helpers`/`useRepoSummaries`）、托管平台链接（`hosting-links`）与远端/克隆/仓库初始化弹窗（`InitRepoDialog`/`CloneRepoDialog`/`RemoteManagerDialog`） |
+| `src/modules/workspace/`、`src/modules/settings/` | Git 三栏工作台（含变更/行级暂存 `diff-line-patch`、补丁导入/导出 `ApplyPatchDialog`、仓库级配置 `RepoGitConfigDialog`、提交失败诊断 `CommitErrorDialog`、签名徽章 `CommitSignatureBadge`、Reflog 恢复中心 `ReflogDedicatedView`、冲突块裁决 `ConflictResolverCanvas`/`conflict-parser`、快捷忽略 `GitignoreDialog`、变基 `RebaseDialog`、历史检索与专职单文件历史/Blame `FileHistoryDedicatedView`、`CommitDedicatedReviewView`、`WorktreesView`、`ImageCompareCanvas` 等）与居中双栏设置弹窗 |
+| `src-tauri/src/lib.rs`、`commands/mod.rs`、`tray.rs`、`external_tools.rs` | Tauri 2 应用启动、原生插件注册、116 个 IPC Commands、状态栏/窗口驻留生命周期与外部编辑器/终端安全拉起 |
+| `src-tauri/src/db/mod.rs`、`git/{mod,blame,blob,branch,commit_ops,config,conflict,diff,init_ignore,log,patch,rebase,reflog,remote,stash,status,tag,watcher,worktree}.rs`、`i18n.rs` | SQLite WAL 持久化与迁移、异步 Git CLI（状态/Diff/补丁/仓库配置/行与块补丁/提交补救/变基/Reflog 恢复/冲突块解析/历史检索与 Blame/初始化与快捷忽略/远端与克隆/储藏/标签/多 Agent Worktree）、防抖文件监听与 Rust 双语本地化 |
 | `src-tauri/tauri.conf.json`、`capabilities/default.json` | 窗口元数据（`Overlay` 标题栏）、本地 CSP 与最小权限集 |
 
 `node_modules/`、`dist/`、`src-tauri/target/` 属于生成产物，已被 Git 忽略，禁止直接修改构建产物。
