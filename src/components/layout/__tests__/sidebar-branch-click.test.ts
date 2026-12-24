@@ -353,4 +353,35 @@ describe('Sidebar & AppShell branch click & double-click handling', () => {
     expect(onRequestCheckoutRemote).toHaveBeenCalledTimes(1)
     expect(onRequestCheckoutRemote).toHaveBeenCalledWith(remoteBranch)
   })
+
+  it('renders single-level segmented switcher when both local and remote branches exist', () => {
+    const localBranch = makeBranch({ name: 'main', isCurrent: true })
+    const remoteBranch = makeBranch({
+      name: 'origin/main',
+      isRemote: true,
+      remoteName: 'origin',
+    })
+
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(
+          Sidebar,
+          makeBaseSidebarProps({
+            branches: [localBranch, remoteBranch],
+          }),
+        ),
+      ),
+    )
+
+    expect(html).toContain('role="group"')
+    expect(html).toContain('aria-label="切换本地或远程分支"')
+    expect(html).toContain('aria-pressed="true"')
+    expect(html).toContain('aria-pressed="false"')
+    expect(html).toContain('>本地<')
+    expect(html).toContain('>远程<')
+    expect(html).toContain('>main<')
+    expect(html).not.toContain('origin/main')
+  })
 })

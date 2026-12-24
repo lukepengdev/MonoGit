@@ -391,7 +391,7 @@ export function WorktreesView({
             </span>
           </div>
         ) : (
-          <div className="flex w-full flex-1 flex-col gap-4 p-5 sm:p-6">
+          <div className="flex w-full flex-1 flex-col gap-4 p-4">
             {/* 无重复大标题；顶部行左侧筛选分段 + 右侧统一描边按钮 */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div

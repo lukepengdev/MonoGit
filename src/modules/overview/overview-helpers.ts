@@ -4,6 +4,37 @@ export type OverviewFilter = 'all' | 'dirty' | 'ahead' | 'behind'
 
 export const OVERVIEW_FILTERS: readonly OverviewFilter[] = ['all', 'dirty', 'ahead', 'behind']
 
+export type OverviewViewMode = 'large' | 'compact' | 'list'
+
+export const OVERVIEW_VIEW_MODES: readonly OverviewViewMode[] = ['large', 'compact', 'list']
+
+export const OVERVIEW_VIEW_MODE_KV_KEY = 'overview.viewMode'
+export const OVERVIEW_VIEW_MODE_STORAGE_KEY = 'monogit.overviewViewMode'
+
+export function parseOverviewViewMode(raw: string | null | undefined): OverviewViewMode {
+  if (raw === 'compact' || raw === 'list') return raw
+  return 'large'
+}
+
+export function readInitialOverviewViewMode(): OverviewViewMode {
+  try {
+    if (typeof localStorage === 'undefined') return 'large'
+    return parseOverviewViewMode(localStorage.getItem(OVERVIEW_VIEW_MODE_STORAGE_KEY))
+  } catch {
+    return 'large'
+  }
+}
+
+export function writeLocalOverviewViewMode(mode: OverviewViewMode): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(OVERVIEW_VIEW_MODE_STORAGE_KEY, mode)
+    }
+  } catch {
+    // 忽略无存储环境或配额错误
+  }
+}
+
 /** 统计变更文件数：同一路径同时有暂存与未暂存改动时只计一次（与后端摘要口径一致）。 */
 export function countChangedPaths(status: Pick<RepoStatus, 'staged' | 'unstaged'>): number {
   const unique = new Set<string>()

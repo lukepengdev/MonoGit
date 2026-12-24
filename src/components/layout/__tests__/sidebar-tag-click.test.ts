@@ -102,7 +102,7 @@ describe('Sidebar tag list rendering and interaction', () => {
     capturedTagItems.length = 0
   })
 
-  it('renders empty state when repository has no tags', () => {
+  it('hides tags section when repository has no tags', () => {
     const html = renderToStaticMarkup(
       createElement(
         I18nProvider,
@@ -111,8 +111,8 @@ describe('Sidebar tag list rendering and interaction', () => {
       ),
     )
 
-    expect(html).toContain('标签')
-    expect(html).toContain('暂无标签')
+    expect(html).not.toContain('标签')
+    expect(html).not.toContain('暂无标签')
     expect(capturedTagItems).toHaveLength(0)
   })
 

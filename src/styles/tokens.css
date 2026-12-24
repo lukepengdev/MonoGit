@@ -6,7 +6,7 @@
    【Mono 2.0 项目例外登记表（按第 8 节登记制）】
    1. 场景：macOS 窗口标题栏交通灯安全区与顶部拖拽区（titleBarStyle: Overlay）
       偏离项：标题栏区域由 44px 仓库标签栏（--surface-raised 背景 + 1px --border 底线）占据，交通灯经
-              trafficLightPosition 垂直居中并预留 --traffic-light-safe-width；标签之间的空白与主内容区 56px 顶栏
+              trafficLightPosition 垂直居中并预留 --traffic-light-safe-width；标签之间的空白与主内容区 48px 顶栏
               标记 data-tauri-drag-region
       理由：原生 Tauri 2 macOS 沉浸式窗口需避让系统交通灯并允许顶部拖拽移动窗口；仓库切换改由顶部标签与总览台承担
       底线：标签、按钮等交互控件禁止标记拖拽区并保留标准悬停/焦点态，内容区卡片与控件严格遵循 MW-*
@@ -19,10 +19,11 @@
       偏离项：复用居中命令面板交互（16px --radius-subpanel + shadow-elevated + 6–8px 列表行圆角 + 键盘高亮与路径兜底）
       理由：在多仓库工作台下提供与方案 B 配套的纯键盘快速跳转入口，并保留完整仓库名与最近/置顶/分组结构
       底线：仅使用已登记中性令牌、语义警告色（变更圆点）与 --focus-ring，不使用未登记色值或静态卡片阴影
-   4. 场景：Git 高频列表密度收敛（仓库列表、变更文件树、提交历史时间轴与工作树列表）
-      偏离项：列表单行高度收敛至 28–40px，选中/悬停圆角使用 6px / 8px（radius-xs / radius-sm）；专职变更与历史 Diff
-              审阅全幅模式覆盖侧栏与主顶栏、仅保留 44px 顶部仓库标签栏以释放完整水平 Diff 宽度
-      理由：Git 变更文件与提交历史时间轴属于高频扫读场景，需控制垂直密度并分离浏览与全宽 Split Diff 审阅空间
+   4. 场景：Git 高频列表密度收敛、可折叠侧栏 Rail 与全幅专职审阅
+      偏离项：列表单行高度收敛至 28–40px，选中/悬停圆角使用 6px / 8px（radius-xs / radius-sm）；桌面侧栏支持 220px
+              展开与 60px（图标 + 短字）折叠 Rail 切换；专职变更与历史 Diff 审阅全幅模式覆盖侧栏与主顶栏、仅保留 44px
+              顶部仓库标签栏以释放完整水平 Diff 宽度
+      理由：Git 变更文件与提交历史时间轴属于高频扫读场景，需控制垂直密度、支持折叠高频侧栏以释放审阅宽度并分离全宽 Split Diff 空间
       底线：外层容器（Panel / EmptyState / SettingsDialog）仍严格维持 20px / 24px 圆角与呼吸感；专职 Diff 与工作树列表面板严格使用 var(--surface-raised) + 1px var(--border) + 16px 圆角
    5. 场景：代码 Diff 审阅画布与 Commit Graph 分支泳道（M1/M2/Review Engine 2.0）
       偏离项：Diff 内部开放低饱和代码语法着色、词级增删高亮与页内查找命中高亮（--diff-find-hit / --diff-find-active）；
@@ -35,12 +36,13 @@
               滑动对比分割线使用 1.5px var(--accent)
       理由：图标素材常为纯黑/纯白透明图，必须允许切换底色才能看清；卡片内容为图片，填充型选中态会覆盖画面
       底线：外层容器仍为 var(--surface-raised) + 1px var(--border) + 16px 圆角，卡片 12px 圆角且不引入其他色值
-   7. 场景：顶部仓库标签栏与总览台状态筛选
+   7. 场景：顶部仓库标签栏与总览台状态筛选及三档视图
       偏离项：44px --surface-raised 顶部标签栏使用 30px 高 8px（--radius-sm）矩形标签（当前标签以 var(--surface) 无边框高亮），
-              数量不受分段控件 2–5 项限制，放不下的标签收进 16px 溢出菜单；总览台搜索与状态筛选采用 36px 高 12px（--radius-control）
-              控件（当前筛选为 var(--surface) + var(--shadow-subtle)）；变更数以 5–6px var(--warning) 圆点提示
-      理由：同时打开的仓库数量由用户决定，矩形标签贴合桌面标签栏秩序且名称必须完整显示，不允许压缩成图标或首字母
-      底线：标签与筛选仅使用已登记中性令牌与语义色，总览卡片仍为 var(--surface) + 1px var(--border) + 20px 圆角、零阴影
+              数量不受分段控件 2–5 项限制，放不下的标签收进 16px 溢出菜单；总览台搜索、状态筛选与视图切换采用 36px 高 12px（--radius-control）
+              控件（当前项为 var(--surface) + var(--shadow-subtle)）；除默认 20px 大卡片外，提供 12px 紧凑卡片与 16px 面板 + 40px 列表行视图；
+              变更数以 5–6px var(--warning) 圆点提示
+      理由：同时打开的仓库数量由用户决定，矩形标签贴合桌面标签栏秩序且名称必须完整显示；总览台在多仓库规模下需兼顾大卡片与高密度扫读
+      底线：标签、筛选与视图控件仅使用已登记中性令牌与语义色，大卡片仍为 20px 圆角、列表面板为 16px 圆角、全站零静态阴影
    ============================================================================= */
 
 @font-face {
@@ -163,8 +165,9 @@
   --code-font-size: 13px;
 
   /* 工作台尺寸令牌 */
-  --sidebar-width: 232px;
-  --topbar-height: 56px;
+  --sidebar-width: 220px;
+  --sidebar-rail-width: 60px;
+  --topbar-height: 48px;
   --tabbar-height: 44px;
   --traffic-light-safe-width: 84px;
 }

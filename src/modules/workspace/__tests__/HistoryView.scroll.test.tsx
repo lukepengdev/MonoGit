@@ -850,7 +850,7 @@ describe('HistoryView virtualizer scroll behavior', () => {
     expect(lastTimelineCount).toBe(1)
   })
 
-  it('aligns inspector header hash conditionally and fills inspector action buttons across the card width', () => {
+  it('renders commit shortHash once in aligned 44px inspector header and fills inspector action buttons across the card width', () => {
     const classTokens = (el: HTMLElement | null) =>
       (el?.getAttribute('class') ?? '').split(/\s+/).filter(Boolean)
 
@@ -862,10 +862,12 @@ describe('HistoryView virtualizer scroll behavior', () => {
     )
 
     const buttons = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]
-    const hashBtn = buttons.find((btn) => (btn.textContent ?? '').includes(COMMITS[0].shortHash))
-    expect(hashBtn).toBeDefined()
-    expect(classTokens(hashBtn!)).not.toContain('ml-auto')
-    expect(classTokens(hashBtn!.parentNode as HTMLElement | null)).toContain('ml-auto')
+    const hashButtons = buttons.filter((btn) =>
+      (btn.textContent ?? '').includes(COMMITS[0].shortHash),
+    )
+    expect(hashButtons).toHaveLength(1)
+    const hashHeader = hashButtons[0].parentNode?.parentNode?.parentNode as HTMLElement | null
+    expect(classTokens(hashHeader)).toContain('h-[44px]')
 
     const branchBtn = buttons.find((btn) => (btn.textContent ?? '').includes('新建分支'))
     const tagBtn = buttons.find((btn) => (btn.textContent ?? '').includes('标签'))
@@ -900,10 +902,9 @@ describe('HistoryView virtualizer scroll behavior', () => {
     )
 
     const buttonsNoRefs = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]
-    const hashBtnNoRefs = buttonsNoRefs.find((btn) =>
+    const hashButtonsNoRefs = buttonsNoRefs.filter((btn) =>
       (btn.textContent ?? '').includes(COMMITS[1].shortHash),
     )
-    expect(hashBtnNoRefs).toBeDefined()
-    expect(classTokens(hashBtnNoRefs!.parentNode as HTMLElement | null)).not.toContain('ml-auto')
+    expect(hashButtonsNoRefs).toHaveLength(1)
   })
 })

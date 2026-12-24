@@ -14,7 +14,9 @@ export { EmptyState, type EmptyStateProps, type EmptyStateVariant } from './empt
 export { Kbd, type KbdProps } from './kbd'
 export {
   useFloatingPopover,
+  type PopoverAlign,
   type PopoverPositionResult,
+  type PopoverSide,
   type UseFloatingPopoverOptions,
 } from './popover'
 export {

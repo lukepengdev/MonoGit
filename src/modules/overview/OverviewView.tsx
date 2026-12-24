@@ -14,19 +14,30 @@ import {
   ArrowUp,
   ChevronDown,
   ChevronRight,
+  Code2,
   Download,
   FolderGit2,
+  FolderOpen,
   FolderPlus,
   Folders,
   GitBranch,
+  Grid3X3,
+  LayoutGrid,
+  List,
   ListPlus,
   MoreHorizontal,
   Pin,
   Plus,
   Search,
+  Terminal,
   X,
 } from 'lucide-react'
 import { Button, EmptyState, Kbd, Tooltip, useFloatingPopover } from '@/components/ui'
+import {
+  resolvePreferredEditor,
+  resolvePreferredTerminal,
+  useExternalTools,
+} from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import { useShortcuts } from '@/lib/shortcuts'
@@ -47,10 +58,12 @@ import { formatRelativeTime } from '@/modules/workspace/commit-graph'
 import { OverviewContextMenu, type OverviewContextMenuState } from './OverviewContextMenu'
 import {
   OVERVIEW_FILTERS,
+  OVERVIEW_VIEW_MODES,
   countOverviewFilters,
   matchOverviewQuery,
   matchesOverviewFilter,
   type OverviewFilter,
+  type OverviewViewMode,
 } from './overview-helpers'
 
 const MENU_ESTIMATED_WIDTH = 224
@@ -65,6 +78,8 @@ export interface OverviewViewProps {
   /** 每次递增时聚焦搜索框（⌘T / 标签栏 + 按钮） */
   focusSearchToken: number
   fetchingAll: boolean
+  viewMode?: OverviewViewMode
+  onViewModeChange?: (mode: OverviewViewMode) => void
   onOpenRepo: (id: string) => void
   onAddRepo: (groupId?: string | null) => void
   onCloneRepo: (groupId?: string | null) => void
@@ -91,6 +106,15 @@ const FILTER_LABEL_KEYS = {
   ahead: 'overview.filter.ahead',
   behind: 'overview.filter.behind',
 } as const
+
+const VIEW_MODE_META: Record<
+  OverviewViewMode,
+  { labelKey: 'overview.viewMode.large' | 'overview.viewMode.compact' | 'overview.viewMode.list'; icon: typeof LayoutGrid }
+> = {
+  large: { labelKey: 'overview.viewMode.large', icon: LayoutGrid },
+  compact: { labelKey: 'overview.viewMode.compact', icon: Grid3X3 },
+  list: { labelKey: 'overview.viewMode.list', icon: List },
+}
 
 function HighlightedName({ name, indices }: { name: string; indices: readonly number[] }) {
   if (indices.length === 0) return <>{name}</>
@@ -140,6 +164,8 @@ export function OverviewView({
   openRepoIds,
   focusSearchToken,
   fetchingAll,
+  viewMode: controlledViewMode,
+  onViewModeChange,
   onOpenRepo,
   onAddRepo,
   onCloneRepo,
@@ -167,6 +193,30 @@ export function OverviewView({
 
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<OverviewFilter>('all')
+  const [localViewMode, setLocalViewMode] = useState<OverviewViewMode>('large')
+  const activeViewMode = controlledViewMode ?? localViewMode
+  const handleViewModeChange = (next: OverviewViewMode) => {
+    if (onViewModeChange) {
+      onViewModeChange(next)
+    } else {
+      setLocalViewMode(next)
+    }
+  }
+  const { detected, editorPref, terminalPref } = useExternalTools()
+  const preferredEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        detected.editors,
+        editorPref,
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [detected.editors, editorPref, t],
+  )
+  const preferredTerminal = useMemo(
+    () => resolvePreferredTerminal(detected.terminals, terminalPref),
+    [detected.terminals, terminalPref],
+  )
   const [contextMenu, setContextMenu] = useState<OverviewContextMenuState | null>(null)
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const [creatingGroup, setCreatingGroup] = useState(false)
@@ -330,6 +380,7 @@ export function OverviewView({
     groups,
     treeRef,
     scrollViewportRef: scrollRef,
+    repoDropAxis: activeViewMode === 'list' ? 'vertical' : 'horizontal',
     disabled: filtering || creatingGroup || editingGroupId !== null,
     onBeforeDragStart: () => setContextMenu(null),
     onAutoExpandGroup: (groupId) => onToggleGroupCollapse(groupId, false),
@@ -467,7 +518,55 @@ export function OverviewView({
   const draggingGroup =
     activeDrag?.kind === 'group' ? groups.find((g) => g.id === activeDrag.id) ?? null : null
 
-  const renderCard = (repo: RepoRecord) => {
+  const renderStatusMeta = (summary: RepoStatusSummary | undefined, showClean = true) => {
+    if (!summary) return null
+    if (summary.error) {
+      return (
+        <span title={summary.error} className="text-[var(--danger)]">
+          {t('overview.unavailable')}
+        </span>
+      )
+    }
+    return (
+      <>
+        {summary.changeCount > 0 ? (
+          <span
+            title={t('tabs.changeCount', { count: summary.changeCount })}
+            aria-label={t('tabs.changeCount', { count: summary.changeCount })}
+            className="type-meta-mono inline-flex items-center gap-1.5 text-[var(--text-secondary)]"
+          >
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--warning)]"
+            />
+            {summary.changeCount}
+          </span>
+        ) : showClean ? (
+          <span className="text-[var(--text-quaternary)]">{t('overview.clean')}</span>
+        ) : null}
+        {summary.ahead > 0 && (
+          <span
+            title={t('topbar.ahead', { count: summary.ahead })}
+            className="type-meta-mono inline-flex items-center gap-0.5 text-[var(--info)]"
+          >
+            <ArrowUp aria-hidden="true" className="h-3 w-3" strokeWidth={1.65} />
+            {summary.ahead}
+          </span>
+        )}
+        {summary.behind > 0 && (
+          <span
+            title={t('topbar.behind', { count: summary.behind })}
+            className="type-meta-mono inline-flex items-center gap-0.5 text-[var(--warning)]"
+          >
+            <ArrowDown aria-hidden="true" className="h-3 w-3" strokeWidth={1.65} />
+            {summary.behind}
+          </span>
+        )}
+      </>
+    )
+  }
+
+  const renderCard = (repo: RepoRecord, compact: boolean) => {
     const summary = summaries[repo.path]
     const isOpen = openSet.has(repo.id)
     const isDraggingThis = activeDrag?.kind === 'repo' && activeDrag.id === repo.id
@@ -477,6 +576,75 @@ export function OverviewView({
         : null
     const branch = summary?.branch ?? repo.headLabel
     const relative = summary?.lastCommitAt ? formatRelativeTime(summary.lastCommitAt, locale) : ''
+
+    if (compact) {
+      return (
+        <li key={repo.id} className="relative min-w-0">
+          {dropPos && <DropLineVertical position={dropPos} />}
+          <button
+            type="button"
+            data-dnd-repo-id={repo.id}
+            aria-haspopup="menu"
+            aria-current={isOpen ? 'true' : undefined}
+            title={repo.path}
+            onPointerDown={(event) => startPointerTracking('repo', repo.id, event)}
+            onClick={() => {
+              if (consumeSuppressedClick()) return
+              setContextMenu(null)
+              onOpenRepo(repo.id)
+            }}
+            onKeyDown={(event) => handleRepoKeyDown(repo, event)}
+            onContextMenu={(event: ReactMouseEvent<HTMLButtonElement>) => {
+              event.preventDefault()
+              event.stopPropagation()
+              openRepoMenu(repo, event.clientX, event.clientY, event.currentTarget)
+            }}
+            className={cn(
+              'focus-ring flex h-full min-h-[68px] w-full cursor-pointer flex-col justify-between rounded-[var(--radius-control)] border bg-[var(--surface)] px-3.5 py-2.5 text-left',
+              'transition-[background-color,border-color,opacity] duration-150',
+              isDraggingThis
+                ? 'border-dashed border-[var(--border-hover)] opacity-35'
+                : 'border-[var(--border)] hover:border-[var(--border-hover)] hover:bg-[var(--surface-hover)]',
+            )}
+          >
+            <span className="flex w-full items-center justify-between gap-2">
+              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                <span className="type-compact-medium min-w-0 truncate text-[var(--text-primary)]">
+                  <HighlightedName name={repo.name} indices={matches.get(repo.id) ?? []} />
+                </span>
+                {isOpen && (
+                  <span
+                    title={t('overview.openedInTab')}
+                    className="h-1.5 w-1.5 shrink-0 rounded-[var(--radius-pill)] bg-[var(--accent)]"
+                  >
+                    <span className="sr-only">{t('overview.openedInTab')}</span>
+                  </span>
+                )}
+              </span>
+              {relative && (
+                <span className="type-badge shrink-0 tabular-nums text-[var(--text-quaternary)]">
+                  {relative}
+                </span>
+              )}
+            </span>
+
+            <span className="type-meta mt-1.5 flex w-full items-center justify-between gap-2">
+              <span className="type-meta-mono flex min-w-0 items-center gap-1 text-[var(--text-tertiary)]">
+                {branch && (
+                  <>
+                    <GitBranch aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.65} />
+                    <span className="truncate">{branch}</span>
+                  </>
+                )}
+              </span>
+              <span className="flex shrink-0 items-center gap-2">
+                {renderStatusMeta(summary, true)}
+              </span>
+            </span>
+          </button>
+        </li>
+      )
+    }
 
     return (
       <li key={repo.id} className="relative min-w-0">
@@ -529,47 +697,7 @@ export function OverviewView({
           )}
 
           <span className="type-meta mt-auto flex w-full items-center gap-3 pt-4">
-            {summary?.error ? (
-              <span title={summary.error} className="text-[var(--danger)]">
-                {t('overview.unavailable')}
-              </span>
-            ) : summary ? (
-              <>
-                {summary.changeCount > 0 ? (
-                  <span
-                    title={t('tabs.changeCount', { count: summary.changeCount })}
-                    aria-label={t('tabs.changeCount', { count: summary.changeCount })}
-                    className="type-meta-mono inline-flex items-center gap-1.5 text-[var(--text-secondary)]"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className="h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--warning)]"
-                    />
-                    {summary.changeCount}
-                  </span>
-                ) : (
-                  <span className="text-[var(--text-quaternary)]">{t('overview.clean')}</span>
-                )}
-                {summary.ahead > 0 && (
-                  <span
-                    title={t('topbar.ahead', { count: summary.ahead })}
-                    className="type-meta-mono inline-flex items-center gap-0.5 text-[var(--text-secondary)]"
-                  >
-                    <ArrowUp aria-hidden="true" className="h-3 w-3" strokeWidth={1.65} />
-                    {summary.ahead}
-                  </span>
-                )}
-                {summary.behind > 0 && (
-                  <span
-                    title={t('topbar.behind', { count: summary.behind })}
-                    className="type-meta-mono inline-flex items-center gap-0.5 text-[var(--text-secondary)]"
-                  >
-                    <ArrowDown aria-hidden="true" className="h-3 w-3" strokeWidth={1.65} />
-                    {summary.behind}
-                  </span>
-                )}
-              </>
-            ) : null}
+            {renderStatusMeta(summary, true)}
             {relative && (
               <span className="ml-auto shrink-0 text-[var(--text-quaternary)]">{relative}</span>
             )}
@@ -579,14 +707,234 @@ export function OverviewView({
     )
   }
 
-  const renderGrid = (list: readonly RepoRecord[]) => (
-    <ul
-      role="list"
-      className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(240px,1fr))]"
-    >
-      {list.map(renderCard)}
-    </ul>
-  )
+  const renderListRow = (repo: RepoRecord) => {
+    const summary = summaries[repo.path]
+    const isOpen = openSet.has(repo.id)
+    const isDraggingThis = activeDrag?.kind === 'repo' && activeDrag.id === repo.id
+    const dropPos =
+      activeDropTarget?.type === 'repo' && activeDropTarget.repoId === repo.id
+        ? activeDropTarget.position
+        : null
+    const branch = summary?.branch ?? repo.headLabel
+    const relative = summary?.lastCommitAt ? formatRelativeTime(summary.lastCommitAt, locale) : ''
+    const rowActionBtn =
+      'focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] cursor-pointer'
+
+    return (
+      <li
+        key={repo.id}
+        className={cn(
+          'group relative flex min-h-[40px] items-center gap-2 px-4 transition-[background-color,opacity] duration-150 hover:bg-[var(--surface-hover)]',
+          isDraggingThis && 'opacity-35',
+        )}
+      >
+        {dropPos === 'before' && (
+          <DropLineHorizontal className="!absolute -top-px left-3 right-3 z-10" />
+        )}
+        <button
+          type="button"
+          data-dnd-repo-id={repo.id}
+          aria-haspopup="menu"
+          aria-current={isOpen ? 'true' : undefined}
+          title={repo.path}
+          onPointerDown={(event) => startPointerTracking('repo', repo.id, event)}
+          onClick={() => {
+            if (consumeSuppressedClick()) return
+            setContextMenu(null)
+            onOpenRepo(repo.id)
+          }}
+          onKeyDown={(event) => handleRepoKeyDown(repo, event)}
+          onContextMenu={(event: ReactMouseEvent<HTMLButtonElement>) => {
+            event.preventDefault()
+            event.stopPropagation()
+            openRepoMenu(repo, event.clientX, event.clientY, event.currentTarget)
+          }}
+          className="focus-ring flex min-h-[40px] min-w-0 flex-1 cursor-pointer items-center gap-4 text-left"
+        >
+          <span className="flex w-[180px] shrink-0 items-center gap-2 sm:w-[216px]">
+            <span className="type-compact-medium truncate text-[var(--text-primary)]">
+              <HighlightedName name={repo.name} indices={matches.get(repo.id) ?? []} />
+            </span>
+            {isOpen && (
+              <span
+                title={t('overview.openedInTab')}
+                className="h-1.5 w-1.5 shrink-0 rounded-[var(--radius-pill)] bg-[var(--accent)]"
+              >
+                <span className="sr-only">{t('overview.openedInTab')}</span>
+              </span>
+            )}
+          </span>
+
+          <span className="type-meta-mono flex min-w-0 flex-1 items-center gap-1.5 text-[var(--text-tertiary)]">
+            {branch && (
+              <>
+                <GitBranch aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.65} />
+                <span className="truncate">{branch}</span>
+              </>
+            )}
+          </span>
+
+          <span className="type-meta flex w-[76px] shrink-0 items-center justify-end">
+            {summary?.error ? (
+              <span title={summary.error} className="text-[var(--danger)]">
+                {t('overview.unavailable')}
+              </span>
+            ) : summary ? (
+              summary.changeCount > 0 ? (
+                <span
+                  title={t('tabs.changeCount', { count: summary.changeCount })}
+                  className="type-meta-mono inline-flex items-center gap-1.5 text-[var(--text-secondary)]"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--warning)]"
+                  />
+                  {summary.changeCount}
+                </span>
+              ) : (
+                <span className="text-[var(--text-quaternary)]">{t('overview.clean')}</span>
+              )
+            ) : null}
+          </span>
+
+          <span className="type-meta-mono hidden w-[64px] shrink-0 items-center justify-end gap-1.5 sm:flex">
+            {summary && !summary.error && (summary.ahead > 0 || summary.behind > 0) ? (
+              <>
+                {summary.ahead > 0 && (
+                  <span
+                    title={t('topbar.ahead', { count: summary.ahead })}
+                    className="inline-flex items-center gap-0.5 text-[var(--info)]"
+                  >
+                    <ArrowUp aria-hidden="true" className="h-3 w-3" strokeWidth={1.65} />
+                    {summary.ahead}
+                  </span>
+                )}
+                {summary.behind > 0 && (
+                  <span
+                    title={t('topbar.behind', { count: summary.behind })}
+                    className="inline-flex items-center gap-0.5 text-[var(--warning)]"
+                  >
+                    <ArrowDown aria-hidden="true" className="h-3 w-3" strokeWidth={1.65} />
+                    {summary.behind}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="text-[var(--text-quaternary)]">—</span>
+            )}
+          </span>
+
+          <span className="type-meta hidden w-[74px] shrink-0 text-right tabular-nums text-[var(--text-quaternary)] md:inline-block">
+            {relative || '—'}
+          </span>
+        </button>
+
+        <div
+          data-no-drag-item="true"
+          className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
+        >
+          {onOpenRepoInEditor && (
+            <Tooltip
+              content={t('externalTools.openInEditor', { editor: preferredEditor.name })}
+              side="top"
+            >
+              <button
+                type="button"
+                aria-label={t('externalTools.openInEditor', { editor: preferredEditor.name })}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onOpenRepoInEditor(repo.path)
+                }}
+                className={rowActionBtn}
+              >
+                <Code2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </button>
+            </Tooltip>
+          )}
+          {onOpenRepoInTerminal && (
+            <Tooltip
+              content={t('externalTools.openInTerminal', { terminal: preferredTerminal.name })}
+              side="top"
+            >
+              <button
+                type="button"
+                aria-label={t('externalTools.openInTerminal', { terminal: preferredTerminal.name })}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onOpenRepoInTerminal(repo.path)
+                }}
+                className={rowActionBtn}
+              >
+                <Terminal className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </button>
+            </Tooltip>
+          )}
+          <Tooltip content={t('topbar.revealInFinder')} side="top">
+            <button
+              type="button"
+              aria-label={t('topbar.revealInFinder')}
+              onClick={(event) => {
+                event.stopPropagation()
+                onRevealRepoPath(repo.path)
+              }}
+              className={rowActionBtn}
+            >
+              <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
+            </button>
+          </Tooltip>
+          <Tooltip content={t('shell.sidebar.repoMenuAria', { name: repo.name })} side="top">
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-label={t('shell.sidebar.repoMenuAria', { name: repo.name })}
+              onClick={(event) => {
+                event.stopPropagation()
+                const rect = event.currentTarget.getBoundingClientRect()
+                openRepoMenu(repo, rect.right, rect.bottom + 4, event.currentTarget)
+              }}
+              className={rowActionBtn}
+            >
+              <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
+            </button>
+          </Tooltip>
+        </div>
+
+        {dropPos === 'after' && (
+          <DropLineHorizontal className="!absolute -bottom-px left-3 right-3 z-10" />
+        )}
+      </li>
+    )
+  }
+
+  const renderRepos = (list: readonly RepoRecord[]) => {
+    if (activeViewMode === 'list') {
+      return (
+        <div className="overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)]">
+          <ul role="list" className="divide-y divide-[var(--border-subtle)]">
+            {list.map(renderListRow)}
+          </ul>
+        </div>
+      )
+    }
+    if (activeViewMode === 'compact') {
+      return (
+        <ul
+          role="list"
+          className="grid gap-2.5 [grid-template-columns:repeat(auto-fill,minmax(196px,1fr))]"
+        >
+          {list.map((repo) => renderCard(repo, true))}
+        </ul>
+      )
+    }
+    return (
+      <ul
+        role="list"
+        className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(240px,1fr))]"
+      >
+        {list.map((repo) => renderCard(repo, false))}
+      </ul>
+    )
+  }
 
   const visible = (list: readonly RepoRecord[]) =>
     filtering ? list.filter((repo) => matches.has(repo.id)) : list
@@ -614,9 +962,9 @@ export function OverviewView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg)]">
-      {/* 工具栏：搜索 + 状态筛选 + 批量操作 */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2.5 px-6 pb-4 pt-6 sm:px-8">
-        <label className="flex h-9 w-full items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3 text-[var(--text-tertiary)] transition-[border-color] duration-150 focus-within:border-[var(--border-hover)] sm:w-[340px]">
+      {/* 工具栏：搜索 + 状态筛选 + 视图切换 + 批量操作 */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2.5 px-6 pb-4 pt-5">
+        <label className="flex h-9 w-full items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3 text-[var(--text-tertiary)] transition-[border-color] duration-150 focus-within:border-[var(--border-hover)] sm:w-[220px] lg:w-[260px]">
           <Search aria-hidden="true" className="h-4 w-4 shrink-0" strokeWidth={1.65} />
           <input
             ref={searchRef}
@@ -688,6 +1036,37 @@ export function OverviewView({
         </div>
 
         <div className="ml-auto flex items-center gap-2">
+          <div
+            role="group"
+            aria-label={t('overview.viewModeAria')}
+            className="inline-flex h-9 items-center gap-0.5 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-[3px]"
+          >
+            {OVERVIEW_VIEW_MODES.map((modeKey) => {
+              const active = activeViewMode === modeKey
+              const { labelKey, icon: ModeIcon } = VIEW_MODE_META[modeKey]
+              const label = t(labelKey)
+              return (
+                <Tooltip key={modeKey} content={label} side="bottom">
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    aria-label={label}
+                    onClick={() => handleViewModeChange(modeKey)}
+                    className={cn(
+                      'focus-ring inline-flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] border cursor-pointer',
+                      'transition-[color,background-color,border-color] duration-150',
+                      active
+                        ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                        : 'border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    <ModeIcon className="h-3.5 w-3.5" strokeWidth={1.65} />
+                  </button>
+                </Tooltip>
+              )
+            })}
+          </div>
+
           <Tooltip content={t('overview.fetchAllTooltip')} side="bottom">
             <Button
               variant="secondary"
@@ -742,7 +1121,7 @@ export function OverviewView({
       </div>
 
       {/* 分区卡片画布 */}
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-6 pb-8 pt-2 sm:px-8">
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-6 pb-8 pt-1">
         {isEmpty ? (
           <div className="mx-auto flex h-full max-w-[540px] items-center">
             <EmptyState
@@ -801,7 +1180,7 @@ export function OverviewView({
                   <span>{t('shell.sidebar.pinnedTitle')}</span>
                   <span className={countClass}>{pinned.length}</span>
                 </h2>
-                {renderGrid(pinned)}
+                {renderRepos(pinned)}
               </section>
             )}
 
@@ -821,7 +1200,7 @@ export function OverviewView({
                   <span className={countClass}>{ungrouped.length}</span>
                 </h2>
                 {ungrouped.length > 0 ? (
-                  renderGrid(ungrouped)
+                  renderRepos(ungrouped)
                 ) : (
                   <div className="type-meta flex h-16 items-center justify-center rounded-[var(--radius-card)] border border-dashed border-[var(--border-hover)] text-[var(--text-tertiary)]">
                     {t('shell.sidebar.dropToUngroup')}
@@ -988,7 +1367,7 @@ export function OverviewView({
                           {t('shell.sidebar.emptyGroupSlot')}
                         </button>
                       ) : (
-                        renderGrid(shown)
+                        renderRepos(shown)
                       ))}
                   </div>
                   {groupDropPos === 'after' && <DropLineHorizontal className="mt-2" />}

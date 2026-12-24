@@ -1027,15 +1027,30 @@ export function ChangesListPane({
 
   return (
     <section className="flex h-[280px] max-h-[48%] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:h-auto md:max-h-none md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
-      {/* 头部 */}
-      <div className="flex h-[52px] shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-4">
+      {/* 头部（44px 与右侧 Diff 文件头水平齐平，内联增删行统计释放纵向空间） */}
+      <div className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
         <div className="flex min-w-0 items-center gap-2">
           <span className="type-compact-medium truncate text-[var(--text-primary)]">
             {t('workspace.changes.title')}
           </span>
-          <CapsuleBadge variant="subtle" mono>
-            {isFilterActive ? `${filteredTotalCount}/${totalCount}` : totalCount}
-          </CapsuleBadge>
+          {totalCount > 0 && (
+            <CapsuleBadge variant="subtle" mono>
+              {isFilterActive ? `${filteredTotalCount}/${totalCount}` : totalCount}
+            </CapsuleBadge>
+          )}
+          {totalCount > 0 && (totalStats.additions > 0 || totalStats.deletions > 0) && (() => {
+            const statsLabel = t('workspace.changes.lineStatsAria', totalStats)
+            return (
+              <span
+                title={statsLabel}
+                aria-label={statsLabel}
+                className="type-meta-mono inline-flex min-w-0 shrink-0 items-center gap-1.5 tabular-nums"
+              >
+                <span className="text-[var(--success)]">+{totalStats.additions}</span>
+                <span className="text-[var(--danger)]">−{totalStats.deletions}</span>
+              </span>
+            )
+          })()}
         </div>
 
         <div className="flex items-center gap-1">
@@ -1046,6 +1061,7 @@ export function ChangesListPane({
                 size="icon-sm"
                 aria-label={t('workspace.changes.reviewAllAction')}
                 onClick={() => onOpenReview('all')}
+                className="h-7 w-7"
               >
                 <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.65} />
               </Button>
@@ -1059,7 +1075,7 @@ export function ChangesListPane({
                 aria-pressed={galleryOpen}
                 aria-label={t('workspace.gallery.toggle')}
                 className={cn(
-                  'focus-ring inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-sm)] px-2 cursor-pointer',
+                  'focus-ring inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] px-2 cursor-pointer',
                   'transition-[color,background-color] duration-150',
                   galleryOpen
                     ? 'bg-[var(--selected-strong)] text-[var(--text-primary)]'
@@ -1082,6 +1098,7 @@ export function ChangesListPane({
                 aria-expanded={commitMenuOpen}
                 aria-label={t('workspace.changes.moreCommitActions')}
                 onClick={() => setCommitMenuOpen((prev) => !prev)}
+                className="h-7 w-7"
               >
                 <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
               </Button>
@@ -1094,43 +1111,13 @@ export function ChangesListPane({
               isLoading={loading}
               aria-label={refreshTooltip}
               onClick={onRefresh}
+              className="h-7 w-7"
             >
               <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
             </Button>
           </Tooltip>
         </div>
       </div>
-
-      {/* 工作区增删总行数汇总条 */}
-      {totalCount > 0 && (totalStats.additions > 0 || totalStats.deletions > 0) && (() => {
-        const lineTotal = totalStats.additions + totalStats.deletions
-        const addPct = lineTotal > 0 ? (totalStats.additions / lineTotal) * 100 : 0
-        const delPct = lineTotal > 0 ? (totalStats.deletions / lineTotal) * 100 : 0
-        const statsLabel = t('workspace.changes.lineStatsAria', totalStats)
-        return (
-          <div
-            title={statsLabel}
-            aria-label={statsLabel}
-            className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4"
-          >
-            <span className="type-meta-mono flex items-center gap-2 tabular-nums">
-              <span className="text-[var(--success)]">+{totalStats.additions}</span>
-              <span className="text-[var(--danger)]">−{totalStats.deletions}</span>
-            </span>
-            <span
-              aria-hidden="true"
-              className="flex h-1 w-14 shrink-0 overflow-hidden rounded-[var(--radius-pill)] bg-[var(--surface-raised)]"
-            >
-              {totalStats.additions > 0 && (
-                <span style={{ width: `${addPct}%` }} className="h-full bg-[var(--success)]" />
-              )}
-              {totalStats.deletions > 0 && (
-                <span style={{ width: `${delPct}%` }} className="h-full bg-[var(--danger)]" />
-              )}
-            </span>
-          </div>
-        )
-      })()}
 
       {/* 工作区筛选与目录树切换工具栏 */}
       {totalCount > 0 && (

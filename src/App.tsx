@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MotionConfig } from 'framer-motion'
-import { ArrowDown, ArrowUp, Download, FolderOpen, GitMerge, Terminal } from 'lucide-react'
+import { ArrowDown, ArrowUp, Code2, Download, FolderOpen, GitMerge, Loader2, Terminal } from 'lucide-react'
 import { AppShell } from '@/components/layout/AppShell'
 import { CommandPalette, type CommandPaletteAction } from '@/components/layout/CommandPalette'
 import type { CommandPaletteMode } from '@/components/layout/command-palette-core'
+import {
+  SIDEBAR_COLLAPSED_KV_KEY,
+  parseSidebarCollapsed,
+  readInitialSidebarCollapsed,
+  writeLocalSidebarCollapsed,
+} from '@/components/layout/sidebar-prefs'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
 import type { SidebarReorderCommit } from '@/components/layout/repo-sidebar-core'
 import { recordRecentRepo } from '@/components/layout/repo-switcher-core'
@@ -22,7 +28,6 @@ import {
   type RepoTabsState,
 } from '@/components/layout/repo-tabs-core'
 import {
-  Button,
   CapsuleBadge,
   ConfirmDialog,
   ToastProvider,
@@ -34,9 +39,11 @@ import { clampContextMenuPosition, installNativeContextMenuGuard } from '@/lib/d
 import {
   launchExternalEditor,
   launchExternalTerminal,
+  resolvePreferredEditor,
   resolvePreferredTerminal,
   useExternalTools,
 } from '@/lib/external-tools'
+import { cn } from '@/lib/utils'
 import { I18nProvider, useI18n } from '@/lib/i18n'
 import {
   copyText,
@@ -169,7 +176,15 @@ import {
 import { ThemeProvider, useTheme } from '@/lib/theme'
 import { ShortcutsProvider, isRecordingShortcut, useShortcuts } from '@/lib/shortcuts'
 import { OverviewView } from '@/modules/overview/OverviewView'
-import { countChangedPaths, mergeLiveStatus } from '@/modules/overview/overview-helpers'
+import {
+  OVERVIEW_VIEW_MODE_KV_KEY,
+  countChangedPaths,
+  mergeLiveStatus,
+  parseOverviewViewMode,
+  readInitialOverviewViewMode,
+  writeLocalOverviewViewMode,
+  type OverviewViewMode,
+} from '@/modules/overview/overview-helpers'
 import { useRepoSummaries } from '@/modules/overview/useRepoSummaries'
 import { CloneRepoDialog } from '@/modules/remote/CloneRepoDialog'
 import {
@@ -364,6 +379,10 @@ function MonoGitWorkspace() {
   const [deletingGroup, setDeletingGroup] = useState(false)
   const [activeWorktreePath, setActiveWorktreePath] = useState<string | null>(null)
   const [activeView, setActiveView] = useState<WorkspaceViewId>('changes')
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readInitialSidebarCollapsed)
+  const [overviewViewMode, setOverviewViewMode] = useState<OverviewViewMode>(
+    readInitialOverviewViewMode,
+  )
   const [gitEnv, setGitEnv] = useState<GitEnvironment | null>(null)
   const [checkingGit, setCheckingGit] = useState(true)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -712,6 +731,8 @@ function MonoGitWorkspace() {
         storedViewMode,
         storedIgnoreWs,
         storedWordWrap,
+        storedSidebarCollapsed,
+        storedOverviewViewMode,
       ] = await Promise.all([
         repoGroupList(),
         repoList(),
@@ -722,6 +743,8 @@ function MonoGitWorkspace() {
         kvGet(CHANGES_VIEW_MODE_KV_KEY).catch(() => null),
         kvGet(DIFF_IGNORE_WS_KV_KEY).catch(() => null),
         kvGet(DIFF_WORD_WRAP_KV_KEY).catch(() => null),
+        kvGet(SIDEBAR_COLLAPSED_KV_KEY).catch(() => null),
+        kvGet(OVERVIEW_VIEW_MODE_KV_KEY).catch(() => null),
       ])
       setGroups(groupItems)
       setRepos(list)
@@ -757,6 +780,16 @@ function MonoGitWorkspace() {
         } catch {
           // ignore storage errors
         }
+      }
+      if (storedSidebarCollapsed?.value !== undefined) {
+        const nextCollapsed = parseSidebarCollapsed(storedSidebarCollapsed.value)
+        setSidebarCollapsed(nextCollapsed)
+        writeLocalSidebarCollapsed(nextCollapsed)
+      }
+      if (storedOverviewViewMode?.value) {
+        const nextOverviewMode = parseOverviewViewMode(storedOverviewViewMode.value)
+        setOverviewViewMode(nextOverviewMode)
+        writeLocalOverviewViewMode(nextOverviewMode)
       }
       setRecentRepoIds((prev) => {
         const known = new Set(list.map((item) => item.id))
@@ -2131,11 +2164,36 @@ function MonoGitWorkspace() {
     [effectiveRepoPath, refreshAfterWorkingTreeMutation, t, toast],
   )
 
-  const { detected: externalTools, terminalPref } = useExternalTools()
+  const { detected: externalTools, editorPref, terminalPref } = useExternalTools()
+  const preferredEditor = useMemo(
+    () =>
+      resolvePreferredEditor(
+        externalTools.editors,
+        editorPref,
+        t('settings.externalTools.customOption'),
+        t('settings.externalTools.systemDefault'),
+      ),
+    [externalTools.editors, editorPref, t],
+  )
   const preferredTerminal = useMemo(
     () => resolvePreferredTerminal(externalTools.terminals, terminalPref),
     [externalTools.terminals, terminalPref],
   )
+
+  const handleToggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev
+      writeLocalSidebarCollapsed(next)
+      void kvSet(SIDEBAR_COLLAPSED_KV_KEY, next ? '1' : '0', true).catch(() => {})
+      return next
+    })
+  }, [])
+
+  const handleOverviewViewModeChange = useCallback((next: OverviewViewMode) => {
+    setOverviewViewMode(next)
+    writeLocalOverviewViewMode(next)
+    void kvSet(OVERVIEW_VIEW_MODE_KV_KEY, next, true).catch(() => {})
+  }, [])
 
   const handleOpenInEditor = useCallback(
     async (filePath: string, line?: number, toolId?: string) => {
@@ -5784,6 +5842,19 @@ function MonoGitWorkspace() {
       } else if (shortcuts.matches('viewWorktrees', event)) {
         selectView('worktrees')
       } else if (
+        shortcuts.matches('toggleSidebar', event) &&
+        !showOverview &&
+        !paletteOpen &&
+        !reflogOpen &&
+        !stashReview &&
+        !changesReview &&
+        !historyReview &&
+        !fileHistoryView &&
+        !compareSession
+      ) {
+        event.preventDefault()
+        handleToggleSidebarCollapsed()
+      } else if (
         shortcuts.matches('stashChanges', event) &&
         !showOverview &&
         !paletteOpen &&
@@ -5859,6 +5930,7 @@ function MonoGitWorkspace() {
     handleNewTab,
     handleOpenCloneDialog,
     handleOpenRepo,
+    handleToggleSidebarCollapsed,
     historyReview,
     loadBranches,
     loadRemotes,
@@ -6133,59 +6205,111 @@ function MonoGitWorkspace() {
     </div>
   ) : undefined
 
+  const topBarGroupClass =
+    'inline-flex h-8 items-stretch overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] divide-x divide-[var(--border-subtle)]'
+  const topBarSegmentClass =
+    'focus-ring focus-visible:ring-inset focus-visible:ring-offset-0 inline-flex h-full shrink-0 items-center justify-center gap-1.5 px-2 type-compact-medium text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer lg:px-2.5'
+
   const headerActions =
     activeRepo && syncContext ? (
       <>
-        <div className="flex items-center gap-1.5">
-          <Tooltip content={buildSyncTooltip('fetch', syncContext, t)} side="bottom">
-            <Button
-              variant="secondary"
-              size="sm"
+        <div className={topBarGroupClass}>
+          <Tooltip content={buildSyncTooltip('fetch', syncContext, t)} side="bottom" className="h-full">
+            <button
+              type="button"
               aria-label={t('topbar.fetch')}
-              isLoading={syncingAction === 'fetch'}
-              disabled={syncingAction !== null}
-              leftIcon={<Download className="h-3.5 w-3.5" strokeWidth={1.65} />}
-              onClick={() => setPendingSyncAction('fetch')}
-              className="w-8 gap-0 px-0 lg:w-auto lg:gap-1.5 lg:px-3"
-            >
-              <span className="hidden lg:inline">{t('topbar.fetch')}</span>
-            </Button>
-          </Tooltip>
-
-          <Tooltip content={buildSyncTooltip('pull', syncContext, t)} side="bottom">
-            <Button
-              variant="secondary"
-              size="sm"
-              aria-label={t('topbar.pull')}
-              isLoading={syncingAction === 'pull'}
-              disabled={syncingAction !== null}
-              leftIcon={<ArrowDown className="h-3.5 w-3.5" strokeWidth={1.65} />}
-              onClick={() => setPendingSyncAction('pull')}
-              className="w-8 gap-0 px-0 lg:w-auto lg:gap-1.5 lg:px-3"
-            >
-              <span className="hidden lg:inline">{t('topbar.pull')}</span>
-            </Button>
-          </Tooltip>
-
-          <Tooltip content={buildSyncTooltip('push', syncContext, t)} side="bottom">
-            <Button
-              variant="secondary"
-              size="sm"
-              aria-label={t('topbar.push')}
-              isLoading={syncingAction === 'push'}
-              disabled={syncingAction !== null}
-              leftIcon={<ArrowUp className="h-3.5 w-3.5" strokeWidth={1.65} />}
+              aria-busy={syncingAction === 'fetch' || undefined}
+              disabled={syncingAction !== null && syncingAction !== 'fetch'}
               onClick={() => {
+                if (syncingAction !== null) return
+                setPendingSyncAction('fetch')
+              }}
+              className={cn(
+                topBarSegmentClass,
+                syncingAction === 'fetch' && 'text-[var(--text-primary)]',
+              )}
+            >
+              {syncingAction === 'fetch' ? (
+                <Loader2
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none"
+                  strokeWidth={1.65}
+                />
+              ) : (
+                <Download aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
+              )}
+              <span className="hidden lg:inline">{t('topbar.fetch')}</span>
+            </button>
+          </Tooltip>
+
+          <Tooltip content={buildSyncTooltip('pull', syncContext, t)} side="bottom" className="h-full">
+            <button
+              type="button"
+              aria-label={t('topbar.pull')}
+              aria-busy={syncingAction === 'pull' || undefined}
+              disabled={syncingAction !== null && syncingAction !== 'pull'}
+              onClick={() => {
+                if (syncingAction !== null) return
+                setPendingSyncAction('pull')
+              }}
+              className={cn(
+                topBarSegmentClass,
+                syncingAction === 'pull' && 'text-[var(--text-primary)]',
+              )}
+            >
+              {syncingAction === 'pull' ? (
+                <Loader2
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none"
+                  strokeWidth={1.65}
+                />
+              ) : (
+                <ArrowDown aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
+              )}
+              <span className="hidden lg:inline">{t('topbar.pull')}</span>
+              {(status?.behind ?? 0) > 0 && (
+                <span className="type-meta-mono font-semibold text-[var(--warning)]">
+                  ↓{status?.behind}
+                </span>
+              )}
+            </button>
+          </Tooltip>
+
+          <Tooltip content={buildSyncTooltip('push', syncContext, t)} side="bottom" className="h-full">
+            <button
+              type="button"
+              aria-label={t('topbar.push')}
+              aria-busy={syncingAction === 'push' || undefined}
+              disabled={syncingAction !== null && syncingAction !== 'push'}
+              onClick={() => {
+                if (syncingAction !== null) return
                 if (effectiveRepoPath) {
                   void loadBranches(effectiveRepoPath, true)
                   void loadTags(effectiveRepoPath, true)
                 }
                 setPendingSyncAction('push')
               }}
-              className="w-8 gap-0 px-0 lg:w-auto lg:gap-1.5 lg:px-3"
+              className={cn(
+                topBarSegmentClass,
+                syncingAction === 'push' && 'text-[var(--text-primary)]',
+              )}
             >
+              {syncingAction === 'push' ? (
+                <Loader2
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none"
+                  strokeWidth={1.65}
+                />
+              ) : (
+                <ArrowUp aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
+              )}
               <span className="hidden lg:inline">{t('topbar.push')}</span>
-            </Button>
+              {(status?.ahead ?? 0) > 0 && (
+                <span className="type-meta-mono font-semibold text-[var(--info)]">
+                  ↑{status?.ahead}
+                </span>
+              )}
+            </button>
           </Tooltip>
 
           <Tooltip
@@ -6197,13 +6321,16 @@ function MonoGitWorkspace() {
                   : t('topbar.mergeTooltip', { branch: syncContext.branch || 'HEAD' })
             }
             side="bottom"
+            className="h-full"
           >
-            <Button
-              variant="secondary"
-              size="sm"
+            <button
+              type="button"
               aria-label={t('topbar.merge')}
-              disabled={mutating || syncingAction !== null || (Boolean(status?.isDetached) && !hasInProgressOp)}
-              leftIcon={<GitMerge className="h-3.5 w-3.5" strokeWidth={1.65} />}
+              disabled={
+                mutating ||
+                syncingAction !== null ||
+                (Boolean(status?.isDetached) && !hasInProgressOp)
+              }
               onClick={() => {
                 if (hasInProgressOp) {
                   setHistoryReview(null)
@@ -6216,45 +6343,70 @@ function MonoGitWorkspace() {
                 }
                 openMergeDialog(null)
               }}
-              className={
-                hasInProgressOp
-                  ? 'w-8 gap-0 border-[var(--warning-border)] bg-[var(--warning-soft)] px-0 text-[var(--warning)] hover:border-[var(--warning-border)] hover:bg-[var(--warning-soft)] lg:w-auto lg:gap-1.5 lg:px-3'
-                  : 'w-8 gap-0 px-0 lg:w-auto lg:gap-1.5 lg:px-3'
-              }
+              className={cn(
+                topBarSegmentClass,
+                hasInProgressOp &&
+                  'bg-[var(--warning-soft)] text-[var(--warning)] hover:bg-[var(--warning-soft)] hover:text-[var(--warning)]',
+              )}
             >
+              <GitMerge aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
               <span className="hidden lg:inline">{t('topbar.merge')}</span>
-            </Button>
+            </button>
           </Tooltip>
         </div>
 
         {effectiveRepoPath && (
-          <div className="flex items-center gap-1.5">
+          <div className={topBarGroupClass}>
             <Tooltip
               content={t('externalTools.openRepoInTerminal', {
                 terminal: preferredTerminal.name,
               })}
               side="bottom"
+              className="h-full"
             >
-              <Button
-                variant="secondary"
-                size="icon-sm"
+              <button
+                type="button"
                 aria-label={t('externalTools.openRepoInTerminal', {
                   terminal: preferredTerminal.name,
                 })}
                 onClick={() => void handleOpenInTerminal(effectiveRepoPath)}
+                className={topBarSegmentClass}
               >
-                <Terminal className="h-3.5 w-3.5" strokeWidth={1.65} />
-              </Button>
+                <Terminal aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
+                <span className="hidden lg:inline">{t('topbar.terminalShort')}</span>
+              </button>
             </Tooltip>
-            <Tooltip content={t('topbar.revealInFinder')} side="bottom">
-              <Button
-                variant="secondary"
-                size="icon-sm"
+
+            <Tooltip content={t('topbar.revealInFinder')} side="bottom" className="h-full">
+              <button
+                type="button"
                 aria-label={t('topbar.revealInFinder')}
                 onClick={() => void handleRevealPath(effectiveRepoPath)}
+                className={topBarSegmentClass}
               >
-                <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
-              </Button>
+                <FolderOpen aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
+                <span className="hidden lg:inline">{t('topbar.finderShort')}</span>
+              </button>
+            </Tooltip>
+
+            <Tooltip
+              content={t('externalTools.openRepoInEditor', {
+                editor: preferredEditor.name,
+              })}
+              side="bottom"
+              className="h-full"
+            >
+              <button
+                type="button"
+                aria-label={t('externalTools.openRepoInEditor', {
+                  editor: preferredEditor.name,
+                })}
+                onClick={() => void handleOpenInEditor(effectiveRepoPath)}
+                className={topBarSegmentClass}
+              >
+                <Code2 aria-hidden="true" className="h-3.5 w-3.5" strokeWidth={1.65} />
+                <span className="hidden lg:inline">{t('topbar.editorShort')}</span>
+              </button>
             </Tooltip>
           </div>
         )}
@@ -6387,6 +6539,14 @@ function MonoGitWorkspace() {
         keywords: ['overview', 'repos', 'home', '总览'],
         shortcut: shortcuts.format('openOverview') ?? undefined,
         onExecute: handleShowOverview,
+      },
+      {
+        id: 'toggle-sidebar',
+        title: t('commandPalette.action.toggleSidebar'),
+        keywords: ['sidebar', 'collapse', 'expand', 'rail', '侧边栏', '折叠'],
+        shortcut: shortcuts.format('toggleSidebar') ?? undefined,
+        disabled: showOverview || !activeRepo,
+        onExecute: handleToggleSidebarCollapsed,
       },
       {
         id: 'open-reflog',
@@ -6604,6 +6764,7 @@ function MonoGitWorkspace() {
       },
     ]
   }, [
+    activeRepo,
     activeRepoChangeCount,
     activeRepoId,
     allRepoPaths,
@@ -6622,6 +6783,7 @@ function MonoGitWorkspace() {
     handleOpenRepoGitConfigFor,
     handleRevealPath,
     handleShowOverview,
+    handleToggleSidebarCollapsed,
     hasInProgressOp,
     loadActiveRepoGitConfig,
     loadBranches,
@@ -6672,6 +6834,8 @@ function MonoGitWorkspace() {
             openRepoIds={tabs.openIds}
             focusSearchToken={focusSearchToken}
             fetchingAll={fetchingAll}
+            viewMode={overviewViewMode}
+            onViewModeChange={handleOverviewViewModeChange}
             onOpenRepo={handleOpenRepoTab}
             onAddRepo={(groupId) => void handleOpenRepo(groupId, { openTab: false })}
             onCloneRepo={handleOpenCloneDialog}
@@ -6706,6 +6870,14 @@ function MonoGitWorkspace() {
           isDetached: Boolean(status?.isDetached),
           activeWorktreePath: effectiveRepoPath,
           focusedBranchKey: activeView === 'history' ? focusedBranchKey : null,
+          collapsed: sidebarCollapsed,
+          onToggleCollapse: handleToggleSidebarCollapsed,
+          repoName: activeRepo?.name ?? null,
+          branchLabel,
+          loadingBranches,
+          mutating,
+          onOpenBranchPopover: () => effectiveRepoPath && void loadBranches(effectiveRepoPath),
+          onCreateBranchQuick: (name) => handleCreateBranch(name),
           onSelectView: (view) => {
             setCompareSession(null)
             setActiveView(view)
@@ -6730,8 +6902,6 @@ function MonoGitWorkspace() {
         pageTitle={pageTitle}
         branchLabel={branchLabel}
         branchSlot={branchSlot}
-        ahead={status?.ahead}
-        behind={status?.behind}
         headerActions={headerActions}
         dedicatedView={
           (activeView === 'history' || reflogOpen) &&

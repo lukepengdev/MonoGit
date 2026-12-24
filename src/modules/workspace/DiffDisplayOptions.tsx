@@ -77,11 +77,13 @@ export function DiffDisplayOptionsPopover({
   wordWrap,
   onIgnoreWhitespaceChange,
   onWordWrapChange,
+  buttonClassName,
 }: {
   ignoreWhitespace: boolean
   wordWrap: boolean
   onIgnoreWhitespaceChange: (next: boolean) => void
   onWordWrapChange: (next: boolean) => void
+  buttonClassName?: string
 }) {
   const { t } = useI18n()
   const reducedMotion = useReducedMotion()
@@ -151,7 +153,7 @@ export function DiffDisplayOptionsPopover({
           aria-expanded={open}
           aria-label={t('diff.displayOptions.ariaLabel')}
           onClick={() => setOpen((prev) => !prev)}
-          className="relative"
+          className={cn('relative', buttonClassName)}
         >
           <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
           {activeCount > 0 && (

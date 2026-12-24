@@ -190,4 +190,4 @@ export function useFloatingPopover({
   return position
 }
 
-export type { PopoverPositionResult } from './popover-core'
+export type { PopoverAlign, PopoverPositionResult, PopoverSide } from './popover-core'

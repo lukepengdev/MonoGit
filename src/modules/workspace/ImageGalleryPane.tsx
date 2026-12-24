@@ -136,8 +136,8 @@ export function ImageGalleryPane({
   const activeKey = activeFile ? fileKey(activeFile) : null
 
   return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)] px-4 pb-4 sm:px-5 sm:pb-5">
-      <div className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 px-1 py-2">
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)]">
+      <div className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
         <div className="flex min-w-0 items-center gap-2">
           <span className="type-compact-medium truncate text-[var(--text-primary)]">
             {t('workspace.gallery.title')}
@@ -146,9 +146,10 @@ export function ImageGalleryPane({
             {files.length}
           </CapsuleBadge>
         </div>
-        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+        <div className="flex min-w-0 max-w-full items-center gap-2">
           <div className="max-w-full overflow-x-auto scrollbar-hidden">
             <SegmentedControl
+              size="sm"
               ariaLabel={t('workspace.gallery.filterAria')}
               value={filter}
               onChange={setFilter}
@@ -160,10 +161,11 @@ export function ImageGalleryPane({
               ]}
             />
           </div>
-          <CanvasBackgroundSwitch value={background} onChange={setBackground} />
+          <CanvasBackgroundSwitch size="sm" value={background} onChange={setBackground} />
         </div>
       </div>
 
+      <div className="flex min-h-0 flex-1 flex-col p-4">
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3 sm:p-4">
           {rows.length === 0 ? (
@@ -257,6 +259,7 @@ export function ImageGalleryPane({
             </div>
           )}
         </div>
+      </div>
       </div>
     </section>
   )

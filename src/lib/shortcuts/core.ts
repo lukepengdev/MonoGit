@@ -20,6 +20,7 @@ export type ShortcutId =
   | 'quickSwitchRepo'
   | 'openCommandPalette'
   | 'openOverview'
+  | 'toggleSidebar'
   | 'openRepo'
   | 'cloneRepo'
   | 'refresh'
@@ -116,6 +117,14 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     requireModifier: true,
     defaultBinding: { mod: true, key: 'T' },
     labelKey: 'shortcuts.action.openOverview',
+  },
+  {
+    id: 'toggleSidebar',
+    group: 'navigation',
+    scope: 'global',
+    requireModifier: true,
+    defaultBinding: { mod: true, key: '\\' },
+    labelKey: 'shortcuts.action.toggleSidebar',
   },
   {
     id: 'openRepo',

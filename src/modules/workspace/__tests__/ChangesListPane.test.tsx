@@ -452,16 +452,20 @@ describe('ChangesListPane', () => {
   }
 
   function findSummaryBar() {
-    const divs = Array.from(container.querySelectorAll('div')) as HTMLDivElement[]
-    return divs.find((div) => {
-      const label = div.getAttribute('aria-label') ?? ''
+    const spans = Array.from(container.querySelectorAll('span')) as HTMLElement[]
+    return spans.find((el) => {
+      const label = el.getAttribute('aria-label') ?? ''
       return label.includes('新增') || label.includes('additions')
     })
   }
 
-  it('omits summary bar when workspace is clean', () => {
+  it('omits summary bar and zero count badge when workspace is clean', () => {
     renderPane({ status: makeStatus({ staged: [], unstaged: [] }) })
     expect(findSummaryBar()).toBeUndefined()
+    const zeroCountBadges = Array.from(container.querySelectorAll('span')).filter(
+      (el) => el.textContent?.trim() === '0',
+    )
+    expect(zeroCountBadges).toHaveLength(0)
     expect(container.textContent).toContain('暂无未提交变更')
   })
 

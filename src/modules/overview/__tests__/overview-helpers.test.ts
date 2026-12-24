@@ -6,6 +6,7 @@ import {
   matchOverviewQuery,
   matchesOverviewFilter,
   mergeLiveStatus,
+  parseOverviewViewMode,
 } from '../overview-helpers'
 
 function repo(id: string, name: string, path = `/work/${name}`): RepoRecord {
@@ -106,5 +107,14 @@ describe('overview-helpers', () => {
     expect(matchOverviewQuery(repo('1', 'MonoGit', '/Users/me/Documents/MonoGit'), 'documents')).toEqual([])
     expect(matchOverviewQuery(repo('1', 'MonoGit'), 'xyz')).toBeNull()
     expect(matchOverviewQuery(repo('1', 'MonoGit'), '  ')).toEqual([])
+  })
+
+  it('defaults overview view mode to large and accepts compact/list', () => {
+    expect(parseOverviewViewMode(undefined)).toBe('large')
+    expect(parseOverviewViewMode(null)).toBe('large')
+    expect(parseOverviewViewMode('invalid')).toBe('large')
+    expect(parseOverviewViewMode('large')).toBe('large')
+    expect(parseOverviewViewMode('compact')).toBe('compact')
+    expect(parseOverviewViewMode('list')).toBe('list')
   })
 })

@@ -950,9 +950,9 @@ export function HistoryView({
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       {/* 左宽栏：高可读时间轴 */}
       <section className="flex min-h-[220px] min-w-0 flex-1 flex-col bg-[var(--bg)] md:min-h-0">
-        {/* 52px 搜索（前置维度下拉）、高级筛选、分支范围开关与刷新 */}
-        <div className="flex h-[52px] shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] px-4">
-          <div className="flex h-8 min-w-[180px] flex-1 max-w-[440px] items-center overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] focus-within:border-[var(--border-hover)]">
+        {/* 44px 搜索（前置维度下拉）、高级筛选、分支范围开关与刷新 */}
+        <div className="flex h-[44px] shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] px-4">
+          <div className="flex h-7 min-w-[180px] flex-1 max-w-[440px] items-center overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] focus-within:border-[var(--border-hover)]">
             {isBackendSearch && (
               <button
                 ref={modeTriggerRef}
@@ -1068,7 +1068,7 @@ export function HistoryView({
               aria-expanded={filterPopoverOpen}
               onClick={() => setFilterPopoverOpen((prev) => !prev)}
               className={cn(
-                'type-meta focus-ring inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 cursor-pointer transition-[color,background-color,border-color] duration-150',
+                'type-meta focus-ring inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 cursor-pointer transition-[color,background-color,border-color] duration-150',
                 advancedFilterCount > 0 || filterPopoverOpen
                   ? 'border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)]'
                   : 'border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
@@ -1538,11 +1538,107 @@ export function HistoryView({
         </div>
       </section>
 
-      {/* 右窄栏（344px）：提交说明检查器 + 点击进入专职 Diff 审阅的文件清单 */}
+      {/* 右窄栏（344px）：44px 齐平检查器头 + 16px 边距内容区 */}
       <aside
         data-selected-commit={selectedCommit?.hash}
-        className="flex h-[320px] w-full shrink-0 flex-col gap-3 border-t border-[var(--border)] bg-[var(--bg)] p-3.5 md:h-auto md:w-[312px] md:border-l md:border-t-0 lg:w-[344px]"
+        className="flex h-[320px] w-full shrink-0 flex-col border-t border-[var(--border-subtle)] bg-[var(--bg)] md:h-auto md:w-[312px] md:border-l md:border-t-0 lg:w-[344px]"
       >
+        <div className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
+          {selectedCommit && !comparePair ? (() => {
+            const detailMatched = loadedDetail?.key === `${repoPath ?? ''}:${selectedCommit.hash}`
+            const sigStatus = detailMatched
+              ? loadedDetail.detail.signatureStatus
+              : selectedCommit.signatureStatus
+            const sigSigner = detailMatched
+              ? loadedDetail.detail.signatureSigner
+              : selectedCommit.signatureSigner
+            const sigKey = detailMatched
+              ? loadedDetail.detail.signatureKey
+              : selectedCommit.signatureKey
+            const commitWebLink =
+              remotes.length > 0
+                ? buildCommitWebLink(
+                    resolveRemoteForCommit(selectedCommit, remotes),
+                    selectedCommit.hash,
+                  )
+                : null
+
+            return (
+              <>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Tooltip content={t('workspace.history.copyHash')} side="bottom">
+                    <button
+                      type="button"
+                      aria-label={t('workspace.history.copyHash')}
+                      onClick={() => {
+                        onCopyHash(selectedCommit.hash)
+                        setCopiedHash(true)
+                        if (copiedTimerRef.current !== null) {
+                          window.clearTimeout(copiedTimerRef.current)
+                        }
+                        copiedTimerRef.current = window.setTimeout(() => {
+                          copiedTimerRef.current = null
+                          setCopiedHash(false)
+                        }, 1400)
+                      }}
+                      className="focus-ring type-meta-mono inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 font-medium text-[var(--text-primary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] cursor-pointer"
+                    >
+                      <span>{selectedCommit.shortHash}</span>
+                      {copiedHash ? (
+                        <Check className="h-3 w-3 text-[var(--success)]" strokeWidth={1.75} />
+                      ) : (
+                        <Copy className="h-3 w-3 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                      )}
+                    </button>
+                  </Tooltip>
+
+                  <CommitSignatureBadge
+                    signatureStatus={sigStatus}
+                    signatureSigner={sigSigner}
+                    signatureKey={sigKey}
+                  />
+
+                  {commitWebLink && onOpenCommitInBrowser && (
+                    <Tooltip
+                      content={t('hosting.viewCommit', {
+                        provider: commitWebLink.provider.label,
+                      })}
+                      side="bottom"
+                    >
+                      <button
+                        type="button"
+                        aria-label={t('hosting.viewCommit', {
+                          provider: commitWebLink.provider.label,
+                        })}
+                        onClick={() => onOpenCommitInBrowser(commitWebLink.url)}
+                        className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <ExternalLink className="h-3 w-3" strokeWidth={1.65} />
+                      </button>
+                    </Tooltip>
+                  )}
+                </div>
+
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={commitFiles.length === 0}
+                  className="h-7 shrink-0 px-2.5 type-meta"
+                  leftIcon={<Maximize2 className="h-3 w-3" strokeWidth={1.65} />}
+                  onClick={() => onOpenReview('all', 0)}
+                >
+                  {t('workspace.history.reviewAllAction')}
+                </Button>
+              </>
+            )
+          })() : (
+            <span className="type-eyebrow text-[var(--text-quaternary)]">
+              {comparePair ? 'COMMIT COMPARE' : commits.length === 0 ? 'HISTORY' : 'COMMIT INSPECTOR'}
+            </span>
+          )}
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
         {!selectedCommit ? (
           <div className="flex min-h-0 flex-1 items-center justify-center rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)] p-5">
             {loading && commits.length === 0 ? (
@@ -1636,144 +1732,56 @@ export function HistoryView({
           <>
             {/* 顶部提交信息卡 */}
             <div className="shrink-0 rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)] p-4">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {sortCommitRefsForDisplay(selectedCommit.refs).map((refItem) => {
-                  const matchedBranch = findBranchForRef(refItem)
-                  const matchedTag = findTagForRef(refItem, selectedCommit)
-                  const canOpenTagMenu = Boolean(matchedTag && onOpenTagMenu)
-                  return (
-                    <CommitRefPill
-                      key={`insp-${refItem.kind}:${refItem.name}`}
-                      refItem={refItem}
-                      title={matchedTag ? formatTagTooltip(matchedTag) : undefined}
-                      interactive={Boolean(matchedBranch || canOpenTagMenu)}
-                      onContextMenu={
-                        matchedBranch
-                          ? (event) => {
-                              event.preventDefault()
-                              event.stopPropagation()
-                              onOpenBranchMenu(
-                                matchedBranch,
-                                event.clientX,
-                                event.clientY,
-                                event.currentTarget,
-                              )
-                            }
-                          : matchedTag && onOpenTagMenu
+              {(selectedCommit.refs.length > 0 || selectedCommit.parents.length > 1) && (
+                <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
+                  {sortCommitRefsForDisplay(selectedCommit.refs).map((refItem) => {
+                    const matchedBranch = findBranchForRef(refItem)
+                    const matchedTag = findTagForRef(refItem, selectedCommit)
+                    const canOpenTagMenu = Boolean(matchedTag && onOpenTagMenu)
+                    return (
+                      <CommitRefPill
+                        key={`insp-${refItem.kind}:${refItem.name}`}
+                        refItem={refItem}
+                        title={matchedTag ? formatTagTooltip(matchedTag) : undefined}
+                        interactive={Boolean(matchedBranch || canOpenTagMenu)}
+                        onContextMenu={
+                          matchedBranch
                             ? (event) => {
                                 event.preventDefault()
                                 event.stopPropagation()
-                                onOpenTagMenu(
-                                  matchedTag,
+                                onOpenBranchMenu(
+                                  matchedBranch,
                                   event.clientX,
                                   event.clientY,
                                   event.currentTarget,
                                 )
                               }
-                            : undefined
-                      }
-                    />
-                  )
-                })}
+                            : matchedTag && onOpenTagMenu
+                              ? (event) => {
+                                  event.preventDefault()
+                                  event.stopPropagation()
+                                  onOpenTagMenu(
+                                    matchedTag,
+                                    event.clientX,
+                                    event.clientY,
+                                    event.currentTarget,
+                                  )
+                                }
+                              : undefined
+                        }
+                      />
+                    )
+                  })}
 
-                {selectedCommit.parents.length > 1 && (
-                  <span className="type-badge inline-flex h-5 items-center rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface)] px-2 text-[var(--text-secondary)]">
-                    {t('workspace.history.mergeCommit')}
-                  </span>
-                )}
+                  {selectedCommit.parents.length > 1 && (
+                    <span className="type-badge inline-flex h-5 items-center rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface)] px-2 text-[var(--text-secondary)]">
+                      {t('workspace.history.mergeCommit')}
+                    </span>
+                  )}
+                </div>
+              )}
 
-                <CommitSignatureBadge
-                  signatureStatus={
-                    loadedDetail?.key === `${repoPath ?? ''}:${selectedCommit.hash}`
-                      ? loadedDetail.detail.signatureStatus
-                      : selectedCommit.signatureStatus
-                  }
-                  signatureSigner={
-                    loadedDetail?.key === `${repoPath ?? ''}:${selectedCommit.hash}`
-                      ? loadedDetail.detail.signatureSigner
-                      : selectedCommit.signatureSigner
-                  }
-                  signatureKey={
-                    loadedDetail?.key === `${repoPath ?? ''}:${selectedCommit.hash}`
-                      ? loadedDetail.detail.signatureKey
-                      : selectedCommit.signatureKey
-                  }
-                />
-
-                {(() => {
-                  const activeSigStatus =
-                    loadedDetail?.key === `${repoPath ?? ''}:${selectedCommit.hash}`
-                      ? loadedDetail.detail.signatureStatus
-                      : selectedCommit.signatureStatus
-                  const hasLeadingBadges =
-                    selectedCommit.refs.length > 0 ||
-                    selectedCommit.parents.length > 1 ||
-                    Boolean(activeSigStatus)
-                  const commitWebLink =
-                    remotes.length > 0
-                      ? buildCommitWebLink(
-                          resolveRemoteForCommit(selectedCommit, remotes),
-                          selectedCommit.hash,
-                        )
-                      : null
-
-                  return (
-                    <>
-                      <Tooltip
-                        content={t('workspace.history.copyHash')}
-                        side="bottom"
-                        className={hasLeadingBadges ? 'ml-auto' : undefined}
-                      >
-                        <button
-                          type="button"
-                          aria-label={t('workspace.history.copyHash')}
-                          onClick={() => {
-                            onCopyHash(selectedCommit.hash)
-                            setCopiedHash(true)
-                            if (copiedTimerRef.current !== null) {
-                              window.clearTimeout(copiedTimerRef.current)
-                            }
-                            copiedTimerRef.current = window.setTimeout(() => {
-                              copiedTimerRef.current = null
-                              setCopiedHash(false)
-                            }, 1400)
-                          }}
-                          className="focus-ring type-meta-mono inline-flex items-center gap-1 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                        >
-                          <span>{selectedCommit.shortHash}</span>
-                          {copiedHash ? (
-                            <Check className="h-3 w-3 text-[var(--success)]" strokeWidth={1.75} />
-                          ) : (
-                            <Copy className="h-3 w-3" strokeWidth={1.65} />
-                          )}
-                        </button>
-                      </Tooltip>
-
-                      {commitWebLink && onOpenCommitInBrowser && (
-                        <Tooltip
-                          content={t('hosting.viewCommit', {
-                            provider: commitWebLink.provider.label,
-                          })}
-                          side="bottom"
-                        >
-                          <button
-                            type="button"
-                            aria-label={t('hosting.viewCommit', {
-                              provider: commitWebLink.provider.label,
-                            })}
-                            onClick={() => onOpenCommitInBrowser(commitWebLink.url)}
-                            className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                          >
-                            <ExternalLink className="h-3 w-3" strokeWidth={1.65} />
-                          </button>
-                        </Tooltip>
-                      )}
-                    </>
-                  )
-                })()}
-              </div>
-
-              <h2 className="type-panel-title mt-2.5 text-[var(--text-primary)] [overflow-wrap:anywhere]">
+              <h2 className="type-panel-title text-[var(--text-primary)] [overflow-wrap:anywhere]">
                 {selectedCommit.subject}
               </h2>
 
@@ -1955,13 +1963,13 @@ export function HistoryView({
 
             {/* 底部改动文件清单卡（点击即进专职审阅） */}
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
-              <div className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
                 <span className="type-compact-medium text-[var(--text-primary)]">
                   {t('review.filesSummary', { count: commitFiles.length })}
                 </span>
 
                 {totalDelta > 0 && (
-                  <>
+                  <div className="flex items-center gap-2">
                     <span className="type-meta-mono flex items-center gap-1 tabular-nums">
                       <span className="text-[var(--success)]">+{selectedStats.additions}</span>
                       <span className="text-[var(--danger)]">−{selectedStats.deletions}</span>
@@ -1983,19 +1991,8 @@ export function HistoryView({
                         />
                       )}
                     </span>
-                  </>
+                  </div>
                 )}
-
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={commitFiles.length === 0}
-                  className="ml-auto h-7 px-2.5 type-meta"
-                  leftIcon={<Maximize2 className="h-3 w-3" strokeWidth={1.65} />}
-                  onClick={() => onOpenReview('all', 0)}
-                >
-                  {t('workspace.history.reviewAllAction')}
-                </Button>
               </div>
 
               <div
@@ -2182,6 +2179,7 @@ export function HistoryView({
             </div>
           </>
         )}
+        </div>
       </aside>
       {/* 检索维度下拉浮层（Portaled，MW-I3 / MW-T4） */}
       {typeof document !== 'undefined' &&

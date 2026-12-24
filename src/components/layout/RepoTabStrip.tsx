@@ -522,7 +522,7 @@ export function RepoTabStrip({
     <div
       ref={stripRef}
       data-tauri-drag-region
-      className="relative flex h-[var(--tabbar-height)] shrink-0 items-center gap-0.5 border-b border-[var(--border)] bg-[var(--surface-raised)] pr-2.5"
+      className="relative flex h-[var(--tabbar-height)] shrink-0 items-center gap-0.5 border-b border-[var(--border)] bg-[var(--surface-raised)] pr-4"
       style={{ paddingLeft: desktopRuntime ? 'var(--traffic-light-safe-width)' : '12px' }}
     >
       <Tooltip

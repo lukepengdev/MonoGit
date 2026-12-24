@@ -104,7 +104,7 @@ describe('Sidebar stash list rendering and interaction', () => {
     capturedStashItems.length = 0
   })
 
-  it('renders empty state and disables create button when working tree is clean', () => {
+  it('hides stashes section when empty and keeps quick-create menu entry in footer', () => {
     const html = renderToStaticMarkup(
       createElement(
         I18nProvider,
@@ -120,10 +120,8 @@ describe('Sidebar stash list rendering and interaction', () => {
       ),
     )
 
-    expect(html).toContain('储藏')
-    expect(html).toContain('暂无储藏记录')
-    expect(html).toContain('aria-label="储藏当前更改"')
-    expect(html).toContain('disabled=""')
+    expect(html).not.toContain('暂无储藏记录')
+    expect(html).toContain('aria-label="新建分支、储藏、标签或远端"')
     expect(capturedStashItems).toHaveLength(0)
   })
 

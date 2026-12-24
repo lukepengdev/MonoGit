@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { useVirtualizer } from '@tanstack/react-virtual'
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
   Archive,
   Check,
@@ -11,6 +13,7 @@ import {
   GitCommitHorizontal,
   History,
   Maximize2,
+  MoreHorizontal,
   Search,
   UserCheck,
 } from 'lucide-react'
@@ -21,9 +24,11 @@ import {
   Eyebrow,
   Tooltip,
   hasOpenDialog,
+  useFloatingPopover,
 } from '@/components/ui'
 import { resolvePreferredEditor, useExternalTools } from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
+import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import type { ConflictResolution, DiffHunk, FileDiff, StatusFile } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
@@ -138,6 +143,202 @@ function renderMonoSegment(template: string, token: string, value: string): Reac
       {template.slice(0, idx)}
       <span className="font-mono text-[var(--text-secondary)]">{value}</span>
       {template.slice(idx + token.length)}
+    </>
+  )
+}
+
+const FILE_ACTION_MENU_ITEM_CLASS =
+  'type-compact focus-ring flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40'
+
+function MoreFileActionsPopover({
+  showHistoryAndBlame,
+  showCopyDiff,
+  onOpenHistory,
+  onOpenBlame,
+  onCopyFileDiff,
+  onCopyPath,
+  onRevealPath,
+}: {
+  showHistoryAndBlame: boolean
+  showCopyDiff: boolean
+  onOpenHistory?: () => void
+  onOpenBlame?: () => void
+  onCopyFileDiff?: () => void
+  onCopyPath: () => void
+  onRevealPath: () => void
+}) {
+  const { t } = useI18n()
+  const reducedMotion = useReducedMotion()
+  const [open, setOpen] = useState(false)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  const handleClose = useCallback((restoreFocus: boolean) => {
+    setOpen(false)
+    if (restoreFocus) {
+      triggerRef.current?.focus()
+    }
+  }, [])
+
+  const position = useFloatingPopover({
+    open,
+    onClose: handleClose,
+    triggerRef,
+    panelRef,
+    align: 'end',
+    preferredSide: 'bottom',
+    sideOffset: 6,
+    preferredWidth: 212,
+    estimatedHeight: 196,
+  })
+
+  useEffect(() => {
+    if (!open) return
+    const timer = window.setTimeout(() => {
+      panelRef.current
+        ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')
+        ?.focus()
+    }, 0)
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      const panel = panelRef.current
+      if (!panel) return
+      const items = Array.from(
+        panel.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'),
+      )
+      if (items.length === 0) return
+      const idx = items.indexOf(document.activeElement as HTMLButtonElement)
+      if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        items[(idx + 1) % items.length]?.focus()
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault()
+        items[(idx - 1 + items.length) % items.length]?.focus()
+      } else if (event.key === 'Home') {
+        event.preventDefault()
+        items[0]?.focus()
+      } else if (event.key === 'End') {
+        event.preventDefault()
+        items[items.length - 1]?.focus()
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  const runAction = (fn: () => void) => {
+    setOpen(false)
+    fn()
+  }
+
+  return (
+    <>
+      <Tooltip content={t('diff.moreFileActions')} side="bottom">
+        <Button
+          ref={triggerRef}
+          variant={open ? 'secondary' : 'ghost'}
+          size="icon-sm"
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-label={t('diff.moreFileActions')}
+          onClick={() => setOpen((prev) => !prev)}
+          className="h-7 w-7"
+        >
+          <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
+        </Button>
+      </Tooltip>
+
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AnimatePresence>
+            {open && (
+              <motion.div
+                ref={panelRef}
+                role="menu"
+                aria-label={t('diff.moreFileActions')}
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: -4 }}
+                animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0 }}
+                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: -4 }}
+                transition={
+                  reducedMotion
+                    ? motionTransitions.reduced
+                    : motionTransitions.springSnappy
+                }
+                style={{
+                  position: 'fixed',
+                  top: `${position?.top ?? 0}px`,
+                  left: `${position?.left ?? 0}px`,
+                  width: `${position?.width ?? 212}px`,
+                  maxWidth: position?.maxWidth,
+                  maxHeight: position?.maxHeight,
+                  transformOrigin: position?.transformOrigin ?? '100% 0%',
+                  visibility: position ? 'visible' : 'hidden',
+                }}
+                className="z-[75] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
+              >
+                {showHistoryAndBlame && onOpenHistory && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => runAction(onOpenHistory)}
+                    className={FILE_ACTION_MENU_ITEM_CLASS}
+                  >
+                    <History aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                    <span className="truncate">{t('workspace.diff.fileHistoryAction')}</span>
+                  </button>
+                )}
+                {showHistoryAndBlame && onOpenBlame && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => runAction(onOpenBlame)}
+                    className={FILE_ACTION_MENU_ITEM_CLASS}
+                  >
+                    <UserCheck aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                    <span className="truncate">{t('workspace.diff.fileBlameAction')}</span>
+                  </button>
+                )}
+                {showCopyDiff && onCopyFileDiff && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => runAction(onCopyFileDiff)}
+                    className={FILE_ACTION_MENU_ITEM_CLASS}
+                  >
+                    <ClipboardCopy aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                    <span className="truncate">{t('patch.copyFileDiff')}</span>
+                  </button>
+                )}
+                {(showHistoryAndBlame || showCopyDiff) && (
+                  <div className="my-1 border-t border-[var(--border-subtle)]" />
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => runAction(onCopyPath)}
+                  className={FILE_ACTION_MENU_ITEM_CLASS}
+                >
+                  <Copy aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                  <span className="truncate">{t('topbar.copyPath')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => runAction(onRevealPath)}
+                  className={FILE_ACTION_MENU_ITEM_CLASS}
+                >
+                  <FolderOpen aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                  <span className="truncate">{t('topbar.revealInFinder')}</span>
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )}
     </>
   )
 }
@@ -503,11 +704,11 @@ export function DiffViewerPane({
   }
 
   return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)] px-4 pb-4 sm:px-5 sm:pb-5">
-      {/* 文件头工具栏 */}
-      <div className="flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-2 px-1 py-2">
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)]">
+      {/* 文件头工具栏（44px 单行定高与左侧变更头齐平，右缘严格对齐 16px 基准线） */}
+      <div className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
         {selectedFile ? (
-          <div className="flex min-w-[140px] flex-1 items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             {onBackToGallery && (
               <>
                 <Tooltip content={t('workspace.gallery.backTooltip')} side="bottom">
@@ -545,7 +746,7 @@ export function DiffViewerPane({
               <>
                 <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
                   <span className="text-[var(--success)]">+{diff.additions}</span>
-                  <span className="text-[var(--danger)]">-{diff.deletions}</span>
+                  <span className="text-[var(--danger)]">−{diff.deletions}</span>
                 </span>
                 <DiffFileMetaBadges diff={diff} />
               </>
@@ -557,7 +758,7 @@ export function DiffViewerPane({
           </span>
         )}
 
-        <div className="flex max-w-full flex-wrap items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
           {!readOnly && !isConflicted && selectedFile && (
             <div className="flex items-center gap-1.5">
               {selectedFile.staged ? (
@@ -565,6 +766,7 @@ export function DiffViewerPane({
                   variant="secondary"
                   size="sm"
                   disabled={mutating}
+                  className="h-7 px-2.5 type-meta"
                   onClick={() => onUnstageFile?.(selectedFile.path)}
                 >
                   {t('workspace.diff.unstage')}
@@ -575,7 +777,7 @@ export function DiffViewerPane({
                     variant="destructive"
                     size="sm"
                     disabled={mutating}
-                    className="border-[var(--border)]"
+                    className="h-7 border-[var(--border)] px-2.5 type-meta"
                     onClick={() => onRequestDiscardFile?.(selectedFile)}
                   >
                     {t('workspace.diff.discard')}
@@ -584,6 +786,7 @@ export function DiffViewerPane({
                     variant="secondary"
                     size="sm"
                     disabled={mutating}
+                    className="h-7 px-2.5 type-meta"
                     onClick={() => onStageFile?.(selectedFile.path)}
                   >
                     {t('workspace.diff.stage')}
@@ -596,6 +799,7 @@ export function DiffViewerPane({
           {/* 图片：SVG 预览 / 源码切换与并排 / 滑动 / 叠加对比模式 */}
           {selectedFile && imageSources && isSvg && (
             <SegmentedControl
+              size="sm"
               ariaLabel={t('workspace.image.svgAria')}
               value={svgShowSource ? 'source' : 'preview'}
               onChange={(next) => setSvgShowSource(next === 'source')}
@@ -607,6 +811,7 @@ export function DiffViewerPane({
           )}
           {showImage && canCompareImages && (
             <SegmentedControl
+              size="sm"
               ariaLabel={t('workspace.image.compareAria')}
               value={compareMode}
               onChange={setCompareMode}
@@ -624,7 +829,7 @@ export function DiffViewerPane({
               <div
                 role="group"
                 aria-label={t('workspace.diff.viewModeAria')}
-                className="inline-flex h-8 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
+                className="inline-flex h-7 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
               >
                 {(['unified', 'split'] as const).map((modeOption) => {
                   const active = diffMode === modeOption
@@ -635,7 +840,7 @@ export function DiffViewerPane({
                       aria-pressed={active}
                       onClick={() => onDiffModeChange(modeOption)}
                       className={cn(
-                        'type-meta focus-ring inline-flex h-6 items-center justify-center rounded-[var(--radius-pill)] px-2.5 cursor-pointer',
+                        'type-meta focus-ring inline-flex h-[22px] items-center justify-center rounded-[var(--radius-pill)] px-2.5 cursor-pointer',
                         'transition-[color,background-color,border-color] duration-150',
                         active
                           ? 'border border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
@@ -658,6 +863,7 @@ export function DiffViewerPane({
                     aria-pressed={find.open}
                     aria-label={findTooltip}
                     onClick={find.openFind}
+                    className="h-7 w-7"
                   >
                     <Search className="h-3.5 w-3.5" strokeWidth={1.65} />
                   </Button>
@@ -669,46 +875,9 @@ export function DiffViewerPane({
                 wordWrap={wordWrap}
                 onIgnoreWhitespaceChange={handleIgnoreWhitespaceChange}
                 onWordWrapChange={handleWordWrapChange}
+                buttonClassName="h-7 w-7"
               />
             </>
-          )}
-
-          {selectedFile && selectedFile.status !== '?' && onOpenFileHistory && (
-            <>
-              <Tooltip content={t('workspace.diff.fileHistoryAction')} side="bottom">
-                <Button
-                  variant="secondary"
-                  size="icon-sm"
-                  aria-label={t('workspace.diff.fileHistoryAction')}
-                  onClick={() => onOpenFileHistory(selectedFile.path, 'history')}
-                >
-                  <History className="h-3.5 w-3.5" strokeWidth={1.65} />
-                </Button>
-              </Tooltip>
-              <Tooltip content={t('workspace.diff.fileBlameAction')} side="bottom">
-                <Button
-                  variant="secondary"
-                  size="icon-sm"
-                  aria-label={t('workspace.diff.fileBlameAction')}
-                  onClick={() => onOpenFileHistory(selectedFile.path, 'blame')}
-                >
-                  <UserCheck className="h-3.5 w-3.5" strokeWidth={1.65} />
-                </Button>
-              </Tooltip>
-            </>
-          )}
-
-          {selectedFile && !showImage && !diff?.isBinary && onCopyFileDiff && (
-            <Tooltip content={t('patch.copyFileDiff')} side="bottom">
-              <Button
-                variant="secondary"
-                size="icon-sm"
-                aria-label={t('patch.copyFileDiff')}
-                onClick={() => onCopyFileDiff(selectedFile)}
-              >
-                <ClipboardCopy className="h-3.5 w-3.5" strokeWidth={1.65} />
-              </Button>
-            </Tooltip>
           )}
 
           {selectedFile && selectedFile.status !== 'D' && onOpenInEditor && !showConflictBlockResolver && (
@@ -721,32 +890,35 @@ export function DiffViewerPane({
                 size="icon-sm"
                 aria-label={t('externalTools.openInEditor', { editor: preferredEditor.name })}
                 onClick={() => onOpenInEditor(fullFilePath)}
+                className="h-7 w-7"
               >
                 <Code2 className="h-3.5 w-3.5" strokeWidth={1.65} />
               </Button>
             </Tooltip>
           )}
 
-          <Tooltip content={t('topbar.copyPath')} side="bottom">
-            <Button
-              variant="secondary"
-              size="icon-sm"
-              aria-label={t('topbar.copyPath')}
-              onClick={() => onCopyPath(fullFilePath)}
-            >
-              <Copy className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          </Tooltip>
-          <Tooltip content={t('topbar.revealInFinder')} side="bottom">
-            <Button
-              variant="secondary"
-              size="icon-sm"
-              aria-label={t('topbar.revealInFinder')}
-              onClick={() => onRevealPath(fullFilePath)}
-            >
-              <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          </Tooltip>
+          <MoreFileActionsPopover
+            showHistoryAndBlame={Boolean(selectedFile && selectedFile.status !== '?' && onOpenFileHistory)}
+            showCopyDiff={Boolean(selectedFile && !showImage && !diff?.isBinary && onCopyFileDiff)}
+            onOpenHistory={
+              selectedFile && onOpenFileHistory
+                ? () => onOpenFileHistory(selectedFile.path, 'history')
+                : undefined
+            }
+            onOpenBlame={
+              selectedFile && onOpenFileHistory
+                ? () => onOpenFileHistory(selectedFile.path, 'blame')
+                : undefined
+            }
+            onCopyFileDiff={
+              selectedFile && onCopyFileDiff
+                ? () => onCopyFileDiff(selectedFile)
+                : undefined
+            }
+            onCopyPath={() => onCopyPath(fullFilePath)}
+            onRevealPath={() => onRevealPath(fullFilePath)}
+          />
+
           {!readOnly && selectedFile && onOpenDedicatedReview && (
             <Tooltip content={t('workspace.diff.expandReviewTooltip')} side="bottom">
               <Button
@@ -755,7 +927,7 @@ export function DiffViewerPane({
                 aria-label={t('workspace.diff.expandReviewAction')}
                 leftIcon={<Maximize2 className="h-3.5 w-3.5" strokeWidth={1.65} />}
                 onClick={onOpenDedicatedReview}
-                className="w-8 gap-0 px-0 xl:w-auto xl:gap-1.5 xl:px-2.5"
+                className="h-7 w-7 gap-0 px-0 type-meta xl:w-auto xl:gap-1.5 xl:px-2.5"
               >
                 <span className="hidden xl:inline">{t('workspace.diff.expandReviewAction')}</span>
               </Button>
@@ -764,8 +936,9 @@ export function DiffViewerPane({
         </div>
       </div>
 
-      {/* Diff 审阅主容器（16px 圆角 + surface-raised + 1px border） */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
+      {/* Diff 审阅主容器（16px 内边距包围，右框与上方按钮统一对齐 16px 基准线） */}
+      <div className="flex min-h-0 flex-1 flex-col p-4">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
         {patchLockedByWhitespace && !showConflictBlockResolver && !showImage && (
           <IgnoreWhitespaceLockBanner
             onDisable={() => handleIgnoreWhitespaceChange(false)}
@@ -1198,6 +1371,7 @@ export function DiffViewerPane({
             </div>
           </div>
         )}
+        </div>
         </div>
       </div>
     </section>

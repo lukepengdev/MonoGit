@@ -4,6 +4,7 @@ import type { WorkspaceViewId } from '@/components/layout/Sidebar'
 import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
+import { cn } from '@/lib/utils'
 import type {
   BranchInfo,
   CommitFileChange,
@@ -567,7 +568,7 @@ export function WorkspaceView({
                       onInspectLatestStash()
                     }
                   }}
-                  className={stashes.length > 0 ? 'gap-1.5 px-2.5' : undefined}
+                  className={cn('h-7', stashes.length > 0 ? 'gap-1.5 px-2' : 'w-7')}
                 >
                   {stashes.length > 0 ? (
                     <span className="type-meta-mono tabular-nums text-[var(--text-primary)]">
