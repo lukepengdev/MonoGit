@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
@@ -8,14 +8,17 @@ import {
   ChevronLeft,
   ClipboardCopy,
   Code2,
+  Columns2,
   Copy,
   FolderOpen,
   GitCommitHorizontal,
   History,
   Maximize2,
   MoreHorizontal,
+  Rows2,
   Search,
   UserCheck,
+  WrapText,
 } from 'lucide-react'
 import {
   Button,
@@ -39,7 +42,6 @@ import {
 } from './ConflictResolverCanvas'
 import { resolveWorkingContextSource, workingContextKey } from './diff-context-expand'
 import {
-  DiffDisplayOptionsPopover,
   DiffFileMetaBadges,
   IgnoreWhitespaceLockBanner,
 } from './DiffDisplayOptions'
@@ -47,6 +49,7 @@ import { DiffFindBar } from './DiffFindBar'
 import {
   buildSplitRows,
   buildUnifiedRows,
+  fitSmartPathParts,
 } from './diff-helpers'
 import {
   buildLinePatch,
@@ -150,7 +153,43 @@ function renderMonoSegment(template: string, token: string, value: string): Reac
 const FILE_ACTION_MENU_ITEM_CLASS =
   'type-compact focus-ring flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40'
 
+const MENU_FOCUSABLE_SELECTOR =
+  '[role="menuitem"]:not([disabled]), [role="menuitemcheckbox"]:not([disabled])'
+
+let cachedMeasureContext: CanvasRenderingContext2D | null | undefined
+
+function measurePathText(
+  text: string,
+  isFileName: boolean,
+  fontFamily: string,
+  fontSizePx: number,
+): number {
+  if (!text) return 0
+  if (cachedMeasureContext === undefined && typeof document !== 'undefined') {
+    try {
+      const canvas = document.createElement('canvas')
+      cachedMeasureContext =
+        typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null
+    } catch {
+      cachedMeasureContext = null
+    }
+  }
+  if (!cachedMeasureContext) {
+    return text.length * fontSizePx * 0.6
+  }
+  cachedMeasureContext.font = `${isFileName ? 500 : 400} ${fontSizePx}px ${fontFamily}`
+  return cachedMeasureContext.measureText(text).width
+}
+
 function MoreFileActionsPopover({
+  showDisplayOptions,
+  ignoreWhitespace,
+  wordWrap,
+  onIgnoreWhitespaceChange,
+  onWordWrapChange,
+  showOpenInEditor,
+  editorName,
+  onOpenInEditor,
   showHistoryAndBlame,
   showCopyDiff,
   onOpenHistory,
@@ -159,6 +198,14 @@ function MoreFileActionsPopover({
   onCopyPath,
   onRevealPath,
 }: {
+  showDisplayOptions: boolean
+  ignoreWhitespace: boolean
+  wordWrap: boolean
+  onIgnoreWhitespaceChange?: (next: boolean) => void
+  onWordWrapChange?: (next: boolean) => void
+  showOpenInEditor: boolean
+  editorName?: string
+  onOpenInEditor?: () => void
   showHistoryAndBlame: boolean
   showCopyDiff: boolean
   onOpenHistory?: () => void
@@ -188,15 +235,15 @@ function MoreFileActionsPopover({
     align: 'end',
     preferredSide: 'bottom',
     sideOffset: 6,
-    preferredWidth: 212,
-    estimatedHeight: 196,
+    preferredWidth: showDisplayOptions ? 268 : 212,
+    estimatedHeight: showDisplayOptions ? 336 : 220,
   })
 
   useEffect(() => {
     if (!open) return
     const timer = window.setTimeout(() => {
       panelRef.current
-        ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')
+        ?.querySelector<HTMLButtonElement>(MENU_FOCUSABLE_SELECTOR)
         ?.focus()
     }, 0)
 
@@ -204,7 +251,7 @@ function MoreFileActionsPopover({
       const panel = panelRef.current
       if (!panel) return
       const items = Array.from(
-        panel.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'),
+        panel.querySelectorAll<HTMLButtonElement>(MENU_FOCUSABLE_SELECTOR),
       )
       if (items.length === 0) return
       const idx = items.indexOf(document.activeElement as HTMLButtonElement)
@@ -235,20 +282,34 @@ function MoreFileActionsPopover({
     fn()
   }
 
+  const hasActiveDisplayOption = showDisplayOptions && (ignoreWhitespace || wordWrap)
+  const hasOpenEditorItem = Boolean(showOpenInEditor && onOpenInEditor && editorName)
+  const hasMiddleSection = Boolean(
+    hasOpenEditorItem ||
+      (showHistoryAndBlame && (onOpenHistory || onOpenBlame)) ||
+      (showCopyDiff && onCopyFileDiff),
+  )
+
   return (
     <>
       <Tooltip content={t('diff.moreFileActions')} side="bottom">
         <Button
           ref={triggerRef}
-          variant={open ? 'secondary' : 'ghost'}
+          variant={open || hasActiveDisplayOption ? 'secondary' : 'ghost'}
           size="icon-sm"
           aria-haspopup="menu"
           aria-expanded={open}
           aria-label={t('diff.moreFileActions')}
           onClick={() => setOpen((prev) => !prev)}
-          className="h-7 w-7"
+          className="relative h-7 w-7"
         >
           <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
+          {hasActiveDisplayOption && (
+            <span
+              aria-hidden="true"
+              className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent)]"
+            />
+          )}
         </Button>
       </Tooltip>
 
@@ -272,7 +333,7 @@ function MoreFileActionsPopover({
                   position: 'fixed',
                   top: `${position?.top ?? 0}px`,
                   left: `${position?.left ?? 0}px`,
-                  width: `${position?.width ?? 212}px`,
+                  width: `${position?.width ?? (showDisplayOptions ? 268 : 212)}px`,
                   maxWidth: position?.maxWidth,
                   maxHeight: position?.maxHeight,
                   transformOrigin: position?.transformOrigin ?? '100% 0%',
@@ -280,6 +341,90 @@ function MoreFileActionsPopover({
                 }}
                 className="z-[75] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
               >
+                {showDisplayOptions && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={ignoreWhitespace}
+                      onClick={() => onIgnoreWhitespaceChange?.(!ignoreWhitespace)}
+                      className={cn(
+                        'focus-ring flex w-full cursor-pointer items-start gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-2 text-left transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)]',
+                        ignoreWhitespace && 'bg-[var(--selected)]',
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-2xs)] border transition-[background-color,border-color] duration-150',
+                          ignoreWhitespace
+                            ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]'
+                            : 'border-[var(--border-hover)] bg-[var(--surface)] text-transparent',
+                        )}
+                      >
+                        <Check aria-hidden="true" className="h-3 w-3" strokeWidth={2.5} />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="type-compact block font-medium text-[var(--text-primary)]">
+                          {t('diff.displayOptions.ignoreWhitespace')}
+                        </span>
+                        <span className="type-meta mt-0.5 block text-[var(--text-tertiary)]">
+                          {t('diff.displayOptions.ignoreWhitespaceDesc')}
+                        </span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={wordWrap}
+                      onClick={() => onWordWrapChange?.(!wordWrap)}
+                      className={cn(
+                        'focus-ring mt-0.5 flex w-full cursor-pointer items-start gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-2 text-left transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)]',
+                        wordWrap && 'bg-[var(--selected)]',
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-2xs)] border transition-[background-color,border-color] duration-150',
+                          wordWrap
+                            ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]'
+                            : 'border-[var(--border-hover)] bg-[var(--surface)] text-transparent',
+                        )}
+                      >
+                        <Check aria-hidden="true" className="h-3 w-3" strokeWidth={2.5} />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="type-compact flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                          <WrapText
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span>{t('diff.displayOptions.wordWrap')}</span>
+                        </span>
+                        <span className="type-meta mt-0.5 block text-[var(--text-tertiary)]">
+                          {t('diff.displayOptions.wordWrapDesc')}
+                        </span>
+                      </span>
+                    </button>
+
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                  </>
+                )}
+
+                {hasOpenEditorItem && onOpenInEditor && editorName && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => runAction(onOpenInEditor)}
+                    className={FILE_ACTION_MENU_ITEM_CLASS}
+                  >
+                    <Code2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                    <span className="truncate">
+                      {t('externalTools.openInEditor', { editor: editorName })}
+                    </span>
+                  </button>
+                )}
                 {showHistoryAndBlame && onOpenHistory && (
                   <button
                     type="button"
@@ -313,7 +458,7 @@ function MoreFileActionsPopover({
                     <span className="truncate">{t('patch.copyFileDiff')}</span>
                   </button>
                 )}
-                {(showHistoryAndBlame || showCopyDiff) && (
+                {hasMiddleSection && (
                   <div className="my-1 border-t border-[var(--border-subtle)]" />
                 )}
                 <button
@@ -411,6 +556,14 @@ export function DiffViewerPane({
     [detected.editors, editorPref, t],
   )
   const lineHeight = codeRowHeight(codeFontSize)
+  const headerLeftRef = useRef<HTMLDivElement>(null)
+  const backSlotRef = useRef<HTMLDivElement>(null)
+  const metaSlotRef = useRef<HTMLDivElement>(null)
+  const pathButtonRef = useRef<HTMLButtonElement>(null)
+  const copiedPathTimerRef = useRef<number | null>(null)
+  const [pathAvailableWidth, setPathAvailableWidth] = useState(0)
+  const [fontMeasureTick, setFontMeasureTick] = useState(0)
+  const [copiedPath, setCopiedPath] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
   const splitScrollResetKey = `${contextKey ?? ''}:${diff?.path ?? ''}:${diff?.staged ? 1 : 0}:${diffMode}`
   const { getInitialScrollLeft, handleCodeScroll, handleCodeWheel } = useSyncedCodeScroll(
@@ -613,16 +766,128 @@ export function DiffViewerPane({
     }
   }, [contextKey, diff?.path, diff?.staged, diffMode])
 
-  const displayPath = useMemo(() => {
-    if (!selectedFile) return ''
-    const orig = diff?.origPath ?? selectedFile.origPath
-    if (orig && orig !== selectedFile.path) {
-      return `${orig} → ${selectedFile.path}`
-    }
-    return selectedFile.path
-  }, [selectedFile, diff?.origPath])
-
   const fullFilePath = selectedFile ? `${repoPath}/${selectedFile.path}` : repoPath
+
+  useEffect(() => {
+    setCopiedPath(false)
+    if (copiedPathTimerRef.current !== null) {
+      window.clearTimeout(copiedPathTimerRef.current)
+      copiedPathTimerRef.current = null
+    }
+  }, [repoPath, selectedFile?.path])
+
+  useEffect(() => {
+    return () => {
+      if (copiedPathTimerRef.current !== null) {
+        window.clearTimeout(copiedPathTimerRef.current)
+        copiedPathTimerRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    const fontSet = typeof document !== 'undefined' ? document.fonts : undefined
+    if (!fontSet?.ready) return
+    let active = true
+    void fontSet.ready.then(() => {
+      if (active) setFontMeasureTick((tick) => tick + 1)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const showStagedBadge = Boolean(!readOnly && selectedFile?.staged)
+  const showUntrackedBadge = Boolean(!readOnly && selectedFile?.status === '?')
+  const showConflictBadge = isConflicted
+  const showDiffStats = Boolean(
+    diff && !diff.isBinary && !diff.tooLarge && !showImage && !showConflictBlockResolver,
+  )
+  const hasMetaSlot = Boolean(
+    showStagedBadge || showUntrackedBadge || showConflictBadge || showDiffStats,
+  )
+
+  useLayoutEffect(() => {
+    const container = headerLeftRef.current
+    if (!selectedFile || !container) {
+      setPathAvailableWidth(0)
+      return
+    }
+
+    const measure = () => {
+      const leftW = container.clientWidth
+      if (leftW <= 0) {
+        setPathAvailableWidth(0)
+        return
+      }
+      const backW = backSlotRef.current ? backSlotRef.current.offsetWidth + 8 : 0
+      const metaW = metaSlotRef.current ? metaSlotRef.current.offsetWidth + 8 : 0
+      const copiedIconReserve = copiedPath ? 18 : 0
+      const nextWidth = Math.max(0, Math.floor(leftW - backW - metaW - copiedIconReserve - 12))
+      setPathAvailableWidth((prev) => (Math.abs(prev - nextWidth) >= 1 ? nextWidth : prev))
+    }
+
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(container)
+    if (metaSlotRef.current) observer.observe(metaSlotRef.current)
+    if (backSlotRef.current) observer.observe(backSlotRef.current)
+    return () => observer.disconnect()
+  }, [
+    selectedFile,
+    copiedPath,
+    hasMetaSlot,
+    onBackToGallery,
+    diff?.additions,
+    diff?.deletions,
+    diff?.oldMode,
+    diff?.newMode,
+    diff?.eolChange,
+  ])
+
+  const smartPath = useMemo(() => {
+    if (!selectedFile) return null
+    const el = pathButtonRef.current
+    const computed =
+      el && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+        ? window.getComputedStyle(el)
+        : null
+    const fontFamily =
+      computed?.fontFamily ||
+      "'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace"
+    const parsedFontSize = computed ? Number.parseFloat(computed.fontSize) : NaN
+    const fontSizePx =
+      Number.isFinite(parsedFontSize) && parsedFontSize > 0 ? parsedFontSize : codeFontSize
+    return fitSmartPathParts(
+      selectedFile.path,
+      diff?.origPath ?? selectedFile.origPath,
+      pathAvailableWidth,
+      (text, isFileName) => measurePathText(text, isFileName, fontFamily, fontSizePx),
+    )
+  }, [selectedFile, diff?.origPath, pathAvailableWidth, codeFontSize, fontMeasureTick])
+
+  const handleCopyDisplayPath = useCallback(() => {
+    if (!selectedFile) return
+    onCopyPath(fullFilePath)
+    setCopiedPath(true)
+    if (copiedPathTimerRef.current !== null) {
+      window.clearTimeout(copiedPathTimerRef.current)
+    }
+    copiedPathTimerRef.current = window.setTimeout(() => {
+      copiedPathTimerRef.current = null
+      setCopiedPath(false)
+    }, 1400)
+  }, [fullFilePath, onCopyPath, selectedFile])
+
+  const showWorkingTreeActions = Boolean(!readOnly && !isConflicted && selectedFile)
+  const nextDiffMode: DiffViewMode = diffMode === 'unified' ? 'split' : 'unified'
+  const toggleViewModeTooltip = t('workspace.diff.toggleViewModeTooltip', {
+    mode:
+      nextDiffMode === 'unified'
+        ? t('workspace.diff.unified')
+        : t('workspace.diff.split'),
+  })
 
   const cleanDescription = useMemo<ReactNode>(() => {
     if (readOnly || !isCleanWorkspace) return null
@@ -710,10 +975,10 @@ export function DiffViewerPane({
     <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)]">
       {/* 文件头工具栏（44px 单行定高与左侧变更头齐平，右缘严格对齐 16px 基准线） */}
       <div className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
-        {selectedFile ? (
-          <div className="flex min-w-0 flex-1 items-center gap-2">
+        {selectedFile && smartPath ? (
+          <div ref={headerLeftRef} className="flex min-w-0 flex-1 items-center gap-2">
             {onBackToGallery && (
-              <>
+              <div ref={backSlotRef} className="flex shrink-0 items-center gap-2">
                 <Tooltip content={t('workspace.gallery.backTooltip')} side="bottom">
                   <button
                     type="button"
@@ -725,34 +990,69 @@ export function DiffViewerPane({
                   </button>
                 </Tooltip>
                 <span aria-hidden="true" className="h-4 w-px shrink-0 bg-[var(--border)]" />
-              </>
-            )}
-            <span className="type-code min-w-0 truncate text-[var(--text-primary)]">
-              {displayPath}
-            </span>
-
-            {!readOnly && selectedFile.staged && (
-              <CapsuleBadge variant="success">{t('workspace.diff.stagedBadge')}</CapsuleBadge>
-            )}
-            {!readOnly && selectedFile.status === '?' && (
-              <CapsuleBadge variant="subtle">{t('workspace.diff.untrackedBadge')}</CapsuleBadge>
-            )}
-            {isConflicted && (
-              <CapsuleBadge variant={externalEditDetected ? 'success' : 'danger'}>
-                {externalEditDetected
-                  ? t('workspace.conflict.externalEditBadge')
-                  : t('workspace.diff.conflictBadge')}
-              </CapsuleBadge>
+              </div>
             )}
 
-            {diff && !diff.isBinary && !diff.tooLarge && !showImage && !showConflictBlockResolver && (
-              <>
-                <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
-                  <span className="text-[var(--success)]">+{diff.additions}</span>
-                  <span className="text-[var(--danger)]">−{diff.deletions}</span>
+            <Tooltip
+              content={t('workspace.diff.copyPathTooltip', { path: smartPath.fullDisplay })}
+              side="bottom"
+              className={cn('min-w-0 max-w-full', !onBackToGallery && '-ml-1')}
+            >
+              <button
+                ref={pathButtonRef}
+                type="button"
+                onClick={handleCopyDisplayPath}
+                aria-label={t('workspace.diff.copyPathAria', { path: smartPath.fullDisplay })}
+                className="type-code focus-ring inline-flex min-w-0 max-w-full cursor-pointer items-center rounded-[var(--radius-xs)] px-1 py-0.5 text-left transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]"
+              >
+                {smartPath.prefix && (
+                  <span className="min-w-0 truncate text-[var(--text-tertiary)]">
+                    {smartPath.prefix}
+                  </span>
+                )}
+                <span
+                  className={cn(
+                    'font-medium text-[var(--text-primary)]',
+                    smartPath.prefix ? 'shrink-0 whitespace-nowrap' : 'min-w-0 truncate',
+                  )}
+                >
+                  {smartPath.fileName}
                 </span>
-                <DiffFileMetaBadges diff={diff} />
-              </>
+                {copiedPath && (
+                  <Check
+                    aria-hidden="true"
+                    className="ml-1.5 h-3 w-3 shrink-0 text-[var(--success)]"
+                    strokeWidth={1.85}
+                  />
+                )}
+              </button>
+            </Tooltip>
+
+            {hasMetaSlot && (
+              <div ref={metaSlotRef} className="flex shrink-0 items-center gap-2">
+                {showStagedBadge && (
+                  <CapsuleBadge variant="success">{t('workspace.diff.stagedBadge')}</CapsuleBadge>
+                )}
+                {showUntrackedBadge && (
+                  <CapsuleBadge variant="subtle">{t('workspace.diff.untrackedBadge')}</CapsuleBadge>
+                )}
+                {showConflictBadge && (
+                  <CapsuleBadge variant={externalEditDetected ? 'success' : 'danger'}>
+                    {externalEditDetected
+                      ? t('workspace.conflict.externalEditBadge')
+                      : t('workspace.diff.conflictBadge')}
+                  </CapsuleBadge>
+                )}
+                {showDiffStats && diff && (
+                  <>
+                    <span className="type-meta-mono flex shrink-0 items-center gap-1.5 tabular-nums">
+                      <span className="text-[var(--success)]">+{diff.additions}</span>
+                      <span className="text-[var(--danger)]">−{diff.deletions}</span>
+                    </span>
+                    <DiffFileMetaBadges diff={diff} />
+                  </>
+                )}
+              </div>
             )}
           </div>
         ) : (
@@ -762,41 +1062,44 @@ export function DiffViewerPane({
         )}
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {!readOnly && !isConflicted && selectedFile && (
-            <div className="flex items-center gap-1.5">
-              {selectedFile.staged ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={mutating}
-                  className="h-7 px-2.5 type-meta"
-                  onClick={() => onUnstageFile?.(selectedFile.path)}
-                >
-                  {t('workspace.diff.unstage')}
-                </Button>
-              ) : (
-                <>
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    disabled={mutating}
-                    className="h-7 border-[var(--border)] px-2.5 type-meta"
-                    onClick={() => onRequestDiscardFile?.(selectedFile)}
-                  >
-                    {t('workspace.diff.discard')}
-                  </Button>
+          {showWorkingTreeActions && selectedFile && (
+            <>
+              <div className="flex items-center gap-1.5">
+                {selectedFile.staged ? (
                   <Button
                     variant="secondary"
                     size="sm"
                     disabled={mutating}
                     className="h-7 px-2.5 type-meta"
-                    onClick={() => onStageFile?.(selectedFile.path)}
+                    onClick={() => onUnstageFile?.(selectedFile.path)}
                   >
-                    {t('workspace.diff.stage')}
+                    {t('workspace.diff.unstage')}
                   </Button>
-                </>
-              )}
-            </div>
+                ) : (
+                  <>
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      disabled={mutating}
+                      className="h-7 border-[var(--border)] px-2.5 type-meta"
+                      onClick={() => onRequestDiscardFile?.(selectedFile)}
+                    >
+                      {t('workspace.diff.discard')}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={mutating}
+                      className="h-7 px-2.5 type-meta"
+                      onClick={() => onStageFile?.(selectedFile.path)}
+                    >
+                      {t('workspace.diff.stage')}
+                    </Button>
+                  </>
+                )}
+              </div>
+              <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-[var(--border)]" />
+            </>
           )}
 
           {/* 图片：SVG 预览 / 源码切换与并排 / 滑动 / 叠加对比模式 */}
@@ -826,13 +1129,36 @@ export function DiffViewerPane({
             />
           )}
 
-          {/* Unified / Split 胶囊分段开关（仅选中非冲突块裁决的文本文件时展示） */}
+          {/* 常规宽下为紧凑单键切换，超宽（2xl）下展开为 Unified / Split 胶囊分段开关 */}
           {selectedFile && !showImage && !showConflictBlockResolver && (
             <>
+              <Tooltip content={toggleViewModeTooltip} side="bottom" className="2xl:hidden">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  aria-label={toggleViewModeTooltip}
+                  leftIcon={
+                    diffMode === 'unified' ? (
+                      <Rows2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+                    ) : (
+                      <Columns2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+                    )
+                  }
+                  onClick={() => onDiffModeChange(nextDiffMode)}
+                  className="h-7 gap-1.5 px-2 type-meta 2xl:hidden"
+                >
+                  <span>
+                    {diffMode === 'unified'
+                      ? t('workspace.diff.unified')
+                      : t('workspace.diff.split')}
+                  </span>
+                </Button>
+              </Tooltip>
+
               <div
                 role="group"
                 aria-label={t('workspace.diff.viewModeAria')}
-                className="inline-flex h-7 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
+                className="hidden h-7 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5 2xl:inline-flex"
               >
                 {(['unified', 'split'] as const).map((modeOption) => {
                   const active = diffMode === modeOption
@@ -872,35 +1198,25 @@ export function DiffViewerPane({
                   </Button>
                 </Tooltip>
               )}
-
-              <DiffDisplayOptionsPopover
-                ignoreWhitespace={ignoreWhitespace}
-                wordWrap={wordWrap}
-                onIgnoreWhitespaceChange={handleIgnoreWhitespaceChange}
-                onWordWrapChange={handleWordWrapChange}
-                buttonClassName="h-7 w-7"
-              />
             </>
           )}
 
-          {selectedFile && selectedFile.status !== 'D' && onOpenInEditor && !showConflictBlockResolver && (
-            <Tooltip
-              content={t('externalTools.openInEditor', { editor: preferredEditor.name })}
-              side="bottom"
-            >
-              <Button
-                variant="secondary"
-                size="icon-sm"
-                aria-label={t('externalTools.openInEditor', { editor: preferredEditor.name })}
-                onClick={() => onOpenInEditor(fullFilePath)}
-                className="h-7 w-7"
-              >
-                <Code2 className="h-3.5 w-3.5" strokeWidth={1.65} />
-              </Button>
-            </Tooltip>
-          )}
-
           <MoreFileActionsPopover
+            showDisplayOptions={Boolean(selectedFile && !showImage && !showConflictBlockResolver)}
+            ignoreWhitespace={ignoreWhitespace}
+            wordWrap={wordWrap}
+            onIgnoreWhitespaceChange={handleIgnoreWhitespaceChange}
+            onWordWrapChange={handleWordWrapChange}
+            showOpenInEditor={Boolean(
+              selectedFile &&
+                selectedFile.status !== 'D' &&
+                onOpenInEditor &&
+                !showConflictBlockResolver,
+            )}
+            editorName={preferredEditor.name}
+            onOpenInEditor={
+              selectedFile && onOpenInEditor ? () => onOpenInEditor(fullFilePath) : undefined
+            }
             showHistoryAndBlame={Boolean(selectedFile && selectedFile.status !== '?' && onOpenFileHistory)}
             showCopyDiff={Boolean(selectedFile && !showImage && !diff?.isBinary && onCopyFileDiff)}
             onOpenHistory={
@@ -930,9 +1246,9 @@ export function DiffViewerPane({
                 aria-label={t('workspace.diff.expandReviewAction')}
                 leftIcon={<Maximize2 className="h-3.5 w-3.5" strokeWidth={1.65} />}
                 onClick={onOpenDedicatedReview}
-                className="h-7 w-7 gap-0 px-0 type-meta xl:w-auto xl:gap-1.5 xl:px-2.5"
+                className="h-7 w-7 gap-0 px-0 type-meta 2xl:w-auto 2xl:gap-1.5 2xl:px-2.5"
               >
-                <span className="hidden xl:inline">{t('workspace.diff.expandReviewAction')}</span>
+                <span className="hidden 2xl:inline">{t('workspace.diff.expandReviewAction')}</span>
               </Button>
             </Tooltip>
           )}

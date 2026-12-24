@@ -499,3 +499,107 @@ export function formatFileDir(filePath: string): { fileName: string; dirPath: st
     dirPath: filePath.slice(0, slashIdx),
   }
 }
+
+export interface SmartPathParts {
+  prefix: string
+  fileName: string
+  fullDisplay: string
+}
+
+function pushUniqueCandidate(list: string[], candidate: string): void {
+  if (!list.includes(candidate)) {
+    list.push(candidate)
+  }
+}
+
+/** 生成从完整路径到仅保留文件名的递减目录折叠候选列表。 */
+export function buildSmartPathCandidates(
+  filePath: string,
+  origPath?: string | null,
+): { candidates: string[]; fileName: string; fullDisplay: string } {
+  const candidates: string[] = []
+
+  if (origPath && origPath !== filePath) {
+    const orig = formatFileDir(origPath)
+    const next = formatFileDir(filePath)
+    const fullDisplay = `${origPath} → ${filePath}`
+    const fileName = next.fileName
+    const nextDirPrefix = next.dirPath ? `${next.dirPath}/` : ''
+    const nextParts = next.dirPath ? next.dirPath.split('/').filter(Boolean) : []
+
+    pushUniqueCandidate(candidates, `${origPath} → ${nextDirPrefix}`)
+    if (orig.dirPath && orig.dirPath === next.dirPath) {
+      pushUniqueCandidate(candidates, `${next.dirPath}/${orig.fileName} → `)
+    }
+    if (orig.dirPath) {
+      pushUniqueCandidate(candidates, `…/${orig.fileName} → ${nextDirPrefix}`)
+    }
+    pushUniqueCandidate(candidates, `${orig.fileName} → ${nextDirPrefix}`)
+    if (nextParts.length >= 3) {
+      pushUniqueCandidate(
+        candidates,
+        `${orig.fileName} → ${nextParts[0]}/…/${nextParts[nextParts.length - 1]}/`,
+      )
+    }
+    if (nextParts.length >= 2) {
+      pushUniqueCandidate(
+        candidates,
+        `${orig.fileName} → …/${nextParts[nextParts.length - 1]}/`,
+      )
+    }
+    if (nextParts.length >= 1) {
+      pushUniqueCandidate(candidates, `${orig.fileName} → …/`)
+    }
+    pushUniqueCandidate(candidates, `${orig.fileName} → `)
+    pushUniqueCandidate(candidates, '… → ')
+    pushUniqueCandidate(candidates, '')
+
+    return { candidates, fileName, fullDisplay }
+  }
+
+  const { fileName, dirPath } = formatFileDir(filePath)
+  const fullDisplay = filePath
+  if (!dirPath) {
+    return { candidates: [''], fileName, fullDisplay }
+  }
+
+  const parts = dirPath.split('/').filter(Boolean)
+  pushUniqueCandidate(candidates, `${dirPath}/`)
+  if (parts.length >= 3) {
+    for (let tail = parts.length - 2; tail >= 1; tail -= 1) {
+      pushUniqueCandidate(candidates, `${parts[0]}/…/${parts.slice(-tail).join('/')}/`)
+    }
+  }
+  if (parts.length >= 2) {
+    pushUniqueCandidate(candidates, `…/${parts[parts.length - 1]}/`)
+  }
+  pushUniqueCandidate(candidates, '…/')
+  pushUniqueCandidate(candidates, '')
+
+  return { candidates, fileName, fullDisplay }
+}
+
+/**
+ * 基于可用像素宽度挑选优先完整保留文件名的目录前缀；
+ * 若可用宽度尚未测量（<= 0），回退完整前缀以保持 SSR / 测试环境稳定。
+ */
+export function fitSmartPathParts(
+  filePath: string,
+  origPath: string | null | undefined,
+  availableWidthPx: number,
+  measureText: (text: string, isFileName: boolean) => number,
+): SmartPathParts {
+  const { candidates, fileName, fullDisplay } = buildSmartPathCandidates(filePath, origPath)
+  if (availableWidthPx <= 0) {
+    return { prefix: candidates[0] ?? '', fileName, fullDisplay }
+  }
+
+  const fileWidth = measureText(fileName, true)
+  for (const prefix of candidates) {
+    if (measureText(prefix, false) + fileWidth <= availableWidthPx) {
+      return { prefix, fileName, fullDisplay }
+    }
+  }
+
+  return { prefix: '', fileName, fullDisplay }
+}
