@@ -50,7 +50,6 @@ function normalizeCachedSummary(
   if (typeof item.path !== 'string' || item.path.trim() === '' || item.path !== key) {
     return null
   }
-  if (typeof item.error === 'string' && item.error.length > 0) return null
   if (item.error !== null && item.error !== undefined) return null
   if (item.branch !== null && typeof item.branch !== 'string') return null
   if (typeof item.isDetached !== 'boolean') return null
@@ -182,7 +181,9 @@ export function mergeLiveStatus(
     ahead: status.ahead,
     behind: status.behind,
     changeCount: countChangedPaths(status),
-    lastCommitAt: status.headCommit?.timestamp ?? summary?.lastCommitAt ?? null,
+    lastCommitAt: status.isInitialCommit
+      ? null
+      : (status.headCommit?.timestamp ?? summary?.lastCommitAt ?? null),
     hasRemote: hasRemote ?? (status.upstream ? true : (summary?.hasRemote ?? false)),
     error: null,
   }

@@ -5,32 +5,17 @@ export function isValidLocalePreference(value: unknown): value is LocalePreferen
 }
 
 export function resolveSystemLocale(languages?: readonly string[]): Locale {
-  if (languages !== undefined) {
-    for (const raw of languages) {
-      const tag = raw.trim().toLowerCase()
-      if (!tag) continue
-      if (tag === 'zh' || tag.startsWith('zh-') || tag.startsWith('zh_')) {
-        return 'zh-CN'
-      }
-      return 'en'
+  if (languages === undefined) {
+    // Keep pure Node / Vitest tests deterministic regardless of host OS locale
+    if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+      return 'zh-CN'
     }
-    return 'en'
+    const preferred = Array.isArray(navigator.languages) ? navigator.languages : []
+    const fallback = typeof navigator.language === 'string' ? navigator.language : ''
+    languages = [...preferred, fallback]
   }
 
-  // Keep pure Node / Vitest tests deterministic regardless of host OS locale
-  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
-    return 'zh-CN'
-  }
-
-  const navLangs: string[] = []
-  if (Array.isArray(navigator.languages)) {
-    navLangs.push(...navigator.languages)
-  }
-  if (typeof navigator.language === 'string' && navigator.language) {
-    navLangs.push(navigator.language)
-  }
-
-  for (const raw of navLangs) {
+  for (const raw of languages) {
     const tag = raw.trim().toLowerCase()
     if (!tag) continue
     if (tag === 'zh' || tag.startsWith('zh-') || tag.startsWith('zh_')) {

@@ -60,7 +60,7 @@ import {
   type LinePatchPayload,
   type LineSelectionMap,
 } from './diff-line-patch'
-import { resolveWorkingContextSource } from './diff-context-expand'
+import { resolveWorkingContextSource, workingContextKey } from './diff-context-expand'
 import {
   DiffFileMetaBadges,
   IgnoreWhitespaceLockBanner,
@@ -1681,7 +1681,7 @@ export function ChangesReviewPane({
                             gap={row.gap}
                             onExpand={(gap, direction) =>
                               void expandGap({
-                                fileKey,
+                                fileKey: workingContextKey(fileKey, file),
                                 source: contextSource,
                                 gap,
                                 direction,

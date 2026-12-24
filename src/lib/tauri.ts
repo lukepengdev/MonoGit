@@ -2110,13 +2110,14 @@ export interface RepoPushOptions {
 
 export async function repoPush(
   path: string,
-  options?: RepoPushOptions,
+  options?: RepoPushOptions & { expectedBranch?: string | null },
 ): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'push', summary: '' }
   }
   return invoke<SyncResult>('repo_push', {
     path,
+    expectedBranch: options?.expectedBranch ?? null,
     remote: options?.remote ?? null,
     setUpstream: options?.setUpstream ?? null,
     forceWithLease: options?.forceWithLease ?? null,

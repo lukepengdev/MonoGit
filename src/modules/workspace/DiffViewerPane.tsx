@@ -37,7 +37,7 @@ import {
   ConflictResolverCanvas,
   useConflictFile,
 } from './ConflictResolverCanvas'
-import { resolveWorkingContextSource } from './diff-context-expand'
+import { resolveWorkingContextSource, workingContextKey } from './diff-context-expand'
 import {
   DiffDisplayOptionsPopover,
   DiffFileMetaBadges,
@@ -80,7 +80,7 @@ export type DiffViewMode = 'unified' | 'split'
 
 export type DiffFileDescriptor = Pick<
   StatusFile,
-  'path' | 'origPath' | 'status' | 'staged' | 'worktreeStamp'
+  'path' | 'origPath' | 'status' | 'staged' | 'worktreeStamp' | 'headOid' | 'indexOid'
 >
 
 export interface DiffViewerPaneProps {
@@ -534,7 +534,10 @@ export function DiffViewerPane({
     [diff, readOnly, selectedFile],
   )
   const contextResetKey = `${repoPath}\0${contextKey ?? ''}\0${fileSelectionKey}\0${ignoreWhitespace ? '1' : '0'}`
-  const { entries: expandedEntries, expandGap } = useDiffContextExpand(contextResetKey, repoPath)
+  const { entries: expandedEntries, expandGap } = useDiffContextExpand(
+    workingContextKey(contextResetKey, selectedFile),
+    repoPath,
+  )
   const expandedContext = fileSelectionKey ? (expandedEntries.get(fileSelectionKey) ?? null) : null
 
   const unifiedRows = useMemo(

@@ -1099,6 +1099,7 @@ pub async fn repo_pull(
 pub async fn repo_push(
     state: State<'_, AppState>,
     path: String,
+    expected_branch: Option<String>,
     remote: Option<String>,
     set_upstream: Option<bool>,
     force_with_lease: Option<bool>,
@@ -1106,8 +1107,9 @@ pub async fn repo_push(
 ) -> Result<SyncResult, String> {
     state
         .git
-        .push_with_force_options(
+        .push_current_branch(
             Path::new(path.trim()),
+            expected_branch.as_deref(),
             remote.as_deref(),
             set_upstream,
             force_with_lease.unwrap_or(false),

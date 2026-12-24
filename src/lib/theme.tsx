@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react'
@@ -58,13 +59,8 @@ export function codeRowHeight(codeFontSize: number): number {
 
 function readInitialThemeMode(): ThemeMode {
   if (typeof window === 'undefined') return 'system'
-  try {
-    const saved = localStorage.getItem(THEME_STORAGE_KEY)
-    if (isValidThemeMode(saved)) return saved
-  } catch {
-    // ignore storage access errors
-  }
-  return 'system'
+  const saved = readLocal(THEME_STORAGE_KEY)
+  return isValidThemeMode(saved) ? saved : 'system'
 }
 
 function getSystemTheme(): ResolvedTheme {
@@ -123,70 +119,61 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     return () => media.removeEventListener('change', handleChange)
   }, [])
 
-  // 桌面端启动时从 SQLite app_kv 同步已持久化的外观偏好
+  // 启动读取按偏好独立生效，不能覆盖读取期间用户已更改的选项。
+  const editedKeys = useRef(new Set<string>())
   useEffect(() => {
     if (!isTauriRuntime()) return
     let active = true
-    kvGet(THEME_STORAGE_KEY)
-      .then((entry) => {
-        if (!active || !entry) return
-        if (isValidThemeMode(entry.value)) {
-          setModeState(entry.value)
-          try {
-            localStorage.setItem(THEME_STORAGE_KEY, entry.value)
-          } catch {
-            // ignore
-          }
-        }
-      })
-      .catch(() => {
-        // 读取失败时沿用 localStorage
-      })
-    kvGet(UI_FONT_SIZE_KEY)
-      .then((entry) => {
-        if (!active || !entry || !isValidUiFontSize(entry.value)) return
-        setUiFontSizeState(entry.value)
-        writeLocal(UI_FONT_SIZE_KEY, entry.value)
-      })
-      .catch(() => {})
-    kvGet(CODE_FONT_SIZE_KEY)
-      .then((entry) => {
-        const size = entry ? parseCodeFontSize(entry.value) : null
-        if (!active || size === null) return
-        setCodeFontSizeState(size)
-        writeLocal(CODE_FONT_SIZE_KEY, String(size))
-      })
-      .catch(() => {})
+    const restore = (key: string, apply: (value: string) => void) => {
+      void kvGet(key)
+        .then((entry) => {
+          if (active && entry && !editedKeys.current.has(key)) apply(entry.value)
+        })
+        .catch(() => {}) // 读取失败时沿用 localStorage
+    }
+    restore(THEME_STORAGE_KEY, (value) => {
+      if (!isValidThemeMode(value)) return
+      setModeState(value)
+      writeLocal(THEME_STORAGE_KEY, value)
+    })
+    restore(UI_FONT_SIZE_KEY, (value) => {
+      if (!isValidUiFontSize(value)) return
+      setUiFontSizeState(value)
+      writeLocal(UI_FONT_SIZE_KEY, value)
+    })
+    restore(CODE_FONT_SIZE_KEY, (value) => {
+      const size = parseCodeFontSize(value)
+      if (size === null) return
+      setCodeFontSizeState(size)
+      writeLocal(CODE_FONT_SIZE_KEY, String(size))
+    })
     return () => {
       active = false
     }
   }, [])
 
+  const save = useCallback((key: string, value: string) => {
+    editedKeys.current.add(key)
+    writeLocal(key, value)
+    void kvSet(key, value, true).catch(() => {})
+  }, [])
+
   const setMode = useCallback((next: ThemeMode) => {
     setModeState(next)
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, next)
-    } catch {
-      // ignore
-    }
-    void kvSet(THEME_STORAGE_KEY, next, true).catch(() => {
-      // SQLite 写入失败不阻断界面主题切换
-    })
-  }, [])
+    save(THEME_STORAGE_KEY, next)
+  }, [save])
 
   const setUiFontSize = useCallback((next: UiFontSize) => {
     setUiFontSizeState(next)
-    writeLocal(UI_FONT_SIZE_KEY, next)
-    void kvSet(UI_FONT_SIZE_KEY, next, true).catch(() => {})
-  }, [])
+    save(UI_FONT_SIZE_KEY, next)
+  }, [save])
 
   const setCodeFontSize = useCallback((next: number) => {
     const size = parseCodeFontSize(next)
     if (size === null) return
     setCodeFontSizeState(size)
-    writeLocal(CODE_FONT_SIZE_KEY, String(size))
-    void kvSet(CODE_FONT_SIZE_KEY, String(size), true).catch(() => {})
-  }, [])
+    save(CODE_FONT_SIZE_KEY, String(size))
+  }, [save])
 
   const value = useMemo(
     () => ({

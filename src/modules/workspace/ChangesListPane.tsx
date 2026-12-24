@@ -630,30 +630,22 @@ export function ChangesListPane({
 
   const handleCommitSubmit = async () => {
     if (!canCommit) return
-    if (amendMode && onAmendCommit) {
-      const ok = noVerify
-        ? await onAmendCommit(commitMessage, { noVerify: true })
-        : await onAmendCommit(commitMessage)
-      if (ok) {
-        setAmendMode(false)
-        setNoVerify(false)
-        draftBeforeAmendRef.current = ''
-        userEditedDraftRef.current = false
-        setCommitMessage('')
-        onCommitDraftChange?.(repoPath, '')
-      }
-      return
-    }
+    const amend = amendMode && onAmendCommit
+    const submit = amend || onCommit
     const ok = noVerify
-      ? await onCommit(commitMessage, { noVerify: true })
-      : await onCommit(commitMessage)
-    if (ok) {
-      userEditedDraftRef.current = false
-      setCommitMessage('')
-      setNoVerify(false)
-      if (!isMerging) {
-        onCommitDraftChange?.(repoPath, '')
-      }
+      ? await submit(commitMessage, { noVerify: true })
+      : await submit(commitMessage)
+    if (!ok || prevRepoPathRef.current !== repoPath) return
+
+    if (amend) {
+      setAmendMode(false)
+      draftBeforeAmendRef.current = ''
+    }
+    userEditedDraftRef.current = false
+    setCommitMessage('')
+    setNoVerify(false)
+    if (amend || !isMerging) {
+      onCommitDraftChange?.(repoPath, '')
     }
   }
 

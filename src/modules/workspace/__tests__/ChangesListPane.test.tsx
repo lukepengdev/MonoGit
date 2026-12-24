@@ -840,6 +840,26 @@ describe('ChangesListPane', () => {
     expect(draftChangeSpy).toHaveBeenCalledWith('/repos/MonoGit/wt-a', '')
   })
 
+  it('keeps the new worktree draft when a previous commit finishes', async () => {
+    let finish!: (ok: boolean) => void
+    const pending = new Promise<boolean>((resolve) => { finish = resolve })
+    renderPane({
+      repoPath: '/repos/a',
+      initialDraft: 'first commit',
+      onCommit: () => pending,
+      status: makeStatus({ staged: [makeStatusFile('src/a.ts', { staged: true })] }),
+    })
+    const button = Array.from(container.querySelectorAll('button')).find((btn) =>
+      (btn.textContent ?? '').includes('提交到'),
+    )
+    expect(button).toBeDefined()
+    act(() => getReactProps<{ onClick: () => void }>(button!)!.onClick())
+    renderPane({ repoPath: '/repos/b', initialDraft: 'second draft' })
+    expect(container.querySelector('textarea')?.value).toBe('second draft')
+    await act(async () => finish(true))
+    expect(container.querySelector('textarea')?.value).toBe('second draft')
+  })
+
   it('excludes conflict files from filtered stage-all and disables it when only conflicts match', () => {
     const stageSpy = vi.fn()
     renderPane({

@@ -68,7 +68,7 @@ import {
   useConflictFile,
 } from './ConflictResolverCanvas'
 import { formatCommitFileDisplay } from './commit-review-helpers'
-import { resolveWorkingContextSource } from './diff-context-expand'
+import { resolveWorkingContextSource, workingContextKey } from './diff-context-expand'
 import {
   DiffFileMetaBadges,
   IgnoreWhitespaceLockBanner,
@@ -618,7 +618,7 @@ export function ChangesDedicatedReviewView({
   )
   const singleExpandResetKey = `${repoPath}\0${activeKey ?? ''}\0${ignoreWhitespace ? '1' : '0'}`
   const { entries: singleExpandedEntries, expandGap: expandSingleGap } = useDiffContextExpand(
-    singleExpandResetKey,
+    workingContextKey(singleExpandResetKey, activeFile),
     repoPath,
   )
   const singleExpandedContext = activeKey ? (singleExpandedEntries.get(activeKey) ?? null) : null

@@ -7,8 +7,8 @@ use serde::Serialize;
 use crate::i18n::{pick, AppLocale};
 
 use super::log::{
-    build_path_search_spec, parse_decorate_refs, parse_log_output, validate_commit_hash,
-    CommitLogPage, CommitRef, CommitSummary, LogSearchMode,
+    build_path_search_spec, decode_git_path, normalize_commit_file_status, parse_log_output,
+    parse_log_record, validate_commit_hash, CommitLogPage, CommitRef, CommitSummary, LogSearchMode,
 };
 use super::{GitService, GIT_IO_TIMEOUT, GIT_PROBE_TIMEOUT};
 
@@ -124,24 +124,6 @@ pub fn validate_blame_rev(rev: &str) -> bool {
     false
 }
 
-fn normalize_history_status(raw: &str) -> String {
-    let token = raw.trim();
-    if token.starts_with('R') {
-        return "R".to_string();
-    }
-    if token.starts_with('C') {
-        return "C".to_string();
-    }
-    match token.chars().next() {
-        Some('A') => "A".to_string(),
-        Some('D') => "D".to_string(),
-        Some('M') | Some('T') => "M".to_string(),
-        Some('U') => "U".to_string(),
-        Some(other) => other.to_string(),
-        None => "M".to_string(),
-    }
-}
-
 /// 解析单条 `git log --raw` 行，例如：
 /// - `:100644 100644 sha1 sha2 M\tsrc/foo.rs`
 /// - `:100644 100644 sha1 sha2 R100\tsrc/old.rs\tsrc/new.rs`
@@ -153,14 +135,14 @@ fn parse_raw_diff_line(line: &str) -> Option<(String, String, Option<String>)> {
     let mut tab_parts = line.split('\t');
     let meta = tab_parts.next()?;
     let status_token = meta.split_whitespace().last()?;
-    let status = normalize_history_status(status_token);
-    let first_path = tab_parts.next()?.trim_end_matches('\r').to_string();
+    let status = normalize_commit_file_status(status_token);
+    let first_path = decode_git_path(tab_parts.next()?.trim_end_matches('\r'));
     if first_path.is_empty() {
         return None;
     }
     if status == "R" || status == "C" {
         if let Some(second_path) = tab_parts.next() {
-            let new_path = second_path.trim_end_matches('\r').to_string();
+            let new_path = decode_git_path(second_path.trim_end_matches('\r'));
             if !new_path.is_empty() {
                 return Some((status, new_path, Some(first_path)));
             }
@@ -199,68 +181,29 @@ pub fn parse_file_history_output(raw: &str, fallback_path: &str) -> Vec<FileHist
             None => (record, ""),
         };
 
-        let fields: Vec<&str> = header_part.split('\x1f').collect();
-        if fields.len() < 9 {
+        let Some(commit) = parse_log_record(header_part, false) else {
             continue;
-        }
+        };
 
-        let hash = fields[0].trim().to_string();
-        if hash.is_empty() {
-            continue;
-        }
-
-        let short_hash = fields[1].trim().to_string();
-        let parents: Vec<String> = fields[2]
-            .split_whitespace()
-            .filter(|p| !p.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        let author_name = fields[3].trim().to_string();
-        let author_email = fields[4].trim().to_string();
-        let authored_at = fields[5].trim().parse::<i64>().unwrap_or(0);
-        let refs = parse_decorate_refs(fields[6]);
-        let subject = fields[7].trim().to_string();
-        let body = fields[8..].join("\x1f").trim_end().to_string();
-
-        let mut status = "M".to_string();
-        let mut path_at_commit = fallback_path.to_string();
-        let mut orig_path: Option<String> = None;
-        let mut additions: Option<u32> = None;
-        let mut deletions: Option<u32> = None;
-        let mut found_raw = false;
-        let mut found_numstat = false;
-
-        for raw_line in diff_part.lines() {
-            let line = raw_line.trim_end_matches('\r');
-            if line.trim().is_empty() {
-                continue;
-            }
-            if !found_raw && line.starts_with(':') {
-                if let Some((st, new_path, orig)) = parse_raw_diff_line(line) {
-                    status = st;
-                    path_at_commit = new_path;
-                    orig_path = orig;
-                    found_raw = true;
-                }
-            } else if !found_numstat && !line.starts_with(':') {
-                if let Some((add, del)) = parse_numstat_line(line) {
-                    additions = add;
-                    deletions = del;
-                    found_numstat = true;
-                }
-            }
-        }
+        let (status, path_at_commit, orig_path) = diff_part
+            .lines()
+            .find_map(parse_raw_diff_line)
+            .unwrap_or_else(|| ("M".to_string(), fallback_path.to_string(), None));
+        let (additions, deletions) = diff_part
+            .lines()
+            .find_map(parse_numstat_line)
+            .unwrap_or_default();
 
         entries.push(FileHistoryEntry {
-            hash,
-            short_hash,
-            parents,
-            author_name,
-            author_email,
-            authored_at,
-            subject,
-            body,
-            refs,
+            hash: commit.hash,
+            short_hash: commit.short_hash,
+            parents: commit.parents,
+            author_name: commit.author_name,
+            author_email: commit.author_email,
+            authored_at: commit.authored_at,
+            subject: commit.subject,
+            body: commit.body,
+            refs: commit.refs,
             path_at_commit,
             orig_path,
             status,
@@ -365,7 +308,7 @@ pub fn parse_blame_porcelain(raw: &str) -> Vec<BlameLine> {
                 if let Some((prev_hash, prev_file)) = val.split_once(' ') {
                     if validate_commit_hash(prev_hash) {
                         entry.previous_commit = Some(prev_hash.to_string());
-                        entry.previous_filename = Some(prev_file.to_string());
+                        entry.previous_filename = Some(decode_git_path(prev_file));
                     }
                 }
             }
@@ -645,7 +588,6 @@ impl GitService {
     ) -> Result<FileHistoryPage, String> {
         self.ensure_repo_dir(repo_path)?;
         self.resolve_safe_repo_subpath(repo_path, file_path)?;
-        let cleaned_path = file_path.trim();
         let clamped_limit = limit.clamp(1, 200);
         let fetch_limit = clamped_limit + 1;
 
@@ -668,6 +610,7 @@ impl GitService {
         let skip_arg = format!("--skip={skip}");
         let max_arg = format!("--max-count={fetch_limit}");
         let args = [
+            "--literal-pathspecs",
             "log",
             "--follow",
             "-M",
@@ -679,7 +622,7 @@ impl GitService {
             "--format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b%x1d",
             "HEAD",
             "--",
-            cleaned_path,
+            file_path,
         ];
 
         let raw_bytes = match self
@@ -698,7 +641,7 @@ impl GitService {
         };
 
         let raw = String::from_utf8_lossy(&raw_bytes);
-        let mut entries = parse_file_history_output(&raw, cleaned_path);
+        let mut entries = parse_file_history_output(&raw, file_path);
         let has_more = entries.len() > clamped_limit as usize;
         if has_more {
             entries.truncate(clamped_limit as usize);
@@ -726,8 +669,7 @@ impl GitService {
             return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
         }
         self.resolve_safe_repo_subpath(repo_path, file_path)?;
-        let cleaned_path = file_path.trim();
-        let spec = format!("{trimmed_hash}:{cleaned_path}");
+        let spec = format!("{trimmed_hash}:{file_path}");
 
         let size_bytes = match self
             .run_git_raw_no_locks(Some(repo_path), &["cat-file", "-s", &spec], GIT_PROBE_TIMEOUT)
@@ -742,7 +684,7 @@ impl GitService {
                 {
                     return Ok(FileSnapshotResult {
                         hash: trimmed_hash.to_string(),
-                        file_path: cleaned_path.to_string(),
+                        file_path: file_path.to_string(),
                         content: String::new(),
                         line_count: 0,
                         byte_size: 0,
@@ -762,7 +704,7 @@ impl GitService {
         if size_u64 > MAX_SNAPSHOT_BYTES {
             return Ok(FileSnapshotResult {
                 hash: trimmed_hash.to_string(),
-                file_path: cleaned_path.to_string(),
+                file_path: file_path.to_string(),
                 content: String::new(),
                 line_count: 0,
                 byte_size: size_u64 as usize,
@@ -778,7 +720,7 @@ impl GitService {
         if is_binary_bytes(&blob) {
             return Ok(FileSnapshotResult {
                 hash: trimmed_hash.to_string(),
-                file_path: cleaned_path.to_string(),
+                file_path: file_path.to_string(),
                 content: String::new(),
                 line_count: 0,
                 byte_size: blob.len(),
@@ -797,7 +739,7 @@ impl GitService {
 
         Ok(FileSnapshotResult {
             hash: trimmed_hash.to_string(),
-            file_path: cleaned_path.to_string(),
+            file_path: file_path.to_string(),
             content,
             line_count,
             byte_size: blob.len(),
@@ -820,12 +762,52 @@ impl GitService {
         if !validate_commit_hash(trimmed_hash) {
             return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
         }
-        self.resolve_safe_repo_subpath(repo_path, file_path)?;
-        let cleaned_path = file_path.trim();
+        self.check_file_restore_target(repo_path, file_path)?;
+        if !self.has_restore_blob(repo_path, trimmed_hash, file_path).await? {
+            return Err(pick(
+                locale,
+                "该历史版本中不存在此文件",
+                "File does not exist at this revision",
+            )
+            .to_string());
+        }
+
+        // checkout 会同时更新索引。即使磁盘上已删除，也不能挤掉暂存的子文件或上级文件。
+        // 仅在目标缺失时逐级检查，遇到索引已有的路径就停止，不枚举仓库根目录。
+        for probe in Path::new(file_path).ancestors().filter_map(Path::to_str) {
+            if probe.is_empty() || probe == "." {
+                break;
+            }
+            let indexed = self
+                .run_git_raw_no_locks(
+                    Some(repo_path),
+                    &["--literal-pathspecs", "ls-files", "-z", "--", probe],
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await?;
+            if indexed.is_empty() {
+                continue;
+            }
+            let mut paths = indexed.split(|&b| b == 0).filter(|path| !path.is_empty());
+            let conflict = if probe == file_path {
+                paths.any(|path| path != file_path.as_bytes())
+            } else {
+                paths.any(|path| path == probe.as_bytes())
+            };
+            if conflict {
+                return Err(pick(
+                    locale,
+                    "恢复将覆盖其他暂存文件，已取消操作",
+                    "Restoring this file would overwrite other staged files",
+                )
+                .to_string());
+            }
+            break;
+        }
 
         self.run_git_raw(
             Some(repo_path),
-            &["checkout", trimmed_hash, "--", cleaned_path],
+            &["--literal-pathspecs", "checkout", trimmed_hash, "--", file_path],
             None,
             GIT_IO_TIMEOUT,
         )
@@ -843,7 +825,6 @@ impl GitService {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let safe_target = self.resolve_safe_repo_subpath(repo_path, file_path)?;
-        let cleaned_path = file_path.trim();
 
         let cleaned_rev = rev.map(str::trim).filter(|s| !s.is_empty());
         if let Some(r) = cleaned_rev {
@@ -856,7 +837,7 @@ impl GitService {
         let mut fallback_to_head = false;
         let byte_size: usize;
         if let Some(r) = cleaned_rev {
-            let spec = format!("{r}:{cleaned_path}");
+            let spec = format!("{r}:{file_path}");
             let size_bytes = self
                 .run_git_raw_no_locks(
                     Some(repo_path),
@@ -887,7 +868,7 @@ impl GitService {
             byte_size = size_u64 as usize;
             if size_u64 > MAX_BLAME_BYTES {
                 return Ok(FileBlameResult {
-                    file_path: cleaned_path.to_string(),
+                    file_path: file_path.to_string(),
                     rev: Some(r.to_string()),
                     lines: Vec::new(),
                     is_binary: false,
@@ -900,7 +881,7 @@ impl GitService {
                 .await?;
             if is_binary_bytes(&blob) {
                 return Ok(FileBlameResult {
-                    file_path: cleaned_path.to_string(),
+                    file_path: file_path.to_string(),
                     rev: Some(r.to_string()),
                     lines: Vec::new(),
                     is_binary: true,
@@ -916,7 +897,7 @@ impl GitService {
             byte_size = meta.len() as usize;
             if meta.len() > MAX_BLAME_BYTES {
                 return Ok(FileBlameResult {
-                    file_path: cleaned_path.to_string(),
+                    file_path: file_path.to_string(),
                     rev: None,
                     lines: Vec::new(),
                     is_binary: false,
@@ -930,7 +911,7 @@ impl GitService {
             })?;
             if is_binary_bytes(&raw_file) {
                 return Ok(FileBlameResult {
-                    file_path: cleaned_path.to_string(),
+                    file_path: file_path.to_string(),
                     rev: None,
                     lines: Vec::new(),
                     is_binary: true,
@@ -940,7 +921,7 @@ impl GitService {
             }
         } else {
             fallback_to_head = true;
-            let spec = format!("HEAD:{cleaned_path}");
+            let spec = format!("HEAD:{file_path}");
             let size_bytes = self
                 .run_git_raw_no_locks(
                     Some(repo_path),
@@ -955,7 +936,7 @@ impl GitService {
             byte_size = size_u64 as usize;
             if size_u64 > MAX_BLAME_BYTES {
                 return Ok(FileBlameResult {
-                    file_path: cleaned_path.to_string(),
+                    file_path: file_path.to_string(),
                     rev: None,
                     lines: Vec::new(),
                     is_binary: false,
@@ -968,7 +949,7 @@ impl GitService {
                 .await?;
             if is_binary_bytes(&blob) {
                 return Ok(FileBlameResult {
-                    file_path: cleaned_path.to_string(),
+                    file_path: file_path.to_string(),
                     rev: None,
                     lines: Vec::new(),
                     is_binary: true,
@@ -985,7 +966,7 @@ impl GitService {
             args.push("HEAD");
         }
         args.push("--");
-        args.push(cleaned_path);
+        args.push(file_path);
 
         let raw_bytes = self
             .run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT)
@@ -995,7 +976,7 @@ impl GitService {
 
         if lines.len() > MAX_BLAME_LINES {
             return Ok(FileBlameResult {
-                file_path: cleaned_path.to_string(),
+                file_path: file_path.to_string(),
                 rev: cleaned_rev.map(ToString::to_string),
                 lines: Vec::new(),
                 is_binary: false,
@@ -1005,7 +986,7 @@ impl GitService {
         }
 
         Ok(FileBlameResult {
-            file_path: cleaned_path.to_string(),
+            file_path: file_path.to_string(),
             rev: cleaned_rev.map(ToString::to_string),
             lines,
             is_binary: false,
@@ -1317,6 +1298,112 @@ mod tests {
             .unwrap();
         assert!(recent_only.commits.iter().all(|c| c.hash != c1));
         assert_eq!(recent_only.commits.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn history_restore_preserves_directory_and_parent_file() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let root = dir.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("file"), "initial\n").unwrap();
+        std::fs::write(root.join("sub/file"), "initial\n").unwrap();
+        let first = git_commit_as(root, "initial", "Alice", "a@test.dev", None);
+        std::fs::remove_file(root.join("file")).unwrap();
+        std::fs::create_dir(root.join("file")).unwrap();
+        std::fs::rename(root.join("sub/file"), root.join("file/other")).unwrap();
+        std::fs::remove_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub"), "unsaved\n").unwrap();
+
+        for path in ["file", "sub/file"] {
+            assert!(git.restore_file_from_commit(root, &first, path).await.is_err());
+        }
+        assert!(root.join("file/other").is_file());
+        assert_eq!(std::fs::read_to_string(root.join("sub")).unwrap(), "unsaved\n");
+    }
+
+    #[tokio::test]
+    async fn history_restore_never_removes_staged_children_or_parents() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let root = dir.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("file"), "original\n").unwrap();
+        std::fs::write(root.join("sub/file"), "original\n").unwrap();
+        let first = git_commit_as(root, "original", "Alice", "a@test.dev", None);
+
+        std::fs::remove_file(root.join("sub/file")).unwrap();
+        std::fs::remove_dir(root.join("sub")).unwrap();
+        std::fs::remove_file(root.join("file")).unwrap();
+        std::fs::create_dir(root.join("file")).unwrap();
+        std::fs::write(root.join("file/child"), "staged child\n").unwrap();
+        std::fs::write(root.join("sub"), "staged parent\n").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::remove_file(root.join("file/child")).unwrap();
+        std::fs::remove_dir(root.join("file")).unwrap();
+        std::fs::remove_file(root.join("sub")).unwrap();
+
+        let before = git
+            .run_git(Some(root), &["ls-files", "-s"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        let child = git.restore_file_from_commit(root, &first, "file").await;
+        let parent = git.restore_file_from_commit(root, &first, "sub/file").await;
+        let after = git
+            .run_git(Some(root), &["ls-files", "-s"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(after, before);
+        assert!(child.is_err() && parent.is_err());
+        assert!(!root.join("file").exists() && !root.join("sub").exists());
+    }
+
+    #[tokio::test]
+    async fn history_restore_uses_literal_filenames() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let root = dir.path();
+        let selected = root.join("[a].txt");
+        let other = root.join("a.txt");
+        std::fs::write(&selected, "selected\n").unwrap();
+        std::fs::write(&other, "other\n").unwrap();
+        std::fs::write(root.join(" a.txt"), "space\n").unwrap();
+        let first = git_commit_as(root, "initial", "Alice", "a@test.dev", None);
+        std::fs::write(&other, "updated\n").unwrap();
+        git_commit_as(root, "change sibling", "Alice", "a@test.dev", None);
+
+        std::fs::write(&selected, "edit\n").unwrap();
+        git.stage_paths(root, &["[a].txt".into()]).await.unwrap();
+        std::fs::write(&other, "unsaved\n").unwrap();
+        git.restore_file_from_commit(root, &first, "[a].txt").await.unwrap();
+        assert_eq!(std::fs::read_to_string(selected).unwrap(), "selected\n");
+        assert!(git.status(root).await.unwrap().staged.is_empty());
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "unsaved\n");
+        let history = git.file_history(root, "[a].txt", 0, 10).await.unwrap();
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.entries[0].hash, first);
+        let snapshot = git.file_at_commit(root, &first, " a.txt").await.unwrap();
+        assert_eq!(snapshot.content, "space\n");
+        let blame = git.file_blame(root, " a.txt", None).await.unwrap();
+        assert_eq!(blame.lines[0].content, "space");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_history_preserves_quoted_filenames_across_renames() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let (old, new) = ("a\tb.txt", "new\n\"name\".txt");
+        std::fs::write(dir.path().join(old), "original\n").unwrap();
+        git_commit_as(dir.path(), "initial", "Alice", "a@test.dev", None);
+        std::fs::rename(dir.path().join(old), dir.path().join(new)).unwrap();
+        git_commit_as(dir.path(), "rename", "Alice", "a@test.dev", None);
+
+        let history = git.file_history(dir.path(), new, 0, 10).await.unwrap();
+        assert_eq!(history.entries[0].path_at_commit, new);
+        assert_eq!(history.entries[0].orig_path.as_deref(), Some(old));
+        assert_eq!(history.entries[1].path_at_commit, old);
+        assert_eq!(history.entries[1].additions, Some(1));
     }
 
     #[tokio::test]

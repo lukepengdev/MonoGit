@@ -63,6 +63,14 @@ pub struct PatchApplyResult {
 
 /// 将未跟踪文本文件构造为可直接 `git apply` 的标准补丁。
 pub fn build_untracked_raw_patch(bytes: &[u8], file_path: &str) -> Option<String> {
+    String::from_utf8(build_untracked_patch_bytes(bytes, file_path, "100644")?).ok()
+}
+
+pub(super) fn build_untracked_patch_bytes(
+    bytes: &[u8],
+    file_path: &str,
+    mode: &str,
+) -> Option<Vec<u8>> {
     if bytes.len() > MAX_PATCH_BYTES {
         return None;
     }
@@ -71,31 +79,49 @@ pub fn build_untracked_raw_patch(bytes: &[u8], file_path: &str) -> Option<String
         return None;
     }
 
-    let text = String::from_utf8_lossy(bytes);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    let ends_with_newline = text.ends_with('\n');
-    if ends_with_newline {
-        lines.pop();
-    }
+    let lines = bytes.split_inclusive(|&byte| byte == b'\n');
+    let line_count = lines.clone().count();
 
-    let mut out = format!(
-        "diff --git a/{file_path} b/{file_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{file_path}\n"
-    );
-    if lines.is_empty() {
+    let old = patch_path('a', file_path);
+    let new = patch_path('b', file_path);
+    let mut out =
+        format!("diff --git {old} {new}\nnew file mode {mode}\n--- /dev/null\n+++ {new}\n")
+            .into_bytes();
+    if line_count == 0 {
         return Some(out);
     }
 
-    let line_count = lines.len();
-    out.push_str(&format!("@@ -0,0 +1,{line_count} @@\n"));
+    out.extend_from_slice(format!("@@ -0,0 +1,{line_count} @@\n").as_bytes());
+    let suffix: &[u8] = if bytes.ends_with(b"\n") {
+        b""
+    } else {
+        b"\n\\ No newline at end of file\n"
+    };
+    let body_size = bytes.len() + line_count + suffix.len();
+    if out.len() + body_size > MAX_PATCH_BYTES {
+        return None;
+    }
+    out.reserve_exact(body_size);
     for line in lines {
-        out.push('+');
-        out.push_str(line.strip_suffix('\r').unwrap_or(line));
-        out.push('\n');
+        out.push(b'+');
+        out.extend_from_slice(line);
     }
-    if !ends_with_newline {
-        out.push_str("\\ No newline at end of file\n");
-    }
+    out.extend_from_slice(suffix);
     Some(out)
+}
+
+/// Git 补丁头使用 C 风格引号，文件名本身的制表符和换行不能作为字段分隔符。
+fn patch_path(side: char, path: &str) -> String {
+    if !path.contains(['\t', '\r', '\n', '"', '\\']) {
+        return format!("{side}/{path}");
+    }
+    let escaped = path
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n");
+    format!("\"{side}/{escaped}\"")
 }
 
 /// 判断补丁头部是否包含 `git format-patch` 邮件信封格式。
@@ -181,6 +207,9 @@ mod tests {
         assert!(patch.contains("@@ -0,0 +1,2 @@\n+line1\n+line2\n"));
 
         assert!(build_untracked_raw_patch(b"PNG\x00bin", "pic.png").is_none());
+        assert!(build_untracked_raw_patch(b"\xff", "invalid.txt").is_none());
+        // 行前缀也计入补丁体积，即使源文件未超限。
+        assert!(build_untracked_raw_patch(&vec![b'\n'; MAX_PATCH_BYTES / 2], "lines").is_none());
 
         let numstat = b"10\t2\tsrc/a.rs\0-\t-\tassets/img.png\0";
         let files = parse_apply_numstat_z(numstat);

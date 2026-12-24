@@ -226,22 +226,14 @@ export function pruneStaleLineSelections(
   selections: LineSelectionMap,
   validHunkSignatures: ReadonlyMap<string, string>,
 ): LineSelectionMap {
-  let changed = false
+  let nextMap: Map<string, HunkLineSelectionEntry> | undefined
   for (const [key, entry] of selections) {
     if (entry.lineIndices.size === 0 || validHunkSignatures.get(key) !== entry.hunkSignature) {
-      changed = true
-      break
+      nextMap ??= new Map(selections)
+      nextMap.delete(key)
     }
   }
-  if (!changed) return selections
-
-  const nextMap = new Map<string, HunkLineSelectionEntry>()
-  for (const [key, entry] of selections) {
-    if (entry.lineIndices.size > 0 && validHunkSignatures.get(key) === entry.hunkSignature) {
-      nextMap.set(key, entry)
-    }
-  }
-  return nextMap
+  return nextMap ?? selections
 }
 
 function splitPreservingLines(raw: string): string[] {
@@ -309,6 +301,13 @@ function normalizeFileHeaderForPartialPatch(
   const oldPathLine = rawLines.find((l) => l.startsWith('--- '))
   const newPathLine = rawLines.find((l) => l.startsWith('+++ '))
 
+  const asModifiedFile = (modePrefix: string, missingPath: string, replacement: string) => {
+    const lines = rawLines
+      .filter((line) => !line.startsWith(modePrefix) && !line.startsWith('index '))
+      .map((line) => line === missingPath ? replacement : line)
+    return `${lines.join('\n')}\n`
+  }
+
   // 场景 1：新文件部分反向应用（保留部分行）
   if (
     (action === 'unstage' || action === 'discard') &&
@@ -318,16 +317,7 @@ function normalizeFileHeaderForPartialPatch(
     oldCount > 0
   ) {
     const derivedOld = deriveCounterpartPathLine(newPathLine, 'a')
-    const out: string[] = []
-    for (const line of rawLines) {
-      if (line.startsWith('new file mode ') || line.startsWith('index ')) continue
-      if (line === '--- /dev/null') {
-        out.push(derivedOld)
-      } else {
-        out.push(line)
-      }
-    }
-    return `${out.join('\n')}\n`
+    return asModifiedFile('new file mode ', oldPathLine, derivedOld)
   }
 
   // 场景 2：已删除文件部分正向暂存（索引仍保留部分行）
@@ -339,16 +329,7 @@ function normalizeFileHeaderForPartialPatch(
     newCount > 0
   ) {
     const derivedNew = deriveCounterpartPathLine(oldPathLine, 'b')
-    const out: string[] = []
-    for (const line of rawLines) {
-      if (line.startsWith('deleted file mode ') || line.startsWith('index ')) continue
-      if (line === '+++ /dev/null') {
-        out.push(derivedNew)
-      } else {
-        out.push(line)
-      }
-    }
-    return `${out.join('\n')}\n`
+    return asModifiedFile('deleted file mode ', newPathLine, derivedNew)
   }
 
   // 场景 3：已暂存重命名文件部分取消暂存（仅在目标路径上回退选中行，保持重命名）
@@ -370,19 +351,9 @@ function normalizeFileHeaderForPartialPatch(
 }
 
 interface ContentLineEntry {
-  index: number
   kind: 'context' | 'add' | 'delete'
-  content: string
-  eol: string
-  noNewline: boolean
-  noNewlineText: string
-}
-
-interface EmittedPatchLine {
-  prefix: ' ' | '+' | '-'
-  content: string
-  eol: string
-  noNewline: boolean
+  selected: boolean
+  text: string
   noNewlineText: string
 }
 
@@ -405,219 +376,85 @@ export function buildLinePatch(
     return null
   }
 
-  const validSelected = new Set<number>()
-  let additions = 0
-  let deletions = 0
-
-  for (let i = 0; i < hunk.lines.length; i += 1) {
-    const line = hunk.lines[i]
-    if (!selectedIndices.has(i) || !isSelectableDiffLine(line)) continue
-    validSelected.add(i)
-    if (line.kind === 'add') {
-      additions += 1
-    } else if (line.kind === 'delete') {
-      deletions += 1
-    }
-  }
-
-  const selectedCount = additions + deletions
-  if (selectedCount === 0) {
-    return null
-  }
+  const { additions, deletions, total: selectedCount } = getHunkSelectionStats(hunk, selectedIndices)
+  if (selectedCount === 0) return null
 
   const rawBodyLines = extractRawBodyLines(hunk.rawPatch)
   const useRawEol = rawBodyLines.length === hunk.lines.length
-
   const entries: ContentLineEntry[] = []
   for (let i = 0; i < hunk.lines.length; i += 1) {
     const line = hunk.lines[i]
     if (line.kind === 'noNewline') {
       const prev = entries[entries.length - 1]
-      if (prev) {
-        prev.noNewline = true
-        prev.noNewlineText = line.content || DEFAULT_NO_NEWLINE_TEXT
-      }
+      if (prev) prev.noNewlineText = line.content || DEFAULT_NO_NEWLINE_TEXT
       continue
     }
 
-    const eol =
-      useRawEol && rawBodyLines[i].endsWith('\r\n')
-        ? '\r\n'
-        : '\n'
-
+    const eol = useRawEol && rawBodyLines[i].endsWith('\r\n') ? '\r\n' : '\n'
     entries.push({
-      index: i,
       kind: line.kind,
-      content: line.content,
-      eol,
-      noNewline: false,
+      selected: selectedIndices.has(i),
+      text: line.content + eol,
       noNewlineText: '',
     })
   }
 
-  const emitted: EmittedPatchLine[] = []
-
-  if (action === 'stage') {
-    for (let pos = 0; pos < entries.length; pos += 1) {
-      const entry = entries[pos]
-      if (entry.kind === 'context') {
-        emitted.push({
-          prefix: ' ',
-          content: entry.content,
-          eol: entry.eol,
-          noNewline: entry.noNewline,
-          noNewlineText: entry.noNewlineText,
-        })
-      } else if (entry.kind === 'delete') {
-        if (validSelected.has(entry.index)) {
-          emitted.push({
-            prefix: '-',
-            content: entry.content,
-            eol: entry.eol,
-            noNewline: entry.noNewline,
-            noNewlineText: entry.noNewlineText,
-          })
-        } else {
-          // 未选中的 delete 转为上下文；若该行在旧版本无尾换行且后面有选中的新增行，
-          // 必须先以 `-line (\NoLF)` + `+line (LF)` 补齐换行，才能在后面合法追加新行。
-          const hasSelectedAddAfter =
-            entry.noNewline &&
-            entries
-              .slice(pos + 1)
-              .some((later) => later.kind === 'add' && validSelected.has(later.index))
-
-          if (hasSelectedAddAfter) {
-            emitted.push({
-              prefix: '-',
-              content: entry.content,
-              eol: entry.eol,
-              noNewline: true,
-              noNewlineText: entry.noNewlineText,
-            })
-            emitted.push({
-              prefix: '+',
-              content: entry.content,
-              eol: entry.eol,
-              noNewline: false,
-              noNewlineText: '',
-            })
-          } else {
-            emitted.push({
-              prefix: ' ',
-              content: entry.content,
-              eol: entry.eol,
-              noNewline: entry.noNewline,
-              noNewlineText: entry.noNewlineText,
-            })
-          }
-        }
-      } else if (entry.kind === 'add') {
-        if (validSelected.has(entry.index)) {
-          emitted.push({
-            prefix: '+',
-            content: entry.content,
-            eol: entry.eol,
-            noNewline: entry.noNewline,
-            noNewlineText: entry.noNewlineText,
-          })
-        }
-      }
-    }
-  } else {
-    // reverse 模式（unstage / discard）：构造 B' -> B 补丁，由 `git apply --reverse` 将 B 变换回 B'
-    for (let pos = 0; pos < entries.length; pos += 1) {
-      const entry = entries[pos]
-      if (entry.kind === 'context') {
-        emitted.push({
-          prefix: ' ',
-          content: entry.content,
-          eol: entry.eol,
-          noNewline: entry.noNewline,
-          noNewlineText: entry.noNewlineText,
-        })
-      } else if (entry.kind === 'delete') {
-        if (validSelected.has(entry.index)) {
-          // 反向恢复的删除行若后面在 B' 中仍有行（context / 未选 add / 选中 delete），则不能带无尾换行标记
-          const hasOldLineAfter =
-            entry.noNewline &&
-            entries
-              .slice(pos + 1)
-              .some(
-                (later) =>
-                  later.kind === 'context' ||
-                  (later.kind === 'delete' && validSelected.has(later.index)) ||
-                  (later.kind === 'add' && !validSelected.has(later.index)),
-              )
-
-          emitted.push({
-            prefix: '-',
-            content: entry.content,
-            eol: entry.eol,
-            noNewline: entry.noNewline && !hasOldLineAfter,
-            noNewlineText: entry.noNewlineText,
-          })
-        }
-      } else if (entry.kind === 'add') {
-        if (validSelected.has(entry.index)) {
-          emitted.push({
-            prefix: '+',
-            content: entry.content,
-            eol: entry.eol,
-            noNewline: entry.noNewline,
-            noNewlineText: entry.noNewlineText,
-          })
-        } else {
-          // 未选中的 add 转为上下文保留在 B' 中；若它带无尾换行且后面有恢复行（防御性处理），拆分换行差异
-          const hasOldLineAfter =
-            entry.noNewline &&
-            entries
-              .slice(pos + 1)
-              .some(
-                (later) =>
-                  later.kind === 'context' ||
-                  (later.kind === 'delete' && validSelected.has(later.index)) ||
-                  (later.kind === 'add' && !validSelected.has(later.index)),
-              )
-
-          if (hasOldLineAfter) {
-            emitted.push({
-              prefix: '-',
-              content: entry.content,
-              eol: entry.eol,
-              noNewline: false,
-              noNewlineText: '',
-            })
-            emitted.push({
-              prefix: '+',
-              content: entry.content,
-              eol: entry.eol,
-              noNewline: true,
-              noNewlineText: entry.noNewlineText,
-            })
-          } else {
-            emitted.push({
-              prefix: ' ',
-              content: entry.content,
-              eol: entry.eol,
-              noNewline: entry.noNewline,
-              noNewlineText: entry.noNewlineText,
-            })
-          }
-        }
-      }
-    }
-  }
-
+  let body = ''
   let oldCount = 0
   let newCount = 0
-  for (const line of emitted) {
-    if (line.prefix === ' ') {
-      oldCount += 1
-      newCount += 1
-    } else if (line.prefix === '-') {
-      oldCount += 1
-    } else if (line.prefix === '+') {
-      newCount += 1
+  const emit = (prefix: ' ' | '+' | '-', entry: ContentLineEntry, keepMarker = true) => {
+    if (prefix !== '+') oldCount += 1
+    if (prefix !== '-') newCount += 1
+    body += prefix + entry.text
+    if (keepMarker && entry.noNewlineText) body += `${entry.noNewlineText}\n`
+  }
+
+  for (let pos = 0; pos < entries.length; pos += 1) {
+    const entry = entries[pos]
+    if (entry.kind === 'context') {
+      emit(' ', entry)
+      continue
+    }
+    if (entry.kind === 'add' && entry.selected) {
+      emit('+', entry)
+      continue
+    }
+
+    if (action === 'stage') {
+      if (entry.kind === 'add') continue
+      if (entry.selected) {
+        emit('-', entry)
+      } else if (
+        entry.noNewlineText &&
+        entries.slice(pos + 1).some((later) => later.kind === 'add' && later.selected)
+      ) {
+        // 未选中的旧末行保留，但追加新行前必须先补齐换行。
+        emit('-', entry)
+        emit('+', entry, false)
+      } else {
+        emit(' ', entry)
+      }
+      continue
+    }
+
+    // 反向应用：仅恢复选中的删除行，保留未选中的新增行。
+    if (entry.kind === 'delete' && !entry.selected) continue
+    const hasOldLineAfter =
+      entry.noNewlineText &&
+      entries.slice(pos + 1).some(
+        (later) =>
+          later.kind === 'context' ||
+          (later.kind === 'delete' && later.selected) ||
+          (later.kind === 'add' && !later.selected),
+      )
+    if (entry.kind === 'delete') {
+      emit('-', entry, !hasOldLineAfter)
+    } else if (hasOldLineAfter) {
+      // 后面还有恢复行时，补齐保留行的换行。
+      emit('-', entry, false)
+      emit('+', entry)
+    } else {
+      emit(' ', entry)
     }
   }
 
@@ -626,14 +463,7 @@ export function buildLinePatch(
   const suffix = extractHunkHeaderSuffix(hunk.header)
   const hunkHeader = `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${suffix}`
 
-  let hunkRawPatch = `${hunkHeader}\n`
-  for (const line of emitted) {
-    hunkRawPatch += `${line.prefix}${line.content}${line.eol}`
-    if (line.noNewline) {
-      hunkRawPatch += `${line.noNewlineText || DEFAULT_NO_NEWLINE_TEXT}\n`
-    }
-  }
-
+  const hunkRawPatch = `${hunkHeader}\n${body}`
   const fileHeader = normalizeFileHeaderForPartialPatch(
     diff.fileHeader,
     action,

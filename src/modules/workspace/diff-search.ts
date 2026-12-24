@@ -18,23 +18,33 @@ export function findMatchesInText(
   query: string,
   caseSensitive: boolean,
 ): TextMatchRange[] {
-  const needle = query
-  if (!needle || !text) return []
+  if (!query || !text) return []
 
   const haystack = caseSensitive ? text : text.toLowerCase()
-  const target = caseSensitive ? needle : needle.toLowerCase()
-  if (!target) return []
+  const target = caseSensitive ? query : query.toLowerCase()
 
   const ranges: TextMatchRange[] = []
   let offset = 0
+  // İ 等字符转小写后会变长。按顺序映射回原文，并把下一次搜索移到完整字符之后。
+  let source = 0
+  const originalIndex = (index: number) => {
+    while (offset <= index) {
+      offset += text[source].toLowerCase().length
+      source += 1
+    }
+    return source - 1
+  }
+
   while (offset <= haystack.length - target.length) {
     const idx = haystack.indexOf(target, offset)
     if (idx === -1) break
     const end = idx + target.length
-    if (end <= text.length) {
+    if (haystack.length === text.length) {
       ranges.push({ start: idx, end })
+      offset = end
+    } else {
+      ranges.push({ start: originalIndex(idx), end: originalIndex(end - 1) + 1 })
     }
-    offset = end > idx ? end : idx + 1
   }
   return ranges
 }

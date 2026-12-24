@@ -10,8 +10,6 @@ export type BatchPushCandidateKind = 'ready' | 'unpublished' | 'diverged'
 export interface BatchPushCandidate {
   repo: RepoRecord
   summary: RepoStatusSummary
-  bucketKey: string
-  bucketLabel: string
   kind: BatchPushCandidateKind
   configuredRemotes: string[]
   hasLocalChanges: boolean
@@ -79,9 +77,7 @@ export function countBatchPushRepos(
   const counts: BatchPushRepoCounts = { ready: 0, unpublished: 0, diverged: 0 }
   for (const repo of repos) {
     const kind = classifyBatchPushRepo(summaries[repo.path])
-    if (kind === 'ready') counts.ready += 1
-    else if (kind === 'unpublished') counts.unpublished += 1
-    else if (kind === 'diverged') counts.diverged += 1
+    if (kind) counts[kind] += 1
   }
   return counts
 }
@@ -147,8 +143,6 @@ export function buildBatchPushCandidates({
       const candidate: BatchPushCandidate = {
         repo,
         summary,
-        bucketKey: section.key,
-        bucketLabel: section.label,
         kind,
         configuredRemotes: savedRemotes ? [...savedRemotes] : [],
         hasLocalChanges: summary.changeCount > 0,
@@ -188,18 +182,14 @@ export function resolveBatchPushTargetRemotes(
     actualRemotes.find((r) => r.isDefault)?.name ??
     (actualRemotes.some((r) => r.name === 'origin') ? 'origin' : actualRemotes[0]?.name ?? null)
 
-  if (!savedRemotes || savedRemotes.length === 0 || actualRemotes.length === 0) {
+  if (!savedRemotes?.length || actualRemotes.length < 2) {
     return { targetRemotes: [], primaryRemote }
   }
 
   const savedSet = new Set(savedRemotes.map((name) => name.trim()).filter(Boolean))
   const matched = actualRemotes.map((r) => r.name).filter((name) => savedSet.has(name))
 
-  if (matched.length >= 2 || (matched.length === 1 && actualRemotes.length >= 2)) {
-    return { targetRemotes: matched, primaryRemote }
-  }
-
-  return { targetRemotes: [], primaryRemote }
+  return { targetRemotes: matched, primaryRemote }
 }
 
 export function computeBatchSelectState(

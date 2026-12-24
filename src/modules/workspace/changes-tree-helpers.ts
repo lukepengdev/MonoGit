@@ -166,13 +166,8 @@ function finalizeTreeNode(node: MutableDirNode): ChangesDirNode {
   if (node.dirPath !== '' && sortedFiles.length === 0 && sortedChildren.length === 1) {
     const onlyChild = sortedChildren[0]
     return {
-      dirPath: onlyChild.dirPath,
+      ...onlyChild,
       displayName: `${node.segment}/${onlyChild.displayName}`,
-      subDirs: onlyChild.subDirs,
-      files: onlyChild.files,
-      fileCount: onlyChild.fileCount,
-      additions: onlyChild.additions,
-      deletions: onlyChild.deletions,
     }
   }
 
@@ -415,20 +410,13 @@ export function pruneSelectionKeys(
 
 /** 计算给定 StatusFile 列表用于储藏或丢弃的规范路径列表（含重命名原路径） */
 export function collectStashablePaths(files: readonly StatusFile[]): string[] {
-  const seen = new Set<string>()
-  const paths: string[] = []
+  const paths = new Set<string>()
   for (const file of files) {
     if (file.status === 'U') continue
-    if (file.origPath && file.origPath !== file.path && !seen.has(file.origPath)) {
-      seen.add(file.origPath)
-      paths.push(file.origPath)
-    }
-    if (!seen.has(file.path)) {
-      seen.add(file.path)
-      paths.push(file.path)
-    }
+    if (file.origPath) paths.add(file.origPath)
+    paths.add(file.path)
   }
-  return paths
+  return Array.from(paths)
 }
 
 /** 拆分批量丢弃文件中的已跟踪与未跟踪路径（跳过已暂存与冲突条目） */

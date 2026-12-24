@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+use super::HunkAction;
+
 pub const MAX_DIFF_BYTES: usize = 1_048_576;
 pub const MAX_DIFF_LINES: usize = 15_000;
 
@@ -56,7 +58,7 @@ pub struct FileDiff {
     pub eol_change: Option<String>,
 }
 
-fn empty_diff(path: &str, staged: bool, is_untracked: bool, byte_size: usize) -> FileDiff {
+pub(super) fn empty_diff(path: &str, staged: bool, is_untracked: bool, byte_size: usize) -> FileDiff {
     FileDiff {
         path: path.to_string(),
         orig_path: None,
@@ -119,9 +121,23 @@ fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32, usize)> {
     Some((old_start, old_lines, new_start, new_lines, at_count - 1))
 }
 
-fn display_line_content(raw_line: &str) -> String {
-    let no_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-    no_lf.strip_suffix('\r').unwrap_or(no_lf).to_string()
+/// 普通 Diff 只有一个标记，合并 Diff 每个父提交各有一个标记。
+fn split_diff_line(line: &str, prefix_width: usize) -> (DiffLineKind, &str) {
+    if line.starts_with('\\') {
+        return (DiffLineKind::NoNewline, line);
+    }
+    if prefix_width == 1 && !line.starts_with(['+', '-', ' ']) {
+        return (DiffLineKind::Context, line);
+    }
+    let (markers, content) = line.split_at_checked(prefix_width).unwrap_or((line, ""));
+    let kind = if markers.contains('+') {
+        DiffLineKind::Add
+    } else if markers.contains('-') {
+        DiffLineKind::Delete
+    } else {
+        DiffLineKind::Context
+    };
+    (kind, content)
 }
 
 /// 解析 `git diff --no-ext-diff --no-color --unified=3` 输出，保留完整 file_header 与各 hunk 的 raw_patch。
@@ -137,10 +153,8 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
     let mut orig_path: Option<String> = None;
     let mut old_mode: Option<String> = None;
     let mut new_mode: Option<String> = None;
-    let mut has_add = false;
     let mut add_has_cr = false;
     let mut add_has_no_cr = false;
-    let mut has_del = false;
     let mut del_has_cr = false;
     let mut del_has_no_cr = false;
     let mut hunks: Vec<DiffHunk> = Vec::new();
@@ -151,10 +165,10 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
     let mut current_hunk: Option<(DiffHunk, u32, u32, usize)> = None;
 
     for raw_line in raw.split_inclusive('\n') {
-        let clean_line = display_line_content(raw_line);
+        let no_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let clean_line = no_lf.strip_suffix('\r').unwrap_or(no_lf);
 
         if current_hunk.is_none()
-            && !clean_line.starts_with("@@")
             && (clean_line.starts_with("Binary files ") || clean_line == "GIT binary patch")
         {
             let mut out = empty_diff(path, staged, false, byte_size);
@@ -164,7 +178,7 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
         }
 
         if let Some((old_start, old_lines, new_start, new_lines, prefix_width)) =
-            parse_hunk_header(&clean_line)
+            parse_hunk_header(clean_line)
         {
             if let Some((prev, _, _, _)) = current_hunk.take() {
                 hunks.push(prev);
@@ -172,7 +186,7 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
             let hunk_idx = hunks.len();
             let hunk = DiffHunk {
                 id: format!("hunk-{hunk_idx}-{old_start}-{new_start}"),
-                header: clean_line,
+                header: clean_line.to_string(),
                 old_start,
                 old_lines,
                 new_start,
@@ -196,112 +210,44 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
 
             hunk.raw_patch.push_str(raw_line);
 
-            if prefix_width >= 2 {
-                if clean_line.starts_with('\\') {
-                    hunk.lines.push(DiffLine {
-                        kind: DiffLineKind::NoNewline,
-                        old_line: None,
-                        new_line: None,
-                        content: clean_line,
-                    });
-                } else {
-                    let (markers, rest) = if clean_line.is_char_boundary(prefix_width) {
-                        clean_line.split_at(prefix_width)
-                    } else {
-                        (clean_line.as_str(), "")
-                    };
-                    if markers.contains('+') {
-                        let line_num = *new_cur;
-                        *new_cur += 1;
-                        additions += 1;
-                        hunk.lines.push(DiffLine {
-                            kind: DiffLineKind::Add,
-                            old_line: None,
-                            new_line: Some(line_num),
-                            content: rest.to_string(),
-                        });
-                    } else if markers.contains('-') {
-                        let line_num = *old_cur;
-                        *old_cur += 1;
-                        deletions += 1;
-                        hunk.lines.push(DiffLine {
-                            kind: DiffLineKind::Delete,
-                            old_line: Some(line_num),
-                            new_line: None,
-                            content: rest.to_string(),
-                        });
-                    } else {
-                        let old_num = *old_cur;
-                        let new_num = *new_cur;
-                        *old_cur += 1;
-                        *new_cur += 1;
-                        hunk.lines.push(DiffLine {
-                            kind: DiffLineKind::Context,
-                            old_line: Some(old_num),
-                            new_line: Some(new_num),
-                            content: rest.to_string(),
-                        });
-                    }
-                }
-            } else if let Some(rest) = clean_line.strip_prefix('+') {
-                if raw_line.ends_with('\n') {
-                    has_add = true;
-                    if raw_line.ends_with("\r\n") {
-                        add_has_cr = true;
-                    } else {
-                        add_has_no_cr = true;
-                    }
-                }
-                let line_num = *new_cur;
-                *new_cur += 1;
-                additions += 1;
-                hunk.lines.push(DiffLine {
-                    kind: DiffLineKind::Add,
-                    old_line: None,
-                    new_line: Some(line_num),
-                    content: rest.to_string(),
-                });
-            } else if let Some(rest) = clean_line.strip_prefix('-') {
-                if raw_line.ends_with('\n') {
-                    has_del = true;
-                    if raw_line.ends_with("\r\n") {
-                        del_has_cr = true;
-                    } else {
-                        del_has_no_cr = true;
-                    }
-                }
-                let line_num = *old_cur;
+            let (kind, content) = split_diff_line(clean_line, prefix_width);
+            let mut line = DiffLine {
+                kind,
+                old_line: None,
+                new_line: None,
+                content: content.to_string(),
+            };
+            if matches!(kind, DiffLineKind::Delete | DiffLineKind::Context) {
+                line.old_line = Some(*old_cur);
                 *old_cur += 1;
-                deletions += 1;
-                hunk.lines.push(DiffLine {
-                    kind: DiffLineKind::Delete,
-                    old_line: Some(line_num),
-                    new_line: None,
-                    content: rest.to_string(),
-                });
-            } else if clean_line.starts_with('\\') {
-                hunk.lines.push(DiffLine {
-                    kind: DiffLineKind::NoNewline,
-                    old_line: None,
-                    new_line: None,
-                    content: clean_line,
-                });
-            } else {
-                let rest = clean_line.strip_prefix(' ').unwrap_or(&clean_line);
-                let old_num = *old_cur;
-                let new_num = *new_cur;
-                *old_cur += 1;
+            }
+            if matches!(kind, DiffLineKind::Add | DiffLineKind::Context) {
+                line.new_line = Some(*new_cur);
                 *new_cur += 1;
-                hunk.lines.push(DiffLine {
-                    kind: DiffLineKind::Context,
-                    old_line: Some(old_num),
-                    new_line: Some(new_num),
-                    content: rest.to_string(),
-                });
+            }
+            hunk.lines.push(line);
+
+            let count_eol = prefix_width == 1 && raw_line.ends_with('\n');
+            match kind {
+                DiffLineKind::Add => {
+                    additions += 1;
+                    if count_eol {
+                        add_has_cr |= no_lf.ends_with('\r');
+                        add_has_no_cr |= !no_lf.ends_with('\r');
+                    }
+                }
+                DiffLineKind::Delete => {
+                    deletions += 1;
+                    if count_eol {
+                        del_has_cr |= no_lf.ends_with('\r');
+                        del_has_no_cr |= !no_lf.ends_with('\r');
+                    }
+                }
+                DiffLineKind::Context | DiffLineKind::NoNewline => {}
             }
         } else {
             if let Some(renamed_from) = clean_line.strip_prefix("rename from ") {
-                orig_path = Some(renamed_from.to_string());
+                orig_path = Some(super::log::decode_git_path(renamed_from));
             } else if let Some(mode) = clean_line.strip_prefix("old mode ") {
                 old_mode = Some(mode.trim().to_string());
             } else if let Some(mode) = clean_line.strip_prefix("new mode ") {
@@ -323,14 +269,10 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
         }
         _ => (None, None),
     };
-    let eol_change = if has_del && has_add {
-        if del_has_no_cr && !del_has_cr && add_has_cr && !add_has_no_cr {
-            Some("lf-to-crlf".to_string())
-        } else if del_has_cr && !del_has_no_cr && add_has_no_cr && !add_has_cr {
-            Some("crlf-to-lf".to_string())
-        } else {
-            None
-        }
+    let eol_change = if del_has_no_cr && !del_has_cr && add_has_cr && !add_has_no_cr {
+        Some("lf-to-crlf".to_string())
+    } else if del_has_cr && !del_has_no_cr && add_has_no_cr && !add_has_cr {
+        Some("crlf-to-lf".to_string())
     } else {
         None
     };
@@ -370,22 +312,22 @@ pub fn build_untracked_file_diff(bytes: &[u8], path: &str) -> FileDiff {
     }
 
     let text = String::from_utf8_lossy(bytes);
-    let raw_lines: Vec<&str> = text.lines().collect();
-    if raw_lines.is_empty() {
+    let line_count = text.lines().take(MAX_DIFF_LINES + 1).count();
+    if line_count == 0 {
         return empty_diff(path, false, true, byte_size);
     }
 
-    if raw_lines.len() > MAX_DIFF_LINES {
+    if line_count > MAX_DIFF_LINES {
         let mut out = empty_diff(path, false, true, byte_size);
         out.too_large = true;
         return out;
     }
 
-    let line_count = raw_lines.len() as u32;
-    let mut lines = Vec::with_capacity(raw_lines.len());
+    let mut lines = Vec::with_capacity(line_count);
+    let line_count = line_count as u32;
     let mut raw_patch = format!("@@ -0,0 +1,{line_count} @@\n");
 
-    for (idx, line) in raw_lines.iter().enumerate() {
+    for (idx, line) in text.lines().enumerate() {
         let clean = line.strip_suffix('\r').unwrap_or(line);
         raw_patch.push('+');
         raw_patch.push_str(clean);
@@ -410,28 +352,48 @@ pub fn build_untracked_file_diff(bytes: &[u8], path: &str) -> FileDiff {
     };
 
     FileDiff {
-        path: path.to_string(),
-        orig_path: None,
-        staged: false,
-        is_untracked: true,
-        is_binary: false,
-        too_large: false,
-        byte_size,
         additions: line_count,
-        deletions: 0,
-        file_header: String::new(),
         hunks: vec![hunk],
-        old_mode: None,
-        new_mode: None,
-        eol_change: None,
+        ..empty_diff(path, false, true, byte_size)
     }
+}
+
+/// 单独应用一个 Hunk 时，目标行号不能包含前面未应用的 Hunk 的增删量。
+/// Git 从目标行号附近匹配上下文，重复代码可能让它命中另一处。
+pub(super) fn align_hunk_for_apply(raw: &str, action: HunkAction) -> Option<String> {
+    let (ranges, tail) = raw.strip_prefix("@@ -")?.split_once(" @@")?;
+    let (old, new) = ranges.split_once(" +")?;
+    let (old_start, old_count) = parse_range_token(old)?;
+    let (new_start, new_count) = parse_range_token(new)?;
+
+    // 空区间的起点指向前一行，非空区间指向第一行。
+    let old_offset = old_start.checked_sub(u32::from(old_count > 0))?;
+    let new_offset = new_start.checked_sub(u32::from(new_count > 0))?;
+    if old_offset == new_offset {
+        return None;
+    }
+    let offset = match action {
+        HunkAction::Stage => old_offset,
+        HunkAction::Unstage | HunkAction::Discard => new_offset,
+    };
+    let old_start = offset.checked_add(u32::from(old_count > 0))?;
+    let new_start = offset.checked_add(u32::from(new_count > 0))?;
+    Some(format!(
+        "@@ -{old_start},{old_count} +{new_start},{new_count} @@{tail}"
+    ))
 }
 
 /// 拼装可直接传入 `git apply` 的单 Hunk 补丁文本。
 pub fn build_hunk_patch(file_header: &str, hunk_raw_patch: &str) -> String {
     let mut patch = String::with_capacity(file_header.len() + hunk_raw_patch.len() + 2);
-    patch.push_str(file_header.trim_end_matches('\n'));
-    patch.push('\n');
+    // 按行或块只应用文本，保留独立的 chmod 变更。新增、删除文件仍需原有模式。
+    for line in file_header.trim_end_matches('\n').split('\n') {
+        if line.starts_with("old mode ") || line.starts_with("new mode ") {
+            continue;
+        }
+        patch.push_str(line);
+        patch.push('\n');
+    }
     patch.push_str(hunk_raw_patch.trim_end_matches('\n'));
     patch.push('\n');
     patch
@@ -440,6 +402,16 @@ pub fn build_hunk_patch(file_header: &str, hunk_raw_patch: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_git_quoted_rename_source() {
+        let diff = parse_unified_diff(
+            "diff --git \"a/tab\\tfile\" b/new\nrename from \"tab\\tfile\"\nrename to new\n",
+            "new",
+            false,
+        );
+        assert_eq!(diff.orig_path.as_deref(), Some("tab\tfile"));
+    }
 
     #[test]
     fn parses_multi_hunk_diff_and_omitted_counts_and_no_newline() {
@@ -481,6 +453,22 @@ index 1111111..2222222 100644
         assert!(patch.starts_with("diff --git a/src/lib.rs b/src/lib.rs\n"));
         assert!(patch.contains("@@ -10,2 +11,2 @@ fn tail()"));
         assert!(patch.ends_with("\\ No newline at end of file\n"));
+    }
+
+    #[test]
+    fn aligns_only_shifted_hunks_and_preserves_empty_ranges_and_body() {
+        let insertion = "@@ -9,0 +13 @@ fn foo()\n+line\r\n";
+        assert_eq!(
+            align_hunk_for_apply(insertion, HunkAction::Stage).as_deref(),
+            Some("@@ -9,0 +10,1 @@ fn foo()\n+line\r\n")
+        );
+        let deletion = "@@ -13 +9,0 @@\n-line\n";
+        assert_eq!(
+            align_hunk_for_apply(deletion, HunkAction::Unstage).as_deref(),
+            Some("@@ -10,1 +9,0 @@\n-line\n")
+        );
+        assert!(align_hunk_for_apply("@@ -0,0 +1 @@\n+line\n", HunkAction::Discard).is_none());
+        assert!(align_hunk_for_apply("@@ -1 +0,0 @@\n-line\n", HunkAction::Stage).is_none());
     }
 
     #[test]
@@ -550,20 +538,32 @@ index 1111111,2222222..0000000
 
     #[test]
     fn parses_mode_changes_and_skips_regular_new_file_mode() {
+        let mode_only = "diff --git a/script.sh b/script.sh\nold mode 100644\nnew mode 100755\n";
+        let diff = parse_unified_diff(mode_only, "script.sh", false);
+        assert!(diff.hunks.is_empty());
+        assert_eq!(diff.file_header, mode_only);
+        assert_eq!(diff.new_mode.as_deref(), Some("100755"));
+
         let chmod_raw = "\
 diff --git a/script.sh b/script.sh
 old mode 100644
 new mode 100755
-index 1111111..1111111
+index 1111111..2222222
 --- a/script.sh
 +++ b/script.sh
 @@ -1 +1 @@
- echo hi
+-echo old
++echo hi
 ";
         let chmod_diff = parse_unified_diff(chmod_raw, "script.sh", false);
         assert_eq!(chmod_diff.old_mode.as_deref(), Some("100644"));
         assert_eq!(chmod_diff.new_mode.as_deref(), Some("100755"));
         assert_eq!(chmod_diff.eol_change, None);
+        let patch = build_hunk_patch(&chmod_diff.file_header, &chmod_diff.hunks[0].raw_patch);
+        assert_eq!(
+            patch,
+            chmod_raw.replace("old mode 100644\nnew mode 100755\n", "")
+        );
 
         let new_file_raw = "\
 diff --git a/fresh.sh b/fresh.sh
@@ -577,6 +577,10 @@ index 0000000..2222222
         let new_diff = parse_unified_diff(new_file_raw, "fresh.sh", true);
         assert_eq!(new_diff.old_mode, None);
         assert_eq!(new_diff.new_mode, None);
+        assert_eq!(
+            build_hunk_patch(&new_diff.file_header, &new_diff.hunks[0].raw_patch),
+            new_file_raw
+        );
     }
 
     #[test]

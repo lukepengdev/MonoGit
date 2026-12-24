@@ -8,6 +8,7 @@ import {
 } from './commit-review-helpers'
 import {
   diffSupportsContextExpand,
+  workingContextKey,
   type ContextGapControl,
   type ExpandedContextEntry,
 } from './diff-context-expand'
@@ -354,7 +355,7 @@ export function buildChangesReviewRows(input: {
       } else if (mode === 'unified') {
         const unified = buildUnifiedRows(diffState.diff, {
           supportsContextExpand: diffSupportsContextExpand(diffState.diff),
-          expandedContext: expandedByFile?.get(fileKey) ?? null,
+          expandedContext: expandedByFile?.get(workingContextKey(fileKey, file)) ?? null,
         })
         if (unified.length === 0) {
           rows.push({
@@ -402,7 +403,7 @@ export function buildChangesReviewRows(input: {
       } else {
         const split = buildSplitRows(diffState.diff, {
           supportsContextExpand: diffSupportsContextExpand(diffState.diff),
-          expandedContext: expandedByFile?.get(fileKey) ?? null,
+          expandedContext: expandedByFile?.get(workingContextKey(fileKey, file)) ?? null,
         })
         if (split.length === 0) {
           rows.push({

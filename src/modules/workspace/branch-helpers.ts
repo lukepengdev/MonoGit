@@ -63,6 +63,17 @@ export function deriveLocalNameFromRemote(
   return slashIdx === -1 ? trimmed : trimmed.slice(slashIdx + 1)
 }
 
+/** 展开与完整引用或本地分支同名的分支，保留普通分支的短名。 */
+export function createBranchRefResolver(branches: readonly BranchInfo[]) {
+  const local = new Set(branches.filter((b) => !b.isRemote).map((b) => b.name))
+  return (branch: BranchInfo) => {
+    if (branch.name.startsWith('refs/') || (branch.isRemote && local.has(branch.name))) {
+      return branch.isRemote ? `refs/remotes/${branch.name}` : `refs/heads/${branch.name}`
+    }
+    return branch.name
+  }
+}
+
 /** 将分支列表拆分为本地分支、远程分支与当前所在分支。 */
 export function partitionBranches(branches: readonly BranchInfo[]): {
   local: BranchInfo[]

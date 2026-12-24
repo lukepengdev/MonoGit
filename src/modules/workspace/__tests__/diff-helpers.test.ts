@@ -25,6 +25,12 @@ describe('computeWordDiff', () => {
     expect(oldSegments).toEqual([{ text: longOld, emphasized: false }])
     expect(newSegments).toEqual([{ text: longNew, emphasized: false }])
   })
+
+  it('keeps supplementary characters intact across word highlight boundaries', () => {
+    const { oldSegments, newSegments } = computeWordDiff('字 𠀀', '字 𠀁')
+    expect(oldSegments).toContainEqual({ text: '𠀀', emphasized: true })
+    expect(newSegments).toContainEqual({ text: '𠀁', emphasized: true })
+  })
 })
 
 describe('buildUnifiedRows & buildSplitRows', () => {

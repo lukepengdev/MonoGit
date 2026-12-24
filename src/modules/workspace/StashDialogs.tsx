@@ -48,7 +48,7 @@ export function CreateStashDialog({
   const [mode, setMode] = useState<StashPushMode>('all')
 
   const targetPaths = useMemo(
-    () => (displayRequest?.paths ?? []).filter((p) => p.trim().length > 0),
+    () => (displayRequest?.paths ?? []).filter((path) => path.length > 0),
     [displayRequest?.paths],
   )
   const isSingleFile = targetPaths.length > 0

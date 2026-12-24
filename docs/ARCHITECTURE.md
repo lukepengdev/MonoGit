@@ -216,7 +216,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | `repo_fetch` | `path, remote?, auth?` | `SyncResult` | 支持全远端 `--all --prune` 或指定 `remote` 获取，兼容 `AskpassGuard` 临时 HTTPS 鉴权 |
 | `repo_pull` | `path, strategy?, autostash?, auth?` | `SyncResult` | 拉取当前分支远端更新（支持 `merge`/`rebase`/`ff-only`、`--autostash` 与 `AskpassGuard`） |
-| `repo_push` | `path, remote?, setUpstream?, forceWithLease?, auth?` | `SyncResult` | 推送本地提交至指定或默认远端（支持 `--force-with-lease` 及主分支硬拦截与主上游保护） |
+| `repo_push` | `path, expectedBranch?, remote?, setUpstream?, forceWithLease?, auth?` | `SyncResult` | 推送本地提交至指定或默认远端，批量任务校验已确认的分支，保留主分支强推拦截和主上游保护 |
 | `repo_remotes` | `path` | `Vec<RemoteInfo>` | 聚合 `git remote -v` 与跟踪分支数，解析协议、主机、网页地址与默认标记 |
 | `repo_remote_add` | `path, name, url, pushUrl?, fetchAfter?, auth?` | `RemoteInfo` | 安全新增远端（可配置独立 Push URL 与新增后立即 Fetch） |
 | `repo_remote_update` | `path, oldName, newName, fetchUrl, pushUrl?` | `RemoteInfo` | 重命名远端并更新拉取 / 推送 URL |

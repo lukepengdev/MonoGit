@@ -4,7 +4,6 @@ import { useShortcuts } from '@/lib/shortcuts'
 import { formatInvokeError, repoFileLinesRange } from '@/lib/tauri'
 import {
   computeExpandFetchRange,
-  createEmptyExpandedEntry,
   mergeExpandedLinesResult,
   setExpandedGapLoading,
   type ContextGapControl,
@@ -33,8 +32,6 @@ export function useDiffContextExpand(sessionResetKey: string, repoPath: string) 
   }))
 
   const seqRef = useRef(0)
-  const storeRef = useRef(store)
-  storeRef.current = store
 
   useEffect(() => {
     seqRef.current += 1
@@ -63,15 +60,14 @@ export function useDiffContextExpand(sessionResetKey: string, repoPath: string) 
         direction,
       })
 
-      setStore((prev) => {
-        const base = prev.key === sessionResetKey ? prev.map : new Map<string, ExpandedContextEntry>()
-        const next = new Map(base)
-        next.set(
-          fileKey,
-          setExpandedGapLoading(next.get(fileKey) ?? createEmptyExpandedEntry(), gap.gapId, true),
-        )
-        return { key: sessionResetKey, map: next }
-      })
+      const updateEntry = (update: (entry?: ExpandedContextEntry) => ExpandedContextEntry) => {
+        setStore((prev) => {
+          const map = new Map(prev.key === sessionResetKey ? prev.map : undefined)
+          map.set(fileKey, update(map.get(fileKey)))
+          return { key: sessionResetKey, map }
+        })
+      }
+      updateEntry((entry) => setExpandedGapLoading(entry, gap.gapId, true))
 
       try {
         const result = await repoFileLinesRange(
@@ -83,23 +79,11 @@ export function useDiffContextExpand(sessionResetKey: string, repoPath: string) 
           source.hash,
         )
         if (seqRef.current !== seq) return
-        setStore((prev) => {
-          const base =
-            prev.key === sessionResetKey ? prev.map : new Map<string, ExpandedContextEntry>()
-          const next = new Map(base)
-          next.set(fileKey, mergeExpandedLinesResult(next.get(fileKey), gap.gapId, result))
-          return { key: sessionResetKey, map: next }
-        })
+        updateEntry((entry) => mergeExpandedLinesResult(entry, gap.gapId, result))
       } catch (err) {
         if (seqRef.current !== seq) return
         const msg = formatInvokeError(err)
-        setStore((prev) => {
-          const base =
-            prev.key === sessionResetKey ? prev.map : new Map<string, ExpandedContextEntry>()
-          const next = new Map(base)
-          next.set(fileKey, setExpandedGapLoading(next.get(fileKey), gap.gapId, false, msg))
-          return { key: sessionResetKey, map: next }
-        })
+        updateEntry((entry) => setExpandedGapLoading(entry, gap.gapId, false, msg))
       }
     },
     [repoPath, sessionResetKey],
