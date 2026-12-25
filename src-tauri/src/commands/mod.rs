@@ -441,7 +441,7 @@ pub async fn repo_apply_hunk(
     let parsed_action = HunkAction::parse(&action).ok_or_else(|| {
         pick(
             state.locale.current(),
-            "不支持的 Hunk 操作类型",
+            "不支持的变更块操作类型",
             "Unsupported hunk action",
         )
         .to_string()

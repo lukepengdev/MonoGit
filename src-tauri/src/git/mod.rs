@@ -717,7 +717,7 @@ impl GitService {
         if file_header.trim().is_empty() || hunk_raw_patch.trim().is_empty() {
             return Err(pick(
                 locale,
-                "Hunk 补丁数据不完整，请刷新后重试",
+                "变更块补丁数据不完整，请刷新后重试",
                 "Incomplete hunk patch data; please refresh and retry",
             )
             .to_string());
@@ -3327,7 +3327,7 @@ impl GitService {
                 AppLocale::ZhCn => format!("已获取远端 {name}"),
                 AppLocale::En => format!("Fetched remote {name}"),
             },
-            None => pick(locale, "已同步远端引用", "Fetched remote refs").to_string(),
+            None => pick(locale, "已同步远程引用", "Fetched remote refs").to_string(),
         });
         Ok(SyncResult {
             action: "fetch".to_string(),
@@ -3388,7 +3388,7 @@ impl GitService {
         }
 
         let summary = summarize_sync_output(&output, || {
-            pick(locale, "已拉取远端更新", "Pulled remote updates").to_string()
+            pick(locale, "已拉取远程更新", "Pulled remote updates").to_string()
         });
         Ok(SyncResult {
             action: "pull".to_string(),
@@ -4865,7 +4865,7 @@ impl GitService {
         self.maybe_approve_remote_auth(repo_path, &remote, auth)
             .await;
         let summary = summarize_sync_output(&output, || match locale {
-            AppLocale::ZhCn => format!("已删除远端标签 {trimmed}"),
+            AppLocale::ZhCn => format!("已删除远程标签 {trimmed}"),
             AppLocale::En => format!("Deleted remote tag {trimmed}"),
         });
         Ok(SyncResult {

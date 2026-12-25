@@ -869,7 +869,7 @@ describe('Dedicated review file loading', () => {
       onStagePaths,
     }))
     const buttons = Array.from(container.querySelectorAll('button'))
-    const hunk = buttons.find((btn) => btn.textContent?.trim() === '暂存 Hunk')
+    const hunk = buttons.find((btn) => btn.textContent?.trim() === '暂存此块')
     expect(hunk).toBeDefined()
     expect(getReactElementProps(hunk!).disabled).toBe(true)
     clickButton(buttons.find((btn) => btn.textContent?.trim() === '暂存'))
@@ -899,7 +899,7 @@ describe('Dedicated review file loading', () => {
     const buttons = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]
     clickButton(buttons.find((btn) => (btn.textContent ?? '').trim() === '暂存'))
     clickButton(buttons.find((btn) => (btn.textContent ?? '').trim() === '丢弃'))
-    clickButton(buttons.find((btn) => (btn.textContent ?? '').trim() === '暂存 Hunk'))
+    clickButton(buttons.find((btn) => (btn.textContent ?? '').trim() === '暂存此块'))
 
     expect(onStagePaths).toHaveBeenCalledWith(['src/app.ts'])
     expect(onRequestDiscardFile).toHaveBeenCalledWith(unstagedFile)
