@@ -69,6 +69,39 @@ impl LogSearchMode {
     }
 }
 
+/// 即使设置了 core.quotepath=false，Git 的非 -z 输出仍会转义引号、反斜杠和控制字符。
+pub(super) fn decode_git_path(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return raw.to_string();
+    };
+    let mut bytes = inner.bytes();
+    let mut path = Vec::with_capacity(inner.len());
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            path.push(byte);
+            continue;
+        }
+        path.push(match bytes.next() {
+            Some(c @ (b'"' | b'\\')) => c,
+            Some(b'a') => 7,
+            Some(b'b') => 8,
+            Some(b't') => b'\t',
+            Some(b'n') => b'\n',
+            Some(b'v') => 11,
+            Some(b'f') => 12,
+            Some(b'r') => b'\r',
+            Some(a @ b'0'..=b'3') => match (bytes.next(), bytes.next()) {
+                (Some(b @ b'0'..=b'7'), Some(c @ b'0'..=b'7')) => {
+                    (a - b'0') * 64 + (b - b'0') * 8 + (c - b'0')
+                }
+                _ => return raw.to_string(),
+            },
+            _ => return raw.to_string(),
+        });
+    }
+    String::from_utf8(path).unwrap_or_else(|_| raw.to_string())
+}
+
 /// 将用户输入的路径检索词构造为安全的 Git 忽略大小写 pathspec，防止 pathspec magic 注入。
 pub fn build_path_search_spec(query: &str) -> Option<String> {
     let trimmed = query.trim();
@@ -217,205 +250,100 @@ pub fn normalize_signature_status(code: &str) -> Option<String> {
 
 /// 解析 `--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b%x1e` 输出。
 pub fn parse_log_output(raw: &str) -> Vec<CommitSummary> {
-    let mut commits = Vec::new();
-
-    for raw_record in raw.split('\x1e') {
-        let record = raw_record.trim_start_matches(['\r', '\n']);
-        if record.trim().is_empty() {
-            continue;
-        }
-
-        let fields: Vec<&str> = record.split('\x1f').collect();
-        if fields.len() < 9 {
-            continue;
-        }
-
-        let hash = fields[0].trim().to_string();
-        if hash.is_empty() {
-            continue;
-        }
-
-        let short_hash = fields[1].trim().to_string();
-        let parents: Vec<String> = fields[2]
-            .split_whitespace()
-            .filter(|p| !p.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        let author_name = fields[3].trim().to_string();
-        let author_email = fields[4].trim().to_string();
-        let authored_at = fields[5].trim().parse::<i64>().unwrap_or(0);
-        let refs = parse_decorate_refs(fields[6]);
-        let subject = fields[7].trim().to_string();
-        let body = fields[8..].join("\x1f").trim_end().to_string();
-
-        commits.push(CommitSummary {
-            hash,
-            short_hash,
-            parents,
-            author_name,
-            author_email,
-            authored_at,
-            subject,
-            body,
-            refs,
-            signature_status: None,
-            signature_signer: None,
-            signature_key: None,
-        });
-    }
-
-    commits
+    raw.split('\x1e')
+        .filter_map(|record| parse_log_record(record, false))
+        .collect()
 }
 
-/// 解析含 GPG/SSH 签名字段的 12 列格式：`%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%G?%x1f%GS%x1f%GK%x1f%s%x1f%b%x1e`。
+/// 解析含 GPG/SSH 签名字段的 12 列格式。
 pub fn parse_log_output_with_signature(raw: &str) -> Vec<CommitSummary> {
-    let mut commits = Vec::new();
-
-    for raw_record in raw.split('\x1e') {
-        let record = raw_record.trim_start_matches(['\r', '\n']);
-        if record.trim().is_empty() {
-            continue;
-        }
-
-        let fields: Vec<&str> = record.split('\x1f').collect();
-        if fields.len() < 12 {
-            continue;
-        }
-
-        let hash = fields[0].trim().to_string();
-        if hash.is_empty() {
-            continue;
-        }
-
-        let short_hash = fields[1].trim().to_string();
-        let parents: Vec<String> = fields[2]
-            .split_whitespace()
-            .filter(|p| !p.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        let author_name = fields[3].trim().to_string();
-        let author_email = fields[4].trim().to_string();
-        let authored_at = fields[5].trim().parse::<i64>().unwrap_or(0);
-        let refs = parse_decorate_refs(fields[6]);
-        let signature_status = normalize_signature_status(fields[7]);
-        let signature_signer = if signature_status.is_some() {
-            let s = fields[8].trim();
-            if s.is_empty() {
-                None
-            } else {
-                Some(s.to_string())
-            }
-        } else {
-            None
-        };
-        let signature_key = if signature_status.is_some() {
-            let k = fields[9].trim();
-            if k.is_empty() {
-                None
-            } else {
-                Some(k.to_string())
-            }
-        } else {
-            None
-        };
-        let subject = fields[10].trim().to_string();
-        let body = fields[11..].join("\x1f").trim_end().to_string();
-
-        commits.push(CommitSummary {
-            hash,
-            short_hash,
-            parents,
-            author_name,
-            author_email,
-            authored_at,
-            subject,
-            body,
-            refs,
-            signature_status,
-            signature_signer,
-            signature_key,
-        });
-    }
-
-    commits
+    raw.split('\x1e')
+        .filter_map(|record| parse_log_record(record, true))
+        .collect()
 }
 
-fn normalize_commit_file_status(raw: &str) -> String {
+pub(super) fn parse_log_record(record: &str, with_signature: bool) -> Option<CommitSummary> {
+    // 仅分隔固定字段，保留正文中的分隔符。
+    let count = if with_signature { 12 } else { 9 };
+    let fields: Vec<_> = record.splitn(count, '\x1f').collect();
+    if fields.len() != count || fields[0].trim().is_empty() {
+        return None;
+    }
+
+    let signature_status = if with_signature {
+        normalize_signature_status(fields[7])
+    } else {
+        None
+    };
+    let signature_field = |index: usize| {
+        signature_status.as_ref()?;
+        let value = fields[index].trim();
+        (!value.is_empty()).then(|| value.to_string())
+    };
+
+    Some(CommitSummary {
+        hash: fields[0].trim().to_string(),
+        short_hash: fields[1].trim().to_string(),
+        parents: fields[2].split_whitespace().map(str::to_string).collect(),
+        author_name: fields[3].trim().to_string(),
+        author_email: fields[4].trim().to_string(),
+        authored_at: fields[5].trim().parse().unwrap_or(0),
+        refs: parse_decorate_refs(fields[6]),
+        subject: fields[count - 2].trim().to_string(),
+        body: fields[count - 1].trim_end().to_string(),
+        signature_signer: signature_field(8),
+        signature_key: signature_field(9),
+        signature_status,
+    })
+}
+
+pub(super) fn normalize_commit_file_status(raw: &str) -> String {
     match raw.chars().next() {
-        Some('R') => "R".to_string(),
-        Some('C') => "C".to_string(),
-        Some('A') => "A".to_string(),
-        Some('D') => "D".to_string(),
-        Some('M') | Some('T') => "M".to_string(),
-        Some('U') => "U".to_string(),
-        Some(other) => other.to_string(),
-        None => "M".to_string(),
+        Some('T') | None => "M".to_string(),
+        Some(status) => status.to_string(),
     }
 }
 
-/// 解析 `git diff-tree --root -m --first-parent --no-commit-id --name-status -r -M -z <hash>` 字节输出。
+/// 解析 Git 的 `--name-status -M -z` 字节输出。
 pub fn parse_commit_files_z(bytes: &[u8]) -> Vec<CommitFileChange> {
-    let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut parts = bytes.split(|&b| b == 0);
     let mut files = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut i = 0;
 
-    while i < parts.len() {
-        let raw_status = parts[i];
-        i += 1;
+    while let Some(raw_status) = parts.next() {
         if raw_status.is_empty() {
             continue;
         }
 
-        let status_token = String::from_utf8_lossy(raw_status).trim().to_string();
-        let status = normalize_commit_file_status(&status_token);
-
-        if status == "R" || status == "C" {
-            if i + 1 >= parts.len() {
-                break;
-            }
-            let orig_path = String::from_utf8_lossy(parts[i]).into_owned();
-            let path = String::from_utf8_lossy(parts[i + 1]).into_owned();
-            i += 2;
-            if !path.is_empty() && seen.insert((path.clone(), status.clone())) {
-                files.push(CommitFileChange {
-                    path,
-                    orig_path: Some(orig_path),
-                    status,
-                    additions: None,
-                    deletions: None,
-                });
-            }
+        let status = normalize_commit_file_status(String::from_utf8_lossy(raw_status).trim());
+        let orig_path = if status == "R" || status == "C" {
+            let Some(raw) = parts.next() else { break };
+            Some(String::from_utf8_lossy(raw).into_owned())
         } else {
-            if i >= parts.len() {
-                break;
-            }
-            let path = String::from_utf8_lossy(parts[i]).into_owned();
-            i += 1;
-            if !path.is_empty() && seen.insert((path.clone(), status.clone())) {
-                files.push(CommitFileChange {
-                    path,
-                    orig_path: None,
-                    status,
-                    additions: None,
-                    deletions: None,
-                });
-            }
+            None
+        };
+        let Some(raw_path) = parts.next() else { break };
+        let path = String::from_utf8_lossy(raw_path).into_owned();
+        if !path.is_empty() && seen.insert((path.clone(), status.clone())) {
+            files.push(CommitFileChange {
+                path,
+                orig_path,
+                status,
+                additions: None,
+                deletions: None,
+            });
         }
     }
 
     files
 }
 
-/// 解析 `git diff-tree --root -m --first-parent --no-commit-id --numstat -r -M -z <hash>` 输出。
+/// 解析 Git 的 `--numstat -M -z` 输出。
 pub fn parse_numstat_z(bytes: &[u8]) -> HashMap<String, (Option<u32>, Option<u32>)> {
-    let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
+    let mut parts = bytes.split(|&b| b == 0);
     let mut stats = HashMap::new();
-    let mut i = 0;
 
-    while i < parts.len() {
-        let raw = parts[i];
-        i += 1;
+    while let Some(raw) = parts.next() {
         if raw.is_empty() {
             continue;
         }
@@ -431,12 +359,9 @@ pub fn parse_numstat_z(bytes: &[u8]) -> HashMap<String, (Option<u32>, Option<u32
         let deletions = del_s.trim().parse::<u32>().ok();
 
         let path = if path_s.is_empty() {
-            if i + 1 >= parts.len() {
-                break;
-            }
-            let new_path = String::from_utf8_lossy(parts[i + 1]).into_owned();
-            i += 2;
-            new_path
+            // 重命名或复制时，旧路径和新路径分别紧随统计字段。
+            let Some(new_path) = parts.nth(1) else { break };
+            String::from_utf8_lossy(new_path).into_owned()
         } else {
             path_s.to_string()
         };
@@ -465,6 +390,14 @@ pub fn merge_numstat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_only_git_quoted_paths() {
+        assert_eq!(decode_git_path("a\\tb"), "a\\tb");
+        assert_eq!(decode_git_path("\"a\\\\b\\\"\\t\\n\\037\""), "a\\b\"\t\n\x1f");
+        assert_eq!(decode_git_path("\"\\344\\270\\255\""), "中");
+        assert_eq!(decode_git_path("\"\\37\""), "\"\\37\"");
+    }
 
     #[test]
     fn parses_decorate_refs_preserving_slashed_names_and_ignoring_remote_head() {
@@ -508,6 +441,20 @@ mod tests {
         assert_eq!(commits[0].refs[0].kind, "head");
         assert!(commits[1].parents.is_empty());
         assert_eq!(commits[1].subject, "init repo");
+    }
+
+    #[test]
+    fn skips_incomplete_records_and_preserves_body_separators() {
+        let base = "abcd\x1fabcd\x1f\x1fAlice\x1fa@test.dev\x1f123\x1f\x1f";
+        let body = "line 1\x1fline 2";
+        let plain = format!("{base}no body\x1e\n{base}subject\x1f{body}\n\x1e");
+        let signed = format!(
+            "{base}N\x1f\x1f\x1fno body\x1e\n{base}N\x1fignored\x1fignored\x1fsubject\x1f{body}\n\x1e"
+        );
+        let commits = parse_log_output(&plain);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].body, body);
+        assert_eq!(parse_log_output_with_signature(&signed), commits);
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod compare;
 pub mod config;
 pub mod conflict;
 pub mod diff;
+pub mod import;
 pub mod init_ignore;
 pub mod log;
 pub mod patch;
@@ -66,7 +67,7 @@ use log::{
     parse_numstat_z, validate_commit_hash, CommitFileChange, CommitLogPage, CommitSummary,
 };
 use patch::{
-    build_untracked_raw_patch, detect_mailbox_patch, parse_apply_numstat_z, PatchApplyResult,
+    build_untracked_patch_bytes, detect_mailbox_patch, parse_apply_numstat_z, PatchApplyResult,
     PatchExportResult, PatchPreviewResult, RawDiffScope, MAX_IMPORT_PATCH_BYTES, MAX_PATCH_BYTES,
 };
 use rebase::{
@@ -491,20 +492,8 @@ impl GitService {
             let byte_size = meta.len() as usize;
             if byte_size > MAX_DIFF_BYTES {
                 return Ok(FileDiff {
-                    path: file_path.to_string(),
-                    orig_path: None,
-                    staged: false,
-                    is_untracked: true,
-                    is_binary: false,
                     too_large: true,
-                    byte_size,
-                    additions: 0,
-                    deletions: 0,
-                    file_header: String::new(),
-                    hunks: Vec::new(),
-                    old_mode: None,
-                    new_mode: None,
-                    eol_change: None,
+                    ..diff::empty_diff(file_path, false, true, byte_size)
                 });
             }
             let bytes = std::fs::read(&target).map_err(|err| match locale {
@@ -514,7 +503,13 @@ impl GitService {
             return Ok(build_untracked_file_diff(&bytes, file_path));
         }
 
-        let mut args = vec!["diff", "--no-ext-diff", "--no-color", "--unified=3"];
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--unified=3",
+        ];
         if ignore_whitespace {
             args.push("-w");
         }
@@ -527,18 +522,28 @@ impl GitService {
         let raw_bytes = self
             .run_git_raw(Some(repo_path), &args, None, GIT_IO_TIMEOUT)
             .await?;
-        let raw_text = String::from_utf8_lossy(&raw_bytes);
-        Ok(parse_unified_diff(&raw_text, file_path, staged))
+        if raw_bytes.len() > MAX_DIFF_BYTES {
+            return Ok(FileDiff {
+                too_large: true,
+                ..diff::empty_diff(file_path, staged, false, raw_bytes.len())
+            });
+        }
+        let text = String::from_utf8_lossy(&raw_bytes);
+        let mut diff = parse_unified_diff(&text, file_path, staged);
+        if matches!(text, std::borrow::Cow::Owned(_)) {
+            // 含无效字节时仍可预览，但不提供可写入索引或工作区的补丁头。
+            diff.file_header.clear();
+            diff.byte_size = raw_bytes.len();
+        }
+        Ok(diff)
     }
 
     pub async fn stage_paths(&self, repo_path: &Path, paths: &[String]) -> Result<(), String> {
         self.ensure_repo_dir(repo_path)?;
-        let mut args: Vec<&str> = vec!["add", "-A"];
+        let mut args = vec!["--literal-pathspecs", "add", "-A"];
         if !paths.is_empty() {
             args.push("--");
-            for path in paths {
-                args.push(path.as_str());
-            }
+            args.extend(paths.iter().map(String::as_str));
         }
         self.run_git_raw(Some(repo_path), &args, None, GIT_IO_TIMEOUT)
             .await?;
@@ -557,10 +562,10 @@ impl GitService {
             .await
             .is_ok();
 
-        let mut args: Vec<&str> = if has_head {
-            vec!["reset", "-q", "HEAD"]
+        let mut args = if has_head {
+            vec!["--literal-pathspecs", "reset", "-q", "HEAD"]
         } else {
-            vec!["rm", "--cached", "-r", "-f", "--ignore-unmatch"]
+            vec!["--literal-pathspecs", "rm", "--cached", "-r", "-f", "--ignore-unmatch"]
         };
 
         if paths.is_empty() {
@@ -569,9 +574,7 @@ impl GitService {
             }
         } else {
             args.push("--");
-            for path in paths {
-                args.push(path.as_str());
-            }
+            args.extend(paths.iter().map(String::as_str));
         }
 
         self.run_git_raw(Some(repo_path), &args, None, GIT_IO_TIMEOUT)
@@ -585,34 +588,89 @@ impl GitService {
         tracked_paths: &[String],
         untracked_paths: &[String],
     ) -> Result<(), String> {
-        let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
 
+        if tracked_paths.is_empty() && untracked_paths.is_empty() {
+            return Ok(());
+        }
+
+        let mut to_clean: Vec<_> = untracked_paths.iter().map(String::as_str).collect();
+        self.check_discard_paths(repo_path, tracked_paths, &mut to_clean, false).await?;
+
+        let mut clean = vec!["--literal-pathspecs", "clean", "-f"];
         if !tracked_paths.is_empty() {
-            let mut args: Vec<&str> = vec!["checkout", "--"];
-            for path in tracked_paths {
-                args.push(path.as_str());
-            }
+            // checkout 可能因索引锁等失败，必须先成功还原，再删除未跟踪文件。
+            let mut args = vec!["--literal-pathspecs", "checkout", "--"];
+            args.extend(tracked_paths.iter().map(String::as_str));
             self.run_git_raw(Some(repo_path), &args, None, GIT_IO_TIMEOUT)
                 .await?;
-        }
 
-        for rel in untracked_paths {
-            let target = self.resolve_safe_repo_subpath(repo_path, rel)?;
-            if !target.exists() {
-                continue;
+            if !to_clean.is_empty() {
+                // checkout 钩子可能重写目录或索引。仅恢复忽略规则时沿用预检的文件名单。
+                let restored_ignore = tracked_paths
+                    .iter()
+                    .any(|path| Path::new(path).ends_with(".gitignore"));
+                self.check_discard_paths(repo_path, &[], &mut to_clean, restored_ignore).await?;
+                if restored_ignore {
+                    clean.push("-x");
+                }
             }
-            let res = if target.is_dir() {
-                std::fs::remove_dir_all(&target)
-            } else {
-                std::fs::remove_file(&target)
-            };
-            res.map_err(|err| match locale {
-                AppLocale::ZhCn => format!("删除未跟踪文件失败: {err}"),
-                AppLocale::En => format!("Failed to remove untracked path: {err}"),
-            })?;
         }
 
+        if to_clean.is_empty() {
+            return Ok(());
+        }
+        clean.push("--");
+        clean.extend(to_clean.iter().copied());
+        self.run_git_raw(Some(repo_path), &clean, None, GIT_IO_TIMEOUT).await?;
+        // git clean 跳过已被跟踪或忽略的文件时仍会返回成功。
+        if to_clean.iter().any(|rel| repo_path.join(rel).symlink_metadata().is_ok()) {
+            return Err(pick(
+                self.locale.current(),
+                "部分文件未被删除，请刷新后重试",
+                "Some files were not removed. Refresh and retry.",
+            )
+            .to_string());
+        }
+        Ok(())
+    }
+
+    // -t 区分可还原的索引项 H、未跟踪项 ? 和冲突项 M。已消失的未跟踪项无需清理。
+    async fn check_discard_paths(
+        &self,
+        repo_path: &Path,
+        tracked: &[String],
+        untracked: &mut Vec<&str>,
+        include_ignored: bool,
+    ) -> Result<(), String> {
+        let mut list = vec!["--literal-pathspecs", "ls-files", "-t", "-z", "--cached"];
+        if !untracked.is_empty() {
+            list.push("--others");
+            if !include_ignored {
+                list.push("--exclude-standard");
+            }
+        }
+        list.push("--");
+        for path in tracked.iter().map(String::as_str).chain(untracked.iter().copied()) {
+            self.check_file_restore_target(repo_path, path)?;
+            list.push(path);
+        }
+        let raw = self.run_git_raw_no_locks(Some(repo_path), &list, GIT_IO_TIMEOUT).await?;
+        let files: HashMap<_, _> = raw
+            .split(|&b| b == 0)
+            .filter_map(|entry| entry.get(2..).map(|path| (path, entry[0])))
+            .collect();
+        untracked.retain(|rel| repo_path.join(rel).symlink_metadata().is_ok());
+        if tracked.iter().any(|path| files.get(path.as_bytes()) != Some(&b'H'))
+            || untracked.iter().any(|path| files.get(path.as_bytes()) != Some(&b'?'))
+        {
+            return Err(pick(
+                self.locale.current(),
+                "所选文件的状态已变化，请刷新后重试",
+                "A selected file has changed status. Refresh and retry.",
+            )
+            .to_string());
+        }
         Ok(())
     }
 
@@ -634,7 +692,8 @@ impl GitService {
             .to_string());
         }
 
-        let patch = build_hunk_patch(file_header, hunk_raw_patch);
+        let aligned = diff::align_hunk_for_apply(hunk_raw_patch, action);
+        let patch = build_hunk_patch(file_header, aligned.as_deref().unwrap_or(hunk_raw_patch));
         let args: &[&str] = match action {
             HunkAction::Stage => &["apply", "--cached", "--recount", "--whitespace=nowarn", "-"],
             HunkAction::Unstage => &[
@@ -1327,7 +1386,8 @@ impl GitService {
             );
         }
 
-        let onto_arg = format!("{trimmed}^{{commit}}");
+        let revision = self.branch_revision(repo_path, trimmed).await?;
+        let onto_arg = format!("{revision}^{{commit}}");
         let head_args = ["log", "-1", "--format=%H%x1f%h", "HEAD"];
         let onto_args = ["log", "-1", "--format=%H%x1f%h%x1f%s", onto_arg.as_str()];
         let remote_args = [
@@ -1571,7 +1631,8 @@ impl GitService {
         if autostash {
             args.push("--autostash");
         }
-        args.push(trimmed);
+        let revision = self.branch_revision(repo_path, trimmed).await?;
+        args.push(&revision);
 
         match self.run_git_rebase_non_interactive(repo_path, &args).await {
             Ok(output) => {
@@ -1894,31 +1955,13 @@ impl GitService {
             return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
         }
 
-        let name_status_args = [
-            "diff-tree",
-            "--root",
-            "-m",
-            "--first-parent",
-            "--no-commit-id",
-            "--name-status",
-            "-r",
-            "-M",
-            "-z",
-            trimmed,
+        // diff-tree -m 会列出所有父提交的差异，清单和统计应与单文件审阅使用相同基准。
+        let args = |format| [
+            "-c", "log.diffMerges=separate", "show", "-m", "--first-parent", "--format=",
+            "--root", format, "-r", "-M", "-z", trimmed, "--",
         ];
-        let numstat_args = [
-            "diff-tree",
-            "--root",
-            "-m",
-            "--first-parent",
-            "--no-commit-id",
-            "--numstat",
-            "-r",
-            "-M",
-            "-z",
-            trimmed,
-        ];
-
+        let name_status_args = args("--name-status");
+        let numstat_args = args("--numstat");
         let (bytes, stat_bytes) = tokio::try_join!(
             self.run_git_raw(Some(repo_path), &name_status_args, None, GIT_IO_TIMEOUT),
             self.run_git_raw(Some(repo_path), &numstat_args, None, GIT_IO_TIMEOUT),
@@ -1951,11 +1994,14 @@ impl GitService {
         if !validate_commit_hash(trimmed_hash) {
             return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
         }
-        if file_path.trim().is_empty() {
+        if file_path.is_empty() {
             return Err(pick(locale, "文件路径不能为空", "File path cannot be empty").to_string());
         }
 
         let mut args = vec![
+            "--literal-pathspecs",
+            "-c",
+            "log.diffMerges=separate",
             "show",
             "-m",
             "--first-parent",
@@ -1976,6 +2022,19 @@ impl GitService {
             .await?;
         let raw_text = String::from_utf8_lossy(&raw_bytes);
         Ok(parse_unified_diff(&raw_text, file_path, false))
+    }
+
+    async fn blob_spec(
+        &self,
+        repo_path: &Path,
+        source: &BlobSource,
+        file_path: &str,
+    ) -> Result<Option<String>, String> {
+        if let BlobSource::Ref(name) = source {
+            let revision = self.branch_revision(repo_path, name).await?;
+            return Ok(Some(format!("{revision}:{file_path}")));
+        }
+        Ok(source.object_spec(file_path))
     }
 
     /// 按 1-indexed 闭区间读取只读上下文行（1 MB 与 200 行安全护栏）。
@@ -1999,7 +2058,7 @@ impl GitService {
             .to_string()
         };
 
-        let bytes = match source.object_spec(file_path) {
+        let bytes = match self.blob_spec(repo_path, source, file_path).await? {
             None => {
                 let meta = std::fs::metadata(&target).map_err(|err| match locale {
                     AppLocale::ZhCn => format!("读取文件信息失败: {err}"),
@@ -2067,7 +2126,7 @@ impl GitService {
             .to_string()
         };
 
-        let Some(spec) = source.object_spec(file_path) else {
+        let Some(spec) = self.blob_spec(repo_path, source, file_path).await? else {
             let meta = std::fs::metadata(&target).map_err(|err| match locale {
                 AppLocale::ZhCn => format!("读取文件信息失败: {err}"),
                 AppLocale::En => format!("Failed to inspect file: {err}"),
@@ -2105,7 +2164,7 @@ impl GitService {
                     "for-each-ref",
                     "--sort=-HEAD",
                     "--sort=-committerdate",
-                    "--format=%(HEAD)%1f%(refname:short)%1f%(upstream:short)%1f%(upstream:track)%1f%(objectname:short)%1f%(subject)%1e",
+                    "--format=%(HEAD)%1f%(refname:lstrip=2)%1f%(upstream:lstrip=2)%1f%(upstream:track)%1f%(objectname:short)%1f%(subject)%1e",
                     "refs/heads",
                 ],
                 GIT_PROBE_TIMEOUT,
@@ -2137,7 +2196,7 @@ impl GitService {
         if let Ok(merged_bytes) = self
             .run_git_raw_no_locks(
                 Some(repo_path),
-                &["branch", "--merged", "HEAD", "--format=%(refname:short)"],
+                &["branch", "--merged", "HEAD", "--format=%(refname:lstrip=2)"],
                 GIT_PROBE_TIMEOUT,
             )
             .await
@@ -2238,7 +2297,8 @@ impl GitService {
             return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
         }
 
-        if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+        let start_point = start_point.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(sp) = start_point {
             if !validate_git_ref(sp) {
                 return Err(pick(locale, "非法的起始引用", "Invalid start point").to_string());
             }
@@ -2277,8 +2337,10 @@ impl GitService {
         } else {
             vec!["branch", trimmed]
         };
-        if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
-            args.push(sp);
+        let revision;
+        if let Some(sp) = start_point {
+            revision = self.branch_revision(repo_path, sp).await?;
+            args.push(&revision);
         }
 
         self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await?;
@@ -2409,9 +2471,10 @@ impl GitService {
             return Err(pick(locale, "非法的本地分支名称", "Invalid local branch name").to_string());
         }
 
+        let remote_ref = format!("refs/remotes/{trimmed_remote}");
         self.run_git(
             Some(repo_path),
-            &["switch", "-c", target_local, "--track", trimmed_remote],
+            &["switch", "-c", target_local, "--track", &remote_ref],
             GIT_IO_TIMEOUT,
         )
         .await?;
@@ -2452,10 +2515,11 @@ impl GitService {
                 pick(locale, "非法的远程分支名称", "Invalid remote branch name").to_string()
             })?;
 
+        let refspec = format!(":refs/heads/{branch_only}");
         let output = self
             .run_git_remote_text(
                 Some(repo_path),
-                &["push", &remote, "--delete", &branch_only],
+                &["push", "--", &remote, &refspec],
                 auth,
                 GIT_NETWORK_TIMEOUT,
             )
@@ -2472,6 +2536,109 @@ impl GitService {
             action: "delete-remote-branch".to_string(),
             summary,
         })
+    }
+
+    // @{u} 在跟踪分支被删除后无法解析。直接读取 Git 保存的上游及实际推送目标。
+    async fn push_refs(
+        &self,
+        repo_path: &Path,
+        branches: &[String],
+    ) -> Result<HashMap<String, PushRefs>, String> {
+        let prefix = match branches {
+            [name] => format!("refs/heads/{name}"),
+            _ => "refs/heads".to_string(),
+        };
+        let raw = self
+            .run_git(
+                Some(repo_path),
+                &[
+                    "for-each-ref",
+                    "--format=%(refname:lstrip=2)%1f%(upstream)%1f%(upstream:remotename)%1f%(upstream:remoteref)%1f%(push:remotename)%1f%(push)",
+                    &prefix,
+                ],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?;
+        let mut refs = HashMap::new();
+        for row in raw.lines() {
+            let fields: Vec<_> = row.split('\x1f').collect();
+            if let [name, upstream, remote, merge, push_remote, push] = fields.as_slice() {
+                refs.insert(
+                    name.to_string(),
+                    PushRefs {
+                        upstream: upstream.to_string(),
+                        remote: remote.to_string(),
+                        merge: merge.to_string(),
+                        push_remote: push_remote.to_string(),
+                        push: push.to_string(),
+                    },
+                );
+            }
+        }
+        // 仅抓取指定分支时，Git 对未映射的上游也返回空字段。批量补查配置，
+        // 避免回退到默认远端并用 -u 改写原有跟踪关系。
+        if branches
+            .iter()
+            .any(|name| refs.get(name).is_some_and(|r| r.upstream.is_empty()))
+        {
+            let config = self
+                .run_git_output_inner(
+                    Some(repo_path),
+                    true,
+                    &[
+                        "config",
+                        "-z",
+                        "--get-regexp",
+                        r"^branch\..*\.(remote|merge)$",
+                    ],
+                    None,
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await?;
+            // --get-regexp 没有匹配项时退出码为 1。
+            if !config.status.success() && config.status.code() != Some(1) {
+                return Err(pick(
+                    self.locale.current(),
+                    "无法读取分支上游配置",
+                    "Cannot read branch upstream configuration",
+                )
+                .to_string());
+            }
+            for row in String::from_utf8_lossy(&config.stdout).split('\0') {
+                let Some((key, value)) = row.split_once('\n') else {
+                    continue;
+                };
+                let Some((name, field)) =
+                    key.strip_prefix("branch.").and_then(|k| k.rsplit_once('.'))
+                else {
+                    continue;
+                };
+                let Some(entry) = refs.get_mut(name).filter(|r| r.upstream.is_empty()) else {
+                    continue;
+                };
+                // 分支名区分大小写，多个 merge 值中的第一项才是上游。
+                match field {
+                    "remote" => entry.remote = value.to_string(),
+                    "merge" if entry.merge.is_empty() => entry.merge = value.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        Ok(refs)
+    }
+
+    async fn branch_push_refs(&self, repo_path: &Path, name: &str) -> Result<PushRefs, String> {
+        self.push_refs(repo_path, &[name.to_string()])
+            .await?
+            .remove(name)
+            .ok_or_else(|| {
+                pick(
+                    self.locale.current(),
+                    "本地分支不存在或尚无提交",
+                    "Local branch does not exist or has no commits yet",
+                )
+                .to_string()
+            })
     }
 
     pub async fn push_branch(
@@ -2495,63 +2662,20 @@ impl GitService {
             return Err(pick(locale, "非法的分支名称", "Invalid branch name").to_string());
         }
         let remotes = self.list_remotes(repo_path).await?;
-        if remotes.is_empty() {
-            return Err(pick(
-                locale,
-                "当前仓库未配置远程仓库",
-                "No remote repository configured",
-            )
-            .to_string());
+        let default_remote = default_remote_name(&remotes, locale)?;
+        let refs = self.branch_push_refs(repo_path, trimmed).await?;
+        let (used_remote, remote_branch) = refs.named_target(trimmed, None, &default_remote);
+        let mut args = vec!["push"];
+        if !refs.has_upstream(&remotes, None, locale)? {
+            args.push("-u");
         }
+        let refspec = format!("refs/heads/{trimmed}:refs/heads/{remote_branch}");
+        args.extend(["--", used_remote, &refspec]);
+        let output = self
+            .run_git_remote_text(Some(repo_path), &args, auth, GIT_NETWORK_TIMEOUT)
+            .await?;
 
-        let upstream_query = format!("{trimmed}@{{u}}");
-        let upstream_out = self
-            .run_git(
-                Some(repo_path),
-                &[
-                    "rev-parse",
-                    "--abbrev-ref",
-                    "--symbolic-full-name",
-                    &upstream_query,
-                ],
-                GIT_PROBE_TIMEOUT,
-            )
-            .await;
-
-        let target_remote_branch = upstream_out
-            .ok()
-            .and_then(|upstream| split_remote_branch_name(upstream.trim(), &remotes))
-            .filter(|(remote, _)| remotes.iter().any(|r| r == remote));
-
-        let (used_remote, output) = if let Some((remote, remote_branch)) = target_remote_branch {
-            let refspec = format!("{trimmed}:{remote_branch}");
-            let out = self
-                .run_git_remote_text(
-                    Some(repo_path),
-                    &["push", &remote, &refspec],
-                    auth,
-                    GIT_NETWORK_TIMEOUT,
-                )
-                .await?;
-            (remote, out)
-        } else {
-            let target_remote = if remotes.iter().any(|r| r == "origin") {
-                "origin".to_string()
-            } else {
-                remotes[0].clone()
-            };
-            let out = self
-                .run_git_remote_text(
-                    Some(repo_path),
-                    &["push", "-u", &target_remote, trimmed],
-                    auth,
-                    GIT_NETWORK_TIMEOUT,
-                )
-                .await?;
-            (target_remote, out)
-        };
-
-        self.maybe_approve_remote_auth(repo_path, &used_remote, auth)
+        self.maybe_approve_remote_auth(repo_path, used_remote, auth)
             .await;
 
         let summary = summarize_sync_output(&output, || match locale {
@@ -2626,7 +2750,8 @@ impl GitService {
                 args.push("--squash");
             }
         }
-        args.push(trimmed);
+        let revision = self.branch_revision(repo_path, trimmed).await?;
+        args.push(&revision);
 
         match self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await {
             Ok(output) => {
@@ -2741,7 +2866,8 @@ impl GitService {
             .to_string());
         }
 
-        let target_spec = format!("{trimmed}^{{commit}}");
+        let revision = self.branch_revision(repo_path, trimmed).await?;
+        let target_spec = format!("{revision}^{{commit}}");
         let target_bytes = self
             .run_git_raw_no_locks(
                 Some(repo_path),
@@ -2853,8 +2979,10 @@ impl GitService {
         }
 
         let mut args: Vec<&str> = vec!["log"];
+        let revision;
         if let Some(src) = trimmed_source {
-            args.push(src);
+            revision = self.branch_revision(repo_path, src).await?;
+            args.push(&revision);
         } else {
             args.extend(["--branches", "--remotes", "--tags"]);
         }
@@ -2894,88 +3022,68 @@ impl GitService {
         resolution: ConflictResolution,
     ) -> Result<(), String> {
         self.ensure_repo_dir(repo_path)?;
-        self.resolve_safe_repo_subpath(repo_path, file_path)?;
+        self.check_file_restore_target(repo_path, file_path)?;
 
-        match resolution {
-            ConflictResolution::Ours => {
-                let stage_spec = format!(":2:{file_path}");
-                let has_ours = self
-                    .run_git_raw_no_locks(
-                        Some(repo_path),
-                        &["cat-file", "-e", &stage_spec],
-                        GIT_PROBE_TIMEOUT,
-                    )
-                    .await
-                    .is_ok();
-                if has_ours {
-                    self.run_git_raw(
-                        Some(repo_path),
-                        &["checkout", "--ours", "--", file_path],
-                        None,
-                        GIT_IO_TIMEOUT,
-                    )
-                    .await?;
-                    self.run_git_raw(
-                        Some(repo_path),
-                        &["add", "--", file_path],
-                        None,
-                        GIT_IO_TIMEOUT,
-                    )
-                    .await?;
-                } else {
-                    self.run_git_raw(
-                        Some(repo_path),
-                        &["rm", "-f", "--", file_path],
-                        None,
-                        GIT_IO_TIMEOUT,
-                    )
-                    .await?;
-                }
-            }
-            ConflictResolution::Theirs => {
-                let stage_spec = format!(":3:{file_path}");
-                let has_theirs = self
-                    .run_git_raw_no_locks(
-                        Some(repo_path),
-                        &["cat-file", "-e", &stage_spec],
-                        GIT_PROBE_TIMEOUT,
-                    )
-                    .await
-                    .is_ok();
-                if has_theirs {
-                    self.run_git_raw(
-                        Some(repo_path),
-                        &["checkout", "--theirs", "--", file_path],
-                        None,
-                        GIT_IO_TIMEOUT,
-                    )
-                    .await?;
-                    self.run_git_raw(
-                        Some(repo_path),
-                        &["add", "--", file_path],
-                        None,
-                        GIT_IO_TIMEOUT,
-                    )
-                    .await?;
-                } else {
-                    self.run_git_raw(
-                        Some(repo_path),
-                        &["rm", "-f", "--", file_path],
-                        None,
-                        GIT_IO_TIMEOUT,
-                    )
-                    .await?;
-                }
-            }
+        let (stage, side) = match resolution {
+            ConflictResolution::Ours => (" 2", "--ours"),
+            ConflictResolution::Theirs => (" 3", "--theirs"),
             ConflictResolution::MarkResolved => {
                 self.run_git_raw(
                     Some(repo_path),
-                    &["add", "-A", "--", file_path],
+                    &["--literal-pathspecs", "add", "-A", "--", file_path],
                     None,
                     GIT_IO_TIMEOUT,
                 )
                 .await?;
+                return Ok(());
             }
+        };
+
+        // “所选一侧删除了文件”和“冲突已在外部解决”不能都按删除处理。
+        let entries = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["--literal-pathspecs", "ls-files", "-u", "-z", "--", file_path],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?;
+        let entries = String::from_utf8_lossy(&entries);
+        let stages: Vec<_> = entries
+            .split('\0')
+            .filter_map(|record| record.split_once('\t'))
+            .filter_map(|(metadata, path)| (path == file_path).then_some(metadata))
+            .collect();
+        if stages.is_empty() {
+            return Err(pick(
+                self.locale.current(),
+                "文件已不处于冲突状态，请刷新后重试",
+                "File is no longer conflicted. Refresh and retry.",
+            )
+            .to_string());
+        }
+        if stages.iter().any(|metadata| metadata.ends_with(stage)) {
+            self.run_git_raw(
+                Some(repo_path),
+                &["--literal-pathspecs", "checkout", side, "--", file_path],
+                None,
+                GIT_IO_TIMEOUT,
+            )
+            .await?;
+            self.run_git_raw(
+                Some(repo_path),
+                &["--literal-pathspecs", "add", "--", file_path],
+                None,
+                GIT_IO_TIMEOUT,
+            )
+            .await?;
+        } else {
+            self.run_git_raw(
+                Some(repo_path),
+                &["--literal-pathspecs", "rm", "-f", "--", file_path],
+                None,
+                GIT_IO_TIMEOUT,
+            )
+            .await?;
         }
 
         Ok(())
@@ -3026,7 +3134,8 @@ impl GitService {
     ) -> Result<(), String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
-        let target = self.resolve_safe_repo_subpath(repo_path, file_path)?;
+        self.check_file_restore_target(repo_path, file_path)?;
+        let target_for_write = repo_path.join(file_path);
 
         if has_residual_conflict_markers(content) {
             return Err(pick(
@@ -3037,39 +3146,17 @@ impl GitService {
             .to_string());
         }
 
-        let target_for_write = target.clone();
         let canonical_root = std::fs::canonicalize(repo_path).map_err(|err| match locale {
             AppLocale::ZhCn => format!("解析仓库路径失败: {err}"),
             AppLocale::En => format!("Failed to canonicalize repository path: {err}"),
         })?;
         let bytes = content.as_bytes().to_vec();
         tokio::task::spawn_blocking(move || {
-            if let Ok(sym_meta) = std::fs::symlink_metadata(&target_for_write) {
-                if sym_meta.file_type().is_symlink() {
-                    let canonical_link =
-                        std::fs::canonicalize(&target_for_write).map_err(|_| {
-                            pick(
-                                locale,
-                                "拒绝写入悬空符号链接路径",
-                                "Refusing to write through a dangling symbolic link",
-                            )
-                            .to_string()
-                        })?;
-                    if !canonical_link.starts_with(&canonical_root) {
-                        return Err(pick(
-                            locale,
-                            "符号链接目标超出仓库根目录范围",
-                            "Symbolic link target escapes repository root",
-                        )
-                        .to_string());
-                    }
-                }
-            }
-            if target_for_write.is_dir() {
+            if target_for_write.is_symlink() {
                 return Err(pick(
                     locale,
-                    "目标路径是目录而非文件",
-                    "Target path is a directory, not a file",
+                    "无法将冲突裁决结果写入符号链接",
+                    "Cannot write resolved contents through a symbolic link",
                 )
                 .to_string());
             }
@@ -3109,7 +3196,7 @@ impl GitService {
         if stage_after {
             self.run_git_raw(
                 Some(repo_path),
-                &["add", "--", file_path],
+                &["--literal-pathspecs", "add", "--", file_path],
                 None,
                 GIT_IO_TIMEOUT,
             )
@@ -3241,12 +3328,12 @@ impl GitService {
         let upstream_remote = self
             .run_git(
                 Some(repo_path),
-                &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                &["rev-parse", "--symbolic-full-name", "@{u}"],
                 GIT_PROBE_TIMEOUT,
             )
             .await
             .ok()
-            .and_then(|u| split_remote_branch_name(u.trim(), &remotes))
+            .and_then(|u| remote_tracking_branch(&u, &remotes))
             .map(|(r, _)| r)
             .or_else(|| {
                 if remotes.iter().any(|r| r == "origin") {
@@ -3298,70 +3385,49 @@ impl GitService {
         force_with_lease: bool,
         auth: Option<&RemoteAuthInput>,
     ) -> Result<SyncResult, String> {
+        self.push_current_branch(repo_path, None, target_remote, set_upstream, force_with_lease, auth)
+            .await
+    }
+
+    pub(crate) async fn push_current_branch(
+        &self,
+        repo_path: &Path,
+        expected_branch: Option<&str>,
+        target_remote: Option<&str>,
+        set_upstream: Option<bool>,
+        force_with_lease: bool,
+        auth: Option<&RemoteAuthInput>,
+    ) -> Result<SyncResult, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let remotes = self.list_remotes(repo_path).await?;
-        if remotes.is_empty() {
+        let (default_remote, explicit_remote) = push_remote_names(&remotes, target_remote, locale)?;
+
+        let current = self.current_branch(repo_path).await.ok_or_else(|| {
+            pick(locale, "无法确定当前分支", "Cannot determine the current branch").to_string()
+        })?;
+        // 批量任务排队或等待凭据期间，外部工具可能已经切走了用户确认的分支。
+        if expected_branch.is_some_and(|name| name != current) {
             return Err(pick(
                 locale,
-                "当前仓库未配置远程仓库",
-                "No remote repository configured",
+                "当前分支已切换，请刷新后重新确认推送",
+                "The current branch has changed. Refresh and confirm the push again.",
             )
             .to_string());
         }
-
-        let default_remote = if remotes.iter().any(|r| r == "origin") {
-            "origin".to_string()
+        let refs = self.branch_push_refs(repo_path, &current).await?;
+        let has_upstream = refs.has_upstream(&remotes, explicit_remote, locale)?;
+        let implicit_upstream = explicit_remote.is_none() && has_upstream;
+        let remote = if implicit_upstream {
+            refs.push_remote.as_str()
         } else {
-            remotes[0].clone()
+            explicit_remote.unwrap_or(&default_remote)
         };
-
-        let explicit_remote = target_remote.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(remote_name) = explicit_remote {
-            if !validate_remote_name(remote_name) {
-                return Err(pick(locale, "非法的远端名称", "Invalid remote name").to_string());
-            }
-            if !remotes.iter().any(|item| item == remote_name) {
-                return Err(match locale {
-                    AppLocale::ZhCn => format!("远程仓库 “{remote_name}” 不存在"),
-                    AppLocale::En => format!("Remote '{remote_name}' does not exist"),
-                });
-            }
-        }
-
-        let upstream = self
-            .run_git(
-                Some(repo_path),
-                &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-                GIT_PROBE_TIMEOUT,
-            )
-            .await
-            .ok();
-
+        let mut args = vec!["push"];
         if force_with_lease {
-            let current_branch = self
-                .run_git(
-                    Some(repo_path),
-                    &["symbolic-ref", "--quiet", "--short", "HEAD"],
-                    GIT_PROBE_TIMEOUT,
-                )
-                .await
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let upstream_branch = upstream
-                .as_deref()
-                .and_then(|u| split_remote_branch_name(u.trim(), &remotes))
-                .map(|(_, rb)| rb);
-
-            let blocked_branch = current_branch
-                .as_deref()
-                .filter(|b| is_protected_branch_name(b))
-                .or_else(|| {
-                    upstream_branch
-                        .as_deref()
-                        .filter(|b| is_protected_branch_name(b))
-                });
+            let blocked_branch = std::iter::once(current.as_str())
+                .chain(refs.upstream_branch())
+                .find(|name| is_protected_branch_name(name));
             if let Some(protected) = blocked_branch {
                 return Err(match locale {
                     AppLocale::ZhCn => format!(
@@ -3372,65 +3438,54 @@ impl GitService {
                     ),
                 });
             }
+            args.push("--force-with-lease");
         }
 
-        let (used_remote, output) = if let Some(remote_name) = explicit_remote {
-            let is_detached = self
-                .run_git(
-                    Some(repo_path),
-                    &["symbolic-ref", "--quiet", "HEAD"],
-                    GIT_PROBE_TIMEOUT,
+        // 总览和强推只允许已确认的分支，防止 matching、remote.*.push 或 followTags 扩大范围。
+        let single_branch = expected_branch.is_some() || force_with_lease;
+        let refspec = if single_branch {
+            let target = match (explicit_remote, has_upstream) {
+                (Some(_), _) => Some(current.as_str()),
+                (None, false) if refs.push_remote.is_empty() || refs.push_remote == remote => {
+                    Some(current.as_str())
+                }
+                (None, true)
+                    if !refs.upstream.is_empty()
+                        && refs.push == refs.upstream
+                        && refs.push_remote == refs.remote
+                        && remotes.contains(&refs.remote) =>
+                {
+                    refs.upstream_branch()
+                }
+                _ => None,
+            }
+            .ok_or_else(|| {
+                pick(
+                    locale,
+                    "无法确认推送目标，请检查远端和推送配置",
+                    "Cannot verify the push target. Check the remote and push configuration.",
                 )
-                .await
-                .is_err();
-            let should_set_upstream = set_upstream
-                .unwrap_or(remote_name == default_remote.as_str())
-                && !is_detached
-                && upstream.is_none();
-            let mut args: Vec<&str> = vec!["push"];
-            if force_with_lease {
-                args.push("--force-with-lease");
-            }
-            if should_set_upstream {
-                args.push("-u");
-            }
-            args.push("--");
-            args.push(remote_name);
-            args.push("HEAD");
-            let out = self
-                .run_git_remote_text(Some(repo_path), &args, auth, GIT_NETWORK_TIMEOUT)
-                .await?;
-            (remote_name.to_string(), out)
-        } else if let Some(up) = upstream.as_deref() {
-            let args: &[&str] = if force_with_lease {
-                &["push", "--force-with-lease"]
-            } else {
-                &["push"]
-            };
-            let out = self
-                .run_git_remote_text(Some(repo_path), args, auth, GIT_NETWORK_TIMEOUT)
-                .await?;
-            let remote = split_remote_branch_name(up.trim(), &remotes)
-                .map(|(r, _)| r)
-                .unwrap_or_else(|| default_remote.clone());
-            (remote, out)
+                .to_string()
+            })?;
+            args.push("--no-follow-tags");
+            format!("refs/heads/{current}:refs/heads/{target}")
         } else {
-            let mut args: Vec<&str> = vec!["push"];
-            if force_with_lease {
-                args.push("--force-with-lease");
-            }
-            args.push("-u");
-            args.push("--");
-            args.push(&default_remote);
-            args.push("HEAD");
-            let out = self
-                .run_git_remote_text(Some(repo_path), &args, auth, GIT_NETWORK_TIMEOUT)
-                .await?;
-            (default_remote, out)
+            "HEAD".to_string()
         };
 
-        self.maybe_approve_remote_auth(repo_path, &used_remote, auth)
-            .await;
+        // 只有手动普通推送且已有上游时才交给 Git 选择默认目标。
+        if single_branch || !implicit_upstream {
+            if !has_upstream
+                && (explicit_remote.is_none() || set_upstream.unwrap_or(remote == default_remote))
+            {
+                args.push("-u");
+            }
+            args.extend(["--", remote, &refspec]);
+        }
+        let output = self
+            .run_git_remote_text(Some(repo_path), &args, auth, GIT_NETWORK_TIMEOUT)
+            .await?;
+        self.maybe_approve_remote_auth(repo_path, remote, auth).await;
 
         let summary = summarize_sync_output(&output, || {
             if force_with_lease {
@@ -3518,47 +3573,9 @@ impl GitService {
         }
 
         let remotes = self.list_remotes(repo_path).await?;
-        if remotes.is_empty() {
-            return Err(pick(
-                locale,
-                "当前仓库未配置远程仓库",
-                "No remote repository configured",
-            )
-            .to_string());
-        }
+        let (default_remote, explicit_remote) = push_remote_names(&remotes, target_remote, locale)?;
 
-        let default_remote = if remotes.iter().any(|r| r == "origin") {
-            "origin".to_string()
-        } else {
-            remotes[0].clone()
-        };
-
-        let explicit_remote = target_remote.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(remote_name) = explicit_remote {
-            if !validate_remote_name(remote_name) {
-                return Err(pick(locale, "非法的远端名称", "Invalid remote name").to_string());
-            }
-            if !remotes.iter().any(|item| item == remote_name) {
-                return Err(match locale {
-                    AppLocale::ZhCn => format!("远程仓库 “{remote_name}” 不存在"),
-                    AppLocale::En => format!("Remote '{remote_name}' does not exist"),
-                });
-            }
-        }
-
-        let upstream_bytes = self
-            .run_git_raw_no_locks(
-                Some(repo_path),
-                &[
-                    "for-each-ref",
-                    "--format=%(refname:short)%1f%(upstream)%1e",
-                    "refs/heads",
-                ],
-                GIT_PROBE_TIMEOUT,
-            )
-            .await?;
-        let local_upstreams =
-            parse_local_upstreams_output(&String::from_utf8_lossy(&upstream_bytes));
+        let local_upstreams = self.push_refs(repo_path, &unique_branches).await?;
 
         struct PushTargetSpec {
             local_branch: String,
@@ -3577,7 +3594,7 @@ impl GitService {
             std::collections::HashMap::new();
 
         for branch in &unique_branches {
-            let Some(raw_upstream) = local_upstreams.get(branch.as_str()) else {
+            let Some(refs) = local_upstreams.get(branch.as_str()) else {
                 outcomes.insert(
                     branch.clone(),
                     PushRefOutcome::Failed(
@@ -3592,53 +3609,24 @@ impl GitService {
                 continue;
             };
 
-            let (remote, remote_branch, needs_set_upstream, tracks_local_branch) =
-                if let Some(target) = explicit_remote {
-                    if let Some(rel) = raw_upstream.strip_prefix("refs/remotes/") {
-                        if let Some((_, remote_branch)) = split_remote_branch_name(rel, &remotes)
-                            .filter(|(r, _)| r.as_str() == target)
-                        {
-                            (target.to_string(), remote_branch, false, false)
-                        } else {
-                            // 已跟踪其他远端（如 origin），推向副远端时不改写 upstream
-                            (target.to_string(), branch.clone(), false, false)
-                        }
-                    } else if raw_upstream.is_empty() {
-                        (target.to_string(), branch.clone(), true, false)
-                    } else if raw_upstream.starts_with("refs/heads/") {
-                        (target.to_string(), branch.clone(), false, true)
-                    } else {
-                        (target.to_string(), branch.clone(), false, false)
-                    }
-                } else if let Some(rel) = raw_upstream.strip_prefix("refs/remotes/") {
-                    if let Some((remote, remote_branch)) =
-                        split_remote_branch_name(rel, &remotes)
-                            .filter(|(remote, _)| remotes.iter().any(|r| r == remote))
-                    {
-                        (remote, remote_branch, false, false)
-                    } else {
-                        (default_remote.clone(), branch.clone(), true, false)
-                    }
-                } else if raw_upstream.is_empty() {
-                    (default_remote.clone(), branch.clone(), true, false)
-                } else if raw_upstream.starts_with("refs/heads/") {
-                    // 已显式跟踪本地分支时拆出独立批次且不覆盖其本地跟踪配置
-                    (default_remote.clone(), branch.clone(), false, true)
-                } else {
-                    (default_remote.clone(), branch.clone(), true, false)
-                };
-
-            let allow_set_upstream =
-                set_upstream.unwrap_or(remote == default_remote) && !tracks_local_branch;
-            let should_set_upstream = allow_set_upstream && needs_set_upstream;
-            let key = (remote.clone(), should_set_upstream);
+            let has_upstream = match refs.has_upstream(&remotes, explicit_remote, locale) {
+                Ok(value) => value,
+                Err(err) => {
+                    outcomes.insert(branch.clone(), PushRefOutcome::Failed(err));
+                    continue;
+                }
+            };
+            let (remote, remote_branch) = refs.named_target(branch, explicit_remote, &default_remote);
+            let should_set_upstream =
+                !has_upstream && set_upstream.unwrap_or(remote == default_remote);
+            let key = (remote.to_string(), should_set_upstream);
             let idx = match batch_index.get(&key) {
                 Some(&existing) => existing,
                 None => {
                     let next = batches.len();
                     batch_index.insert(key, next);
                     batches.push(PushBatch {
-                        remote,
+                        remote: remote.to_string(),
                         set_upstream: should_set_upstream,
                         items: Vec::new(),
                     });
@@ -3647,7 +3635,7 @@ impl GitService {
             };
             batches[idx].items.push(PushTargetSpec {
                 local_branch: branch.clone(),
-                remote_branch,
+                remote_branch: remote_branch.to_string(),
             });
         }
 
@@ -3701,7 +3689,7 @@ impl GitService {
                     .collect();
                 let mut args: Vec<&str> = vec!["push", "--porcelain"];
                 if force_with_lease {
-                    args.push("--force-with-lease");
+                    args.extend(["--force-with-lease", "--no-follow-tags"]);
                 }
                 if batch.set_upstream {
                     args.push("-u");
@@ -3874,14 +3862,8 @@ impl GitService {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
 
-        let mut cleaned_paths: Vec<&str> = Vec::with_capacity(paths.len());
-        for raw_path in paths {
-            let trimmed = raw_path.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            self.resolve_safe_repo_subpath(repo_path, trimmed)?;
-            cleaned_paths.push(trimmed);
+        for path in paths {
+            self.resolve_safe_repo_subpath(repo_path, path)?;
         }
 
         let mut args: Vec<&str> = vec!["stash", "push"];
@@ -3909,9 +3891,10 @@ impl GitService {
             args.push(msg);
         }
 
-        if !cleaned_paths.is_empty() {
+        if !paths.is_empty() {
+            args.insert(0, "--literal-pathspecs");
             args.push("--");
-            args.extend(cleaned_paths.iter().copied());
+            args.extend(paths.iter().map(String::as_str));
         }
 
         let stdout = match self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await {
@@ -4221,17 +4204,14 @@ impl GitService {
         if !validate_stash_ref(trimmed) {
             return Err(pick(locale, "非法的储藏引用", "Invalid stash reference").to_string());
         }
-        let cleaned_path = file_path.trim();
-        self.resolve_safe_repo_subpath(repo_path, cleaned_path)?;
-        let cleaned_orig = if let Some(orig) = orig_path.map(str::trim).filter(|s| !s.is_empty()) {
+        self.resolve_safe_repo_subpath(repo_path, file_path)?;
+        let orig_path = orig_path.filter(|s| !s.is_empty() && *s != file_path);
+        if let Some(orig) = orig_path {
             self.resolve_safe_repo_subpath(repo_path, orig)?;
-            Some(orig)
-        } else {
-            None
-        };
+        }
 
         if is_untracked {
-            let spec = format!("{trimmed}^3:{cleaned_path}");
+            let spec = format!("{trimmed}^3:{file_path}");
             let size_raw = self
                 .run_git_raw_no_locks(
                     Some(repo_path),
@@ -4245,20 +4225,8 @@ impl GitService {
                 .unwrap_or(usize::MAX);
             if byte_size > MAX_DIFF_BYTES {
                 return Ok(FileDiff {
-                    path: cleaned_path.to_string(),
-                    orig_path: None,
-                    staged: false,
-                    is_untracked: true,
-                    is_binary: false,
                     too_large: true,
-                    byte_size,
-                    additions: 0,
-                    deletions: 0,
-                    file_header: String::new(),
-                    hunks: Vec::new(),
-                    old_mode: None,
-                    new_mode: None,
-                    eol_change: None,
+                    ..diff::empty_diff(file_path, false, true, byte_size)
                 });
             }
             let bytes = self
@@ -4268,11 +4236,12 @@ impl GitService {
                     GIT_IO_TIMEOUT,
                 )
                 .await?;
-            return Ok(build_untracked_file_diff(&bytes, cleaned_path));
+            return Ok(build_untracked_file_diff(&bytes, file_path));
         }
 
         let base_ref = format!("{trimmed}^1");
         let mut args = vec![
+            "--literal-pathspecs",
             "diff",
             "--no-ext-diff",
             "--no-color",
@@ -4285,18 +4254,14 @@ impl GitService {
         args.push(base_ref.as_str());
         args.push(trimmed);
         args.push("--");
-        if let Some(orig) = cleaned_orig {
-            if orig != cleaned_path {
-                args.push(orig);
-            }
-        }
-        args.push(cleaned_path);
+        args.extend(orig_path);
+        args.push(file_path);
 
         let raw_bytes = self
             .run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT)
             .await?;
         let raw_text = String::from_utf8_lossy(&raw_bytes);
-        Ok(parse_unified_diff(&raw_text, cleaned_path, false))
+        Ok(parse_unified_diff(&raw_text, file_path, false))
     }
 
     pub async fn stash_restore_file(
@@ -4312,86 +4277,38 @@ impl GitService {
         if !validate_stash_ref(trimmed) {
             return Err(pick(locale, "非法的储藏引用", "Invalid stash reference").to_string());
         }
-        let cleaned_path = file_path.trim();
-        let target = self.resolve_safe_repo_subpath(repo_path, cleaned_path)?;
+        self.check_file_restore_target(repo_path, file_path)?;
+        let target = repo_path.join(file_path);
 
-        if is_untracked {
-            let spec = format!("{trimmed}^3:{cleaned_path}");
-            let bytes = self
-                .run_git_raw_no_locks(
-                    Some(repo_path),
-                    &["cat-file", "blob", spec.as_str()],
-                    GIT_IO_TIMEOUT,
+        // 由 Git 恢复工作区的文件类型、权限与换行，不改动现有暂存内容。
+        let source = if is_untracked {
+            if target.is_symlink() {
+                return Err(pick(
+                    locale,
+                    "无法将未跟踪文件写入符号链接",
+                    "Cannot write an untracked file through a symbolic link",
                 )
-                .await?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|err| match locale {
-                    AppLocale::ZhCn => format!("创建目标目录失败: {err}"),
-                    AppLocale::En => format!("Failed to create parent directory: {err}"),
-                })?;
-                let canonical_root = std::fs::canonicalize(repo_path).map_err(|err| match locale {
-                    AppLocale::ZhCn => format!("解析仓库路径失败: {err}"),
-                    AppLocale::En => format!("Failed to canonicalize repository path: {err}"),
-                })?;
-                let canonical_parent = std::fs::canonicalize(parent).map_err(|err| match locale {
-                    AppLocale::ZhCn => format!("解析目标目录失败: {err}"),
-                    AppLocale::En => format!("Failed to canonicalize target directory: {err}"),
-                })?;
-                if !canonical_parent.starts_with(&canonical_root) {
-                    return Err(pick(
-                        locale,
-                        "目标路径超出仓库根目录范围",
-                        "Target path escapes repository root",
-                    )
-                    .to_string());
-                }
+                .to_string());
             }
-            std::fs::write(&target, &bytes).map_err(|err| match locale {
-                AppLocale::ZhCn => format!("写入恢复文件失败: {err}"),
-                AppLocale::En => format!("Failed to write restored file: {err}"),
-            })?;
-            return Ok(());
-        }
+            format!("{trimmed}^3")
+        } else {
+            trimmed.to_string()
+        };
 
-        let spec = format!("{trimmed}:{cleaned_path}");
-        let exists_in_stash = self
-            .run_git_output_inner(
-                Some(repo_path),
-                true,
-                &["cat-file", "-e", spec.as_str()],
-                None,
-                GIT_PROBE_TIMEOUT,
-            )
-            .await?
-            .status
-            .success();
-
-        if exists_in_stash {
-            let source_flag = format!("--source={trimmed}");
+        if self.has_restore_blob(repo_path, &source, file_path).await? {
+            let source_flag = format!("--source={source}");
             self.run_git(
                 Some(repo_path),
-                &["restore", source_flag.as_str(), "--worktree", "--", cleaned_path],
+                &["--literal-pathspecs", "restore", &source_flag, "--worktree", "--", file_path],
                 GIT_IO_TIMEOUT,
             )
             .await?;
             return Ok(());
         }
 
-        let parent_spec = format!("{trimmed}^1:{cleaned_path}");
-        let existed_in_parent = self
-            .run_git_output_inner(
-                Some(repo_path),
-                true,
-                &["cat-file", "-e", parent_spec.as_str()],
-                None,
-                GIT_PROBE_TIMEOUT,
-            )
-            .await?
-            .status
-            .success();
-
-        if existed_in_parent {
-            if target.exists() {
+        let parent = format!("{trimmed}^1");
+        if !is_untracked && self.has_restore_blob(repo_path, &parent, file_path).await? {
+            if target.exists() || target.is_symlink() {
                 std::fs::remove_file(&target).map_err(|err| match locale {
                     AppLocale::ZhCn => format!("删除工作区文件失败: {err}"),
                     AppLocale::En => format!("Failed to remove working tree file: {err}"),
@@ -4930,7 +4847,7 @@ impl GitService {
                 Some(repo_path),
                 &[
                     "for-each-ref",
-                    "--format=%(refname:short)%1f%(upstream)%1e",
+                    "--format=%(refname:lstrip=2)%1f%(upstream)%1e",
                     "refs/heads",
                 ],
                 GIT_PROBE_TIMEOUT,
@@ -5748,19 +5665,7 @@ impl GitService {
     async fn resolve_default_remote(&self, repo_path: &Path) -> Result<String, String> {
         let locale = self.locale.current();
         let remotes = self.list_remotes(repo_path).await?;
-        if remotes.is_empty() {
-            return Err(pick(
-                locale,
-                "当前仓库未配置远程仓库",
-                "No remote repository configured",
-            )
-            .to_string());
-        }
-        Ok(if remotes.iter().any(|r| r == "origin") {
-            "origin".to_string()
-        } else {
-            remotes[0].clone()
-        })
+        default_remote_name(&remotes, locale)
     }
 
     async fn list_remotes(&self, repo_path: &Path) -> Result<Vec<String>, String> {
@@ -6047,30 +5952,68 @@ impl GitService {
             .await
             .map_err(|_| pick(locale, "未找到指定的目标提交", "Target commit not found").to_string())?;
         let line = String::from_utf8_lossy(&bytes);
-        Ok(line.split_whitespace().filter(|p| !p.is_empty()).count() as u32)
+        Ok(line.split_whitespace().count() as u32)
+    }
+
+    // Git 裸引用优先匹配标签。界面选择标签时传入 refs/tags/...，同名短引用代表分支。
+    async fn branch_revision(&self, repo_path: &Path, name: &str) -> Result<String, String> {
+        if name == "HEAD"
+            || name.starts_with("refs/")
+            || (name.len() >= 40 && validate_commit_hash(name))
+        {
+            return Ok(name.to_string());
+        }
+        let branch = format!("refs/heads/{name}");
+        let remote = format!("refs/remotes/{name}");
+        let tag = format!("refs/tags/{name}");
+        // Git 还会先尝试 refs/<name>，例如 tags/v1 可能是分支名，也可能指向标签 v1。
+        let shorthand = format!("refs/{name}");
+        let mut args = vec!["for-each-ref", "--format=%(refname)", &branch, &remote, &tag];
+        if name.contains('/') || name == "stash" {
+            args.push(&shorthand);
+        }
+        let refs = self
+            .run_git_raw_no_locks(Some(repo_path), &args, GIT_PROBE_TIMEOUT)
+            .await?;
+        let refs = String::from_utf8_lossy(&refs);
+        if refs.lines().any(|r| r == tag || r == shorthand) {
+            if refs.lines().any(|r| r == branch) {
+                return Ok(branch);
+            }
+            if refs.lines().any(|r| r == remote) {
+                return Ok(remote);
+            }
+        }
+        Ok(name.to_string())
+    }
+
+    async fn current_branch(&self, repo_path: &Path) -> Option<String> {
+        // 同名标签会让 symbolic-ref --short 把 main 写成 heads/main，影响主分支保护。
+        let head = self
+            .run_git(
+                Some(repo_path),
+                &["symbolic-ref", "--quiet", "HEAD"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .ok()?;
+        head.trim().strip_prefix("refs/heads/").map(str::to_string)
     }
 
     async fn resolve_head_label(&self, repo_root: &Path) -> (String, bool) {
+        if let Some(branch) = self.current_branch(repo_root).await {
+            return (branch, false);
+        }
         match self
             .run_git(
                 Some(repo_root),
-                &["symbolic-ref", "--short", "HEAD"],
+                &["rev-parse", "--short", "HEAD"],
                 GIT_PROBE_TIMEOUT,
             )
             .await
         {
-            Ok(branch) if !branch.trim().is_empty() => (branch.trim().to_string(), false),
-            _ => match self
-                .run_git(
-                    Some(repo_root),
-                    &["rev-parse", "--short", "HEAD"],
-                    GIT_PROBE_TIMEOUT,
-                )
-                .await
-            {
-                Ok(hash) if !hash.trim().is_empty() => (hash.trim().to_string(), true),
-                _ => ("HEAD".to_string(), false),
-            },
+            Ok(hash) if !hash.trim().is_empty() => (hash.trim().to_string(), true),
+            _ => ("HEAD".to_string(), false),
         }
     }
 
@@ -6087,14 +6030,60 @@ impl GitService {
         Ok(())
     }
 
-    pub(super) fn resolve_safe_repo_subpath(
+    /// 单文件恢复不能让 Git 把同名目录当作递归路径。查询失败也不能视作已删除。
+    async fn has_restore_blob(
         &self,
         repo_path: &Path,
-        rel_path: &str,
-    ) -> Result<PathBuf, String> {
+        revision: &str,
+        file_path: &str,
+    ) -> Result<bool, String> {
+        let entry = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["--literal-pathspecs", "ls-tree", "-z", revision, "--", file_path],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?;
+        if entry.is_empty() {
+            return Ok(false);
+        }
+        if entry.split(|&b| b == b' ').nth(1) != Some(b"blob") {
+            return Err(pick(
+                self.locale.current(),
+                "所选版本中的路径不是文件",
+                "Path is not a file in the selected revision",
+            )
+            .to_string());
+        }
+        Ok(true)
+    }
+
+    /// Git 可能为还原单个文件移除同名目录或替换上级文件，先检查实际目录项。
+    fn check_file_restore_target(&self, repo_path: &Path, file_path: &str) -> Result<(), String> {
+        self.validate_repo_relative_path(file_path)?;
+        let target = Path::new(file_path);
+        for path in target.ancestors().take_while(|path| !path.as_os_str().is_empty()) {
+            match repo_path.join(path).symlink_metadata() {
+                Ok(meta) if path == target && !meta.is_dir() => {}
+                Ok(meta) if path != target && meta.is_dir() => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    return Err(pick(
+                        self.locale.current(),
+                        "文件路径与目录冲突，已取消操作",
+                        "File and directory paths conflict. Operation cancelled.",
+                    )
+                    .to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_repo_relative_path(&self, rel_path: &str) -> Result<(), String> {
         let locale = self.locale.current();
         let rel = Path::new(rel_path);
-        if rel_path.trim().is_empty() || rel.is_absolute() {
+        if rel_path.is_empty() || rel.is_absolute() {
             return Err(pick(
                 locale,
                 "非法的文件相对路径",
@@ -6127,6 +6116,17 @@ impl GitService {
             }
         }
 
+        Ok(())
+    }
+
+    pub(super) fn resolve_safe_repo_subpath(
+        &self,
+        repo_path: &Path,
+        rel_path: &str,
+    ) -> Result<PathBuf, String> {
+        self.validate_repo_relative_path(rel_path)?;
+        let locale = self.locale.current();
+        let rel = Path::new(rel_path);
         let canonical_root = std::fs::canonicalize(repo_path).map_err(|err| match locale {
             AppLocale::ZhCn => format!("解析仓库路径失败: {err}"),
             AppLocale::En => format!("Failed to canonicalize repository path: {err}"),
@@ -6260,6 +6260,7 @@ impl GitService {
             cmd.current_dir(dir);
         }
 
+        cmd.kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 pick(
@@ -6276,16 +6277,25 @@ impl GitService {
             }
         })?;
 
-        if let Some(payload) = opts.stdin_bytes {
-            if let Some(mut stdin) = child.stdin.take() {
+        // 同时排空输出与写入输入，避免大补丁或 Hook 日志填满管道。超时覆盖整个通信过程。
+        let stdin = child.stdin.take();
+        let write_input = async move {
+            if let (Some(payload), Some(mut stdin)) = (opts.stdin_bytes, stdin) {
                 stdin.write_all(payload).await.map_err(|err| match locale {
                     AppLocale::ZhCn => format!("写入 Git 输入流失败: {err}"),
                     AppLocale::En => format!("Failed to write to git stdin: {err}"),
                 })?;
             }
-        }
+            Ok(())
+        };
+        let read_output = async move {
+            child.wait_with_output().await.map_err(|err| match locale {
+                AppLocale::ZhCn => format!("等待 git 进程失败: {err}"),
+                AppLocale::En => format!("Failed waiting on git process: {err}"),
+            })
+        };
 
-        timeout(opts.limit, child.wait_with_output())
+        let (_, output) = timeout(opts.limit, async { tokio::try_join!(write_input, read_output) })
             .await
             .map_err(|_| {
                 pick(
@@ -6294,11 +6304,8 @@ impl GitService {
                     "Git command timed out",
                 )
                 .to_string()
-            })?
-            .map_err(|err| match locale {
-                AppLocale::ZhCn => format!("等待 git 进程失败: {err}"),
-                AppLocale::En => format!("Failed waiting on git process: {err}"),
-            })
+            })??;
+        Ok(output)
     }
 
     /// 分页查询 Reflog 指针移动历史并探测孤立提交（`isOrphaned`）。
@@ -6319,7 +6326,9 @@ impl GitService {
             return Err(pick(locale, "非法的 Reflog 目标引用", "Invalid reflog target").to_string());
         }
 
-        if target != "HEAD" {
+        let log_ref = if target == "HEAD" {
+            target.to_string()
+        } else {
             let full_ref = format!("refs/heads/{target}");
             if self
                 .run_git_raw_no_locks(
@@ -6335,7 +6344,8 @@ impl GitService {
                     AppLocale::En => format!("Local branch '{target}' not found"),
                 });
             }
-        }
+            full_ref
+        };
 
         let head_hash = self
             .run_git_raw_no_locks(
@@ -6363,7 +6373,7 @@ impl GitService {
                     &skip_arg,
                     &max_arg,
                     "--format=%gd%x1f%H%x1f%h%x1f%gs%x1f%s%x1f%an%x1f%ae%x1f%at%x1e",
-                    target,
+                    &log_ref,
                     "--",
                 ],
                 GIT_IO_TIMEOUT,
@@ -6649,35 +6659,57 @@ impl GitService {
         file_path: Option<&str>,
         hash: Option<&str>,
     ) -> Result<String, String> {
+        let bytes = self
+            .raw_diff_bytes(repo_path, scope, file_path, hash)
+            .await?;
+        String::from_utf8(bytes).map_err(|_| {
+            pick(
+                self.locale.current(),
+                "差异包含非 UTF-8 内容，无法复制为文本",
+                "Diff contains non-UTF-8 data and cannot be copied as text",
+            )
+            .to_string()
+        })
+    }
+
+    // 导出保留补丁原始字节，仅在复制到剪贴板时转换为文本。
+    async fn raw_diff_bytes(
+        &self,
+        repo_path: &Path,
+        scope: &str,
+        file_path: Option<&str>,
+        hash: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let parsed_scope = RawDiffScope::parse(scope).ok_or_else(|| {
             pick(locale, "不支持的 Diff 导出范围", "Unsupported diff scope").to_string()
         })?;
 
-        let raw_text = match parsed_scope {
-            RawDiffScope::WorkingFile => {
-                let rel = file_path
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        pick(locale, "文件路径不能为空", "File path cannot be empty").to_string()
-                    })?;
-                let abs = self.resolve_safe_repo_subpath(repo_path, rel)?;
-                let is_tracked = self
-                    .run_git_raw_no_locks(
-                        Some(repo_path),
-                        &["ls-files", "--error-unmatch", "--", rel],
-                        GIT_PROBE_TIMEOUT,
-                    )
-                    .await
-                    .is_ok();
-                if !is_tracked && abs.exists() && abs.is_file() {
-                    let meta = std::fs::metadata(&abs).map_err(|err| match locale {
+        let raw = match parsed_scope {
+            RawDiffScope::WorkingFile | RawDiffScope::StagedFile => {
+                let rel = file_path.filter(|s| !s.is_empty()).ok_or_else(|| {
+                    pick(locale, "文件路径不能为空", "File path cannot be empty").to_string()
+                })?;
+                self.validate_repo_relative_path(rel)?;
+                let staged = parsed_scope == RawDiffScope::StagedFile;
+                let untracked = !staged
+                    && self
+                        .run_git_raw_no_locks(
+                            Some(repo_path),
+                            &["--literal-pathspecs", "ls-files", "-z", "--", rel],
+                            GIT_PROBE_TIMEOUT,
+                        )
+                        .await?
+                        .is_empty();
+                if untracked {
+                    self.check_file_restore_target(repo_path, rel)?;
+                    let abs = repo_path.join(rel);
+                    let meta = abs.symlink_metadata().map_err(|err| match locale {
                         AppLocale::ZhCn => format!("读取文件信息失败: {err}"),
                         AppLocale::En => format!("Failed to inspect file: {err}"),
                     })?;
-                    if meta.len() as usize > MAX_PATCH_BYTES {
+                    if meta.len() > MAX_PATCH_BYTES as u64 {
                         return Err(pick(
                             locale,
                             "差异内容超过 4 MB 限制，无法生成补丁",
@@ -6685,11 +6717,29 @@ impl GitService {
                         )
                         .to_string());
                     }
-                    let bytes = std::fs::read(&abs).map_err(|err| match locale {
+                    let read_error = |err| match locale {
                         AppLocale::ZhCn => format!("读取文件内容失败: {err}"),
                         AppLocale::En => format!("Failed to read file contents: {err}"),
-                    })?;
-                    build_untracked_raw_patch(&bytes, rel).ok_or_else(|| {
+                    };
+                    let (bytes, mode) = if meta.is_symlink() {
+                        let link = std::fs::read_link(&abs).map_err(read_error)?;
+                        (link.into_os_string().into_encoded_bytes(), "120000")
+                    } else if meta.is_file() {
+                        #[cfg(unix)]
+                        let executable = {
+                            use std::os::unix::fs::PermissionsExt;
+                            meta.permissions().mode() & 0o100 != 0
+                        };
+                        #[cfg(not(unix))]
+                        let executable = false;
+                        let mode = if executable { "100755" } else { "100644" };
+                        (std::fs::read(&abs).map_err(read_error)?, mode)
+                    } else {
+                        return Err(
+                            pick(locale, "目标不是普通文件", "Not a regular file").to_string()
+                        );
+                    };
+                    build_untracked_patch_bytes(&bytes, rel, mode).ok_or_else(|| {
                         pick(
                             locale,
                             "二进制或超大未跟踪文件无法生成文本补丁",
@@ -6698,71 +6748,35 @@ impl GitService {
                         .to_string()
                     })?
                 } else {
-                    let bytes = self
-                        .run_git_raw_no_locks(
-                            Some(repo_path),
-                            &["diff", "--no-ext-diff", "--no-color", "--", rel],
-                            GIT_IO_TIMEOUT,
-                        )
-                        .await?;
-                    String::from_utf8_lossy(&bytes).into_owned()
+                    let mut args =
+                        vec!["--literal-pathspecs", "diff", "--no-ext-diff", "--no-color"];
+                    if staged {
+                        args.push("--cached");
+                    }
+                    args.extend(["--", rel]);
+                    self.run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT)
+                        .await?
                 }
             }
-            RawDiffScope::StagedFile => {
-                let rel = file_path
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        pick(locale, "文件路径不能为空", "File path cannot be empty").to_string()
-                    })?;
-                self.resolve_safe_repo_subpath(repo_path, rel)?;
-                let bytes = self
-                    .run_git_raw_no_locks(
-                        Some(repo_path),
-                        &["diff", "--cached", "--no-ext-diff", "--no-color", "--", rel],
-                        GIT_IO_TIMEOUT,
-                    )
-                    .await?;
-                String::from_utf8_lossy(&bytes).into_owned()
-            }
-            RawDiffScope::WorkingAll => {
-                let bytes = self
-                    .run_git_raw_no_locks(
-                        Some(repo_path),
-                        &["diff", "--no-ext-diff", "--no-color"],
-                        GIT_IO_TIMEOUT,
-                    )
-                    .await?;
-                String::from_utf8_lossy(&bytes).into_owned()
-            }
-            RawDiffScope::StagedAll => {
-                let bytes = self
-                    .run_git_raw_no_locks(
-                        Some(repo_path),
-                        &["diff", "--cached", "--no-ext-diff", "--no-color"],
-                        GIT_IO_TIMEOUT,
-                    )
-                    .await?;
-                String::from_utf8_lossy(&bytes).into_owned()
-            }
-            RawDiffScope::AllChanges => {
-                let has_head = self
-                    .run_git_raw_no_locks(
-                        Some(repo_path),
-                        &["rev-parse", "--verify", "--quiet", "HEAD"],
-                        GIT_PROBE_TIMEOUT,
-                    )
-                    .await
-                    .is_ok();
-                let args: &[&str] = if has_head {
+            RawDiffScope::WorkingAll | RawDiffScope::StagedAll | RawDiffScope::AllChanges => {
+                let against_head = parsed_scope == RawDiffScope::AllChanges
+                    && self
+                        .run_git_raw_no_locks(
+                            Some(repo_path),
+                            &["rev-parse", "--verify", "--quiet", "HEAD"],
+                            GIT_PROBE_TIMEOUT,
+                        )
+                        .await
+                        .is_ok();
+                let args: &[&str] = if parsed_scope == RawDiffScope::WorkingAll {
+                    &["diff", "--no-ext-diff", "--no-color"]
+                } else if against_head {
                     &["diff", "HEAD", "--no-ext-diff", "--no-color"]
                 } else {
                     &["diff", "--cached", "--no-ext-diff", "--no-color"]
                 };
-                let bytes = self
-                    .run_git_raw_no_locks(Some(repo_path), args, GIT_IO_TIMEOUT)
-                    .await?;
-                String::from_utf8_lossy(&bytes).into_owned()
+                self.run_git_raw_no_locks(Some(repo_path), args, GIT_IO_TIMEOUT)
+                    .await?
             }
             RawDiffScope::Commit => {
                 let raw_hash = hash
@@ -6774,39 +6788,38 @@ impl GitService {
                 if !validate_commit_hash(raw_hash) {
                     return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
                 }
+                // format-patch 会跳过合并提交，禁止继续遍历到父提交，改用下方首父差异。
                 let formatted = self
                     .run_git_raw_no_locks(
                         Some(repo_path),
-                        &["format-patch", "-1", "--stdout", raw_hash],
+                        &["format-patch", "-1", "--no-walk", "--stdout", raw_hash],
                         GIT_IO_TIMEOUT,
                     )
                     .await
-                    .ok()
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .unwrap_or_default();
-                if !formatted.trim().is_empty() {
+                if !formatted.trim_ascii().is_empty() {
                     formatted
                 } else {
-                    let fallback = self
-                        .run_git_raw_no_locks(
-                            Some(repo_path),
-                            &[
-                                "show",
-                                "-m",
-                                "--first-parent",
-                                "--no-ext-diff",
-                                "--no-color",
-                                raw_hash,
-                            ],
-                            GIT_IO_TIMEOUT,
-                        )
-                        .await?;
-                    String::from_utf8_lossy(&fallback).into_owned()
+                    self.run_git_raw_no_locks(
+                        Some(repo_path),
+                        &[
+                            "-c",
+                            "log.diffMerges=separate",
+                            "show",
+                            "-m",
+                            "--first-parent",
+                            "--no-ext-diff",
+                            "--no-color",
+                            raw_hash,
+                        ],
+                        GIT_IO_TIMEOUT,
+                    )
+                    .await?
                 }
             }
         };
 
-        if raw_text.len() > MAX_PATCH_BYTES {
+        if raw.len() > MAX_PATCH_BYTES {
             return Err(pick(
                 locale,
                 "差异内容超过 4 MB 限制，已跳过导出",
@@ -6814,7 +6827,7 @@ impl GitService {
             )
             .to_string());
         }
-        if raw_text.trim().is_empty() {
+        if raw.trim_ascii().is_empty() {
             return Err(pick(
                 locale,
                 "当前范围没有可复制或导出的文本差异（未跟踪或二进制文件请先暂存或单独处理）",
@@ -6823,7 +6836,7 @@ impl GitService {
             .to_string());
         }
 
-        Ok(raw_text)
+        Ok(raw)
     }
 
     /// 将指定范围差异导出为本地 `.patch` 文件。
@@ -6853,9 +6866,9 @@ impl GitService {
             .to_string());
         }
 
-        let patch_text = self.get_raw_diff(repo_path, scope, file_path, hash).await?;
-        let byte_size = patch_text.len();
-        tokio::fs::write(target, patch_text.as_bytes())
+        let patch = self.raw_diff_bytes(repo_path, scope, file_path, hash).await?;
+        let byte_size = patch.len();
+        tokio::fs::write(target, patch)
             .await
             .map_err(|err| match locale {
                 AppLocale::ZhCn => format!("写入补丁文件失败: {err}"),
@@ -7069,6 +7082,98 @@ fn decode_tagged_error(raw: &str) -> (Option<RemoteErrorKind>, String) {
     (None, raw.to_string())
 }
 
+struct PushRefs {
+    upstream: String,
+    remote: String,
+    merge: String,
+    push_remote: String,
+    push: String,
+}
+
+impl PushRefs {
+    fn upstream_branch(&self) -> Option<&str> {
+        self.merge.strip_prefix("refs/heads/")
+    }
+
+    fn has_upstream(
+        &self,
+        remotes: &[String],
+        explicit: Option<&str>,
+        locale: AppLocale,
+    ) -> Result<bool, String> {
+        if !self.upstream.is_empty() {
+            return Ok(true);
+        }
+        if self.merge.is_empty() {
+            return Ok(false);
+        }
+        if explicit.is_some_and(|name| name != self.remote)
+            || (remotes.contains(&self.remote)
+                && self.upstream_branch().is_some_and(validate_branch_name))
+        {
+            return Ok(true);
+        }
+        Err(pick(
+            locale,
+            "无法确认分支上游，请检查远端和跟踪配置",
+            "Cannot verify the upstream. Check the remote and tracking configuration.",
+        )
+        .to_string())
+    }
+
+    // 指定分支推送时使用远端实际分支名。推向副远端或跟踪本地分支时保持同名推送。
+    fn named_target<'a>(
+        &'a self,
+        branch: &'a str,
+        explicit: Option<&'a str>,
+        default: &'a str,
+    ) -> (&'a str, &'a str) {
+        if self.remote != "." && explicit.is_none_or(|name| name == self.remote) {
+            if let Some(target) = self.upstream_branch() {
+                return (&self.remote, target);
+            }
+        }
+        (explicit.unwrap_or(default), branch)
+    }
+}
+
+fn default_remote_name(remotes: &[String], locale: AppLocale) -> Result<String, String> {
+    remotes
+        .iter()
+        .find(|name| *name == "origin")
+        .or_else(|| remotes.first())
+        .cloned()
+        .ok_or_else(|| {
+            pick(locale, "当前仓库未配置远程仓库", "No remote repository configured").to_string()
+        })
+}
+
+fn push_remote_names<'a>(
+    remotes: &[String],
+    target_remote: Option<&'a str>,
+    locale: AppLocale,
+) -> Result<(String, Option<&'a str>), String> {
+    let default = default_remote_name(remotes, locale)?;
+    let explicit = target_remote.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(name) = explicit {
+        if !validate_remote_name(name) {
+            return Err(pick(locale, "非法的远端名称", "Invalid remote name").to_string());
+        }
+        if !remotes.iter().any(|item| item == name) {
+            return Err(match locale {
+                AppLocale::ZhCn => format!("远程仓库 “{name}” 不存在"),
+                AppLocale::En => format!("Remote '{name}' does not exist"),
+            });
+        }
+    }
+    Ok((default, explicit))
+}
+
+fn remote_tracking_branch(upstream: &str, remotes: &[String]) -> Option<(String, String)> {
+    let relative = upstream.trim().strip_prefix("refs/remotes/")?;
+    split_remote_branch_name(relative, remotes).filter(|(remote, _)| remotes.contains(remote))
+}
+
 fn format_push_branches_summary(
     locale: AppLocale,
     pushed: &[String],
@@ -7191,6 +7296,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_runner_drains_output_while_writing_large_input() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        // check-mailmap 会边读边输出，足够大的往返数据可填满两侧管道。
+        let input = "DeveloperDawn <test@monogit.local>\n".repeat(65536);
+        let result = timeout(
+            Duration::from_secs(5),
+            git.run_git_raw(
+                Some(dir.path()),
+                &["check-mailmap", "--stdin"],
+                Some(input.as_bytes()),
+                Duration::from_secs(3),
+            ),
+        )
+        .await
+        .expect("Git stdin blocked beyond the command timeout")
+        .unwrap();
+        assert_eq!(result.len(), input.len());
+        assert!(result == input.as_bytes());
+    }
+
+    #[tokio::test]
     async fn check_environment_detects_local_git() {
         let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
         let git = GitService::with_locale(locale);
@@ -7297,6 +7424,266 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_utf8_changes_cannot_be_applied_as_lossy_text_hunks() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let path = "legacy.txt";
+        std::fs::write(root.join(path), b"base\n").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        git.commit(root, "initial").await.unwrap();
+
+        let bytes = b"base\n\xd6\xd0\xce\xc4\n";
+        std::fs::write(root.join(path), bytes).unwrap();
+        for staged in [false, true] {
+            let diff = git.diff_file(root, path, staged, false).await.unwrap();
+            assert!(!diff.is_binary && !diff.hunks.is_empty());
+            assert!(diff.file_header.is_empty());
+            let action = if staged { HunkAction::Unstage } else { HunkAction::Stage };
+            assert!(git.apply_hunk(root, &diff.file_header, &diff.hunks[0].raw_patch, action).await.is_err());
+            if !staged {
+                git.stage_paths(root, &[path.into()]).await.unwrap();
+                assert_eq!(git.read_blob(root, path, &BlobSource::Index).await.unwrap(), bytes);
+            }
+        }
+        git.unstage_paths(root, &[path.into()]).await.unwrap();
+        std::fs::write(root.join(path), "base\n\u{fffd}\n").unwrap();
+        assert_eq!(git.diff_file(root, path, false, false).await.unwrap().hunks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn working_file_operations_only_touch_literal_paths() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let selected = "x[1].txt";
+        let other = "x1.txt";
+        let paths = [selected.to_string()];
+        for name in [selected, other] {
+            std::fs::write(root.join(name), "base\n").unwrap();
+        }
+
+        git.stage_paths(root, &paths).await.unwrap();
+        assert_eq!(git.status(root).await.unwrap().staged.len(), 1);
+        git.stage_paths(root, &[]).await.unwrap();
+        git.unstage_paths(root, &paths).await.unwrap();
+        assert_eq!(git.status(root).await.unwrap().staged[0].path, other);
+        git.stage_paths(root, &paths).await.unwrap();
+        git.commit(root, "initial").await.unwrap();
+
+        for name in [selected, other] {
+            std::fs::write(root.join(name), format!("{name}\n")).unwrap();
+        }
+        let diff = git.diff_file(root, selected, false, false).await.unwrap();
+        assert_eq!(diff.additions, 1);
+        let raw = git.get_raw_diff(root, "working-file", Some(selected), None).await.unwrap();
+        assert!(!raw.contains(other));
+        git.stage_paths(root, &[]).await.unwrap();
+        let raw = git.get_raw_diff(root, "staged-file", Some(selected), None).await.unwrap();
+        assert!(!raw.contains(other));
+        git.unstage_paths(root, &paths).await.unwrap();
+        assert_eq!(git.status(root).await.unwrap().staged[0].path, other);
+        git.unstage_paths(root, &[]).await.unwrap();
+        git.discard_paths(root, &paths, &[]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(selected)).unwrap(), "base\n");
+        assert_eq!(std::fs::read_to_string(root.join(other)).unwrap(), "x1.txt\n");
+
+        std::fs::write(root.join(selected), "resolved\n").unwrap();
+        git.resolve_conflict(root, selected, ConflictResolution::MarkResolved).await.unwrap();
+        assert_eq!(git.status(root).await.unwrap().staged.len(), 1);
+        // A delayed resolution request must not remove a file already resolved elsewhere.
+        assert!(git.resolve_conflict(root, selected, ConflictResolution::Theirs).await.is_err());
+        assert_eq!(std::fs::read_to_string(root.join(selected)).unwrap(), "resolved\n");
+        git.stash_push(root, None, false, StashPushMode::All, &paths).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(selected)).unwrap(), "base\n");
+        assert_eq!(std::fs::read_to_string(root.join(other)).unwrap(), "x1.txt\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn working_file_operations_do_not_write_through_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join("other"), "keep").unwrap();
+        symlink("other", root.join("link")).unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        git.commit(root, "init").await.unwrap();
+        assert!(git.write_resolved_file(root, "link", "resolved", true).await.is_err());
+        assert_eq!(std::fs::read_to_string(root.join("other")).unwrap(), "keep");
+
+        let outside = tempdir().unwrap();
+        let file = outside.path().join("file");
+        std::fs::write(&file, "outside").unwrap();
+        std::fs::remove_file(root.join("link")).unwrap();
+        symlink(&file, root.join("link")).unwrap();
+        git.discard_paths(root, &["link".into()], &[]).await.unwrap();
+        assert_eq!(std::fs::read_link(root.join("link")).unwrap(), Path::new("other"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "outside");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discard_untracked_links_never_removes_the_target() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join("keep"), "keep").unwrap();
+        std::os::unix::fs::symlink("keep", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("broken")).unwrap();
+        git.discard_paths(root, &[], &["link".into(), "broken".into()])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("keep")).unwrap(), "keep");
+        assert!(!root.join("link").is_symlink());
+        assert!(!root.join("broken").is_symlink());
+    }
+
+    #[tokio::test]
+    async fn discard_rejects_a_selection_replaced_by_a_directory_in_the_index() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::create_dir(root.join("entry")).unwrap();
+        std::fs::write(root.join("entry/child"), "indexed").unwrap();
+        std::fs::write(root.join("other"), "indexed").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::remove_file(root.join("entry/child")).unwrap();
+        std::fs::remove_dir(root.join("entry")).unwrap();
+        std::fs::write(root.join("entry"), "unsaved").unwrap();
+        std::fs::write(root.join("other"), "unsaved").unwrap();
+
+        let selection = ["other".into(), "entry".into()];
+        assert!(git.discard_paths(root, &selection, &[]).await.is_err());
+        for path in selection {
+            assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "unsaved");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn whitespace_only_filename_is_not_an_empty_path() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join(" "), "base\n").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::write(root.join(" "), "edit\n").unwrap();
+        let raw = git.get_raw_diff(root, "working-file", Some(" "), None).await.unwrap();
+        assert!(raw.contains("+edit"));
+        git.discard_paths(root, &[" ".into()], &[]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(" ")).unwrap(), "base\n");
+        assert!(git.discard_paths(root, &[String::new()], &[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn discard_keeps_untracked_files_when_checkout_fails() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join("tracked"), "base").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::write(root.join("tracked"), "edit").unwrap();
+        std::fs::write(root.join("new"), "keep").unwrap();
+        std::fs::write(root.join(".git/index.lock"), "").unwrap();
+
+        let result = git.discard_paths(root, &["tracked".into()], &["new".into()]).await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(root.join("new")).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(root.join("tracked")).unwrap(), "edit");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discard_rechecks_untracked_files_after_checkout_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        for script in ["git add -f -- new", "mv new saved && mkdir new && mv saved new/child"] {
+            let dir = init_temp_repo();
+            let root = dir.path();
+            let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+            std::fs::write(root.join(".gitignore"), "new\n").unwrap();
+            git.stage_paths(root, &[]).await.unwrap();
+            git.commit(root, "base").await.unwrap();
+            std::fs::write(root.join(".gitignore"), "").unwrap();
+            std::fs::write(root.join("new"), "keep").unwrap();
+            std::fs::write(root.join("other"), "keep").unwrap();
+            let hook = root.join(".git/hooks/post-checkout");
+            std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let result = git.discard_paths(root, &[".gitignore".into()], &["new".into(), "other".into()]).await;
+            assert!(result.is_err());
+            let kept = if root.join("new").is_dir() { "new/child" } else { "new" };
+            assert_eq!(std::fs::read_to_string(root.join(kept)).unwrap(), "keep");
+            assert_eq!(std::fs::read_to_string(root.join("other")).unwrap(), "keep");
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_mixed_selection_uses_ignore_rules_before_checkout() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let ignore = root.join(".gitignore");
+        std::fs::write(&ignore, "notes.txt\n").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::write(&ignore, "").unwrap();
+        std::fs::write(root.join("notes.txt"), "discard").unwrap();
+
+        git.discard_paths(root, &[".gitignore".into()], &["notes.txt".into()])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(ignore).unwrap(), "notes.txt\n");
+        assert!(!root.join("notes.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn discard_mixed_selection_rejects_stale_paths_before_any_changes() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join(".gitignore"), "").unwrap();
+        std::fs::write(root.join("tracked"), "keep").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored\n").unwrap();
+        for path in ["ignored", "new"] {
+            std::fs::write(root.join(path), "keep").unwrap();
+        }
+        for stale in ["ignored", "tracked"] {
+            assert!(git
+                .discard_paths(root, &[".gitignore".into()], &["new".into(), stale.into()])
+                .await
+                .is_err());
+            assert_eq!(std::fs::read_to_string(root.join(".gitignore")).unwrap(), "ignored\n");
+            for path in ["ignored", "tracked", "new"] {
+                assert!(root.join(path).is_file());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_untracked_rejects_stale_or_unsafe_selections() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join("tracked"), "keep").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored\n").unwrap();
+        std::fs::write(root.join("ignored"), "keep").unwrap();
+        std::fs::create_dir(root.join("directory")).unwrap();
+        std::fs::write(root.join("directory/child"), "keep").unwrap();
+        for path in ["tracked", "ignored", "directory", "."] {
+            assert!(git.discard_paths(root, &[], &[path.into()]).await.is_err());
+        }
+        for path in ["tracked", "ignored", "directory/child"] {
+            assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "keep");
+        }
+        git.discard_paths(root, &[], &["missing".into()]).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn multi_hunk_stage_unstage_discard_and_traversal_guard() {
         let dir = init_temp_repo();
         let file_rel = "code.txt";
@@ -7375,6 +7762,56 @@ mod tests {
             .discard_paths(dir.path(), &[], &[".git/HEAD".to_string()])
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn single_hunk_ignores_earlier_edits_when_matching_repeated_context() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let repo = dir.path();
+        let file = repo.join("repeat.txt");
+        let paths = ["repeat.txt".to_string()];
+
+        // 第一个 Hunk 增减的行数恰好等于一个重复块的长度。
+        let base = format!(
+            "{}{}end\n",
+            "prefix\n".repeat(10),
+            "A\nB\nC\nold\nD\nE\nF\n".repeat(3)
+        );
+        let edited = base.replacen("old", "new", 1);
+        let shifted = format!("{}{edited}", "extra\n".repeat(7));
+        std::fs::write(&file, &shifted).unwrap();
+        git.stage_paths(repo, &paths).await.unwrap();
+        git.commit(repo, "chore: seed shifted text").await.unwrap();
+
+        for action in [HunkAction::Stage, HunkAction::Unstage, HunkAction::Discard] {
+            let (index, worktree) = match action {
+                HunkAction::Stage => (&base, &shifted),
+                HunkAction::Unstage => (&base, &base),
+                HunkAction::Discard => (&shifted, &base),
+            };
+            std::fs::write(&file, index).unwrap();
+            git.stage_paths(repo, &paths).await.unwrap();
+            std::fs::write(&file, worktree).unwrap();
+            let diff = git
+                .diff_file(repo, &paths[0], action == HunkAction::Unstage, false)
+                .await
+                .unwrap();
+            let hunk = &diff.hunks[1];
+            assert_eq!(hunk.old_start.abs_diff(hunk.new_start), 7);
+            git.apply_hunk(repo, &diff.file_header, &hunk.raw_patch, action)
+                .await
+                .unwrap();
+
+            let actual = if action == HunkAction::Discard {
+                std::fs::read_to_string(&file).unwrap()
+            } else {
+                git.run_git(Some(repo), &["show", ":repeat.txt"], GIT_IO_TIMEOUT)
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(actual, edited, "{action:?}");
+        }
     }
 
     #[tokio::test]
@@ -9340,6 +9777,109 @@ export function build(items: Item[]) {
     }
 
     #[tokio::test]
+    async fn stash_restore_and_diff_use_literal_filenames() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let root = dir.path();
+        for file in ["[a].txt", "a.txt"] {
+            std::fs::write(root.join(file), "initial\n").unwrap();
+        }
+        git.stage_paths(root, &[]).await.unwrap();
+        git.commit(root, "initial").await.unwrap();
+        std::fs::write(root.join("[a].txt"), "selected\n").unwrap();
+        std::fs::write(root.join("a.txt"), "other\n").unwrap();
+        git.stash_push(root, None, false, StashPushMode::All, &[]).await.unwrap();
+
+        std::fs::write(root.join("a.txt"), "unsaved\n").unwrap();
+        git.stash_restore_file(root, "stash@{0}", "[a].txt", false).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("[a].txt")).unwrap(), "selected\n");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "unsaved\n");
+        let diff = git.stash_diff_file(root, "stash@{0}", "[a].txt", false, None).await.unwrap();
+        assert_eq!((diff.additions, diff.deletions), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn single_file_restore_never_checks_out_a_source_directory() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join("entry"), "initial").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        git.commit(root, "init").await.unwrap();
+        std::fs::remove_file(root.join("entry")).unwrap();
+        std::fs::create_dir(root.join("entry")).unwrap();
+        std::fs::write(root.join("entry/child"), "new").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        git.stash_push(root, None, false, StashPushMode::All, &[]).await.unwrap();
+        assert!(git.stash_restore_file(root, "stash@{0}", "entry", false).await.is_err());
+        let hash = git.stash_list(root).await.unwrap()[0].hash.clone();
+        assert!(git.restore_file_from_commit(root, &hash, "entry").await.is_err());
+        assert_eq!(std::fs::read_to_string(root.join("entry")).unwrap(), "initial");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_untracked_stash_preserves_modes_line_endings_and_the_index() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join(".gitattributes"), "note text eol=crlf\n").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        git.commit(root, "init").await.unwrap();
+        symlink("note", root.join("link")).unwrap();
+        std::fs::write(root.join("note"), "line\r\n").unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let script = root.join("sub/run");
+        std::fs::write(&script, "script\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git.stash_push(root, None, true, StashPushMode::All, &[]).await.unwrap();
+
+        std::fs::write(root.join("note"), "staged\r\n").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::write(root.join("sub"), "keep").unwrap();
+        assert!(git.stash_restore_file(root, "stash@{0}", "sub/run", true).await.is_err());
+        assert_eq!(std::fs::read_to_string(root.join("sub")).unwrap(), "keep");
+        std::fs::remove_file(root.join("sub")).unwrap();
+        for path in ["note", "link", "sub/run"] {
+            git.stash_restore_file(root, "stash@{0}", path, true).await.unwrap();
+        }
+        assert_eq!(git.read_blob(root, "note", &BlobSource::Index).await.unwrap(), b"staged\n");
+        assert_eq!(std::fs::read(root.join("note")).unwrap(), b"line\r\n");
+        assert_eq!(std::fs::read_link(root.join("link")).unwrap(), Path::new("note"));
+        assert_ne!(script.metadata().unwrap().permissions().mode() & 0o111, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stash_restore_does_not_follow_symlink_destinations() {
+        use std::os::unix::fs::symlink;
+
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let root = dir.path();
+        std::fs::write(root.join("deleted"), "original\n").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        git.commit(root, "initial").await.unwrap();
+        std::fs::remove_file(root.join("deleted")).unwrap();
+        std::fs::write(root.join("new"), "stashed\n").unwrap();
+        git.stash_push(root, None, true, StashPushMode::All, &[]).await.unwrap();
+
+        std::fs::remove_file(root.join("deleted")).unwrap();
+        std::fs::write(root.join("other"), "unsaved\n").unwrap();
+        symlink("other", root.join("deleted")).unwrap();
+        git.stash_restore_file(root, "stash@{0}", "deleted", false)
+            .await
+            .unwrap();
+        assert!(!root.join("deleted").is_symlink());
+
+        symlink("other", root.join("new")).unwrap();
+        assert!(git.stash_restore_file(root, "stash@{0}", "new", true).await.is_err());
+        assert_eq!(std::fs::read_to_string(root.join("other")).unwrap(), "unsaved\n");
+    }
+
+    #[tokio::test]
     async fn full_stash_modes_inspect_restore_branch_conflict_and_clear() {
         let dir = init_temp_repo();
         let locale = Arc::new(LocaleState::new(AppLocale::En));
@@ -10232,6 +10772,426 @@ export function build(items: Item[]) {
     }
 
     #[tokio::test]
+    async fn prefixed_branch_names_resolve_without_shadowing_explicit_refs() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let dir = init_temp_repo();
+        let repo = dir.path();
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "base"]);
+        let base = fixture_git(repo, &["rev-parse", "HEAD"]);
+        fixture_git(repo, &["tag", "v1"]);
+        fixture_git(repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        fixture_git(repo, &["update-ref", "refs/stash", "HEAD"]);
+        fixture_git(repo, &["switch", "-c", "topic"]);
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "topic"]);
+        let topic = fixture_git(repo, &["rev-parse", "HEAD"]);
+        for name in ["tags/v1", "heads/main", "remotes/origin/main", "refs/tags/v1", "stash"] {
+            fixture_git(repo, &["branch", name]);
+        }
+
+        for name in ["tags/v1", "heads/main", "remotes/origin/main", "refs/heads/refs/tags/v1", "stash"] {
+            let preview = git.merge_preview(repo, name).await.unwrap();
+            assert_eq!(preview.target_hash, topic, "{name}");
+        }
+        for name in ["refs/tags/v1", "refs/heads/main", "refs/remotes/origin/main", &base] {
+            let preview = git.merge_preview(repo, name).await.unwrap();
+            assert_eq!(preview.target_hash, base, "{name}");
+        }
+        // 不展开无歧义的分支名，避免改变 Git 自动生成的合并说明。
+        fixture_git(repo, &["branch", "tags/free"]);
+        for name in ["topic", "tags/free"] {
+            assert_eq!(git.branch_revision(repo, name).await.unwrap(), name);
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_operations_do_not_target_same_named_tags() {
+        let local = init_temp_repo();
+        let repo = local.path();
+        let remote = tempdir().unwrap();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        git.run_git(Some(remote.path()), &["init", "--bare"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        git.run_git(
+            Some(repo),
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+            GIT_IO_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        std::fs::write(repo.join("base.txt"), "v1\n").unwrap();
+        git.stage_paths(repo, &[]).await.unwrap();
+        git.commit(repo, "init").await.unwrap();
+        git.create_tag(repo, "main", None, None, false).await.unwrap();
+
+        let err = git
+            .push_with_force_options(repo, None, None, true, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("protected branch 'main'"), "{err}");
+        let branches = git.list_branches(repo).await.unwrap();
+        let current = branches.iter().find(|b| b.is_current).unwrap();
+        assert_eq!(current.name, "main");
+        assert!(current.is_merged);
+        git.push_branch(repo, &current.name).await.unwrap();
+        let result = git.push_branches(repo, &["main".into()]).await.unwrap();
+        assert_eq!(result.up_to_date, ["main"]);
+
+        std::fs::write(repo.join("base.txt"), "v2\n").unwrap();
+        git.stage_paths(repo, &[]).await.unwrap();
+        git.commit(repo, "second").await.unwrap();
+        let preview = git.merge_preview(repo, &current.name).await.unwrap();
+        assert_eq!(preview.current_head_hash.as_ref(), Some(&preview.target_hash));
+        let tag = git.merge_preview(repo, "refs/tags/main").await.unwrap();
+        assert_ne!(tag.target_hash, preview.target_hash);
+        let rebase = git.rebase_preview(repo, &current.name).await.unwrap();
+        assert!(rebase.is_same_as_head);
+        let compare = git
+            .compare_summary(repo, "refs/tags/main", &current.name, CompareMode::TwoDot)
+            .await
+            .unwrap();
+        assert_eq!(compare.files.len(), 1);
+        let source = BlobSource::Ref(current.name.clone());
+        assert_eq!(git.read_blob(repo, "base.txt", &source).await.unwrap(), b"v2\n");
+        let context = git
+            .read_file_lines_range(repo, "base.txt", &source, 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(context.lines, ["v2"]);
+        git.create_branch(repo, "topic", Some(&current.name), true).await.unwrap();
+        let topic = git.merge_preview(repo, "topic").await.unwrap();
+        assert_eq!(topic.target_hash, preview.target_hash);
+
+        // The local tag is newer than the remote-tracking branch of the same name.
+        git.create_tag(repo, "origin/main", None, None, false).await.unwrap();
+        let remote_preview = git.merge_preview(repo, "origin/main").await.unwrap();
+        assert_eq!(remote_preview.target_hash, tag.target_hash);
+        git.checkout_remote_branch(repo, "origin/main", Some("from-remote"))
+            .await
+            .unwrap();
+        assert_eq!(
+            git.merge_preview(repo, "HEAD").await.unwrap().target_hash,
+            tag.target_hash
+        );
+
+        // A stale remote branch can disappear while its same-named tag still exists.
+        git.create_tag(repo, "stale", None, None, false).await.unwrap();
+        git.push_tag(repo, "stale").await.unwrap();
+        let _ = git.delete_remote_branch(repo, "origin/stale").await;
+        git.run_git(
+            Some(remote.path()),
+            &["show-ref", "--verify", "refs/tags/stale"],
+            GIT_PROBE_TIMEOUT,
+        )
+        .await
+        .expect("the unrelated remote tag must still exist");
+    }
+
+    fn fixture_git(repo: &Path, args: &[&str]) -> String {
+        let out = StdCommand::new("git").args(args).current_dir(repo).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    fn add_bare_remote(repo: &Path, name: &str) -> tempfile::TempDir {
+        let bare = tempdir().unwrap();
+        fixture_git(bare.path(), &["init", "--bare"]);
+        fixture_git(repo, &["remote", "add", name, bare.path().to_str().unwrap()]);
+        bare
+    }
+
+    #[tokio::test]
+    async fn queued_push_never_publishes_a_different_branch() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let local = init_temp_repo();
+        let repo = local.path();
+        let origin = add_bare_remote(repo, "origin");
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "base"]);
+        fixture_git(repo, &["switch", "-c", "confirmed"]);
+        let selected = git.current_branch(repo).await.unwrap();
+        fixture_git(repo, &["switch", "-c", "private"]);
+        let result = git
+            .push_current_branch(repo, Some(&selected), None, None, false, None)
+            .await;
+        assert!(fixture_git(origin.path(), &["for-each-ref", "refs/heads"]).is_empty());
+        assert!(result.is_err(), "expected only {selected}");
+        fixture_git(repo, &["switch", &selected]);
+        git.push_current_branch(repo, Some(&selected), None, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture_git(origin.path(), &["for-each-ref", "--format=%(refname)", "refs/heads"]),
+            "refs/heads/confirmed"
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_first_push_does_not_guess_between_conflicting_remotes() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let local = init_temp_repo();
+        let repo = local.path();
+        let origin = add_bare_remote(repo, "origin");
+        let work = add_bare_remote(repo, "work");
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "base"]);
+        fixture_git(repo, &["config", "branch.main.pushRemote", "work"]);
+        assert!(git
+            .push_current_branch(repo, Some("main"), None, None, false, None)
+            .await
+            .is_err());
+        for remote in [origin.path(), work.path()] {
+            assert!(fixture_git(remote, &["for-each-ref"]).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_push_limits_matching_branches_and_implicit_tags() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let local = init_temp_repo();
+        let repo = local.path();
+        let origin = add_bare_remote(repo, "origin");
+        let work = add_bare_remote(repo, "work");
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "base"]);
+        fixture_git(repo, &["switch", "-c", "topic"]);
+        fixture_git(repo, &["push", "-u", "work", "main", "topic"]);
+        let base = fixture_git(repo, &["rev-parse", "HEAD"]);
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "publish"]);
+        fixture_git(repo, &["branch", "-f", "main", "HEAD"]);
+        fixture_git(repo, &["tag", "-a", "private", "-m", "private tag"]);
+        fixture_git(repo, &["config", "push.default", "matching"]);
+        fixture_git(repo, &["config", "push.followTags", "true"]);
+
+        git.push_current_branch(repo, Some("topic"), None, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(fixture_git(work.path(), &["rev-parse", "main"]), base);
+        assert!(fixture_git(origin.path(), &["for-each-ref"]).is_empty());
+        git.push_current_branch(repo, Some("topic"), Some("origin"), Some(true), false, None)
+            .await
+            .unwrap();
+        let head = fixture_git(repo, &["rev-parse", "HEAD"]);
+        for remote in [work.path(), origin.path()] {
+            assert_eq!(fixture_git(remote, &["rev-parse", "topic"]), head);
+            assert!(fixture_git(remote, &["for-each-ref", "refs/tags"]).is_empty());
+        }
+        assert_eq!(fixture_git(repo, &["config", "branch.topic.remote"]), "work");
+    }
+
+    #[tokio::test]
+    async fn queued_push_rejects_unrelated_refspec_while_manual_push_respects_it() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let local = init_temp_repo();
+        let repo = local.path();
+        let origin = add_bare_remote(repo, "origin");
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "base"]);
+        fixture_git(repo, &["push", "-u", "origin", "main"]);
+        fixture_git(repo, &["branch", "private"]);
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "publish"]);
+        fixture_git(
+            repo,
+            &["config", "remote.origin.push", "refs/heads/private:refs/heads/private"],
+        );
+
+        assert!(git
+            .push_current_branch(repo, Some("main"), None, None, false, None)
+            .await
+            .is_err());
+        assert!(fixture_git(origin.path(), &["for-each-ref", "refs/heads/private"]).is_empty());
+        git.push(repo).await.unwrap();
+        assert_eq!(
+            fixture_git(origin.path(), &["rev-parse", "private"]),
+            fixture_git(repo, &["rev-parse", "private"])
+        );
+    }
+
+    #[tokio::test]
+    async fn single_push_limits_force_to_the_confirmed_branch() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let local = init_temp_repo();
+        let repo = local.path();
+        let origin = add_bare_remote(repo, "origin");
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "base"]);
+        fixture_git(repo, &["switch", "-c", "topic"]);
+        fixture_git(repo, &["push", "-u", "origin", "topic"]);
+        fixture_git(repo, &["switch", "main"]);
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "keep remote main"]);
+        fixture_git(repo, &["push", "-u", "origin", "main"]);
+        let main = fixture_git(repo, &["rev-parse", "main"]);
+        fixture_git(repo, &["switch", "topic"]);
+        fixture_git(repo, &["branch", "-f", "main", "HEAD"]);
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "topic only"]);
+
+        fixture_git(repo, &["config", "push.default", "matching"]);
+        git.push_with_force_options(repo, None, None, true, None).await.unwrap();
+        assert_eq!(fixture_git(origin.path(), &["rev-parse", "main"]), main);
+        assert_eq!(
+            fixture_git(origin.path(), &["rev-parse", "topic"]),
+            fixture_git(repo, &["rev-parse", "topic"])
+        );
+
+        fixture_git(repo, &["config", "remote.origin.push", "refs/heads/topic:refs/heads/main"]);
+        assert!(git.push_with_force_options(repo, None, None, true, None).await.is_err());
+        assert_eq!(fixture_git(origin.path(), &["rev-parse", "main"]), main);
+    }
+
+    #[tokio::test]
+    async fn single_push_respects_push_remote_and_requires_explicit_force_for_another_remote() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let local = init_temp_repo();
+        let repo = local.path();
+        let origin = add_bare_remote(repo, "origin");
+        let work = add_bare_remote(repo, "work");
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "base"]);
+        fixture_git(repo, &["switch", "-c", "topic"]);
+        fixture_git(repo, &["push", "-u", "work", "topic"]);
+        let upstream = fixture_git(work.path(), &["rev-parse", "topic"]);
+        fixture_git(repo, &["config", "branch.topic.pushRemote", "origin"]);
+        fixture_git(repo, &["config", "push.default", "current"]);
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "publish"]);
+        assert!(git
+            .push_current_branch(repo, Some("topic"), None, None, false, None)
+            .await
+            .is_err());
+        assert!(fixture_git(origin.path(), &["for-each-ref"]).is_empty());
+        git.push(repo).await.unwrap();
+        let published = fixture_git(repo, &["rev-parse", "topic"]);
+        assert_eq!(fixture_git(origin.path(), &["rev-parse", "topic"]), published);
+
+        fixture_git(repo, &["commit", "--allow-empty", "--amend", "-m", "rewrite"]);
+        assert!(git.push_with_force_options(repo, None, None, true, None).await.is_err());
+        assert_eq!(fixture_git(origin.path(), &["rev-parse", "topic"]), published);
+        git.push_with_force_options(repo, Some("origin"), None, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture_git(origin.path(), &["rev-parse", "topic"]),
+            fixture_git(repo, &["rev-parse", "topic"])
+        );
+        assert_eq!(fixture_git(work.path(), &["rev-parse", "topic"]), upstream);
+        assert_eq!(fixture_git(repo, &["rev-parse", "--abbrev-ref", "@{u}"]), "work/topic");
+    }
+
+    #[tokio::test]
+    async fn narrow_fetch_respects_configured_push_upstream() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let local = init_temp_repo();
+        let repo = local.path();
+        let origin = add_bare_remote(repo, "origin");
+        let work = add_bare_remote(repo, "work");
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "base"]);
+        fixture_git(repo, &["switch", "-c", "Feature.v2"]);
+        fixture_git(repo, &["push", "-u", "work", "Feature.v2:review"]);
+        fixture_git(
+            repo,
+            &[
+                "config",
+                "remote.work.fetch",
+                "+refs/heads/main:refs/remotes/work/main",
+            ],
+        );
+        fixture_git(repo, &["config", "push.default", "upstream"]);
+        // Git 的 branch 子节区分大小写，不能混用其他分支的目标。
+        fixture_git(repo, &["config", "branch.feature.v2.remote", "origin"]);
+        fixture_git(
+            repo,
+            &["config", "branch.feature.v2.merge", "refs/heads/wrong"],
+        );
+
+        for action in ["current", "named", "batch"] {
+            fixture_git(repo, &["commit", "--allow-empty", "-m", action]);
+            match action {
+                "current" => {
+                    git.push(repo).await.unwrap();
+                }
+                "named" => {
+                    git.push_branch(repo, "Feature.v2").await.unwrap();
+                }
+                _ => {
+                    git.push_branches(repo, &["Feature.v2".into()])
+                        .await
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                fixture_git(work.path(), &["rev-parse", "review"]),
+                fixture_git(repo, &["rev-parse", "HEAD"])
+            );
+            assert!(fixture_git(origin.path(), &["for-each-ref", "refs/heads"]).is_empty());
+        }
+        let err = git
+            .push_with_force_options(repo, None, None, true, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Cannot verify"), "{err}");
+        assert!(git
+            .push_current_branch(repo, Some("Feature.v2"), None, None, false, None)
+            .await
+            .is_err());
+        git.push_with_options(repo, Some("origin"), Some(true), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture_git(repo, &["config", "branch.Feature.v2.remote"]),
+            "work"
+        );
+        assert_eq!(
+            fixture_git(repo, &["config", "branch.Feature.v2.merge"]),
+            "refs/heads/review"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_upstream_remote_does_not_publish_to_origin() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let local = init_temp_repo();
+        let repo = local.path();
+        let origin = add_bare_remote(repo, "origin");
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "base"]);
+        fixture_git(repo, &["config", "branch.main.remote", "removed"]);
+        fixture_git(repo, &["config", "branch.main.merge", "refs/heads/review"]);
+        assert!(git.push_branch(repo, "main").await.is_err());
+        assert!(git.push_branches(repo, &["main".into()]).await.is_err());
+        assert!(git.push(repo).await.is_err());
+        assert!(fixture_git(origin.path(), &["for-each-ref", "refs/heads"]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_push_preserves_gone_and_local_upstreams() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let local = init_temp_repo();
+        let repo = local.path();
+        let origin = add_bare_remote(repo, "origin");
+        let work = add_bare_remote(repo, "work");
+        fixture_git(repo, &["commit", "--allow-empty", "-m", "base"]);
+        fixture_git(repo, &["switch", "-c", "topic"]);
+        fixture_git(repo, &["push", "-u", "work", "topic:feature"]);
+        fixture_git(repo, &["push", "work", "--delete", "feature"]);
+        git.push_branch(repo, "topic").await.unwrap();
+        assert!(fixture_git(origin.path(), &["for-each-ref", "refs/heads"]).is_empty());
+        assert_eq!(
+            fixture_git(work.path(), &["rev-parse", "feature"]),
+            fixture_git(repo, &["rev-parse", "topic"])
+        );
+        fixture_git(repo, &["push", "work", "--delete", "feature"]);
+        fixture_git(repo, &["config", "push.default", "upstream"]);
+        git.push(repo).await.unwrap();
+        assert_eq!(fixture_git(repo, &["rev-parse", "--abbrev-ref", "@{u}"]), "work/feature");
+        fixture_git(repo, &["push", "work", "--delete", "feature"]);
+        git.push_current_branch(repo, Some("topic"), None, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(fixture_git(repo, &["rev-parse", "--abbrev-ref", "@{u}"]), "work/feature");
+        assert!(fixture_git(origin.path(), &["for-each-ref", "refs/heads"]).is_empty());
+
+        fixture_git(repo, &["branch", "--set-upstream-to=main", "topic"]);
+        assert!(git
+            .push_current_branch(repo, Some("topic"), None, None, false, None)
+            .await
+            .is_err());
+        git.push_branch(repo, "topic").await.unwrap();
+        assert_eq!(fixture_git(repo, &["rev-parse", "--abbrev-ref", "@{u}"]), "main");
+    }
+
+    #[tokio::test]
     async fn force_with_lease_allows_diverged_feature_and_blocks_protected_branches() {
         let remote_dir = tempdir().expect("create bare remote");
         assert!(StdCommand::new("git")
@@ -10567,6 +11527,150 @@ export function build(items: Item[]) {
             .unwrap();
         assert_eq!(cleared.user_name.local, None);
         assert_eq!(cleared.pull_rebase.local, None);
+    }
+
+    #[tokio::test]
+    async fn commit_patch_uses_first_parent_for_merges_and_mailbox_for_normal_commits() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        fixture_git(root, &["commit", "--allow-empty", "-m", "base"]);
+        fixture_git(root, &["switch", "-c", "topic"]);
+        std::fs::write(root.join("topic.txt"), "from topic\n").unwrap();
+        fixture_git(root, &["add", "topic.txt"]);
+        fixture_git(root, &["commit", "-m", "topic change"]);
+        fixture_git(root, &["switch", "main"]);
+        std::fs::write(root.join("main.txt"), "from main\n").unwrap();
+        fixture_git(root, &["add", "main.txt"]);
+        fixture_git(root, &["commit", "-m", "main change"]);
+        let ordinary = fixture_git(root, &["rev-parse", "HEAD"]);
+        fixture_git(root, &["merge", "--no-ff", "topic", "-m", "merge topic"]);
+        let merge = fixture_git(root, &["rev-parse", "HEAD"]);
+
+        let normal = git
+            .get_raw_diff(root, "commit", None, Some(&ordinary))
+            .await
+            .unwrap();
+        assert!(detect_mailbox_patch(normal.as_bytes()));
+        assert!(normal.contains(&ordinary));
+        assert!(normal.contains("diff --git a/main.txt b/main.txt"));
+
+        fixture_git(root, &["config", "log.diffMerges", "combined"]);
+        let patch = git
+            .get_raw_diff(root, "commit", None, Some(&merge))
+            .await
+            .unwrap();
+        assert!(!detect_mailbox_patch(patch.as_bytes()));
+        assert!(patch.contains(&merge));
+        assert!(patch.contains("diff --git a/topic.txt b/topic.txt"));
+        assert!(!patch.contains("diff --git a/main.txt b/main.txt"));
+        let files = git.commit_files(root, &merge).await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "topic.txt");
+        assert_eq!(files[0].additions, Some(1));
+        let diff = git.commit_diff_file(root, &merge, "topic.txt").await.unwrap();
+        assert_eq!(diff.additions, 1);
+    }
+
+    #[tokio::test]
+    async fn patch_export_preserves_non_utf8_bytes_and_copy_rejects_lossy_text() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let dest = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let patch = dest.path().join("change.patch");
+        let raw = b"\xd6\xd0\xce\xc4";
+        std::fs::write(root.join("note"), raw).unwrap();
+
+        for scope in ["working-file", "staged-file", "staged-all"] {
+            if scope == "staged-file" {
+                git.stage_paths(root, &[]).await.unwrap();
+            }
+            let file = (scope != "staged-all").then_some("note");
+            let exported = git
+                .export_patch(root, patch.to_str().unwrap(), scope, file, None)
+                .await
+                .unwrap();
+            assert_eq!(exported.byte_size, std::fs::read(&patch).unwrap().len());
+            git.apply_patch(dest.path(), patch.to_str().unwrap(), false, false)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(dest.path().join("note")).unwrap(), raw);
+            std::fs::remove_file(dest.path().join("note")).unwrap();
+            assert!(git
+                .get_raw_diff(root, scope, file, None)
+                .await
+                .unwrap_err()
+                .contains("UTF-8"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn untracked_patch_preserves_symlinks_and_executable_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let dest = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join("target"), "private contents").unwrap();
+        symlink("target", root.join("link")).unwrap();
+        symlink("missing", root.join("broken")).unwrap();
+        std::fs::write(root.join("run"), "echo test\r\n").unwrap();
+        std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for path in ["link", "broken", "run"] {
+            let patch = git
+                .get_raw_diff(root, "working-file", Some(path), None)
+                .await
+                .unwrap();
+            assert!(!patch.contains("private contents"));
+            git.run_git_raw(
+                Some(dest.path()),
+                &["apply", "-"],
+                Some(patch.as_bytes()),
+                GIT_IO_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            std::fs::read_link(dest.path().join("link")).unwrap(),
+            Path::new("target")
+        );
+        assert_eq!(
+            std::fs::read_link(dest.path().join("broken")).unwrap(),
+            Path::new("missing")
+        );
+        let script = dest.path().join("run");
+        assert_ne!(script.metadata().unwrap().permissions().mode() & 0o111, 0);
+        assert_eq!(std::fs::read(script).unwrap(), b"echo test\r\n");
+    }
+
+    #[tokio::test]
+    async fn untracked_patch_roundtrip_preserves_empty_files_and_line_endings() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        for (name, content) in [
+            ("crlf.txt", "a\r\nb\r\n"),
+            ("empty.txt", ""),
+            (" no-eol.txt", "a\nb\r"),
+            #[cfg(unix)]
+            ("tab\tline\nfile.txt", "test"),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, content).unwrap();
+            let raw = git.get_raw_diff(root, "working-file", Some(name), None).await.unwrap();
+            if content.is_empty() {
+                assert!(!raw.contains("@@"));
+            }
+            std::fs::remove_file(&path).unwrap();
+            git.run_git_raw(Some(root), &["apply", "-"], Some(raw.as_bytes()), GIT_IO_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        }
     }
 
     #[tokio::test]

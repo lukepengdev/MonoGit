@@ -28,6 +28,7 @@ import {
   Button,
   CapsuleBadge,
   CardDivider,
+  ConfirmDialog,
   EmptyState,
   Eyebrow,
   SectionHeader,
@@ -77,10 +78,14 @@ import {
   kvSet,
   repoGitConfigGet,
   repoGitConfigSet,
+  runCacheClear,
+  runCacheStats,
   type AppInfo,
   type GitEnvironment,
   type RepoGitConfig,
+  type RunCacheStats,
 } from '@/lib/tauri'
+import { formatByteSize } from '@/modules/runner/run-config'
 import { CODE_FONT_SIZES, UI_FONT_SIZES, useTheme, type ThemeMode } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import { GitConfigForm } from '@/modules/workspace/GitConfigForm'
@@ -173,6 +178,10 @@ export function SettingsDialog({
   const [refreshingGit, setRefreshingGit] = useState(false)
   const [localGitEnv, setLocalGitEnv] = useState<GitEnvironment | null>(gitEnv)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const [cacheStats, setCacheStats] = useState<RunCacheStats | null>(null)
+  const [loadingCacheStats, setLoadingCacheStats] = useState(false)
+  const [clearingCache, setClearingCache] = useState(false)
+  const [confirmClearCacheOpen, setConfirmClearCacheOpen] = useState(false)
   const [globalConfig, setGlobalConfig] = useState<RepoGitConfig | null>(null)
   const [globalInitial, setGlobalInitial] = useState<RepoConfigFormValues>(
     EMPTY_CONFIG_FORM_VALUES,
@@ -227,6 +236,18 @@ export function SettingsDialog({
       .catch(() => {
         // ignore in preview
       })
+
+    if (desktopRuntime) {
+      setLoadingCacheStats(true)
+      void runCacheStats()
+        .then((stats) => {
+          if (active) setCacheStats(stats)
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (active) setLoadingCacheStats(false)
+        })
+    }
 
     if (desktopRuntime) {
       void Promise.all([
@@ -355,6 +376,40 @@ export function SettingsDialog({
       () => {},
     )
   }, [])
+
+  const handleRefreshCacheStats = async () => {
+    setLoadingCacheStats(true)
+    try {
+      const stats = await runCacheStats()
+      setCacheStats(stats)
+    } catch {
+      // ignore
+    } finally {
+      setLoadingCacheStats(false)
+    }
+  }
+
+  const handleConfirmClearCache = async () => {
+    setClearingCache(true)
+    try {
+      const freed = await runCacheClear('all')
+      setConfirmClearCacheOpen(false)
+      toast({
+        title: t('settings.env.runCacheClearedToast', { size: formatByteSize(freed) }),
+        variant: 'neutral',
+        duration: 2400,
+      })
+      await handleRefreshCacheStats()
+    } catch (err) {
+      toast({
+        title: t('workspace.toast.operationFailed'),
+        description: formatInvokeError(err),
+        variant: 'danger',
+      })
+    } finally {
+      setClearingCache(false)
+    }
+  }
 
   const handleRefreshGit = async () => {
     setRefreshingGit(true)
@@ -510,6 +565,8 @@ export function SettingsDialog({
           'winc',
           'xcode',
           'sublime',
+          'android studio',
+          'deveco',
           'terminal',
           'iterm',
           'warp',
@@ -628,6 +685,14 @@ export function SettingsDialog({
         title: t('settings.env.dbPathLabel'),
         description: t('settings.env.appSection'),
         keywords: ['sqlite', 'db', 'database', '数据库', '版本'],
+      },
+      {
+        id: 'runCache',
+        section: 'environment',
+        sectionLabel: t('settings.cat.environment.label'),
+        title: t('settings.env.runCacheSection'),
+        description: t('settings.env.runCacheLabel'),
+        keywords: ['cache', 'deriveddata', 'spm', 'cargo', 'worktree', '缓存', '构建'],
       },
     ],
     [shortcuts, t],
@@ -1247,7 +1312,7 @@ export function SettingsDialog({
 
             <SettingRow label={t('settings.env.versionLabel')}>
               <span className="type-meta-mono tabular-nums text-[var(--text-secondary)]">
-                v{envInfo?.version ?? '0.1.0'}
+                v{envInfo?.version ?? '0.4.1'}
               </span>
             </SettingRow>
 
@@ -1283,6 +1348,55 @@ export function SettingsDialog({
             </SettingRow>
           </SettingCard>
         </div>
+
+        {desktopRuntime && (
+          <div>
+            <SectionHeader
+              eyebrow="RUN CACHE"
+              title={t('settings.env.runCacheSection')}
+              action={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  isLoading={loadingCacheStats}
+                  leftIcon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                  onClick={() => void handleRefreshCacheStats()}
+                >
+                  {t('settings.env.runCacheRefresh')}
+                </Button>
+              }
+            />
+            <SettingCard className="rounded-[var(--radius-subpanel)]">
+              <SettingRow
+                label={t('settings.env.runCacheLabel')}
+                description={
+                  cacheStats && cacheStats.totalBytes > 0
+                    ? t('settings.env.runCacheDesc', {
+                        derived: formatByteSize(cacheStats.derivedDataBytes),
+                        entries: cacheStats.derivedDataEntries,
+                        spm: formatByteSize(cacheStats.spmBytes),
+                        cargo: formatByteSize(cacheStats.cargoBytes),
+                      })
+                    : t('settings.env.runCacheEmpty')
+                }
+              >
+                <div className="flex items-center gap-2.5">
+                  <span className="type-meta-mono tabular-nums text-[var(--text-secondary)]">
+                    {formatByteSize(cacheStats?.totalBytes ?? 0)}
+                  </span>
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    disabled={!cacheStats || cacheStats.totalBytes === 0 || clearingCache}
+                    onClick={() => setConfirmClearCacheOpen(true)}
+                  >
+                    {t('settings.env.runCacheClear')}
+                  </Button>
+                </div>
+              </SettingRow>
+            </SettingCard>
+          </div>
+        )}
       </div>
     )
   }
@@ -1421,7 +1535,7 @@ export function SettingsDialog({
                     </span>
                   </span>
                   <span className="type-meta-mono tabular-nums text-[var(--text-tertiary)]">
-                    v{envInfo?.version ?? '0.1.0'}
+                    v{envInfo?.version ?? '0.4.1'}
                   </span>
                 </button>
               </div>
@@ -1544,5 +1658,21 @@ export function SettingsDialog({
     </AnimatePresence>
   )
 
-  return typeof document !== 'undefined' ? createPortal(dialogTree, document.body) : dialogTree
+  return (
+    <>
+      {typeof document !== 'undefined' ? createPortal(dialogTree, document.body) : dialogTree}
+      <ConfirmDialog
+        open={confirmClearCacheOpen}
+        onOpenChange={(next) => {
+          if (!clearingCache) setConfirmClearCacheOpen(next)
+        }}
+        title={t('settings.env.runCacheConfirmTitle')}
+        description={t('settings.env.runCacheConfirmDesc')}
+        confirmText={t('settings.env.runCacheClear')}
+        destructive
+        isLoading={clearingCache}
+        onConfirm={() => void handleConfirmClearCache()}
+      />
+    </>
+  )
 }

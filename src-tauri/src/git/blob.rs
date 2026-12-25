@@ -76,10 +76,10 @@ impl BlobSource {
             Self::Worktree => None,
             Self::Index => Some(format!(":0:{file_path}")),
             Self::Head => Some(format!("HEAD:{file_path}")),
-            Self::Commit(hash) => Some(format!("{hash}:{file_path}")),
+            Self::Commit(reference) | Self::Ref(reference) | Self::Stash(reference) => {
+                Some(format!("{reference}:{file_path}"))
+            }
             Self::Parent(hash) => Some(format!("{hash}^:{file_path}")),
-            Self::Ref(reference) => Some(format!("{reference}:{file_path}")),
-            Self::Stash(reference) => Some(format!("{reference}:{file_path}")),
             Self::StashParent(reference) => Some(format!("{reference}^1:{file_path}")),
             Self::StashUntracked(reference) => Some(format!("{reference}^3:{file_path}")),
         }
@@ -100,40 +100,24 @@ pub fn slice_text_lines_range(
     }
 
     let text = String::from_utf8_lossy(bytes);
-    let all_lines: Vec<&str> = text.lines().collect();
-    let total_lines = all_lines.len() as u32;
-    if total_lines == 0 {
-        return Ok(FileLinesRangeResult {
-            lines: Vec::new(),
-            total_lines: 0,
-            start_line: 1,
-            end_line: 0,
-        });
-    }
-
     let req_start = start_line.max(1);
-    if req_start > total_lines || end_line < req_start {
-        let clamped = req_start.min(total_lines);
-        return Ok(FileLinesRangeResult {
-            lines: Vec::new(),
-            total_lines,
-            start_line: clamped,
-            end_line: clamped.saturating_sub(1),
-        });
+    let req_end = end_line.min(req_start.saturating_add(MAX_CONTEXT_RANGE_LINES - 1));
+    let mut total_lines = 0;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        total_lines += 1;
+        if (req_start..=req_end).contains(&total_lines) {
+            lines.push(line.to_string());
+        }
     }
 
-    let max_end = req_start.saturating_add(MAX_CONTEXT_RANGE_LINES - 1);
-    let clamped_end = end_line.min(total_lines).min(max_end);
-    let sliced = all_lines[(req_start - 1) as usize..clamped_end as usize]
-        .iter()
-        .map(|line| (*line).to_string())
-        .collect();
-
+    // 空范围也沿用闭区间约定，终点比起点小一。
+    let start_line = req_start.min(total_lines.max(1));
     Ok(FileLinesRangeResult {
-        lines: sliced,
+        start_line,
+        end_line: start_line - 1 + lines.len() as u32,
         total_lines,
-        start_line: req_start,
-        end_line: clamped_end,
+        lines,
     })
 }
 
@@ -247,6 +231,17 @@ mod tests {
         let crlf = slice_text_lines_range(b"alpha\r\nbeta\r\n", 1, 2).unwrap();
         assert_eq!(crlf.lines, vec!["alpha", "beta"]);
         assert_eq!(crlf.total_lines, 2);
+
+        for (bytes, start, end, expected_start) in [
+            ("", 1, 1, 1),
+            ("a\nb", 2, 1, 2),
+            ("a\nb\n", u32::MAX, u32::MAX, 2),
+        ] {
+            let range = slice_text_lines_range(bytes.as_bytes(), start, end).unwrap();
+            assert!(range.lines.is_empty());
+            assert_eq!(range.start_line, expected_start);
+            assert_eq!(range.end_line, expected_start - 1);
+        }
 
         assert_eq!(
             slice_text_lines_range(b"abc\0def", 1, 10),

@@ -256,13 +256,7 @@ pub fn parse_last_commit_line(raw: &str) -> (Option<i64>, Option<String>) {
 
 fn normalize_status_char(ch: char) -> String {
     match ch {
-        'M' | 'T' => "M".to_string(),
-        'A' => "A".to_string(),
-        'D' => "D".to_string(),
-        'R' => "R".to_string(),
-        'C' => "C".to_string(),
-        'U' => "U".to_string(),
-        '?' => "?".to_string(),
+        'T' => "M".to_string(),
         other => other.to_string(),
     }
 }
@@ -279,12 +273,8 @@ pub fn parse_porcelain_v2_z(bytes: &[u8]) -> RepoStatus {
     let mut staged: Vec<StatusFile> = Vec::new();
     let mut unstaged: Vec<StatusFile> = Vec::new();
 
-    let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
-    let mut i = 0;
-
-    while i < parts.len() {
-        let raw = parts[i];
-        i += 1;
+    let mut parts = bytes.split(|&b| b == 0);
+    while let Some(raw) = parts.next() {
         if raw.is_empty() {
             continue;
         }
@@ -316,59 +306,36 @@ pub fn parse_porcelain_v2_z(bytes: &[u8]) -> RepoStatus {
             continue;
         }
 
-        if entry.starts_with("1 ") {
-            // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
-            let fields: Vec<&str> = entry.splitn(9, ' ').collect();
-            if fields.len() == 9 {
-                let mut xy = fields[1].chars();
-                let x = xy.next().unwrap_or('.');
-                let y = xy.next().unwrap_or('.');
-                let path = fields[8].to_string();
-                let (head_oid, index_oid) = (fields[6], fields[7]);
-
-                if x != '.' {
-                    staged.push(
-                        StatusFile::new(path.clone(), None, normalize_status_char(x), true)
-                            .with_oids(head_oid, index_oid),
-                    );
-                }
-                if y != '.' {
-                    unstaged.push(
-                        StatusFile::new(path, None, normalize_status_char(y), false)
-                            .with_oids(head_oid, index_oid),
-                    );
-                }
-            }
-            continue;
-        }
-
-        if entry.starts_with("2 ") {
-            // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <Xscore> <path>\0<origPath>
-            let fields: Vec<&str> = entry.splitn(10, ' ').collect();
-            let orig_path = if i < parts.len() && !parts[i].is_empty() {
-                let orig = String::from_utf8_lossy(parts[i]).into_owned();
-                i += 1;
-                Some(orig)
+        let has_orig_path = entry.starts_with("2 ");
+        if has_orig_path || entry.starts_with("1 ") {
+            // 1/2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> [<Xscore>] <path>[\0<origPath>]
+            let field_count = if has_orig_path { 10 } else { 9 };
+            let fields: Vec<&str> = entry.splitn(field_count, ' ').collect();
+            let orig_path = if has_orig_path {
+                parts
+                    .next()
+                    .filter(|path| !path.is_empty())
+                    .map(|path| String::from_utf8_lossy(path).into_owned())
             } else {
                 None
             };
 
-            if fields.len() == 10 {
+            if fields.len() == field_count {
                 let mut xy = fields[1].chars();
                 let x = xy.next().unwrap_or('.');
                 let y = xy.next().unwrap_or('.');
-                let path = fields[9].to_string();
+                let path = fields[field_count - 1];
                 let (head_oid, index_oid) = (fields[6], fields[7]);
 
                 if x != '.' {
                     staged.push(
-                        StatusFile::new(path.clone(), orig_path, normalize_status_char(x), true)
+                        StatusFile::new(path.to_string(), orig_path, normalize_status_char(x), true)
                             .with_oids(head_oid, index_oid),
                     );
                 }
                 if y != '.' {
                     unstaged.push(
-                        StatusFile::new(path, None, normalize_status_char(y), false)
+                        StatusFile::new(path.to_string(), None, normalize_status_char(y), false)
                             .with_oids(head_oid, index_oid),
                     );
                 }
@@ -474,6 +441,19 @@ mod tests {
         assert_eq!(status.unstaged[0].index_oid, None);
         assert_eq!(status.unstaged[1].head_oid, None);
         assert!(status.unstaged.iter().all(|f| f.worktree_stamp.is_none()));
+    }
+
+    #[test]
+    fn preserves_special_paths_and_only_attaches_the_copy_source_to_the_index() {
+        let raw = b"2 CT N... 100644 100644 120000 abc def C100  new name\0? original\0? next\0";
+        let status = parse_porcelain_v2_z(raw);
+        assert_eq!(status.staged[0].path, " new name");
+        assert_eq!(status.staged[0].orig_path.as_deref(), Some("? original"));
+        assert_eq!(status.staged[0].status, "C");
+        assert_eq!(status.unstaged[0].path, " new name");
+        assert_eq!(status.unstaged[0].orig_path, None);
+        assert_eq!(status.unstaged[0].status, "M");
+        assert_eq!(status.unstaged[1].path, "next");
     }
 
     #[test]

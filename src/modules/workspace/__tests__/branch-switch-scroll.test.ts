@@ -1,15 +1,30 @@
-import { act, createElement } from 'react'
+import { act, createElement, StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   BranchInfo,
+  CommitFileChange,
+  CommitResult,
   CommitLogPage,
   CommitSummary,
+  FileDiff,
   RepoChangedEvent,
   RepoRecord,
   RepoStatus,
+  RemoteInfo,
+  StashEntry,
+  StashFileChange,
+  SyncResult,
   WorktreeInfo,
 } from '@/lib/tauri'
+import { BatchPushDialog } from '@/modules/overview/BatchPushDialog'
+import { GitContextMenu } from '../GitContextMenu'
+import { ChangesDedicatedReviewView } from '../ChangesDedicatedReviewView'
+import { StashDedicatedReviewView } from '../StashDedicatedReviewView'
+import { COMMIT_DRAFTS_KV_KEY, COMMIT_DRAFTS_STORAGE_KEY } from '../commit-drafts'
+import { SyncConfirmDialog } from '../SyncConfirmDialog'
+import { MergeDialog } from '../MergeDialog'
+import { WorkspaceView } from '../WorkspaceView'
 import { MAX_BRANCH_LOCATE_PAGES } from '../branch-helpers'
 
 const scrollToIndexMock = vi.fn()
@@ -26,21 +41,26 @@ vi.mock('@tanstack/react-virtual', () => ({
     return {
       getVirtualItems: () => [],
       getTotalSize: () => opts.count * 40,
+      measure: vi.fn(),
       scrollToIndex: scrollToIndexMock,
     }
   },
 }))
 
-vi.mock('../ChangesListPane', () => ({
-  ChangesListPane: () => null,
-}))
+vi.mock('../ChangesListPane', () => ({ ChangesListPane: () => null }))
+vi.mock('../ChangesDedicatedReviewView', () => ({ ChangesDedicatedReviewView: vi.fn(() => null) }))
+vi.mock('../StashDedicatedReviewView', () => ({ StashDedicatedReviewView: vi.fn(() => null) }))
+vi.mock('../WorkspaceView', { spy: true })
+vi.mock('@/modules/overview/BatchPushDialog', { spy: true })
+vi.mock('../GitContextMenu', { spy: true })
+vi.mock('../MergeDialog', () => ({ MergeDialog: vi.fn(() => null) }))
 
 vi.mock('../DiffViewerPane', () => ({
   DiffViewerPane: () => null,
 }))
 
 vi.mock('../SyncConfirmDialog', () => ({
-  SyncConfirmDialog: () => null,
+  SyncConfirmDialog: vi.fn(() => null),
 }))
 
 const tauriMocks = vi.hoisted(() => ({
@@ -55,7 +75,13 @@ const tauriMocks = vi.hoisted(() => ({
   repoAdd: vi.fn<(path: string, groupId?: string | null) => Promise<RepoRecord>>(),
   openDirectoryDialog: vi.fn<() => Promise<string | null>>(async () => null),
   repoStatus: vi.fn<(path: string) => Promise<RepoStatus>>(),
+  repoDiffFile: vi.fn<() => Promise<FileDiff>>(),
+  repoCommit: vi.fn<() => Promise<CommitResult>>(),
+  repoCommitAmend: vi.fn<() => Promise<CommitResult>>(),
   repoStatusSummary: vi.fn(async () => []),
+  repoFetch: vi.fn<() => Promise<SyncResult>>(),
+  repoPull: vi.fn<() => Promise<SyncResult>>(),
+  repoPush: vi.fn<() => Promise<SyncResult>>(),
   repoBranches: vi.fn<(path: string) => Promise<BranchInfo[]>>(async () => []),
   repoTags: vi.fn(async () => []),
   repoCreateTag: vi.fn(async () => {}),
@@ -64,7 +90,7 @@ const tauriMocks = vi.hoisted(() => ({
   repoPushTags: vi.fn(async () => ({ action: 'push-tags', summary: '' })),
   repoDeleteRemoteTag: vi.fn(async () => ({ action: 'delete-remote-tag', summary: '' })),
   repoCommitDetail: vi.fn(async () => null),
-  repoRemotes: vi.fn(async () => []),
+  repoRemotes: vi.fn<() => Promise<RemoteInfo[]>>(async () => []),
   repoRemoteAdd: vi.fn(),
   repoRemoteUpdate: vi.fn(),
   repoRemoteRemove: vi.fn(async () => {}),
@@ -86,9 +112,10 @@ const tauriMocks = vi.hoisted(() => ({
   repoCloneCancel: vi.fn(async () => true),
   onCloneProgress: vi.fn(async () => () => {}),
   openExternalUrl: vi.fn(async () => {}),
+  copyText: vi.fn(async (_text: string) => {}),
   readClipboardText: vi.fn(async () => null),
   parseRemoteInvokeError: (err: unknown) => ({ kind: null, message: String(err) }),
-  repoStashList: vi.fn(async () => []),
+  repoStashList: vi.fn<() => Promise<StashEntry[]>>(async () => []),
   repoStashPush: vi.fn(async () => {}),
   repoStashApply: vi.fn(async (_p: string, reference: string) => ({
     reference,
@@ -105,14 +132,14 @@ const tauriMocks = vi.hoisted(() => ({
   repoStashDrop: vi.fn(async () => {}),
   repoStashClear: vi.fn(async () => {}),
   repoStashBranch: vi.fn(async () => {}),
-  repoStashFiles: vi.fn(async () => []),
+  repoStashFiles: vi.fn<() => Promise<StashFileChange[]>>(async () => []),
   repoStashDiffFile: vi.fn(async () => null),
   repoStashRestoreFile: vi.fn(async () => {}),
   repoWorktrees: vi.fn<(path: string) => Promise<WorktreeInfo[]>>(async () => []),
   repoLogPage: vi.fn<
     (path: string, skip?: number, limit?: number, currentOnly?: boolean) => Promise<CommitLogPage>
   >(),
-  repoCommitFiles: vi.fn(async () => []),
+  repoCommitFiles: vi.fn<() => Promise<CommitFileChange[]>>(async () => []),
   repoCheckout: vi.fn<(path: string, branch: string) => Promise<void>>(async () => {}),
   repoCheckoutRemoteBranch: vi.fn(async (_path: string, _remote: string, local?: string) => local ?? 'feat'),
   repoCreateBranch: vi.fn(async () => {}),
@@ -122,12 +149,12 @@ const tauriMocks = vi.hoisted(() => ({
   onRepoChanged: vi.fn<(handler: (payload: RepoChangedEvent) => void) => Promise<() => void>>(
     async () => () => {},
   ),
-  kvGet: vi.fn<() => Promise<{ value: string; isRaw: boolean } | null>>(async () => null),
+  kvGet: vi.fn<(key: string) => Promise<{ value: string; isRaw: boolean } | null>>(async () => null),
   kvSet: vi.fn(async () => {}),
   setAppLocale: vi.fn(async () => {}),
   setTraySettingsAccelerator: vi.fn(async () => {}),
   onOpenSettings: vi.fn(async () => () => {}),
-  onFlushDrafts: vi.fn(async () => () => {}),
+  onFlushDrafts: vi.fn<(_handler: () => void) => Promise<() => void>>(async () => () => {}),
   repoFileLinesRange: vi.fn(async () => ({
     lines: [],
     totalLines: 0,
@@ -160,6 +187,41 @@ const tauriMocks = vi.hoisted(() => ({
     hunks: [],
   })),
   formatInvokeError: (err: unknown) => String(err),
+  openInNativeIde: vi.fn(async () => null),
+  runInspectProject: vi.fn(async (mainRepoPath: string, worktreePath: string) => ({
+    mainRepoPath,
+    worktreePath,
+    profiles: [],
+    primaryKind: null,
+    nativeIde: null,
+    suggestedSyncFiles: [],
+  })),
+  runListDevices: vi.fn(async () => []),
+  runStart: vi.fn(async () => {
+    throw new Error('mock')
+  }),
+  runStop: vi.fn(async () => false),
+  runListSessions: vi.fn(async () => []),
+  runGetLogs: vi.fn(async () => null),
+  runRemoveSession: vi.fn(async () => true),
+  runClearSessions: vi.fn(async () => 0),
+  runStopDeviceApp: vi.fn(async () => {}),
+  runShutdownEmulator: vi.fn(async () => {}),
+  runSyncWorktreeFiles: vi.fn(async () => ({
+    copied: [],
+    skippedExisting: [],
+    missingInMain: [],
+  })),
+  runCacheStats: vi.fn(async () => ({
+    rootPath: '',
+    totalBytes: 0,
+    spmBytes: 0,
+    derivedDataBytes: 0,
+    cargoBytes: 0,
+    derivedDataEntries: 0,
+  })),
+  runCacheClear: vi.fn(async () => 0),
+  onRunEvent: vi.fn(async () => () => {}),
 }))
 
 vi.mock('@/lib/tauri', () => tauriMocks)
@@ -648,6 +710,18 @@ function makeRepo(): RepoRecord {
   }
 }
 
+function makeStash(): StashEntry {
+  return {
+    reference: 'stash@{0}',
+    index: 0,
+    hash: makeHash(1),
+    shortHash: '0000001',
+    branch: 'main',
+    message: 'selected',
+    createdAt: 100,
+  }
+}
+
 function makeStatus(branch: string, isDetached = false): RepoStatus {
   return {
     branch,
@@ -802,6 +876,324 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
       })
     }
     dom.teardown()
+  })
+
+  function workspace() {
+    return vi.mocked(WorkspaceView).mock.lastCall![0]
+  }
+
+  async function switchRepo() {
+    const second = { ...makeRepo(), id: 'repo-2', path: '/repos/Second', name: 'Second' }
+    tauriMocks.openDirectoryDialog.mockResolvedValueOnce(second.path)
+    tauriMocks.repoAdd.mockResolvedValueOnce(second)
+    await act(async () => dom.dispatchWindowKeyDown({ key: 'o', metaKey: true }))
+    expect(workspace().effectiveRepoPath).toBe(second.path)
+  }
+
+  async function renderFirstRepo() {
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    tauriMocks.repoList.mockResolvedValue([makeRepo()])
+    tauriMocks.repoLogPage.mockResolvedValue({ commits: [], hasMore: false, nextSkip: 0 })
+    tauriMocks.repoStatus.mockImplementation(async (path) =>
+      makeStatus(path === makeRepo().path ? 'first-branch' : 'second-branch'),
+    )
+    await act(async () => root!.render(createElement(App)))
+  }
+
+  it('does not overwrite drafts before startup has read SQLite, including strict effect cleanup', async () => {
+    const repo = makeRepo()
+    const saved = JSON.stringify({ [repo.path]: { text: 'draft from SQLite', updatedAt: 20 } })
+    let finish!: (entry: { value: string; isRaw: boolean }) => void
+    const pending = new Promise<{ value: string; isRaw: boolean }>((resolve) => { finish = resolve })
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    tauriMocks.repoList.mockResolvedValue([repo])
+    tauriMocks.repoLogPage.mockResolvedValue({ commits: [], hasMore: false, nextSkip: 0 })
+    tauriMocks.repoStatus.mockResolvedValue(makeStatus('main'))
+    tauriMocks.kvGet.mockImplementation(async (key) => key === COMMIT_DRAFTS_KV_KEY ? pending : null)
+    await act(async () => root!.render(createElement(StrictMode, null, createElement(App))))
+    const flush = tauriMocks.onFlushDrafts.mock.lastCall![0]
+    act(flush)
+    expect(tauriMocks.kvSet).not.toHaveBeenCalledWith(COMMIT_DRAFTS_KV_KEY, '{}', true)
+    expect(localStorage.getItem(COMMIT_DRAFTS_STORAGE_KEY)).toBeNull()
+    await act(async () => finish({ value: saved, isRaw: true }))
+    expect(workspace().initialCommitDraft).toBe('draft from SQLite')
+    expect(localStorage.getItem(COMMIT_DRAFTS_STORAGE_KEY)).toBe(saved)
+    act(flush)
+    expect(tauriMocks.kvSet).toHaveBeenCalledWith(COMMIT_DRAFTS_KV_KEY, saved, true)
+  })
+
+  it('keeps edits locally if startup cannot read the saved drafts', async () => {
+    tauriMocks.kvGet.mockImplementation(async (key) => {
+      if (key === COMMIT_DRAFTS_KV_KEY) throw new Error('database busy')
+      return null
+    })
+    await renderFirstRepo()
+    const path = makeRepo().path
+    act(() => workspace().onCommitDraftChange!(path, 'new draft'))
+    act(tauriMocks.onFlushDrafts.mock.lastCall![0])
+    const saved = JSON.parse(localStorage.getItem(COMMIT_DRAFTS_STORAGE_KEY)!)
+    expect(saved[path].text).toBe('new draft')
+    expect(tauriMocks.kvSet).not.toHaveBeenCalledWith(COMMIT_DRAFTS_KV_KEY, expect.anything(), true)
+  })
+
+  it('never renders the previous stash files under a newly selected stash', async () => {
+    const first = makeStash()
+    const second = { ...first, reference: 'stash@{1}', index: 1, hash: makeHash(2) }
+    const file = { path: 'first.txt', origPath: null, status: 'M', additions: 1, deletions: 0, isUntracked: false }
+    tauriMocks.repoStashList.mockResolvedValueOnce([first, second])
+    tauriMocks.repoStashFiles.mockResolvedValueOnce([file]).mockResolvedValueOnce([])
+    await renderFirstRepo()
+    await act(async () => workspace().onInspectLatestStash())
+    const review = vi.mocked(StashDedicatedReviewView)
+    expect(review.mock.lastCall![0].stashFiles).toEqual([file])
+    await act(async () => review.mock.lastCall![0].onSelectStash(second))
+    const renders = review.mock.calls.filter(([props]) => props.entry.hash === second.hash)
+    expect(renders.length).toBeGreaterThan(0)
+    for (const [props] of renders) expect(props.stashFiles).toEqual([])
+  })
+
+  it('does not retain the previous main worktree while the next repository loads', async () => {
+    tauriMocks.repoWorktrees
+      .mockResolvedValueOnce([makeWorktree()])
+      .mockReturnValueOnce(new Promise(() => {}))
+    await renderFirstRepo()
+    expect(workspace().mainRepoPath).toBe(makeRepo().path)
+    await switchRepo()
+    expect(workspace().mainRepoPath).toBe('/repos/Second')
+    expect(workspace().worktrees).toEqual([])
+  })
+
+  it('passes the confirmed branch when a batch push leaves the queue', async () => {
+    await renderFirstRepo()
+    const repo = makeRepo()
+    tauriMocks.repoRemotes.mockResolvedValueOnce([{
+      name: 'origin', fetchUrl: '/tmp/remote', pushUrl: null, protocol: 'file',
+      host: null, webUrl: null, isDefault: true, trackedBranchCount: 1,
+    }])
+    tauriMocks.repoPush.mockResolvedValueOnce({ action: 'push', summary: 'ok' })
+    const { onPushRepo } = vi.mocked(BatchPushDialog).mock.lastCall![0]
+    await onPushRepo(repo, {
+      repo, kind: 'ready', configuredRemotes: [], hasLocalChanges: false,
+      summary: {
+        path: repo.path, branch: 'confirmed', isDetached: false, upstream: 'origin/confirmed',
+        ahead: 1, behind: 0, changeCount: 0, lastCommitAt: 1, hasRemote: true, error: null,
+      },
+    })
+    expect(tauriMocks.repoPush).toHaveBeenCalledWith(repo.path, {
+      expectedBranch: 'confirmed', auth: null,
+    })
+  })
+
+  it('copies full values and places the branch menu inside the viewport', async () => {
+    await renderFirstRepo()
+    const hash = makeHash(77)
+    const branch = makeBranch({ name: 'topic' })
+    const trigger = document.createElement('button')
+    await act(async () => {
+      workspace().onCopyHash(hash)
+      workspace().onCopyPath(' src/中文.txt')
+      workspace().onOpenBranchMenu(branch, window.innerWidth, 0, trigger)
+    })
+    const props = vi.mocked(GitContextMenu).mock.lastCall![0]
+    expect(props.menu).toEqual({
+      kind: 'branch', branch, left: window.innerWidth - 268 - 8, top: 8, triggerEl: trigger,
+    })
+    await act(async () => props.onCopyBranchName(branch.name))
+    expect(tauriMocks.copyText.mock.calls).toEqual([[hash], [' src/中文.txt'], ['topic']])
+  })
+
+  it.each(['fetch', 'pull', 'push'] as const)(
+    'keeps the active repository when a previous %s finishes',
+    async (action) => {
+      await renderFirstRepo()
+      const command = { fetch: tauriMocks.repoFetch, pull: tauriMocks.repoPull, push: tauriMocks.repoPush }[action]
+      let finish!: (result: SyncResult) => void
+      command.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+      const { onConfirm } = vi.mocked(SyncConfirmDialog).mock.lastCall![0]
+      act(() => onConfirm(action, undefined, false, action === 'push' ? ['origin'] : undefined))
+      expect(command).toHaveBeenCalledTimes(1)
+      await switchRepo()
+      expect(workspace().status?.branch).toBe('second-branch')
+      await act(async () => finish({ action, summary: 'done' }))
+      expect(workspace().status?.branch).toBe('second-branch')
+      expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(2)
+      expect(tauriMocks.repoBranches).toHaveBeenCalledTimes(2)
+    },
+  )
+
+  it('does not reuse a previous diff while the whitespace setting is being refreshed', async () => {
+    const status = makeStatus('main')
+    status.unstaged = [{ path: 'app.ts', origPath: null, status: 'M', staged: false }]
+    tauriMocks.repoStatus.mockResolvedValueOnce(status)
+    tauriMocks.repoDiffFile
+      .mockResolvedValueOnce({ path: 'app.ts', staged: false } as FileDiff)
+      .mockReturnValueOnce(new Promise(() => {}))
+    await renderFirstRepo()
+    expect(workspace().activeDiff?.path).toBe('app.ts')
+    act(() => workspace().onDiffIgnoreWhitespaceChange!(true))
+    expect(workspace().loadingDiff).toBe(true)
+    act(() => workspace().onOpenChangesReview!('single'))
+    expect(vi.mocked(ChangesDedicatedReviewView).mock.lastCall![0].seedDiff).toBeNull()
+  })
+
+  it('sends the selected remote branch to merge even when its short name is also local', async () => {
+    const remote = makeBranch({ name: 'origin/topic', isRemote: true, remoteName: 'origin' })
+    tauriMocks.repoBranches.mockResolvedValueOnce([makeBranch({ name: remote.name }), remote])
+    await renderFirstRepo()
+    act(() => workspace().onOpenBranchMenu(remote, 50, 50, null))
+    const merge = findButtonByText(document.body, '合并到')
+    expect(merge).not.toBeNull()
+    act(() => clickButton(merge!))
+    expect(vi.mocked(MergeDialog).mock.lastCall![0].initialTarget).toMatchObject({
+      kind: 'branch', ref: 'refs/remotes/origin/topic', displayName: 'origin/topic',
+    })
+  })
+
+  it('keeps a local branch named refs/tags/demo distinct from the tag in the merge menu', async () => {
+    const local = makeBranch({ name: 'refs/tags/demo' })
+    tauriMocks.repoBranches.mockResolvedValueOnce([local])
+    await renderFirstRepo()
+    act(() => workspace().onOpenBranchMenu(local, 50, 50, null))
+    const merge = findButtonByText(document.body, '合并到')
+    expect(merge).not.toBeNull()
+    act(() => clickButton(merge!))
+    expect(vi.mocked(MergeDialog).mock.lastCall![0].initialTarget).toMatchObject({
+      kind: 'branch', ref: 'refs/heads/refs/tags/demo', displayName: 'refs/tags/demo',
+    })
+  })
+
+  it('keeps a whitespace-only filename when stashing a selected file', async () => {
+    await renderFirstRepo()
+    await act(async () => workspace().onRequestStashPaths!([' ']))
+    const dialog = findDialogByTitle('储藏指定文件')
+    expect(dialog).not.toBeNull()
+    await act(async () => clickButton(findButtonByText(dialog!, '储藏此文件')!))
+    expect(tauriMocks.repoStashPush).toHaveBeenCalledWith(
+      makeRepo().path,
+      expect.objectContaining({ paths: [' '] }),
+    )
+  })
+
+  it('drops the confirmed stash when its reference still matches', async () => {
+    const selected = makeStash()
+    tauriMocks.repoStashList.mockResolvedValueOnce([selected]).mockResolvedValueOnce([selected])
+    await renderFirstRepo()
+    const { onRequestDropStash } = vi.mocked(GitContextMenu).mock.lastCall![0]
+    act(() => onRequestDropStash!(selected))
+    await act(async () => workspace().onConfirmDropStash())
+    expect(tauriMocks.repoStashDrop).toHaveBeenCalledWith(makeRepo().path, selected.reference)
+    expect(workspace().pendingDropStash).toBeNull()
+    expect(workspace().stashes).toEqual([])
+  })
+
+  it('never drops a different stash that reused the confirmed reference', async () => {
+    const selected = makeStash()
+    tauriMocks.repoStashList.mockResolvedValueOnce([selected])
+    await renderFirstRepo()
+    const { onRequestDropStash } = vi.mocked(GitContextMenu).mock.lastCall![0]
+    act(() => onRequestDropStash!(selected))
+    expect(workspace().pendingDropStash?.hash).toBe(selected.hash)
+    tauriMocks.repoStashList.mockResolvedValueOnce([{ ...selected, hash: makeHash(2) }])
+    await act(async () => workspace().onConfirmDropStash())
+    expect(tauriMocks.repoStashDrop).not.toHaveBeenCalled()
+  })
+
+  it('does not switch the open review to a replacement at the same stash index', async () => {
+    const selected = makeStash()
+    tauriMocks.repoStashList.mockResolvedValueOnce([selected])
+    await renderFirstRepo()
+    await act(async () => workspace().onInspectLatestStash())
+    expect(tauriMocks.repoStashFiles).toHaveBeenCalledTimes(1)
+    tauriMocks.repoStashList.mockResolvedValueOnce([{ ...selected, hash: makeHash(2) }])
+    const notify = tauriMocks.onRepoChanged.mock.calls[0][0]
+    await act(async () => notify({ path: makeRepo().path, kind: 'modify' }))
+    expect(tauriMocks.repoStashFiles).toHaveBeenCalledTimes(1)
+  })
+
+  it('invalidates diffs, commit files and pending pagination when switching repositories', async () => {
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    tauriMocks.repoList.mockResolvedValue([makeRepo()])
+    const status = makeStatus('old')
+    status.unstaged = [{ path: 'old.txt', origPath: null, status: 'M', staged: false }]
+    tauriMocks.repoStatus.mockResolvedValueOnce(status).mockReturnValueOnce(new Promise(() => {}))
+    let finishDiff!: (diff: FileDiff) => void
+    let finishFiles!: (files: CommitFileChange[]) => void
+    tauriMocks.repoDiffFile.mockReturnValueOnce(new Promise((resolve) => { finishDiff = resolve }))
+    tauriMocks.repoCommitFiles.mockReturnValueOnce(new Promise((resolve) => { finishFiles = resolve }))
+    tauriMocks.repoLogPage
+      .mockResolvedValueOnce({
+        commits: [makeCommit(makeHash(1), 'old commit', [{ name: 'old', kind: 'head' }])],
+        hasMore: true,
+        nextSkip: 1,
+      })
+      .mockReturnValueOnce(new Promise(() => {}))
+      .mockResolvedValueOnce({ commits: [], hasMore: false, nextSkip: 0 })
+    await act(async () => root!.render(createElement(App)))
+    act(() => workspace().onLoadMoreHistory())
+    expect(workspace()).toMatchObject({
+      loadingDiff: true,
+      loadingCommitFiles: true,
+      loadingMoreHistory: true,
+    })
+    await switchRepo()
+    expect(workspace()).toMatchObject({
+      loadingDiff: false,
+      loadingCommitFiles: false,
+      loadingMoreHistory: false,
+    })
+    await act(async () => {
+      finishDiff({ path: 'old.txt' } as FileDiff)
+      finishFiles([{ path: 'old.txt', origPath: null, status: 'M', additions: 1, deletions: 1 }])
+    })
+    expect(workspace().activeDiff).toBeNull()
+    expect(workspace().commitFiles).toEqual([])
+    expect(workspace().loadingMoreHistory).toBe(false)
+  })
+
+  it('finishes the initial loading state when a watcher refresh overtakes it', async () => {
+    let finish!: (status: RepoStatus) => void
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    tauriMocks.repoList.mockResolvedValue([makeRepo()])
+    tauriMocks.repoLogPage.mockResolvedValue({ commits: [], hasMore: false, nextSkip: 0 })
+    tauriMocks.repoStatus
+      .mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+      .mockResolvedValue(makeStatus('fresh'))
+    await act(async () => root!.render(createElement(App)))
+    expect(workspace().loadingStatus).toBe(true)
+
+    const notify = tauriMocks.onRepoChanged.mock.calls[0][0]
+    await act(async () => notify({ path: makeRepo().path, kind: 'modify' }))
+    await act(async () => finish(makeStatus('old')))
+    expect(workspace().status?.branch).toBe('fresh')
+    expect(workspace().loadingStatus).toBe(false)
+  })
+
+  it.each([false, true])('keeps the active repo after a delayed commit (amend=%s)', async (amend) => {
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    const first = makeRepo()
+    tauriMocks.repoList.mockResolvedValue([first])
+    tauriMocks.repoLogPage.mockResolvedValue({ commits: [], hasMore: false, nextSkip: 0 })
+    tauriMocks.repoStatus.mockImplementation(async (path) =>
+      makeStatus(path === first.path ? 'first-branch' : 'second-branch'),
+    )
+    let finish!: (result: CommitResult) => void
+    const command = amend ? tauriMocks.repoCommitAmend : tauriMocks.repoCommit
+    command.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    await act(async () => root!.render(createElement(App)))
+    const submit = amend ? workspace().onAmendCommit! : workspace().onCommit
+    let pending!: Promise<boolean>
+    act(() => { pending = submit('test commit') })
+    expect(command).toHaveBeenCalledWith(first.path, 'test commit', false)
+
+    await switchRepo()
+    expect(workspace().status?.branch).toBe('second-branch')
+
+    await act(async () => {
+      finish({ hash: makeHash(1), branch: 'first-branch' })
+      await pending
+    })
+    expect(workspace().status?.branch).toBe('second-branch')
+    expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(2)
   })
 
   it('single-clicks branch to inspect history read-only across pages, and double-clicks to confirm before git switch', async () => {

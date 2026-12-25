@@ -7,9 +7,15 @@ import {
   writeLocalRepoSummaries,
 } from './overview-helpers'
 
+// 与后端 repo_status_summary 的单次上限一致，按批串行，沿用后端并发限制。
+const MAX_STATUS_SUMMARY_PATHS = 200
 const FOCUS_REFRESH_DEBOUNCE_MS = 400
 const MIN_FOCUS_REFRESH_INTERVAL_MS = 3000
 const MIN_REENTRY_REFRESH_INTERVAL_MS = 1500
+
+function pathSetKey(paths: readonly string[]) {
+  return Array.from(new Set(paths.filter(Boolean))).sort().join('\0')
+}
 
 export interface UseRepoSummariesOptions {
   /** 全部仓库路径：总览台可见时整体刷新 */
@@ -47,8 +53,7 @@ export function useRepoSummaries({
 
   const lastRunRef = useRef(0)
   const lastFullRefreshRef = useRef(0)
-  const globalSeqRef = useRef(0)
-  const pathSeqRef = useRef<Map<string, number>>(new Map())
+  const pending = useRef(new Map<string, { scan?: symbol; hasRemote?: boolean }>())
   const prevAllSetKeyRef = useRef<string | null>(null)
   const didMountPersistRef = useRef(false)
 
@@ -68,9 +73,9 @@ export function useRepoSummaries({
       const unique = Array.from(new Set(paths.filter(Boolean)))
       if (unique.length === 0) return
 
-      const seq = ++globalSeqRef.current
+      const scan = Symbol()
       for (const path of unique) {
-        pathSeqRef.current.set(path, seq)
+        pending.current.set(path, { scan })
       }
 
       const now = Date.now()
@@ -79,20 +84,30 @@ export function useRepoSummaries({
         lastFullRefreshRef.current = now
       }
 
-      try {
-        const list = await repoStatusSummary(unique)
-        setSummaries((prev) => {
-          let next: Record<string, RepoStatusSummary> | null = null
-          for (const item of list) {
-            if (pathSeqRef.current.get(item.path) !== seq) continue
-            if (areRepoSummariesEqual(prev[item.path], item)) continue
-            if (!next) next = { ...prev }
-            next[item.path] = item
-          }
-          return next ?? prev
-        })
-      } catch {
-        // 摘要读取失败不影响主工作区，保留上一次结果
+      for (let i = 0; i < unique.length; i += MAX_STATUS_SUMMARY_PATHS) {
+        const batch = unique
+          .slice(i, i + MAX_STATUS_SUMMARY_PATHS)
+          .filter((path) => pending.current.get(path)?.scan === scan)
+        if (batch.length === 0) continue
+        try {
+          const list = await repoStatusSummary(batch)
+          setSummaries((prev) => {
+            let next: Record<string, RepoStatusSummary> | null = null
+            for (const item of list) {
+              const request = pending.current.get(item.path)
+              if (request?.scan !== scan) continue
+              const summary = request.hasRemote === undefined
+                ? item
+                : { ...item, hasRemote: request.hasRemote }
+              if (areRepoSummariesEqual(prev[item.path], summary)) continue
+              if (!next) next = { ...prev }
+              next[item.path] = summary
+            }
+            return next ?? prev
+          })
+        } catch {
+          // 保留这批仓库的上一次结果，继续读取后续批次。
+        }
       }
     },
     [],
@@ -101,10 +116,10 @@ export function useRepoSummaries({
   const patchFromStatus = useCallback(
     (path: string, status: RepoStatus, hasRemote?: boolean) => {
       if (!path) return
-      const seq = ++globalSeqRef.current
-      pathSeqRef.current.set(path, seq)
+      const remote = hasRemote ?? pending.current.get(path)?.hasRemote
+      pending.current.delete(path)
       setSummaries((prev) => {
-        const merged = mergeLiveStatus(prev[path], path, status, hasRemote)
+        const merged = mergeLiveStatus(prev[path], path, status, remote)
         if (!merged || areRepoSummariesEqual(prev[path], merged)) {
           return prev
         }
@@ -116,10 +131,8 @@ export function useRepoSummaries({
 
   const patchHasRemote = useCallback((path: string, hasRemote: boolean) => {
     if (!path) return
-    const existing = summariesRef.current[path]
-    if (!existing || existing.hasRemote === hasRemote) return
-    const seq = ++globalSeqRef.current
-    pathSeqRef.current.set(path, seq)
+    // 远端结果只能覆盖这一项，不能让同一轮扫描里的分支、提交和变更数失效。
+    pending.current.set(path, { ...pending.current.get(path), hasRemote })
     setSummaries((prev) => {
       const current = prev[path]
       if (!current || current.hasRemote === hasRemote) {
@@ -133,45 +146,26 @@ export function useRepoSummaries({
   }, [])
 
   // 按排序后去重集合比较，避免仅拖拽重排或分组移动触发全量重扫；真正调用时仍保持原始顺序
-  const allSetKey = useMemo(
-    () => Array.from(new Set(allPaths.filter(Boolean))).sort().join('\n'),
-    [allPaths],
-  )
-  const trackedSetKey = useMemo(
-    () => Array.from(new Set(trackedPaths.filter(Boolean))).sort().join('\n'),
-    [trackedPaths],
-  )
+  const allSetKey = useMemo(() => pathSetKey(allPaths), [allPaths])
+  const trackedSetKey = useMemo(() => pathSetKey(trackedPaths), [trackedPaths])
 
   useEffect(() => {
     const latest = latestRef.current
     if (latest.hydrated) {
       const validSet = new Set(latest.allPaths.filter(Boolean))
-      let hasStale = false
-      for (const path of Object.keys(summariesRef.current)) {
-        if (!validSet.has(path)) {
-          hasStale = true
-          break
-        }
+      // 首次扫描尚未写入缓存时，移除仓库也要让在途结果失效。
+      for (const path of pending.current.keys()) {
+        if (!validSet.has(path)) pending.current.delete(path)
       }
-      if (hasStale) {
-        for (const path of Array.from(pathSeqRef.current.keys())) {
-          if (!validSet.has(path)) {
-            pathSeqRef.current.delete(path)
-          }
+      setSummaries((prev) => {
+        let next: Record<string, RepoStatusSummary> | null = null
+        for (const path of Object.keys(prev)) {
+          if (validSet.has(path)) continue
+          if (!next) next = { ...prev }
+          delete next[path]
         }
-        setSummaries((prev) => {
-          let changed = false
-          const next: Record<string, RepoStatusSummary> = {}
-          for (const [path, item] of Object.entries(prev)) {
-            if (validSet.has(path)) {
-              next[path] = item
-            } else {
-              changed = true
-            }
-          }
-          return changed ? next : prev
-        })
-      }
+        return next ?? prev
+      })
     }
 
     if (!overviewVisible) return
@@ -195,7 +189,10 @@ export function useRepoSummaries({
   }, [allSetKey, hydrated, overviewVisible, refresh])
 
   useEffect(() => {
-    const missing = latestRef.current.trackedPaths.filter(
+    // 总览的全量刷新已覆盖打开的标签，重复请求会让前一批有效结果失效。
+    const latest = latestRef.current
+    if (latest.overviewVisible) return
+    const missing = latest.trackedPaths.filter(
       (path) => path && !summariesRef.current[path],
     )
     if (missing.length > 0) {

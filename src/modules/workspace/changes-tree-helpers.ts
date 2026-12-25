@@ -42,7 +42,6 @@ export type ChangesFlatRow =
       count: number
       additions: number
       deletions: number
-      showGroupStats: boolean
       collapsed: boolean
     }
   | {
@@ -166,13 +165,8 @@ function finalizeTreeNode(node: MutableDirNode): ChangesDirNode {
   if (node.dirPath !== '' && sortedFiles.length === 0 && sortedChildren.length === 1) {
     const onlyChild = sortedChildren[0]
     return {
-      dirPath: onlyChild.dirPath,
+      ...onlyChild,
       displayName: `${node.segment}/${onlyChild.displayName}`,
-      subDirs: onlyChild.subDirs,
-      files: onlyChild.files,
-      fileCount: onlyChild.fileCount,
-      additions: onlyChild.additions,
-      deletions: onlyChild.deletions,
     }
   }
 
@@ -321,7 +315,6 @@ export function flattenChangesRows(input: {
     unstagedStats,
   } = input
   const rows: ChangesFlatRow[] = []
-  const hasBothGroups = staged.length > 0 && unstaged.length > 0
 
   const appendGroup = (
     group: 'staged' | 'unstaged',
@@ -337,7 +330,6 @@ export function flattenChangesRows(input: {
       count: files.length,
       additions: stats.additions,
       deletions: stats.deletions,
-      showGroupStats: hasBothGroups && (stats.additions > 0 || stats.deletions > 0),
       collapsed,
     })
     if (collapsed) return
@@ -415,20 +407,13 @@ export function pruneSelectionKeys(
 
 /** 计算给定 StatusFile 列表用于储藏或丢弃的规范路径列表（含重命名原路径） */
 export function collectStashablePaths(files: readonly StatusFile[]): string[] {
-  const seen = new Set<string>()
-  const paths: string[] = []
+  const paths = new Set<string>()
   for (const file of files) {
     if (file.status === 'U') continue
-    if (file.origPath && file.origPath !== file.path && !seen.has(file.origPath)) {
-      seen.add(file.origPath)
-      paths.push(file.origPath)
-    }
-    if (!seen.has(file.path)) {
-      seen.add(file.path)
-      paths.push(file.path)
-    }
+    if (file.origPath) paths.add(file.origPath)
+    paths.add(file.path)
   }
-  return paths
+  return Array.from(paths)
 }
 
 /** 拆分批量丢弃文件中的已跟踪与未跟踪路径（跳过已暂存与冲突条目） */
@@ -449,5 +434,110 @@ export function partitionDiscardFiles(files: readonly StatusFile[]): {
   return {
     trackedPaths: Array.from(trackedSet),
     untrackedPaths: Array.from(untrackedSet),
+  }
+}
+
+export interface DiscardSummary {
+  trackedFiles: StatusFile[]
+  untrackedOrNewFiles: StatusFile[]
+  skippedConflictCount: number
+}
+
+/** 统计待丢弃文件中的已跟踪还原项与未跟踪/新建删除项（按路径去重并兼容全工作区 MM/A 条目） */
+export function summarizeDiscardFiles(
+  files: readonly StatusFile[],
+  includeStaged = false,
+): DiscardSummary {
+  const byPath = new Map<string, { file: StatusFile; isNewOrUntracked: boolean }>()
+  let skippedConflictCount = 0
+
+  for (const file of files) {
+    if (file.status === 'U') {
+      skippedConflictCount += 1
+      continue
+    }
+    if (!includeStaged && file.staged) {
+      continue
+    }
+
+    const isNewOrUntracked =
+      (!file.staged && file.status === '?') ||
+      (includeStaged && file.staged && file.status === 'A')
+
+    const existing = byPath.get(file.path)
+    if (!existing) {
+      byPath.set(file.path, { file, isNewOrUntracked })
+      continue
+    }
+
+    const mergedIsNew = existing.isNewOrUntracked || isNewOrUntracked
+    const preferredFile = file.staged && !existing.file.staged ? file : existing.file
+    byPath.set(file.path, {
+      file: preferredFile,
+      isNewOrUntracked: mergedIsNew,
+    })
+  }
+
+  const trackedFiles: StatusFile[] = []
+  const untrackedOrNewFiles: StatusFile[] = []
+  for (const entry of byPath.values()) {
+    if (entry.isNewOrUntracked) {
+      untrackedOrNewFiles.push(entry.file)
+    } else {
+      trackedFiles.push(entry.file)
+    }
+  }
+
+  return {
+    trackedFiles,
+    untrackedOrNewFiles,
+    skippedConflictCount,
+  }
+}
+
+export interface ChangesStagedLayout {
+  stagedRowCount: number
+  stagedCardHeight: number
+  getRowHeight: (index: number) => number
+}
+
+/** 计算已暂存独立白卡的覆盖行数、卡片总高度与虚拟滚动精确行高函数 */
+export function computeChangesStagedLayout(
+  rows: readonly ChangesFlatRow[],
+  stagedCollapsed: boolean,
+): ChangesStagedLayout {
+  let stagedRowCount = 0
+  if (rows[0]?.type === 'header' && rows[0].group === 'staged') {
+    const nextHeaderIdx = rows.findIndex(
+      (row, index) => index > 0 && row.type === 'header',
+    )
+    stagedRowCount = nextHeaderIdx === -1 ? rows.length : nextHeaderIdx
+  }
+
+  const getRowHeight = (index: number): number => {
+    const row = rows[index]
+    if (!row) return 32
+    if (row.type === 'header') {
+      if (row.group === 'staged') return 36
+      return stagedRowCount > 0 ? 44 : 32
+    }
+    const base = row.type === 'dir' ? 28 : 32
+    if (!stagedCollapsed && index > 0 && index < stagedRowCount) {
+      const topPad = index === 1 ? 4 : 0
+      const bottomPad = index === stagedRowCount - 1 ? 4 : 0
+      return base + topPad + bottomPad
+    }
+    return base
+  }
+
+  let stagedCardHeight = 0
+  for (let i = 0; i < stagedRowCount; i += 1) {
+    stagedCardHeight += getRowHeight(i)
+  }
+
+  return {
+    stagedRowCount,
+    stagedCardHeight,
+    getRowHeight,
   }
 }

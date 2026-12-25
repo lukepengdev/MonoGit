@@ -4,8 +4,10 @@ use std::path::Path;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::db::{KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord};
-use crate::external_tools::{self, DetectedExternalTools};
+use crate::db::{
+    KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord, ResolvedBatchImportItem,
+};
+use crate::external_tools::{self, DetectedExternalTools, NativeIdeInfo};
 use crate::git::blame::{FileBlameResult, FileHistoryPage, FileSnapshotResult};
 use crate::git::blob::{BlobSource, FileLinesRangeResult};
 use crate::git::branch::{
@@ -20,6 +22,10 @@ use crate::git::config::{RepoGitConfig, UpdateRepoGitConfigRequest};
 use crate::git::conflict::ConflictFileData;
 use crate::git::rebase::{PullStrategy, RebasePreview};
 use crate::git::diff::FileDiff;
+use crate::git::import::{
+    scan_folder_for_repos, scan_sourcetree_repos, BatchImportFailure, BatchImportItem,
+    BatchImportResult, ScanFolderResult, SourceTreeScanResult, DEFAULT_SCAN_DEPTH,
+};
 use crate::git::init_ignore::{
     GitignoreAppendResult, GitignorePreviewResult, GitignoreTarget, GitignoreTemplate,
     GitignoreUndoSnapshot, InitPathCheck,
@@ -38,6 +44,13 @@ use crate::git::tag::TagInfo;
 use crate::git::worktree::WorktreeInfo;
 use crate::git::{CommitResult, GitEnvironment, GitService, HunkAction, MAX_STATUS_SUMMARY_PATHS};
 use crate::i18n::{pick, LocaleState, KEY_LOCALE};
+use crate::runner::{
+    bootstrap::sync_worktree_ignored_files,
+    detect::inspect_repo_run_profiles,
+    devices::list_devices,
+    BootstrapSyncReport, ProjectKind, RepoRunInspection, RunCacheStats, RunDevice,
+    RunLogsResponse, RunManager, RunRequest, RunSessionSnapshot, ShutdownEmulatorTarget,
+};
 use crate::tray;
 use crate::AppState;
 
@@ -1099,6 +1112,7 @@ pub async fn repo_pull(
 pub async fn repo_push(
     state: State<'_, AppState>,
     path: String,
+    expected_branch: Option<String>,
     remote: Option<String>,
     set_upstream: Option<bool>,
     force_with_lease: Option<bool>,
@@ -1106,8 +1120,9 @@ pub async fn repo_push(
 ) -> Result<SyncResult, String> {
     state
         .git
-        .push_with_force_options(
+        .push_current_branch(
             Path::new(path.trim()),
+            expected_branch.as_deref(),
             remote.as_deref(),
             set_upstream,
             force_with_lease.unwrap_or(false),
@@ -1319,10 +1334,14 @@ pub async fn repo_worktree_remove(
     worktree_path: String,
     force: bool,
 ) -> Result<(), String> {
+    let wt_trimmed = worktree_path.trim().to_string();
+    state.runner.stop_for_worktree(Path::new(&wt_trimmed)).await;
     state
         .git
-        .remove_worktree(Path::new(path.trim()), &worktree_path, force)
-        .await
+        .remove_worktree(Path::new(path.trim()), &wt_trimmed, force)
+        .await?;
+    state.runner.cleanup_worktree_cache(Path::new(&wt_trimmed));
+    Ok(())
 }
 
 #[tauri::command]
@@ -1923,4 +1942,313 @@ pub async fn repo_apply_patch(
             reverse.unwrap_or(false),
         )
         .await
+}
+
+const MAX_IMPORT_BATCH_ITEMS: usize = 500;
+const IMPORT_INSPECT_CONCURRENCY: usize = 6;
+
+fn build_existing_repo_map(db: &crate::db::Database) -> Result<HashMap<String, String>, String> {
+    let locale = db.locale();
+    let repos = db.repo_list().map_err(|e| e.to_localized_string(locale))?;
+    let mut map = HashMap::with_capacity(repos.len() * 2);
+    for repo in repos {
+        map.insert(repo.path.clone(), repo.id.clone());
+        if let Ok(canon) = std::fs::canonicalize(&repo.path) {
+            map.entry(canon.to_string_lossy().into_owned())
+                .or_insert_with(|| repo.id.clone());
+        }
+    }
+    Ok(map)
+}
+
+#[tauri::command]
+pub async fn repo_scan_folder(
+    state: State<'_, AppState>,
+    root_path: String,
+    max_depth: Option<usize>,
+) -> Result<ScanFolderResult, String> {
+    let locale = state.locale.current();
+    let existing = build_existing_repo_map(&state.db)?;
+    let trimmed = root_path.trim().to_string();
+    let depth = max_depth.unwrap_or(DEFAULT_SCAN_DEPTH);
+    tokio::task::spawn_blocking(move || {
+        scan_folder_for_repos(Path::new(&trimmed), depth, &existing, locale)
+    })
+    .await
+    .map_err(|e| match locale {
+        crate::i18n::AppLocale::ZhCn => format!("扫描文件夹任务异常终止: {e}"),
+        crate::i18n::AppLocale::En => format!("Folder scan task failed: {e}"),
+    })?
+}
+
+#[tauri::command]
+pub async fn repo_scan_sourcetree(
+    state: State<'_, AppState>,
+    plist_path: Option<String>,
+) -> Result<SourceTreeScanResult, String> {
+    let locale = state.locale.current();
+    let existing = build_existing_repo_map(&state.db)?;
+    let custom_path = plist_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    tokio::task::spawn_blocking(move || {
+        scan_sourcetree_repos(custom_path.as_deref().map(Path::new), &existing, locale)
+    })
+    .await
+    .map_err(|e| match locale {
+        crate::i18n::AppLocale::ZhCn => format!("读取 SourceTree 书签任务异常终止: {e}"),
+        crate::i18n::AppLocale::En => format!("SourceTree scan task failed: {e}"),
+    })?
+}
+
+#[tauri::command]
+pub async fn repo_import_batch(
+    state: State<'_, AppState>,
+    items: Vec<BatchImportItem>,
+) -> Result<BatchImportResult, String> {
+    let locale = state.locale.current();
+    if items.is_empty() {
+        return Ok(BatchImportResult::default());
+    }
+    if items.len() > MAX_IMPORT_BATCH_ITEMS {
+        return Err(match locale {
+            crate::i18n::AppLocale::ZhCn => {
+                format!("单次最多导入 {MAX_IMPORT_BATCH_ITEMS} 个仓库")
+            }
+            crate::i18n::AppLocale::En => {
+                format!("At most {MAX_IMPORT_BATCH_ITEMS} repositories can be imported at once")
+            }
+        });
+    }
+
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(IMPORT_INSPECT_CONCURRENCY));
+    let mut handles = Vec::with_capacity(items.len());
+
+    for item in items {
+        let permit = semaphore.clone().acquire_owned().await.map_err(|_| {
+            pick(
+                locale,
+                "导入并发队列异常",
+                "Import concurrency queue closed",
+            )
+            .to_string()
+        })?;
+        let git = GitService::with_locale(state.locale.clone());
+        let raw_path = item.path.clone();
+        let trimmed = raw_path.trim().to_string();
+        let handle = tokio::spawn(async move {
+            let _permit = permit;
+            if trimmed.is_empty() {
+                return Err(BatchImportFailure {
+                    path: raw_path,
+                    reason: pick(
+                        locale,
+                        "仓库路径不能为空",
+                        "Repository path cannot be empty",
+                    )
+                    .to_string(),
+                });
+            }
+            match git.inspect_repo(Path::new(&trimmed)).await {
+                Ok(inspection) => {
+                    let custom_name = item
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or(inspection.name);
+                    Ok(ResolvedBatchImportItem {
+                        root_path: inspection.root_path,
+                        name: custom_name,
+                        head_label: inspection.head_label,
+                        group_id: item.group_id,
+                        group_name: item.group_name,
+                    })
+                }
+                Err(reason) => Err(BatchImportFailure {
+                    path: trimmed,
+                    reason,
+                }),
+            }
+        });
+        handles.push(handle);
+    }
+
+    let mut resolved = Vec::new();
+    let mut failed = Vec::new();
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(item)) => resolved.push(item),
+            Ok(Err(failure)) => failed.push(failure),
+            Err(join_err) => failed.push(BatchImportFailure {
+                path: String::new(),
+                reason: join_err.to_string(),
+            }),
+        }
+    }
+
+    let db_res = state
+        .db
+        .repo_import_batch(&resolved)
+        .map_err(|e| e.to_localized_string(locale))?;
+
+    Ok(BatchImportResult {
+        imported_repos: db_res.imported_repos,
+        created_groups: db_res.created_groups,
+        skipped_existing_count: db_res.skipped_existing_count,
+        failed,
+    })
+}
+
+#[tauri::command]
+pub async fn open_in_native_ide(
+    state: State<'_, AppState>,
+    dir_path: String,
+) -> Result<NativeIdeInfo, String> {
+    external_tools::open_in_native_ide(&dir_path, state.locale.current()).await
+}
+
+#[tauri::command]
+pub async fn run_inspect_project(
+    main_repo_path: String,
+    worktree_path: String,
+) -> Result<RepoRunInspection, String> {
+    tokio::task::spawn_blocking(move || {
+        inspect_repo_run_profiles(
+            Path::new(main_repo_path.trim()),
+            Path::new(worktree_path.trim()),
+        )
+    })
+    .await
+    .map_err(|err| format!("Failed to inspect project run profiles: {err}"))
+}
+
+#[tauri::command]
+pub async fn run_list_devices(
+    state: State<'_, AppState>,
+    project_kind: ProjectKind,
+    worktree_path: String,
+    main_repo_path: String,
+) -> Result<Vec<RunDevice>, String> {
+    list_devices(
+        project_kind,
+        Path::new(worktree_path.trim()),
+        Path::new(main_repo_path.trim()),
+        state.locale.current(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn run_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: RunRequest,
+) -> Result<RunSessionSnapshot, String> {
+    state
+        .runner
+        .start_run(app, request, state.locale.current())
+        .await
+}
+
+#[tauri::command]
+pub async fn run_stop(state: State<'_, AppState>, run_id: String) -> Result<bool, String> {
+    state.runner.stop_run(run_id.trim()).await
+}
+
+#[tauri::command]
+pub fn run_list_sessions(state: State<'_, AppState>) -> Vec<RunSessionSnapshot> {
+    state.runner.list_sessions()
+}
+
+#[tauri::command]
+pub fn run_get_logs(state: State<'_, AppState>, run_id: String) -> Option<RunLogsResponse> {
+    state.runner.get_logs(run_id.trim())
+}
+
+#[tauri::command]
+pub fn run_remove_session(state: State<'_, AppState>, run_id: String) -> Result<bool, String> {
+    state.runner.remove_session(run_id.trim())
+}
+
+#[tauri::command]
+pub fn run_clear_sessions(state: State<'_, AppState>) -> Result<usize, String> {
+    state.runner.clear_finished_sessions()
+}
+
+#[tauri::command]
+pub async fn run_stop_device_app(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<(), String> {
+    state
+        .runner
+        .stop_device_app(&app, run_id.trim(), state.locale.current())
+        .await
+}
+
+#[tauri::command]
+pub async fn run_shutdown_emulator(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_kind: ProjectKind,
+    device_id: String,
+    emulator_name: Option<String>,
+    worktree_path: String,
+    main_repo_path: String,
+) -> Result<(), String> {
+    state
+        .runner
+        .shutdown_emulator(
+            &app,
+            ShutdownEmulatorTarget {
+                project_kind,
+                device_id: device_id.trim(),
+                emulator_name: emulator_name.as_deref(),
+                worktree_path: Path::new(worktree_path.trim()),
+                main_repo_path: Path::new(main_repo_path.trim()),
+            },
+            state.locale.current(),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn run_sync_worktree_files(
+    main_repo_path: String,
+    worktree_path: String,
+    rel_paths: Vec<String>,
+    overwrite: bool,
+) -> Result<BootstrapSyncReport, String> {
+    tokio::task::spawn_blocking(move || {
+        sync_worktree_ignored_files(
+            Path::new(main_repo_path.trim()),
+            Path::new(worktree_path.trim()),
+            &rel_paths,
+            overwrite,
+        )
+    })
+    .await
+    .map_err(|err| format!("Failed to sync worktree files: {err}"))?
+}
+
+#[tauri::command]
+pub async fn run_cache_stats(state: State<'_, AppState>) -> Result<RunCacheStats, String> {
+    let cache_root = state.runner.cache_root().to_path_buf();
+    tokio::task::spawn_blocking(move || RunManager::new(cache_root).cache_stats())
+        .await
+        .map_err(|err| format!("Failed to inspect run cache stats: {err}"))
+}
+
+#[tauri::command]
+pub async fn run_cache_clear(
+    state: State<'_, AppState>,
+    scope: Option<String>,
+) -> Result<u64, String> {
+    let cache_root = state.runner.cache_root().to_path_buf();
+    tokio::task::spawn_blocking(move || RunManager::new(cache_root).clear_cache(scope.as_deref()))
+        .await
+        .map_err(|err| format!("Failed to clear run cache: {err}"))?
 }

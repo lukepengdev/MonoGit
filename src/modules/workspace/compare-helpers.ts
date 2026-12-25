@@ -7,6 +7,7 @@ import type {
   WorktreeInfo,
 } from '@/lib/tauri'
 import type { ChangesViewMode } from './changes-tree-helpers'
+import { createBranchRefResolver, partitionBranches } from './branch-helpers'
 
 export interface CompareSessionState {
   baseRef: string
@@ -105,16 +106,13 @@ export function buildCompareRefOptions(
   const seen = new Set<string>()
   const options: SelectOption[] = []
 
-  const localBranches = branches.filter((b) => !b.isRemote)
-  const remoteBranches = branches.filter((b) => b.isRemote)
-
-  for (const branch of [...localBranches, ...remoteBranches]) {
-    if (!branch.name || seen.has(branch.name)) continue
-    seen.add(branch.name)
-    options.push({
-      value: branch.name,
-      label: branch.name,
-    })
+  const { local, remote } = partitionBranches(branches)
+  const branchRef = createBranchRefResolver(local)
+  for (const branch of [...local, ...remote]) {
+    const value = branchRef(branch)
+    if (!value || seen.has(value)) continue
+    seen.add(value)
+    options.push({ value, label: value })
   }
 
   for (const raw of extraRefs) {

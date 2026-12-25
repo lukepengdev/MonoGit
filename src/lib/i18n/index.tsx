@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react'
@@ -36,6 +37,14 @@ function readInitialLocalePreference(): LocalePreference {
     // ignore storage access errors
   }
   return 'system'
+}
+
+function writeLocalPreference(value: LocalePreference): void {
+  try {
+    localStorage.setItem(LOCALE_STORAGE_KEY, value)
+  } catch {
+    // ignore storage access errors
+  }
 }
 
 export interface I18nContextValue {
@@ -73,52 +82,33 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, [])
 
   // 启动时从 SQLite app_kv 同步持久化的语言偏好
+  const manualPreference = useRef<LocalePreference | null>(null)
   useEffect(() => {
     if (!isTauriRuntime()) return
     let active = true
-
     void kvGet(LOCALE_STORAGE_KEY)
-      .then((localeEntry) => {
-        if (!active) return
-        if (localeEntry && isValidLocalePreference(localeEntry.value)) {
-          setPreferenceState(localeEntry.value)
-          try {
-            localStorage.setItem(LOCALE_STORAGE_KEY, localeEntry.value)
-          } catch {
-            // ignore
-          }
-        }
+      .then((entry) => {
+        if (!active || manualPreference.current || !entry || !isValidLocalePreference(entry.value)) return
+        setPreferenceState(entry.value)
+        writeLocalPreference(entry.value)
       })
-      .catch(() => {
-        // Keep localStorage fallback on failure
-      })
-
+      .catch(() => {}) // 读取失败时沿用 localStorage
     return () => {
       active = false
     }
   }, [])
 
-  const setPreference = useCallback(
-    (next: LocalePreference) => {
-      setPreferenceState(next)
-      try {
-        localStorage.setItem(LOCALE_STORAGE_KEY, next)
-      } catch {
-        // ignore
-      }
-      const nextResolved = resolveLocale(next, systemLocale)
-      void kvSet(LOCALE_STORAGE_KEY, next, true)
-        .catch(() => {
-          // SQLite write failure does not block live UI switching
-        })
-        .finally(() => {
-          void setAppLocale(nextResolved).catch(() => {
-            // Ignore sync failures in pure browser mode
-          })
-        })
-    },
-    [systemLocale],
-  )
+  const setPreference = useCallback((next: LocalePreference) => {
+    manualPreference.current = next
+    setPreferenceState(next)
+    writeLocalPreference(next)
+    void kvSet(LOCALE_STORAGE_KEY, next, true)
+      .catch(() => {})
+      .finally(() => {
+        // kv_set 也会更新原生菜单，晚到的写入须重新同步当前实际语言。
+        void setAppLocale(resolveLocale(manualPreference.current ?? next)).catch(() => {})
+      })
+  }, [])
 
   const translate = useCallback(
     (key: MessageKey, params?: TranslationParams) => tForLocale(locale, key, params),

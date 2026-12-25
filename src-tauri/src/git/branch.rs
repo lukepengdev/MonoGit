@@ -210,7 +210,7 @@ pub fn parse_upstream_track(track: &str) -> (u32, u32) {
     (ahead, behind)
 }
 
-/// 解析 `git for-each-ref --sort=-HEAD --sort=-committerdate --format=%(HEAD)%1f%(refname:short)%1f%(upstream:short)%1f%(upstream:track)%1f%(objectname:short)%1f%(subject)%1e refs/heads` 输出。
+/// 解析 `git for-each-ref --sort=-HEAD --sort=-committerdate --format=%(HEAD)%1f%(refname:lstrip=2)%1f%(upstream:lstrip=2)%1f%(upstream:track)%1f%(objectname:short)%1f%(subject)%1e refs/heads` 输出。
 pub fn parse_branches_output(raw: &str) -> Vec<BranchInfo> {
     let mut branches = Vec::new();
 
@@ -312,7 +312,7 @@ pub fn parse_remote_branches_output(raw: &str, remotes: &[String]) -> Vec<Branch
     branches
 }
 
-/// 解析 `git for-each-ref --format=%(refname:short)%1f%(upstream)%1e refs/heads` 输出，返回本地分支到完整上游引用的映射。
+/// 解析 `git for-each-ref --format=%(refname:lstrip=2)%1f%(upstream)%1e refs/heads` 输出，返回本地分支到完整上游引用的映射。
 pub fn parse_local_upstreams_output(raw: &str) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
 

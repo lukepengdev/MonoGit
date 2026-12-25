@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { formatInvokeError, repoDiffFile, type FileDiff, type StatusFile } from '@/lib/tauri'
 import { changeFileKey, changeFileSignature } from './changes-review-helpers'
 import type { FileDiffState } from './commit-review-helpers'
@@ -13,7 +13,7 @@ interface CachedDiffEntry {
 
 interface QueuedDiffRequest {
   key: string
-  signature: string
+  entry: CachedDiffEntry
   file: StatusFile
 }
 
@@ -70,29 +70,14 @@ export function useWorkingTreeFileDiffs(
   const sessionSeqRef = useRef(0)
   const cacheRef = useRef<Map<string, CachedDiffEntry>>(new Map())
   const queueRef = useRef<QueuedDiffRequest[]>([])
-  const queuedSigRef = useRef<Map<string, string>>(new Map())
   const inFlightRef = useRef(0)
   const signaturesRef = useRef<Map<string, string>>(currentSignatures)
   signaturesRef.current = currentSignatures
   const seedEntryRef = useRef(seedEntry)
   seedEntryRef.current = seedEntry
-  const prevRepoRef = useRef(sessionScope)
 
-  if (prevRepoRef.current !== sessionScope) {
-    prevRepoRef.current = sessionScope
-    cacheRef.current = new Map()
-    queueRef.current = []
-    queuedSigRef.current = new Map()
-    inFlightRef.current = 0
-  }
-
-  useEffect(() => {
-    sessionSeqRef.current += 1
-    cacheRef.current = new Map()
-    queueRef.current = []
-    queuedSigRef.current = new Map()
-    inFlightRef.current = 0
-
+  // 全部文件视图在子组件的 useEffect 中请求 Diff，须在它入队前完成会话切换。
+  useLayoutEffect(() => {
     setStore((prev) =>
       prev.repoPath === sessionScope && prev.map.size === 0
         ? prev
@@ -103,7 +88,6 @@ export function useWorkingTreeFileDiffs(
       sessionSeqRef.current += 1
       cacheRef.current = new Map()
       queueRef.current = []
-      queuedSigRef.current = new Map()
       inFlightRef.current = 0
     }
   }, [sessionScope])
@@ -118,16 +102,6 @@ export function useWorkingTreeFileDiffs(
       }
     }
 
-    if (queueRef.current.length > 0) {
-      queueRef.current = queueRef.current.filter((req) => {
-        const valid = currentSignatures.get(req.key) === req.signature
-        if (!valid && queuedSigRef.current.get(req.key) === req.signature) {
-          queuedSigRef.current.delete(req.key)
-        }
-        return valid
-      })
-    }
-
     if (seedEntry) {
       const existing = nextCache.get(seedEntry.key)
       if (!existing || existing.signature !== seedEntry.signature || existing.state.status !== 'ready') {
@@ -137,6 +111,10 @@ export function useWorkingTreeFileDiffs(
         })
         changed = true
       }
+    }
+
+    if (queueRef.current.length > 0) {
+      queueRef.current = queueRef.current.filter((req) => nextCache.get(req.key) === req.entry)
     }
 
     if (changed) {
@@ -150,37 +128,24 @@ export function useWorkingTreeFileDiffs(
       if (sessionSeqRef.current !== seq) return
       const req = queueRef.current.shift()
       if (!req) continue
-      if (queuedSigRef.current.get(req.key) === req.signature) {
-        queuedSigRef.current.delete(req.key)
-      }
-      if (signaturesRef.current.get(req.key) !== req.signature) {
-        continue
-      }
+      const { file, key, entry } = req
+      if (cacheRef.current.get(key) !== entry) continue
+      if (signaturesRef.current.get(key) !== entry.signature) continue
 
       inFlightRef.current += 1
-      const { file, key, signature } = req
       const isUntracked = !file.staged && file.status === '?'
-
+      const finish = (state: FileDiffState) => {
+        // 文件取消暂存又重新暂存后，签名可能相同，但只有当前请求可以写回。
+        if (cacheRef.current.get(key) !== entry) return
+        if (signaturesRef.current.get(key) !== entry.signature) return
+        const next = new Map(cacheRef.current)
+        next.set(key, { signature: entry.signature, state })
+        cacheRef.current = next
+        setStore({ repoPath: scopeKey, map: next })
+      }
       void repoDiffFile(reqRepo, file.path, file.staged, isUntracked, noWs)
-        .then((diff) => {
-          if (sessionSeqRef.current !== seq) return
-          if (signaturesRef.current.get(key) !== signature) return
-          const next = new Map(cacheRef.current)
-          next.set(key, { signature, state: { status: 'ready', diff } })
-          cacheRef.current = next
-          setStore({ repoPath: scopeKey, map: next })
-        })
-        .catch((err) => {
-          if (sessionSeqRef.current !== seq) return
-          if (signaturesRef.current.get(key) !== signature) return
-          const next = new Map(cacheRef.current)
-          next.set(key, {
-            signature,
-            state: { status: 'error', message: formatInvokeError(err) },
-          })
-          cacheRef.current = next
-          setStore({ repoPath: scopeKey, map: next })
-        })
+        .then((diff) => finish({ status: 'ready', diff }))
+        .catch((err) => finish({ status: 'error', message: formatInvokeError(err) }))
         .finally(() => {
           if (sessionSeqRef.current !== seq) return
           inFlightRef.current = Math.max(0, inFlightRef.current - 1)
@@ -189,82 +154,42 @@ export function useWorkingTreeFileDiffs(
     }
   }, [])
 
-  const ensureLoaded = useCallback(
-    (targetFiles: readonly StatusFile[]) => {
-      if (!repoPath || targetFiles.length === 0) return
-
-      const nextCache = new Map(cacheRef.current)
-      let cacheChanged = false
-      let enqueued = false
-
+  const enqueue = useCallback(
+    (targetFiles: readonly StatusFile[], retry: boolean) => {
+      if (!repoPath) return
+      let next: Map<string, CachedDiffEntry> | undefined
       for (const file of targetFiles) {
         const key = changeFileKey(file)
         const signature = signaturesRef.current.get(key)
         if (!signature) continue
 
-        const existing = nextCache.get(key)
-        if (existing && existing.signature === signature) continue
-
-        const activeSeed = seedEntryRef.current
-        if (activeSeed && activeSeed.key === key && activeSeed.signature === signature) {
-          nextCache.set(key, {
-            signature,
-            state: { status: 'ready', diff: activeSeed.diff },
-          })
-          cacheChanged = true
+        const existing = (next ?? cacheRef.current).get(key)
+        if (existing?.signature === signature && (!retry || existing.state.status === 'loading')) {
           continue
         }
 
-        if (queuedSigRef.current.get(key) === signature) continue
+        next ??= new Map(cacheRef.current)
+        const seed = seedEntryRef.current
+        if (!retry && seed?.key === key && seed.signature === signature) {
+          next.set(key, { signature, state: { status: 'ready', diff: seed.diff } })
+          continue
+        }
 
-        queuedSigRef.current.set(key, signature)
-        queueRef.current.push({ key, signature, file })
-        nextCache.set(key, { signature, state: { status: 'loading' } })
-        cacheChanged = true
-        enqueued = true
+        const entry: CachedDiffEntry = { signature, state: { status: 'loading' } }
+        next.set(key, entry)
+        queueRef.current.push({ key, entry, file })
       }
 
-      if (cacheChanged) {
-        cacheRef.current = nextCache
-        setStore({ repoPath: sessionScope, map: nextCache })
-      }
-
-      if (enqueued) {
-        drainQueue(sessionSeqRef.current, repoPath, sessionScope, ignoreWhitespace)
-      }
-    },
-    [drainQueue, ignoreWhitespace, repoPath, sessionScope],
-  )
-
-  const retryFile = useCallback(
-    (file: StatusFile) => {
-      if (!repoPath) return
-      const key = changeFileKey(file)
-      const signature = signaturesRef.current.get(key)
-      if (!signature) return
-      if (queuedSigRef.current.get(key) === signature) return
-
-      const existing = cacheRef.current.get(key)
-      if (
-        existing &&
-        existing.signature === signature &&
-        existing.state.status === 'loading'
-      ) {
-        return
-      }
-
-      queuedSigRef.current.set(key, signature)
-      queueRef.current.push({ key, signature, file })
-
-      const nextCache = new Map(cacheRef.current)
-      nextCache.set(key, { signature, state: { status: 'loading' } })
-      cacheRef.current = nextCache
-      setStore({ repoPath: sessionScope, map: nextCache })
-
+      if (!next) return
+      cacheRef.current = next
+      setStore({ repoPath: sessionScope, map: next })
       drainQueue(sessionSeqRef.current, repoPath, sessionScope, ignoreWhitespace)
     },
     [drainQueue, ignoreWhitespace, repoPath, sessionScope],
   )
+
+  const ensureLoaded = useCallback((files: readonly StatusFile[]) => enqueue(files, false), [enqueue])
+  const retryFile = useCallback((file: StatusFile) => enqueue([file], true), [enqueue])
 
   const diffs = useMemo<ReadonlyMap<string, FileDiffState>>(() => {
     if (store.repoPath !== sessionScope && !seedEntry) {

@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { FileDiff } from '@/lib/tauri'
 import {
+  buildSmartPathCandidates,
   buildSplitRows,
   buildUnifiedRows,
   computeWordDiff,
+  fitSmartPathParts,
   formatFileDir,
 } from '../diff-helpers'
 
@@ -24,6 +26,12 @@ describe('computeWordDiff', () => {
     const { oldSegments, newSegments } = computeWordDiff(longOld, longNew)
     expect(oldSegments).toEqual([{ text: longOld, emphasized: false }])
     expect(newSegments).toEqual([{ text: longNew, emphasized: false }])
+  })
+
+  it('keeps supplementary characters intact across word highlight boundaries', () => {
+    const { oldSegments, newSegments } = computeWordDiff('字 𠀀', '字 𠀁')
+    expect(oldSegments).toContainEqual({ text: '𠀀', emphasized: true })
+    expect(newSegments).toContainEqual({ text: '𠀁', emphasized: true })
   })
 })
 
@@ -107,6 +115,125 @@ describe('formatFileDir', () => {
     expect(formatFileDir('src/模块/页面.tsx')).toEqual({
       fileName: '页面.tsx',
       dirPath: 'src/模块',
+    })
+  })
+})
+
+describe('buildSmartPathCandidates & fitSmartPathParts', () => {
+  const fixedCharMeasure = (text: string) => text.length * 10
+
+  it('handles root files without redundant directory prefixes', () => {
+    expect(buildSmartPathCandidates('README.md')).toEqual({
+      candidates: [''],
+      fileName: 'README.md',
+      fullDisplay: 'README.md',
+    })
+    expect(fitSmartPathParts('README.md', null, 120, fixedCharMeasure)).toEqual({
+      prefix: '',
+      fileName: 'README.md',
+      fullDisplay: 'README.md',
+    })
+  })
+
+  it('skips redundant …/dir/ candidate for single-level directories', () => {
+    const { candidates } = buildSmartPathCandidates('src/App.tsx')
+    expect(candidates).toEqual(['src/', '…/', ''])
+    expect(candidates).not.toContain('…/src/')
+  })
+
+  it('progressively folds deep directory prefixes while preserving the full file name', () => {
+    const deepPath = 'src/modules/workspace/components/dialogs/DiscardConfirmDialog.tsx'
+    const { candidates, fileName } = buildSmartPathCandidates(deepPath)
+    expect(fileName).toBe('DiscardConfirmDialog.tsx')
+    expect(candidates).toEqual([
+      'src/modules/workspace/components/dialogs/',
+      'src/…/workspace/components/dialogs/',
+      'src/…/components/dialogs/',
+      'src/…/dialogs/',
+      '…/dialogs/',
+      '…/',
+      '',
+    ])
+
+    // Full path fits
+    expect(fitSmartPathParts(deepPath, null, 700, fixedCharMeasure).prefix).toBe(
+      'src/modules/workspace/components/dialogs/',
+    )
+    // Intermediate fold
+    expect(fitSmartPathParts(deepPath, null, 410, fixedCharMeasure).prefix).toBe(
+      'src/…/dialogs/',
+    )
+    // Leaf parent fold
+    expect(fitSmartPathParts(deepPath, null, 360, fixedCharMeasure).prefix).toBe('…/dialogs/')
+    // Ellipsis only
+    expect(fitSmartPathParts(deepPath, null, 270, fixedCharMeasure).prefix).toBe('…/')
+    // Narrower than fileName + …/
+    expect(fitSmartPathParts(deepPath, null, 240, fixedCharMeasure)).toEqual({
+      prefix: '',
+      fileName: 'DiscardConfirmDialog.tsx',
+      fullDisplay: deepPath,
+    })
+  })
+
+  it('folds rename paths cleanly for both same-directory and cross-directory moves', () => {
+    const sameDir = buildSmartPathCandidates(
+      'src/modules/workspace/DiscardConfirmDialog.tsx',
+      'src/modules/workspace/ConfirmModal.tsx',
+    )
+    expect(sameDir.fileName).toBe('DiscardConfirmDialog.tsx')
+    expect(sameDir.fullDisplay).toBe(
+      'src/modules/workspace/ConfirmModal.tsx → src/modules/workspace/DiscardConfirmDialog.tsx',
+    )
+    expect(sameDir.candidates[0]).toBe(
+      'src/modules/workspace/ConfirmModal.tsx → src/modules/workspace/',
+    )
+    expect(sameDir.candidates[1]).toBe('src/modules/workspace/ConfirmModal.tsx → ')
+    expect(sameDir.candidates).toContain('ConfirmModal.tsx → …/workspace/')
+    expect(sameDir.candidates).toContain('ConfirmModal.tsx → ')
+
+    const crossDir = buildSmartPathCandidates(
+      'src/modules/workspace/dialogs/DiscardConfirmDialog.tsx',
+      'src/legacy/ConfirmModal.tsx',
+    )
+    expect(
+      fitSmartPathParts(
+        'src/modules/workspace/dialogs/DiscardConfirmDialog.tsx',
+        'src/legacy/ConfirmModal.tsx',
+        450,
+        fixedCharMeasure,
+      ).prefix,
+    ).toBe('ConfirmModal.tsx → …/')
+    expect(
+      fitSmartPathParts(
+        'src/modules/workspace/dialogs/DiscardConfirmDialog.tsx',
+        'src/legacy/ConfirmModal.tsx',
+        430,
+        fixedCharMeasure,
+      ).prefix,
+    ).toBe('ConfirmModal.tsx → ')
+    expect(
+      fitSmartPathParts(
+        'src/modules/workspace/dialogs/DiscardConfirmDialog.tsx',
+        'src/legacy/ConfirmModal.tsx',
+        400,
+        fixedCharMeasure,
+      ).prefix,
+    ).toBe('… → ')
+    expect(crossDir.candidates[crossDir.candidates.length - 1]).toBe('')
+  })
+
+  it('falls back to full candidate prefix when availableWidthPx <= 0', () => {
+    expect(
+      fitSmartPathParts(
+        'src/modules/workspace/DiscardConfirmDialog.tsx',
+        null,
+        0,
+        fixedCharMeasure,
+      ),
+    ).toEqual({
+      prefix: 'src/modules/workspace/',
+      fileName: 'DiscardConfirmDialog.tsx',
+      fullDisplay: 'src/modules/workspace/DiscardConfirmDialog.tsx',
     })
   })
 })

@@ -112,13 +112,14 @@ export function buildGapRenderSegments(input: {
   let remEnd = resolvedEnd
   if (remEnd !== null && position !== 'bottom') {
     while (remEnd >= remStart && entry?.lines.has(remEnd)) {
-      suffixLines.unshift({
+      suffixLines.push({
         oldLine: remEnd,
         newLine: remEnd + newOffset,
         content: entry.lines.get(remEnd) ?? '',
       })
       remEnd -= 1
     }
+    suffixLines.reverse()
   }
 
   if (remEnd !== null && remStart > remEnd) {
@@ -230,6 +231,15 @@ export function setExpandedGapLoading(
     }
   }
   return next
+}
+
+/** 已暂存的上下文来自 HEAD，未暂存的来自索引。仅基准内容变化时才淘汰已展开行。 */
+export function workingContextKey(
+  key: string,
+  file: Pick<StatusFile, 'staged' | 'headOid' | 'indexOid'> | null,
+): string {
+  const oid = file?.staged ? file.headOid : file?.indexOid
+  return oid ? `${key}\0${oid}` : key
 }
 
 export function resolveWorkingContextSource(

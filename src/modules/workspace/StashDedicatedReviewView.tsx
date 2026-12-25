@@ -215,7 +215,7 @@ export function StashDedicatedReviewView({
         : null,
     [activeDiff, activeFile, entry.reference],
   )
-  const expandResetKey = `${repoPath}\0${stashKey}\0${ignoreWhitespace ? '1' : '0'}`
+  const expandResetKey = `${repoPath}\0${stashKey}\0${entry.reference}\0${ignoreWhitespace ? '1' : '0'}`
   const { entries: expandedEntries, expandGap } = useDiffContextExpand(expandResetKey, repoPath)
   const expandedContext = activeFileKey ? (expandedEntries.get(activeFileKey) ?? null) : null
 

@@ -519,6 +519,150 @@ export interface DetectedExternalTools {
   terminals: ExternalToolInfo[]
 }
 
+export interface NativeIdeInfo {
+  id: string
+  name: string
+  targetPath: string
+  available: boolean
+}
+
+export type ProjectKind =
+  | 'xcode-ios'
+  | 'xcode-macos'
+  | 'android'
+  | 'harmony'
+  | 'tauri'
+  | 'web'
+  | 'custom'
+
+export type RunPhase =
+  | 'bootstrapping'
+  | 'installing-deps'
+  | 'building'
+  | 'installing'
+  | 'launching'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'stopped'
+
+export interface RunTargetOption {
+  id: string
+  label: string
+  description: string | null
+  isDefault: boolean
+}
+
+export interface RunProfile {
+  kind: ProjectKind
+  label: string
+  entryPath: string
+  targets: RunTargetOption[]
+  defaultTarget: string | null
+  packageManager: string | null
+  devPort: number | null
+  suggestedSyncFiles: string[]
+  missingDepsHint: string | null
+  signingReady: boolean | null
+}
+
+export interface RepoRunInspection {
+  mainRepoPath: string
+  worktreePath: string
+  profiles: RunProfile[]
+  primaryKind: ProjectKind | null
+  nativeIde: NativeIdeInfo | null
+  suggestedSyncFiles: string[]
+}
+
+export interface RunDevice {
+  id: string
+  displayName: string
+  platform: string
+  kind: string
+  state: string
+  osVersion: string | null
+  transport: string | null
+  hardwareUdid: string | null
+  emulatorName: string | null
+}
+
+export interface RunRequest {
+  mainRepoPath: string
+  worktreePath: string
+  worktreeLabel?: string | null
+  branch?: string | null
+  projectKind: ProjectKind
+  targetName?: string | null
+  deviceId?: string | null
+  hardwareUdid?: string | null
+  deviceKind?: string | null
+  deviceLabel?: string | null
+  emulatorName?: string | null
+  syncFiles: string[]
+  autoInstallDeps: boolean
+  useSharedCache: boolean
+  customCommand?: string | null
+}
+
+export interface RunLogLine {
+  seq: number
+  stream: string
+  text: string
+  level: string
+}
+
+export interface RunSessionSnapshot {
+  runId: string
+  mainRepoPath: string
+  worktreePath: string
+  worktreeLabel: string
+  branch: string | null
+  projectKind: ProjectKind
+  targetName: string | null
+  deviceId: string | null
+  deviceLabel: string | null
+  runtimeDeviceId: string | null
+  runtimeDeviceKind: string | null
+  emulatorName: string | null
+  launchedBundleId: string | null
+  launchedPid: number | null
+  emulatorRunning: boolean
+  phase: RunPhase
+  detectedUrl: string | null
+  errorMessage: string | null
+  errorHint: string | null
+  startedAtMs: number
+  endedAtMs: number | null
+  commandPreview: string
+  isActive: boolean
+}
+
+export interface RunEventPayload {
+  session: RunSessionSnapshot
+  appendedLogs: RunLogLine[]
+}
+
+export interface RunLogsResponse {
+  session: RunSessionSnapshot
+  logs: RunLogLine[]
+}
+
+export interface RunCacheStats {
+  rootPath: string
+  totalBytes: number
+  spmBytes: number
+  derivedDataBytes: number
+  cargoBytes: number
+  derivedDataEntries: number
+}
+
+export interface BootstrapSyncReport {
+  copied: string[]
+  skippedExisting: string[]
+  missingInMain: string[]
+}
+
 export type WorktreeAgent = 'main' | 'codex' | 'antigravity' | 'claude' | 'cursor' | 'linked'
 export type WorktreeAddMode = 'new-branch' | 'existing-branch' | 'detach'
 
@@ -682,6 +826,53 @@ export interface ClonePathCheck {
   existingRepoId: string | null
 }
 
+export type ImportCandidateStatus = 'available' | 'already-added' | 'missing' | 'not-git'
+
+export interface DiscoveredRepo {
+  path: string
+  name: string
+  branch: string | null
+  primaryRemoteName: string | null
+  primaryRemoteUrl: string | null
+  hasRemote: boolean
+  sourceGroup: string | null
+  status: ImportCandidateStatus
+  existingRepoId: string | null
+}
+
+export interface ScanFolderResult {
+  rootPath: string
+  maxDepth: number
+  truncated: boolean
+  items: DiscoveredRepo[]
+}
+
+export interface SourceTreeScanResult {
+  detected: boolean
+  plistPath: string
+  items: DiscoveredRepo[]
+  skippedNonGitCount: number
+}
+
+export interface BatchImportItem {
+  path: string
+  name?: string | null
+  groupId?: string | null
+  groupName?: string | null
+}
+
+export interface BatchImportFailure {
+  path: string
+  reason: string
+}
+
+export interface BatchImportResult {
+  importedRepos: RepoRecord[]
+  createdGroups: RepoGroupRecord[]
+  skippedExistingCount: number
+  failed: BatchImportFailure[]
+}
+
 const BROWSER_KV_PREFIX = 'monogit.kv.'
 const BROWSER_REPOS_KEY = 'monogit.repos'
 const BROWSER_REPO_GROUPS_KEY = 'monogit.repoGroups'
@@ -804,7 +995,7 @@ export async function appInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
       name: 'MonoGit',
-      version: '0.1.0',
+      version: '0.4.1',
       dbPath: t('runtime.browserDbPath'),
       dataDir: t('runtime.browserDataDir'),
     }
@@ -916,6 +1107,59 @@ export async function repoAdd(path: string, groupId?: string | null): Promise<Re
     return record
   }
   return invoke<RepoRecord>('repo_add', { path, groupId: groupId ?? null })
+}
+
+export async function repoScanFolder(
+  rootPath: string,
+  maxDepth?: number,
+): Promise<ScanFolderResult> {
+  if (!isTauriRuntime()) {
+    return {
+      rootPath,
+      maxDepth: maxDepth ?? 4,
+      truncated: false,
+      items: [],
+    }
+  }
+  return invoke<ScanFolderResult>('repo_scan_folder', {
+    rootPath,
+    maxDepth: maxDepth ?? null,
+  })
+}
+
+export async function repoScanSourcetree(
+  plistPath?: string | null,
+): Promise<SourceTreeScanResult> {
+  if (!isTauriRuntime()) {
+    return {
+      detected: false,
+      plistPath: plistPath ?? '~/Library/Application Support/SourceTree/browser.plist',
+      items: [],
+      skippedNonGitCount: 0,
+    }
+  }
+  return invoke<SourceTreeScanResult>('repo_scan_sourcetree', {
+    plistPath: plistPath ?? null,
+  })
+}
+
+export async function repoImportBatch(
+  items: readonly BatchImportItem[],
+): Promise<BatchImportResult> {
+  if (!isTauriRuntime()) {
+    const importedRepos: RepoRecord[] = []
+    for (const item of items) {
+      const added = await repoAdd(item.path, item.groupId ?? null)
+      importedRepos.push(added)
+    }
+    return {
+      importedRepos,
+      createdGroups: [],
+      skippedExistingCount: 0,
+      failed: [],
+    }
+  }
+  return invoke<BatchImportResult>('repo_import_batch', { items })
 }
 
 export async function repoRemove(id: string): Promise<void> {
@@ -1988,6 +2232,165 @@ export async function openInTerminal(options: {
   })
 }
 
+export async function openInNativeIde(dirPath: string): Promise<NativeIdeInfo | null> {
+  if (!isTauriRuntime()) return null
+  return invoke<NativeIdeInfo>('open_in_native_ide', { dirPath })
+}
+
+export async function runInspectProject(
+  mainRepoPath: string,
+  worktreePath: string,
+): Promise<RepoRunInspection> {
+  if (!isTauriRuntime()) {
+    return {
+      mainRepoPath,
+      worktreePath,
+      profiles: [],
+      primaryKind: null,
+      nativeIde: null,
+      suggestedSyncFiles: [],
+    }
+  }
+  return invoke<RepoRunInspection>('run_inspect_project', {
+    mainRepoPath,
+    worktreePath,
+  })
+}
+
+export async function runListDevices(
+  projectKind: ProjectKind,
+  worktreePath: string,
+  mainRepoPath: string,
+): Promise<RunDevice[]> {
+  if (!isTauriRuntime()) {
+    if (projectKind === 'xcode-ios') {
+      return [
+        {
+          id: 'preview-sim-1',
+          displayName: 'iPhone 17 Pro',
+          platform: 'ios',
+          kind: 'simulator',
+          state: 'booted',
+          osVersion: '26.0',
+          transport: 'local',
+          hardwareUdid: 'preview-sim-1',
+          emulatorName: 'iPhone 17 Pro',
+        },
+      ]
+    }
+    return [
+      {
+        id: 'local',
+        displayName: 'Local Machine',
+        platform: 'local',
+        kind: 'local',
+        state: 'connected',
+        osVersion: null,
+        transport: 'local',
+        hardwareUdid: null,
+        emulatorName: null,
+      },
+    ]
+  }
+  return invoke<RunDevice[]>('run_list_devices', {
+    projectKind,
+    worktreePath,
+    mainRepoPath,
+  })
+}
+
+export async function runStart(request: RunRequest): Promise<RunSessionSnapshot> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('error.actionFailed'))
+  }
+  return invoke<RunSessionSnapshot>('run_start', { request })
+}
+
+export async function runStop(runId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false
+  return invoke<boolean>('run_stop', { runId })
+}
+
+export async function runListSessions(): Promise<RunSessionSnapshot[]> {
+  if (!isTauriRuntime()) return []
+  return invoke<RunSessionSnapshot[]>('run_list_sessions')
+}
+
+export async function runGetLogs(runId: string): Promise<RunLogsResponse | null> {
+  if (!isTauriRuntime()) return null
+  return invoke<RunLogsResponse | null>('run_get_logs', { runId })
+}
+
+export async function runRemoveSession(runId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false
+  return invoke<boolean>('run_remove_session', { runId })
+}
+
+export async function runClearSessions(): Promise<number> {
+  if (!isTauriRuntime()) return 0
+  return invoke<number>('run_clear_sessions')
+}
+
+export async function runStopDeviceApp(runId: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('run_stop_device_app', { runId })
+}
+
+export async function runShutdownEmulator(params: {
+  projectKind: ProjectKind
+  deviceId: string
+  emulatorName?: string | null
+  worktreePath: string
+  mainRepoPath: string
+}): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('run_shutdown_emulator', {
+    projectKind: params.projectKind,
+    deviceId: params.deviceId,
+    emulatorName: params.emulatorName ?? null,
+    worktreePath: params.worktreePath,
+    mainRepoPath: params.mainRepoPath,
+  })
+}
+
+export async function runSyncWorktreeFiles(
+  mainRepoPath: string,
+  worktreePath: string,
+  relPaths: string[],
+  overwrite: boolean,
+): Promise<BootstrapSyncReport> {
+  if (!isTauriRuntime()) {
+    return { copied: [], skippedExisting: [], missingInMain: [] }
+  }
+  return invoke<BootstrapSyncReport>('run_sync_worktree_files', {
+    mainRepoPath,
+    worktreePath,
+    relPaths,
+    overwrite,
+  })
+}
+
+export async function runCacheStats(): Promise<RunCacheStats> {
+  if (!isTauriRuntime()) {
+    return {
+      rootPath: '',
+      totalBytes: 0,
+      spmBytes: 0,
+      derivedDataBytes: 0,
+      cargoBytes: 0,
+      derivedDataEntries: 0,
+    }
+  }
+  return invoke<RunCacheStats>('run_cache_stats')
+}
+
+export async function runCacheClear(
+  scope?: 'all' | 'derived-data' | 'spm' | 'cargo',
+): Promise<number> {
+  if (!isTauriRuntime()) return 0
+  return invoke<number>('run_cache_clear', { scope: scope ?? null })
+}
+
 export async function repoMergeAbort(path: string): Promise<void> {
   if (!isTauriRuntime()) return
   await invoke<void>('repo_merge_abort', { path })
@@ -2110,13 +2513,14 @@ export interface RepoPushOptions {
 
 export async function repoPush(
   path: string,
-  options?: RepoPushOptions,
+  options?: RepoPushOptions & { expectedBranch?: string | null },
 ): Promise<SyncResult> {
   if (!isTauriRuntime()) {
     return { action: 'push', summary: '' }
   }
   return invoke<SyncResult>('repo_push', {
     path,
+    expectedBranch: options?.expectedBranch ?? null,
     remote: options?.remote ?? null,
     setUpstream: options?.setUpstream ?? null,
     forceWithLease: options?.forceWithLease ?? null,
@@ -2732,6 +3136,17 @@ export async function onFlushDrafts(handler: () => void): Promise<UnlistenFn> {
   })
 }
 
+export async function onRunEvent(
+  handler: (payload: RunEventPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {}
+  }
+  return listen<RunEventPayload>('monogit://run-event', (event) => {
+    handler(event.payload)
+  })
+}
+
 export async function openDirectoryDialog(title?: string): Promise<string | null> {
   if (!isTauriRuntime()) {
     return null
@@ -2740,6 +3155,19 @@ export async function openDirectoryDialog(title?: string): Promise<string | null
     directory: true,
     multiple: false,
     title: title ?? t('dialog.chooseRepoTitle'),
+  })
+  return typeof selected === 'string' ? selected : null
+}
+
+export async function openPlistFileDialog(title?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    title: title ?? t('overview.import.choosePlistTitle'),
+    filters: [{ name: 'SourceTree Bookmarks', extensions: ['plist'] }],
   })
   return typeof selected === 'string' ? selected : null
 }

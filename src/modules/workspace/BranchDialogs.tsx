@@ -3,7 +3,7 @@ import { Button, Dialog, Eyebrow, Select, type SelectOption } from '@/components
 import { useI18n } from '@/lib/i18n'
 import type { BranchInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
-import { deriveLocalNameFromRemote, validateBranchNameClient } from './branch-helpers'
+import { createBranchRefResolver, deriveLocalNameFromRemote, validateBranchNameClient } from './branch-helpers'
 import { MergeDialog, type MergeRequestTarget } from './MergeDialog'
 
 export { MergeDialog, type MergeRequestTarget }
@@ -74,9 +74,10 @@ export function CreateBranchDialog({
       },
     ]
     const seen = new Set<string>([HEAD_OPTION_VALUE])
+    const branchRef = createBranchRefResolver(branches)
 
     if (request?.startPoint && !seen.has(request.startPoint)) {
-      const matchedBranch = branches.find((b) => b.name === request.startPoint)
+      const matchedBranch = branches.find((b) => branchRef(b) === request.startPoint)
       if (!matchedBranch) {
         seen.add(request.startPoint)
         options.push({
@@ -87,10 +88,11 @@ export function CreateBranchDialog({
     }
 
     for (const branch of branches) {
-      if (seen.has(branch.name)) continue
-      seen.add(branch.name)
+      const value = branchRef(branch)
+      if (seen.has(value)) continue
+      seen.add(value)
       options.push({
-        value: branch.name,
+        value,
         label: branch.isRemote
           ? t('branch.create.startRemoteOption', { name: branch.name })
           : t('branch.create.startLocalOption', { name: branch.name }),

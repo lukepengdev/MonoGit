@@ -5,6 +5,7 @@ import {
   buildDefaultMergeCommitMessage,
   canDeleteLocalBranch,
   computeCommitAncestors,
+  createBranchRefResolver,
   deriveLocalNameFromRemote,
   partitionBranches,
   resolveBranchTargetCommit,
@@ -82,6 +83,15 @@ describe('branch-helpers', () => {
     expect(partitioned.current?.name).toBe('main')
     expect(partitioned.local.map((b) => b.name)).toEqual(['main', 'feat/ui'])
     expect(partitioned.remote.map((b) => b.name)).toEqual(['origin/main'])
+  })
+
+  it('keeps branch names beginning with refs/ distinct from explicit Git refs', () => {
+    const local = makeBranch({ name: 'refs/tags/v1' })
+    const remote = makeBranch({ name: 'refs/topic', isRemote: true, remoteName: 'refs' })
+    const resolve = createBranchRefResolver([local, remote])
+    expect(resolve(local)).toBe('refs/heads/refs/tags/v1')
+    expect(resolve(remote)).toBe('refs/remotes/refs/topic')
+    expect(resolve(makeBranch({ name: 'topic' }))).toBe('topic')
   })
 
   it('resolves HEAD and computes reachable commit ancestors', () => {

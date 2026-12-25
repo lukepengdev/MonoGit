@@ -289,6 +289,111 @@ describe('useRepoSummaries', () => {
     expect(renderCount).toBe(rendersBeforeNoopRefresh)
   })
 
+  it('distinguishes a path containing a newline from two separate paths', async () => {
+    const render = (allPaths: string[]) =>
+      root!.render(createElement(Harness, { allPaths, trackedPaths: [], overviewVisible: true }))
+    root = createRoot(document.createElement('div'))
+    const combined = '/repos/A\n/repos/B'
+    repoStatusSummaryMock.mockResolvedValueOnce([makeSummary(combined)])
+    await act(async () => render([combined]))
+    await act(async () => render(['/repos/A', '/repos/B']))
+    expect(repoStatusSummaryMock).toHaveBeenLastCalledWith(['/repos/A', '/repos/B'])
+    expect(latestHook?.summaries[combined]).toBeUndefined()
+  })
+
+  it('refreshes repositories beyond the 200-path IPC limit without losing their order', async () => {
+    const paths = Array.from({ length: 201 }, (_, i) => `/repos/${i}`)
+    repoStatusSummaryMock.mockImplementation(async (batch) =>
+      batch.slice(0, 200).map((path) => makeSummary(path)),
+    )
+    root = createRoot(document.createElement('div'))
+    await act(async () => {
+      root!.render(
+        createElement(Harness, { allPaths: paths, trackedPaths: [], overviewVisible: true }),
+      )
+    })
+    expect(Object.keys(latestHook!.summaries)).toEqual(paths)
+    expect(repoStatusSummaryMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not launch a queued batch after all its paths have been removed', async () => {
+    const paths = Array.from({ length: 201 }, (_, i) => `/repos/${i}`)
+    let finish!: (value: RepoStatusSummary[]) => void
+    repoStatusSummaryMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    const render = (allPaths: string[]) =>
+      root!.render(createElement(Harness, { allPaths, trackedPaths: [], overviewVisible: true }))
+    root = createRoot(document.createElement('div'))
+    await act(async () => render(paths))
+    await act(async () => render([]))
+    await act(async () => finish([]))
+    expect(repoStatusSummaryMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses the overview response for open tabs without dispatching a competing scan', async () => {
+    const paths = ['/repos/A', '/repos/B']
+    repoStatusSummaryMock.mockResolvedValueOnce(paths.map((path) => makeSummary(path)))
+    root = createRoot(document.createElement('div'))
+    await act(async () => {
+      root!.render(
+        createElement(Harness, { allPaths: paths, trackedPaths: [paths[0]], overviewVisible: true }),
+      )
+    })
+    expect(latestHook?.summaries[paths[0]]).toEqual(makeSummary(paths[0]))
+    expect(repoStatusSummaryMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a late first scan for a repository removed while it was loading', async () => {
+    let finish!: (value: RepoStatusSummary[]) => void
+    repoStatusSummaryMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve
+      }),
+    )
+    const render = (allPaths: string[]) =>
+      root!.render(createElement(Harness, { allPaths, trackedPaths: [], overviewVisible: true }))
+
+    root = createRoot(document.createElement('div'))
+    await act(async () => render(['/repos/A']))
+    await act(async () => render([]))
+    await act(async () => finish([makeSummary('/repos/A', { ahead: 2 })]))
+
+    expect(latestHook?.summaries).toEqual({})
+  })
+
+  it.each(['status', 'remotes'])('merges first live updates arriving together, %s first', async (first) => {
+    const path = '/repos/A'
+    root = createRoot(document.createElement('div'))
+    await act(async () => {
+      root!.render(createElement(Harness, { allPaths: [path], trackedPaths: [], overviewVisible: false }))
+    })
+    const live = {
+      branch: 'main', isDetached: false, isInitialCommit: false, isMerging: false,
+      mergeHead: null, mergeMessage: null, upstream: null, ahead: 0, behind: 0,
+      staged: [], unstaged: [],
+    }
+    act(() => {
+      if (first === 'remotes') latestHook!.patchHasRemote(path, true)
+      latestHook!.patchFromStatus(path, live)
+      if (first === 'status') latestHook!.patchHasRemote(path, true)
+    })
+    expect(latestHook?.summaries[path].hasRemote).toBe(true)
+  })
+
+  it('keeps both a fresh remote flag and the branch returned by a pending summary', async () => {
+    const path = '/repos/A'
+    const cached = makeSummary(path, { hasRemote: false, upstream: null })
+    dom.store.set(OVERVIEW_SUMMARIES_STORAGE_KEY, JSON.stringify({ [path]: cached }))
+    let finish!: (list: RepoStatusSummary[]) => void
+    repoStatusSummaryMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    root = createRoot(document.createElement('div'))
+    await act(async () => {
+      root!.render(createElement(Harness, { allPaths: [path], trackedPaths: [], overviewVisible: true }))
+    })
+    act(() => latestHook!.patchHasRemote(path, true))
+    await act(async () => finish([{ ...cached, branch: 'new' }]))
+    expect(latestHook?.summaries[path]).toEqual({ ...cached, branch: 'new', hasRemote: true })
+  })
+
   it('prevents slow stale batch response from overwriting patchFromStatus', async () => {
     let resolveSlowBatch!: (value: RepoStatusSummary[]) => void
     repoStatusSummaryMock.mockImplementationOnce(

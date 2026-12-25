@@ -44,12 +44,14 @@ import {
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import type { MergeRequestTarget } from './BranchDialogs'
+import { createBranchRefResolver } from './branch-helpers'
 import type { ChangesViewMode } from './changes-tree-helpers'
 import { formatRelativeTime } from './commit-graph'
 import { formatCommitFileDisplay, isBinaryCommitFile } from './commit-review-helpers'
 import {
   buildCompareDrawerRows,
   buildCompareRefOptions,
+  buildCompareSessionKey,
   filterCompareFiles,
   summarizeCompareFiles,
 } from './compare-helpers'
@@ -189,7 +191,8 @@ export function CompareDedicatedReviewView({
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set())
   const [fileIndex, setFileIndex] = useState(0)
 
-  const [summary, setSummary] = useState<CompareSummary | null>(null)
+  const requestKey = buildCompareSessionKey(repoPath, baseRef, headRef, mode)
+  const [summary, setSummary] = useState<(CompareSummary & { requestKey: string }) | null>(null)
   const [loadingSummary, setLoadingSummary] = useState(false)
   const [summaryError, setSummaryError] = useState<string | null>(null)
   const summarySeqRef = useRef(0)
@@ -223,7 +226,8 @@ export function CompareDedicatedReviewView({
     void repoCompareSummary(repoPath, baseRef, headRef, mode)
       .then((res) => {
         if (summarySeqRef.current !== seq) return
-        setSummary(res)
+        // 三点比较可能回退为两点，需保留发起请求时的模式以识别对应摘要。
+        setSummary({ ...res, requestKey })
         setLoadingSummary(false)
       })
       .catch((err) => {
@@ -232,7 +236,7 @@ export function CompareDedicatedReviewView({
         setSummaryError(formatInvokeError(err))
         setLoadingSummary(false)
       })
-  }, [baseRef, headRef, mode, repoPath])
+  }, [baseRef, headRef, mode, repoPath, requestKey])
 
   useEffect(() => {
     setFileIndex(0)
@@ -289,7 +293,7 @@ export function CompareDedicatedReviewView({
   )
 
   useEffect(() => {
-    if (displayMode !== 'single' || !activeFile) return
+    if (displayMode !== 'single' || !activeFile || summary?.requestKey !== requestKey) return
     if (
       isImagePath(activeFile.path) &&
       !(isVectorImage(activeFile.path) && svgViewMode === 'source')
@@ -297,7 +301,7 @@ export function CompareDedicatedReviewView({
       return
     }
     ensureLoaded([activeFile.path])
-  }, [activeFile, displayMode, ensureLoaded, svgViewMode])
+  }, [activeFile, displayMode, ensureLoaded, requestKey, summary?.requestKey, svgViewMode])
 
   useEffect(() => {
     setSvgViewMode('preview')
@@ -320,7 +324,7 @@ export function CompareDedicatedReviewView({
     [activeFile, baseObjectRef, headObjectRef, isActiveImage],
   )
 
-  const expandResetKey = `${repoPath}\0${baseRef}\0${headRef}\0${mode}\0${ignoreWhitespace ? '1' : '0'}`
+  const expandResetKey = buildCompareSessionKey(repoPath, baseRef, headRef, mode, ignoreWhitespace)
   const { entries: expandedEntries, expandGap } = useDiffContextExpand(
     expandResetKey,
     repoPath,
@@ -566,11 +570,12 @@ export function CompareDedicatedReviewView({
       displayName: string
       shortHash?: string
     } => {
-      const matched = branches.find((b) => b.name === refName)
+      const branchRef = createBranchRefResolver(branches)
+      const matched = branches.find((b) => branchRef(b) === refName)
       if (matched) {
         return {
           kind: 'branch',
-          ref: matched.name,
+          ref: refName,
           displayName: matched.name,
           shortHash: matched.commitHash || undefined,
         }

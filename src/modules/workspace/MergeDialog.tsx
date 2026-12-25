@@ -16,6 +16,7 @@ import {
 import { cn } from '@/lib/utils'
 import { formatRelativeTime, sortCommitRefsForDisplay } from './commit-graph'
 import { CommitRefPill } from './CommitRefPill'
+import { createBranchRefResolver } from './branch-helpers'
 import {
   canUseNoCommit,
   filterMergeBranches,
@@ -109,6 +110,7 @@ export function MergeDialog({
   const exactLookupSeqRef = useRef(0)
   const wasOpenRef = useRef(false)
 
+  const branchRef = useMemo(() => createBranchRefResolver(branches), [branches])
   const mergeableBranches = useMemo(
     () => sortMergeableBranches(branches, isDetached),
     [branches, isDetached],
@@ -123,7 +125,7 @@ export function MergeDialog({
     ]
     for (const b of mergeableBranches) {
       options.push({
-        value: b.name,
+        value: branchRef(b),
         label: b.isRemote
           ? t('branch.create.startRemoteOption', { name: b.name })
           : t('branch.create.startLocalOption', { name: b.name }),
@@ -133,7 +135,7 @@ export function MergeDialog({
       })
     }
     return options
-  }, [mergeableBranches, t])
+  }, [branchRef, mergeableBranches, t])
 
   const loadCandidates = useCallback(
     async (sourceVal: string, append: boolean, skip = 0) => {
@@ -512,7 +514,7 @@ export function MergeDialog({
   const handleSelectBranch = (branch: BranchInfo) => {
     setSelectedTarget({
       kind: 'branch',
-      ref: branch.name,
+      ref: branchRef(branch),
       displayName: branch.name,
       shortHash: branch.commitHash || undefined,
       subject: branch.commitSubject || undefined,
@@ -808,7 +810,7 @@ export function MergeDialog({
                     if (pickerTab === 'branches') {
                       const branch = filteredBranches[vItem.index]
                       if (!branch) return null
-                      const isSelected = currentSelectedKey === `branch:${branch.name}`
+                      const isSelected = currentSelectedKey === `branch:${branchRef(branch)}`
                       return (
                         <div
                           key={`${branch.isRemote ? 'r' : 'l'}:${branch.name}`}

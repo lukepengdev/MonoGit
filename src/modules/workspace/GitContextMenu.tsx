@@ -63,7 +63,7 @@ import {
   resolveRemoteForCommit,
   stripRemoteFromBranchName,
 } from '@/modules/remote/hosting-links'
-import { canDeleteLocalBranch } from './branch-helpers'
+import { canDeleteLocalBranch, createBranchRefResolver } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import type { ChangeDirContextTarget } from './ChangesListPane'
 import { collectStashablePaths, partitionDiscardFiles } from './changes-tree-helpers'
@@ -412,6 +412,11 @@ export function GitContextMenu({
     )
   }, [branches, menu])
 
+  const revision = useMemo(
+    () => liveBranch ? createBranchRefResolver(branches)(liveBranch) : '',
+    [branches, liveBranch],
+  )
+
   const liveTag = useMemo(() => {
     if (!menu || menu.kind !== 'tag') return null
     return tags.find((tag) => tag.name === menu.tag.name) ?? menu.tag
@@ -532,7 +537,7 @@ export function GitContextMenu({
                     onClose(false)
                     onRequestMerge({
                       kind: 'branch',
-                      ref: liveBranch.name,
+                      ref: revision,
                       displayName: liveBranch.name,
                       shortHash: liveBranch.commitHash || undefined,
                     })
@@ -560,7 +565,7 @@ export function GitContextMenu({
                       onClose(false)
                       onRequestRebase({
                         kind: 'branch',
-                        ref: liveBranch.name,
+                        ref: revision,
                         displayName: liveBranch.name,
                         shortHash: liveBranch.commitHash || undefined,
                       })
@@ -585,7 +590,7 @@ export function GitContextMenu({
                     disabled={mutating}
                     onClick={() => {
                       onClose(false)
-                      onRequestCompareRefs(targetBranchLabel, liveBranch.name, 'three-dot')
+                      onRequestCompareRefs(targetBranchLabel, revision, 'three-dot')
                     }}
                     className={itemClass}
                   >
@@ -609,7 +614,7 @@ export function GitContextMenu({
                   onClick={() => {
                     onClose(false)
                     onRequestCreateBranch({
-                      startPoint: liveBranch.name,
+                      startPoint: revision,
                       startPointLabel: liveBranch.name,
                     })
                   }}
@@ -782,7 +787,7 @@ export function GitContextMenu({
                         onClose(false)
                         onRequestMerge({
                           kind: 'branch',
-                          ref: liveBranch.name,
+                          ref: revision,
                           displayName: liveBranch.name,
                           shortHash: liveBranch.commitHash || undefined,
                         })
@@ -815,7 +820,7 @@ export function GitContextMenu({
                           onClose(false)
                           onRequestRebase({
                             kind: 'branch',
-                            ref: liveBranch.name,
+                            ref: revision,
                             displayName: liveBranch.name,
                             shortHash: liveBranch.commitHash || undefined,
                           })
@@ -840,11 +845,7 @@ export function GitContextMenu({
                         disabled={mutating || (liveBranch.isCurrent && !isDetached)}
                         onClick={() => {
                           onClose(false)
-                          onRequestCompareRefs(
-                            targetBranchLabel,
-                            liveBranch.name,
-                            'three-dot',
-                          )
+                          onRequestCompareRefs(targetBranchLabel, revision, 'three-dot')
                         }}
                         className={itemClass}
                       >
@@ -868,7 +869,7 @@ export function GitContextMenu({
                       onClick={() => {
                         onClose(false)
                         onRequestCreateBranch({
-                          startPoint: liveBranch.name,
+                          startPoint: revision,
                           startPointLabel: liveBranch.name,
                         })
                       }}

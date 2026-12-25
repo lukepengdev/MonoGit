@@ -3,7 +3,24 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n'
 import { ThemeProvider } from '@/lib/theme'
-import { repoDiffFile, type FileDiff, type RepoStatus, type StatusFile } from '@/lib/tauri'
+import {
+  repoCommitDiffFile,
+  repoCompareDiffFile,
+  repoCompareSummary,
+  repoDiffFile,
+  repoFileLinesRange,
+  repoStashDiffFile,
+  type FileDiff,
+  type RepoStatus,
+  type StatusFile,
+} from '@/lib/tauri'
+import { useCommitFileDiffs } from '../useCommitFileDiffs'
+import { useCompareFileDiffs } from '../useCompareFileDiffs'
+import { useStashFileDiffs } from '../useStashFileDiffs'
+import { useWorkingTreeFileDiffs } from '../useWorkingTreeFileDiffs'
+import { CompareDedicatedReviewView } from '../CompareDedicatedReviewView'
+import { DiffViewerPane } from '../DiffViewerPane'
+import { StashDedicatedReviewView } from '../StashDedicatedReviewView'
 import {
   ChangesDedicatedReviewView,
   type ChangesDedicatedReviewViewProps,
@@ -14,6 +31,11 @@ vi.mock('@/lib/tauri', async () => {
   const actual = await vi.importActual<typeof import('@/lib/tauri')>('@/lib/tauri')
   return {
     ...actual,
+    repoCommitDiffFile: vi.fn(),
+    repoCompareDiffFile: vi.fn(),
+    repoCompareSummary: vi.fn(),
+    repoFileLinesRange: vi.fn(),
+    repoStashDiffFile: vi.fn(),
     repoDiffFile: vi.fn(async (_repoPath: string, path: string, staged: boolean, isUntracked: boolean) => ({
       path,
       origPath: null,
@@ -493,7 +515,7 @@ function makeStatus(overrides: Partial<RepoStatus> = {}): RepoStatus {
   }
 }
 
-describe('ChangesDedicatedReviewView', () => {
+describe('Dedicated review file loading', () => {
   let dom: MinimalDomHandle
   let container: HTMLDivElement
   let root: Root | null = null
@@ -514,6 +536,87 @@ describe('ChangesDedicatedReviewView', () => {
       })
     }
     dom.teardown()
+  })
+
+  it('limits concurrent diffs, deduplicates requests and isolates retries and stale responses', async () => {
+    let files!: ReturnType<typeof useCommitFileDiffs>
+    function Harness({ hash }: { hash: string }) {
+      files = useCommitFileDiffs('/repo', hash, true)
+      return null
+    }
+    const pending = new Map<string, (diff: FileDiff) => void>()
+    const request = vi.mocked(repoCommitDiffFile).mockImplementation(
+      (_repo, hash, path) => new Promise((resolve) => { pending.set(hash + path, resolve) }),
+    )
+    act(() => root!.render(<Harness hash="old" />))
+    act(() => {
+      files.ensureLoaded(['a', 'a', 'b', 'c', 'd'])
+      files.ensureLoaded(['a', 'd'])
+      files.retryFile('b')
+    })
+    expect(request.mock.calls.map((args) => args[2])).toEqual(['a', 'b', 'c'])
+    expect(files.diffs.get('d')?.status).toBe('loading')
+    await act(async () => pending.get('olda')!(makeDiff('a')))
+    expect(request).toHaveBeenLastCalledWith('/repo', 'old', 'd', true)
+    expect(files.diffs.get('a')?.status).toBe('ready')
+
+    act(() => root!.render(<Harness hash="new" />))
+    expect(files.diffs.size).toBe(0)
+    request.mockRejectedValueOnce(new Error('read failed'))
+    await act(async () => files.ensureLoaded(['b']))
+    expect(files.diffs.get('b')?.status).toBe('error')
+    await act(async () => pending.get('oldb')!(makeDiff('b')))
+    expect(files.diffs.get('b')?.status).toBe('error')
+    request.mockResolvedValueOnce(makeDiff('b'))
+    await act(async () => files.retryFile('b'))
+    expect(files.diffs.get('b')?.status).toBe('ready')
+  })
+
+  it('preserves rename sources and separate tracked and untracked stash keys', async () => {
+    let compare!: ReturnType<typeof useCompareFileDiffs>
+    let stash!: ReturnType<typeof useStashFileDiffs>
+    function Harness() {
+      compare = useCompareFileDiffs('/repo', 'base', 'head', 'two-dot', true, new Map([['a', 'old']]))
+      stash = useStashFileDiffs('/repo', 'hash', 'stash@{2}')
+      return null
+    }
+    vi.mocked(repoCompareDiffFile).mockResolvedValue(makeDiff('a'))
+    vi.mocked(repoStashDiffFile).mockResolvedValue(makeDiff('a'))
+    act(() => root!.render(<Harness />))
+    const file = { path: 'a', origPath: 'old', status: 'R', additions: 1, deletions: 1 }
+    await act(async () => {
+      compare.ensureLoaded(['a'])
+      stash.ensureLoaded([{ ...file, isUntracked: false }, { ...file, isUntracked: true }])
+    })
+    expect(repoCompareDiffFile).toHaveBeenCalledWith('/repo', 'base', 'head', 'a', 'two-dot', 'old', true)
+    expect(repoStashDiffFile).toHaveBeenCalledWith('/repo', 'stash@{2}', 'a', false, 'old', false)
+    expect(Array.from(stash.diffs.keys())).toEqual(['t:a', 'u:a'])
+  })
+
+  it('ignores in-flight and queued stash requests after the same object is renumbered', async () => {
+    let stash!: ReturnType<typeof useStashFileDiffs>
+    function Harness({ reference }: { reference: string }) {
+      stash = useStashFileDiffs('/repo', 'hash', reference)
+      return null
+    }
+    const files = ['a', 'b', 'c', 'd'].map((path) => ({
+      path, origPath: null, status: 'M', additions: 1, deletions: 1, isUntracked: false,
+    }))
+    let finish!: (diff: FileDiff) => void
+    const request = vi.mocked(repoStashDiffFile).mockClear()
+    request.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    request.mockImplementationOnce(() => new Promise(() => {}))
+    request.mockImplementationOnce(() => new Promise(() => {}))
+    act(() => root!.render(<Harness reference="stash@{0}" />))
+    act(() => stash.ensureLoaded(files))
+    act(() => root!.render(<Harness reference="stash@{1}" />))
+    const fresh = makeDiff('a')
+    request.mockResolvedValueOnce(fresh)
+    await act(async () => stash.ensureLoaded([files[0]]))
+    await act(async () => finish(makeDiff('a', { additions: 99 })))
+    expect(request).toHaveBeenLastCalledWith('/repo', 'stash@{1}', 'a', false, null, false)
+    expect(stash.diffs.get('t:a')).toEqual({ status: 'ready', diff: fresh })
+    expect(stash.diffs.has('t:d')).toBe(false)
   })
 
   function renderView(props: ChangesDedicatedReviewViewProps) {
@@ -572,6 +675,154 @@ describe('ChangesDedicatedReviewView', () => {
     })
   }
 
+  it('loads each visible working-tree file once when all-file review mounts', async () => {
+    const request = vi.mocked(repoDiffFile).mockClear()
+    const props = buildProps({ mode: 'all', seedDiff: null })
+    renderView(props)
+    await act(async () => { await Promise.resolve() })
+    renderView({ ...props, ignoreWhitespace: true })
+    await act(async () => { await Promise.resolve() })
+    expect(request.mock.calls.map((args) => [args[1], args[4]])).toEqual([
+      ['src/staged.ts', false], ['src/app.ts', false],
+      ['src/staged.ts', true], ['src/app.ts', true],
+    ])
+  })
+
+  it.each(['single', 'all', 'pane'] as const)('invalidates only stale expanded context in %s review', async (mode) => {
+    const active = makeStatusFile('a.txt')
+    const other = makeStatusFile('b.txt')
+    const diff = makeDiff(active.path)
+    const render = (file: StatusFile) => {
+      if (mode === 'pane') {
+        act(() => root!.render(
+          <ThemeProvider>
+            <I18nProvider>
+              <DiffViewerPane
+                repoPath="/repo" selectedFile={file} diff={diff} loading={false}
+                mutating={false} diffMode="unified" onDiffModeChange={vi.fn()}
+                onCopyPath={vi.fn()} onRevealPath={vi.fn()}
+              />
+            </I18nProvider>
+          </ThemeProvider>,
+        ))
+        return
+      }
+      renderView(buildProps({
+        mode,
+        status: makeStatus({ unstaged: mode === 'all' ? [file, other] : [file] }),
+        activeFileKey: changeFileKey(file),
+        seedDiff: { file, diff },
+      }))
+    }
+    if (mode === 'all') vi.mocked(repoDiffFile).mockResolvedValueOnce(makeDiff(other.path))
+    vi.mocked(repoFileLinesRange).mockImplementation(async (_repo, path) => ({
+      startLine: 3, endLine: 3, totalLines: 3, lines: [`original-${path}`],
+    }))
+    render(active)
+    await act(async () => { await Promise.resolve() })
+    const buttons = Array.from(container.querySelectorAll('button')).filter((button) =>
+      button.textContent?.includes('向下展开'),
+    )
+    for (const button of buttons) clickButton(button)
+    await act(async () => { await Promise.resolve() })
+    expect(container.textContent).toContain('original-a.txt')
+    render({ ...active, worktreeStamp: '200-64' })
+    expect(container.textContent).toContain('original-a.txt')
+    render({ ...active, indexOid: 'idx-2' })
+    expect(container.textContent).not.toContain('original-a.txt')
+    if (mode === 'all') expect(container.textContent).toContain('original-b.txt')
+  })
+
+  it('discards context from an old stash reference after renumbering', async () => {
+    const file = { path: 'stash.txt', origPath: null, status: 'M', additions: 1, deletions: 1, isUntracked: false }
+    vi.mocked(repoStashDiffFile).mockResolvedValue(makeDiff(file.path))
+    let finish!: (result: Awaited<ReturnType<typeof repoFileLinesRange>>) => void
+    vi.mocked(repoFileLinesRange).mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    const render = (index: number) => {
+      const entry = {
+        index, reference: `stash@{${index}}`, hash: 'same', shortHash: 'same',
+        branch: 'main', message: 'selected', createdAt: 100,
+      }
+      root!.render(
+        <ThemeProvider>
+          <I18nProvider>
+            <StashDedicatedReviewView
+              repoPath="/repo" entry={entry} stashes={[entry]} stashFiles={[file]}
+              loadingStashFiles={false} diffMode="unified" fileIndex={0} isVisible mutating={false}
+              onFileIndexChange={vi.fn()} onDiffModeChange={vi.fn()} onSelectStash={vi.fn()}
+              onClose={vi.fn()} onApply={vi.fn()} onPop={vi.fn()} onRequestCreateBranch={vi.fn()}
+              onRequestDrop={vi.fn()} onRequestRestoreFile={vi.fn()} onCopyPath={vi.fn()} onRevealPath={vi.fn()}
+            />
+          </I18nProvider>
+        </ThemeProvider>,
+      )
+    }
+    await act(async () => render(0))
+    clickButton(Array.from(container.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('向下展开'),
+    ))
+    await act(async () => render(1))
+    await act(async () => finish({ startLine: 3, endLine: 3, totalLines: 3, lines: ['other stash'] }))
+    expect(container.textContent).not.toContain('other stash')
+  })
+
+  it('ignores stale errors when a file leaves and re-enters the index unchanged', async () => {
+    let review!: ReturnType<typeof useWorkingTreeFileDiffs>
+    function Harness({ files }: { files: StatusFile[] }) {
+      review = useWorkingTreeFileDiffs('/repo', files)
+      return null
+    }
+    const file = makeStatusFile('a', { staged: true })
+    const fresh = makeDiff('a', { staged: true })
+    let fail!: (reason: Error) => void
+    const request = vi.mocked(repoDiffFile).mockClear()
+    request.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+    request.mockResolvedValueOnce(fresh)
+    act(() => root!.render(<Harness files={[file]} />))
+    act(() => {
+      review.ensureLoaded([file, file])
+      review.retryFile(file)
+    })
+    act(() => root!.render(<Harness files={[]} />))
+    act(() => root!.render(<Harness files={[file]} />))
+    await act(async () => review.ensureLoaded([file]))
+    await act(async () => fail(new Error('file was unstaged')))
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(review.diffs.get(changeFileKey(file))).toEqual({ status: 'ready', diff: fresh })
+  })
+
+  it('waits for the matching compare summary before requesting a renamed file', async () => {
+    vi.mocked(repoCompareSummary).mockImplementation(async (_repo, baseRef, headRef) => ({
+      baseRef, headRef, mode: 'two-dot' as const,
+      baseShortHash: '1234567', headShortHash: 'abcdef0',
+      mergeBaseHash: null, mergeBaseShortHash: null,
+      commits: [], commitsTruncated: false,
+      files: [{ path: 'a', origPath: headRef + '.old', status: 'R', additions: 1, deletions: 1 }],
+    }))
+    const request = vi.mocked(repoCompareDiffFile).mockClear().mockResolvedValue(makeDiff('a'))
+    const render = (headRef: string) => root!.render(
+      <ThemeProvider>
+        <I18nProvider>
+          <CompareDedicatedReviewView
+            repoPath="/repo" baseRef="base" headRef={headRef} mode="three-dot"
+            displayMode="single" branches={[]} currentBranchLabel="base"
+            isDetached={false} mutating={false} diffMode="unified"
+            ignoreWhitespace={false} wordWrap={false} isVisible
+            onRefsChange={vi.fn()} onDisplayModeChange={vi.fn()} onDiffModeChange={vi.fn()}
+            onIgnoreWhitespaceChange={vi.fn()} onWordWrapChange={vi.fn()} onClose={vi.fn()}
+            onInspectCommit={vi.fn()} onCopyPath={vi.fn()} onRevealPath={vi.fn()}
+          />
+        </I18nProvider>
+      </ThemeProvider>,
+    )
+    await act(async () => render('one'))
+    await act(async () => render('two'))
+    expect(request.mock.calls.map((args) => [args[2], args[5]])).toEqual([
+      ['one', 'one.old'],
+      ['two', 'two.old'],
+    ])
+  })
+
   it('renders header controls, switches scopes, closes on Escape, and toggles rail with Cmd+B', () => {
     const onScopeChange = vi.fn()
     const onClose = vi.fn()
@@ -606,6 +857,23 @@ describe('ChangesDedicatedReviewView', () => {
       dom.dispatchWindowKeyDown({ key: 'Escape' })
     })
     expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a lossy preview readable and allows staging only as a whole file', () => {
+    const file = makeStatusFile('legacy.txt')
+    const onStagePaths = vi.fn()
+    renderView(buildProps({
+      activeFileKey: changeFileKey(file),
+      status: makeStatus({ unstaged: [file] }),
+      seedDiff: { file, diff: makeDiff(file.path, { fileHeader: '' }) },
+      onStagePaths,
+    }))
+    const buttons = Array.from(container.querySelectorAll('button'))
+    const hunk = buttons.find((btn) => btn.textContent?.trim() === '暂存 Hunk')
+    expect(hunk).toBeDefined()
+    expect(getReactElementProps(hunk!).disabled).toBe(true)
+    clickButton(buttons.find((btn) => btn.textContent?.trim() === '暂存'))
+    expect(onStagePaths).toHaveBeenCalledWith([file.path])
   })
 
   it('triggers file, hunk, and conflict actions in single-file review mode', () => {

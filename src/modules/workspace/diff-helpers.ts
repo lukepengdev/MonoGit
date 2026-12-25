@@ -6,6 +6,7 @@ import {
   hunkPostOffset,
   type ContextGapControl,
   type ExpandedContextEntry,
+  type ExpandedContextLineItem,
 } from './diff-context-expand'
 
 export interface WordSegment {
@@ -70,7 +71,7 @@ const MAX_WORD_DIFF_CHARS = 500
 const MAX_WORD_DIFF_TOKENS = 160
 
 function tokenizeForWordDiff(text: string): string[] {
-  return text.match(/\s+|[A-Za-z0-9_]+|./g) ?? []
+  return text.match(/\s+|[A-Za-z0-9_]+|./gu) ?? []
 }
 
 function mergeSegments(tokens: readonly string[], matched: readonly boolean[]): WordSegment[] {
@@ -186,6 +187,33 @@ function consumeChangeBlocks(lines: readonly DiffLine[], startIndex: number): Pa
   return { deleteLines, addLines, nextIndex: idx }
 }
 
+/** index 是间隙之后的 Hunk 下标，末尾间隙取 hunks.length。 */
+function contextGapAt(
+  hunks: readonly DiffHunk[],
+  index: number,
+  entry: ExpandedContextEntry | null,
+) {
+  const previous = hunks[index - 1]
+  const next = hunks[index]
+  const rawStart = previous ? hunkGapStartAfter(previous) : 1
+  const rawEnd = next ? hunkGapEndBefore(next) : null
+  if (rawEnd !== null && rawStart > rawEnd) return null
+
+  let position: ContextGapControl['position'] = 'between'
+  if (!previous) position = 'top'
+  else if (!next) position = 'bottom'
+  const gapId = position === 'between' ? `between-${index}` : position
+  const segments = buildGapRenderSegments({
+    gapId,
+    position,
+    rawStart,
+    rawEnd,
+    newOffset: previous ? hunkPostOffset(previous) : 0,
+    entry,
+  })
+  return { gapId, ...segments }
+}
+
 /** 将结构化 FileDiff 展平为虚拟滚动统一视图行序列（含相邻删改行词级高亮与可选上下文展开）。 */
 export function buildUnifiedRows(
   diff: FileDiff,
@@ -198,22 +226,11 @@ export function buildUnifiedRows(
   const allowExpand = Boolean(options?.supportsContextExpand && diff.hunks.length > 0)
   const expandedEntry = options?.expandedContext ?? null
 
-  const pushGapUnified = (
-    gapId: string,
-    position: 'top' | 'between' | 'bottom',
-    rawStart: number,
-    rawEnd: number | null,
-    newOffset: number,
-  ) => {
-    const { prefixLines, control, suffixLines } = buildGapRenderSegments({
-      gapId,
-      position,
-      rawStart,
-      rawEnd,
-      newOffset,
-      entry: expandedEntry,
-    })
-    for (const item of prefixLines) {
+  const pushGap = (index: number) => {
+    const gap = contextGapAt(diff.hunks, index, expandedEntry)
+    if (!gap) return
+    const { gapId, prefixLines, control, suffixLines } = gap
+    const pushLine = (item: ExpandedContextLineItem) => {
       rows.push({
         type: 'line',
         key: `ctx-${gapId}-${item.oldLine}`,
@@ -226,6 +243,7 @@ export function buildUnifiedRows(
         isExpandedContext: true,
       })
     }
+    prefixLines.forEach(pushLine)
     if (control) {
       rows.push({
         type: 'context-expand',
@@ -233,44 +251,12 @@ export function buildUnifiedRows(
         gap: control,
       })
     }
-    for (const item of suffixLines) {
-      rows.push({
-        type: 'line',
-        key: `ctx-${gapId}-${item.oldLine}`,
-        hunkId: `ctx:${gapId}`,
-        lineIndex: -1,
-        kind: 'context',
-        oldLine: item.oldLine,
-        newLine: item.newLine,
-        content: item.content,
-        isExpandedContext: true,
-      })
-    }
+    suffixLines.forEach(pushLine)
   }
 
   for (let hunkIdx = 0; hunkIdx < diff.hunks.length; hunkIdx += 1) {
     const hunk = diff.hunks[hunkIdx]
-    if (allowExpand) {
-      if (hunkIdx === 0) {
-        const topEnd = hunkGapEndBefore(hunk)
-        if (topEnd >= 1) {
-          pushGapUnified('top', 'top', 1, topEnd, 0)
-        }
-      } else {
-        const prevHunk = diff.hunks[hunkIdx - 1]
-        const betweenStart = hunkGapStartAfter(prevHunk)
-        const betweenEnd = hunkGapEndBefore(hunk)
-        if (betweenStart <= betweenEnd) {
-          pushGapUnified(
-            `between-${hunkIdx}`,
-            'between',
-            betweenStart,
-            betweenEnd,
-            hunkPostOffset(prevHunk),
-          )
-        }
-      }
-    }
+    if (allowExpand) pushGap(hunkIdx)
 
     rows.push({
       type: 'hunk-header',
@@ -344,11 +330,7 @@ export function buildUnifiedRows(
     }
   }
 
-  if (allowExpand) {
-    const lastHunk = diff.hunks[diff.hunks.length - 1]
-    const bottomStart = hunkGapStartAfter(lastHunk)
-    pushGapUnified('bottom', 'bottom', bottomStart, null, hunkPostOffset(lastHunk))
-  }
+  if (allowExpand) pushGap(diff.hunks.length)
 
   return rows
 }
@@ -365,22 +347,11 @@ export function buildSplitRows(
   const allowExpand = Boolean(options?.supportsContextExpand && diff.hunks.length > 0)
   const expandedEntry = options?.expandedContext ?? null
 
-  const pushGapSplit = (
-    gapId: string,
-    position: 'top' | 'between' | 'bottom',
-    rawStart: number,
-    rawEnd: number | null,
-    newOffset: number,
-  ) => {
-    const { prefixLines, control, suffixLines } = buildGapRenderSegments({
-      gapId,
-      position,
-      rawStart,
-      rawEnd,
-      newOffset,
-      entry: expandedEntry,
-    })
-    for (const item of prefixLines) {
+  const pushGap = (index: number) => {
+    const gap = contextGapAt(diff.hunks, index, expandedEntry)
+    if (!gap) return
+    const { gapId, prefixLines, control, suffixLines } = gap
+    const pushLine = (item: ExpandedContextLineItem) => {
       rows.push({
         type: 'split-line',
         key: `ctx-${gapId}-${item.oldLine}`,
@@ -402,6 +373,7 @@ export function buildSplitRows(
         },
       })
     }
+    prefixLines.forEach(pushLine)
     if (control) {
       rows.push({
         type: 'context-expand',
@@ -409,53 +381,12 @@ export function buildSplitRows(
         gap: control,
       })
     }
-    for (const item of suffixLines) {
-      rows.push({
-        type: 'split-line',
-        key: `ctx-${gapId}-${item.oldLine}`,
-        hunkId: `ctx:${gapId}`,
-        isExpandedContext: true,
-        left: {
-          hunkId: `ctx:${gapId}`,
-          lineIndex: -1,
-          kind: 'context',
-          lineNumber: item.oldLine,
-          content: item.content,
-        },
-        right: {
-          hunkId: `ctx:${gapId}`,
-          lineIndex: -1,
-          kind: 'context',
-          lineNumber: item.newLine,
-          content: item.content,
-        },
-      })
-    }
+    suffixLines.forEach(pushLine)
   }
 
   for (let hunkIdx = 0; hunkIdx < diff.hunks.length; hunkIdx += 1) {
     const hunk = diff.hunks[hunkIdx]
-    if (allowExpand) {
-      if (hunkIdx === 0) {
-        const topEnd = hunkGapEndBefore(hunk)
-        if (topEnd >= 1) {
-          pushGapSplit('top', 'top', 1, topEnd, 0)
-        }
-      } else {
-        const prevHunk = diff.hunks[hunkIdx - 1]
-        const betweenStart = hunkGapStartAfter(prevHunk)
-        const betweenEnd = hunkGapEndBefore(hunk)
-        if (betweenStart <= betweenEnd) {
-          pushGapSplit(
-            `between-${hunkIdx}`,
-            'between',
-            betweenStart,
-            betweenEnd,
-            hunkPostOffset(prevHunk),
-          )
-        }
-      }
-    }
+    if (allowExpand) pushGap(hunkIdx)
 
     rows.push({
       type: 'hunk-header',
@@ -552,11 +483,7 @@ export function buildSplitRows(
     }
   }
 
-  if (allowExpand) {
-    const lastHunk = diff.hunks[diff.hunks.length - 1]
-    const bottomStart = hunkGapStartAfter(lastHunk)
-    pushGapSplit('bottom', 'bottom', bottomStart, null, hunkPostOffset(lastHunk))
-  }
+  if (allowExpand) pushGap(diff.hunks.length)
 
   return rows
 }
@@ -571,4 +498,108 @@ export function formatFileDir(filePath: string): { fileName: string; dirPath: st
     fileName: filePath.slice(slashIdx + 1),
     dirPath: filePath.slice(0, slashIdx),
   }
+}
+
+export interface SmartPathParts {
+  prefix: string
+  fileName: string
+  fullDisplay: string
+}
+
+function pushUniqueCandidate(list: string[], candidate: string): void {
+  if (!list.includes(candidate)) {
+    list.push(candidate)
+  }
+}
+
+/** 生成从完整路径到仅保留文件名的递减目录折叠候选列表。 */
+export function buildSmartPathCandidates(
+  filePath: string,
+  origPath?: string | null,
+): { candidates: string[]; fileName: string; fullDisplay: string } {
+  const candidates: string[] = []
+
+  if (origPath && origPath !== filePath) {
+    const orig = formatFileDir(origPath)
+    const next = formatFileDir(filePath)
+    const fullDisplay = `${origPath} → ${filePath}`
+    const fileName = next.fileName
+    const nextDirPrefix = next.dirPath ? `${next.dirPath}/` : ''
+    const nextParts = next.dirPath ? next.dirPath.split('/').filter(Boolean) : []
+
+    pushUniqueCandidate(candidates, `${origPath} → ${nextDirPrefix}`)
+    if (orig.dirPath && orig.dirPath === next.dirPath) {
+      pushUniqueCandidate(candidates, `${next.dirPath}/${orig.fileName} → `)
+    }
+    if (orig.dirPath) {
+      pushUniqueCandidate(candidates, `…/${orig.fileName} → ${nextDirPrefix}`)
+    }
+    pushUniqueCandidate(candidates, `${orig.fileName} → ${nextDirPrefix}`)
+    if (nextParts.length >= 3) {
+      pushUniqueCandidate(
+        candidates,
+        `${orig.fileName} → ${nextParts[0]}/…/${nextParts[nextParts.length - 1]}/`,
+      )
+    }
+    if (nextParts.length >= 2) {
+      pushUniqueCandidate(
+        candidates,
+        `${orig.fileName} → …/${nextParts[nextParts.length - 1]}/`,
+      )
+    }
+    if (nextParts.length >= 1) {
+      pushUniqueCandidate(candidates, `${orig.fileName} → …/`)
+    }
+    pushUniqueCandidate(candidates, `${orig.fileName} → `)
+    pushUniqueCandidate(candidates, '… → ')
+    pushUniqueCandidate(candidates, '')
+
+    return { candidates, fileName, fullDisplay }
+  }
+
+  const { fileName, dirPath } = formatFileDir(filePath)
+  const fullDisplay = filePath
+  if (!dirPath) {
+    return { candidates: [''], fileName, fullDisplay }
+  }
+
+  const parts = dirPath.split('/').filter(Boolean)
+  pushUniqueCandidate(candidates, `${dirPath}/`)
+  if (parts.length >= 3) {
+    for (let tail = parts.length - 2; tail >= 1; tail -= 1) {
+      pushUniqueCandidate(candidates, `${parts[0]}/…/${parts.slice(-tail).join('/')}/`)
+    }
+  }
+  if (parts.length >= 2) {
+    pushUniqueCandidate(candidates, `…/${parts[parts.length - 1]}/`)
+  }
+  pushUniqueCandidate(candidates, '…/')
+  pushUniqueCandidate(candidates, '')
+
+  return { candidates, fileName, fullDisplay }
+}
+
+/**
+ * 基于可用像素宽度挑选优先完整保留文件名的目录前缀；
+ * 若可用宽度尚未测量（<= 0），回退完整前缀以保持 SSR / 测试环境稳定。
+ */
+export function fitSmartPathParts(
+  filePath: string,
+  origPath: string | null | undefined,
+  availableWidthPx: number,
+  measureText: (text: string, isFileName: boolean) => number,
+): SmartPathParts {
+  const { candidates, fileName, fullDisplay } = buildSmartPathCandidates(filePath, origPath)
+  if (availableWidthPx <= 0) {
+    return { prefix: candidates[0] ?? '', fileName, fullDisplay }
+  }
+
+  const fileWidth = measureText(fileName, true)
+  for (const prefix of candidates) {
+    if (measureText(prefix, false) + fileWidth <= availableWidthPx) {
+      return { prefix, fileName, fullDisplay }
+    }
+  }
+
+  return { prefix: '', fileName, fullDisplay }
 }

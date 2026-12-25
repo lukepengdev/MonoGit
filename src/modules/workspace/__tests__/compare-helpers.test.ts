@@ -116,6 +116,15 @@ describe('compare-helpers', () => {
     expect(opts[4]?.label).toBe('0123456')
   })
 
+  it('keeps distinct local and remote refs with the same short name', () => {
+    const name = 'origin/topic'
+    const options = buildCompareRefOptions([
+      makeBranch({ name }),
+      makeBranch({ name, isRemote: true, remoteName: 'origin' }),
+    ])
+    expect(options.map((option) => option.value)).toEqual([name, 'refs/remotes/origin/topic'])
+  })
+
   it('isolates compare session cache keys by refs, mode, and -w flag', () => {
     const k1 = buildCompareSessionKey('/repo', 'main', 'feat', 'three-dot', false)
     const k2 = buildCompareSessionKey('/repo', 'main', 'feat', 'two-dot', false)

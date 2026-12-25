@@ -882,7 +882,7 @@ export function WorkingHunkHeaderRow({
   hunk,
   file,
   readOnly = false,
-  patchLocked = false,
+  patchLocked: lockedByOptions = false,
   mutating,
   borderTop = true,
   borderBottom = true,
@@ -895,6 +895,7 @@ export function WorkingHunkHeaderRow({
 }: WorkingHunkHeaderRowProps) {
   const { t } = useI18n()
   const isConflicted = !readOnly && !file.staged && file.status === 'U'
+  const patchLocked = lockedByOptions || Boolean(diff && !diff.isUntracked && !diff.fileHeader)
   const showLineActionBar =
     !readOnly &&
     !patchLocked &&

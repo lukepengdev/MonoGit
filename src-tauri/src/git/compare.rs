@@ -70,11 +70,20 @@ struct ResolvedComparePair {
     effective_mode: CompareMode,
 }
 
-fn short_hash_prefix(oid: &str) -> String {
-    oid.chars().take(7).collect()
-}
-
 impl GitService {
+    async fn resolve_short_hash(&self, repo_path: &Path, oid: &str) -> String {
+        self.run_git_raw_no_locks(
+            Some(repo_path),
+            &["rev-parse", "--short=7", oid],
+            GIT_PROBE_TIMEOUT,
+        )
+        .await
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .filter(|hash| !hash.is_empty())
+        .unwrap_or_else(|| oid.chars().take(7).collect())
+    }
+
     async fn resolve_commit_oid(
         &self,
         repo_path: &Path,
@@ -91,7 +100,8 @@ impl GitService {
             });
         }
 
-        let commit_spec = format!("{trimmed}^{{commit}}");
+        let revision = self.branch_revision(repo_path, trimmed).await?;
+        let commit_spec = format!("{revision}^{{commit}}");
         let oid_bytes = self
             .run_git_raw_no_locks(
                 Some(repo_path),
@@ -127,25 +137,7 @@ impl GitService {
             .to_string());
         }
 
-        let short_hash = match self
-            .run_git_raw_no_locks(
-                Some(repo_path),
-                &["rev-parse", "--short=7", oid.as_str()],
-                GIT_PROBE_TIMEOUT,
-            )
-            .await
-        {
-            Ok(bytes) => {
-                let s = String::from_utf8_lossy(&bytes).trim().to_string();
-                if s.is_empty() {
-                    short_hash_prefix(&oid)
-                } else {
-                    s
-                }
-            }
-            Err(_) => short_hash_prefix(&oid),
-        };
-
+        let short_hash = self.resolve_short_hash(repo_path, &oid).await;
         Ok((oid, short_hash))
     }
 
@@ -176,24 +168,7 @@ impl GitService {
             {
                 let mb_oid = String::from_utf8_lossy(&mb_bytes).trim().to_string();
                 if !mb_oid.is_empty() {
-                    let mb_short = match self
-                        .run_git_raw_no_locks(
-                            Some(repo_path),
-                            &["rev-parse", "--short=7", mb_oid.as_str()],
-                            GIT_PROBE_TIMEOUT,
-                        )
-                        .await
-                    {
-                        Ok(bytes) => {
-                            let s = String::from_utf8_lossy(&bytes).trim().to_string();
-                            if s.is_empty() {
-                                short_hash_prefix(&mb_oid)
-                            } else {
-                                s
-                            }
-                        }
-                        Err(_) => short_hash_prefix(&mb_oid),
-                    };
+                    let mb_short = self.resolve_short_hash(repo_path, &mb_oid).await;
 
                     return Ok(ResolvedComparePair {
                         base_ref: cleaned_base,
@@ -331,20 +306,18 @@ impl GitService {
         ignore_whitespace: bool,
     ) -> Result<FileDiff, String> {
         self.ensure_repo_dir(repo_path)?;
-        let cleaned_path = file_path.trim();
-        self.resolve_safe_repo_subpath(repo_path, cleaned_path)?;
-        let cleaned_orig = if let Some(orig) = orig_path.map(str::trim).filter(|s| !s.is_empty()) {
+        self.resolve_safe_repo_subpath(repo_path, file_path)?;
+        let orig_path = orig_path.filter(|s| !s.is_empty() && *s != file_path);
+        if let Some(orig) = orig_path {
             self.resolve_safe_repo_subpath(repo_path, orig)?;
-            Some(orig)
-        } else {
-            None
-        };
+        }
 
         let pair = self
             .resolve_compare_pair(repo_path, base_ref, head_ref, mode)
             .await?;
 
         let mut args = vec![
+            "--literal-pathspecs",
             "diff",
             "--no-ext-diff",
             "--no-color",
@@ -357,18 +330,14 @@ impl GitService {
         args.push(pair.left_oid.as_str());
         args.push(pair.head_oid.as_str());
         args.push("--");
-        if let Some(orig) = cleaned_orig {
-            if orig != cleaned_path {
-                args.push(orig);
-            }
-        }
-        args.push(cleaned_path);
+        args.extend(orig_path);
+        args.push(file_path);
 
         let raw_bytes = self
             .run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT)
             .await?;
         let raw_text = String::from_utf8_lossy(&raw_bytes);
-        Ok(parse_unified_diff(&raw_text, cleaned_path, false))
+        Ok(parse_unified_diff(&raw_text, file_path, false))
     }
 }
 
@@ -443,6 +412,37 @@ mod tests {
         assert_eq!(CompareMode::parse("two-dot"), Some(CompareMode::TwoDot));
         assert_eq!(CompareMode::parse(".."), Some(CompareMode::TwoDot));
         assert_eq!(CompareMode::parse("invalid"), None);
+    }
+
+    #[tokio::test]
+    async fn commit_and_compare_diffs_use_literal_filenames() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(dir.path().join("a.txt"), "first\n").unwrap();
+        let base = git_commit(dir.path(), "initial");
+        std::fs::write(dir.path().join("[a].txt"), "selected\n").unwrap();
+        std::fs::write(dir.path().join("a.txt"), "second\n").unwrap();
+        let head = git_commit(dir.path(), "change both");
+
+        let commit = git
+            .commit_diff_file(dir.path(), &head, "[a].txt")
+            .await
+            .unwrap();
+        let compare = git
+            .compare_diff_file(
+                dir.path(),
+                &base,
+                &head,
+                CompareMode::TwoDot,
+                "[a].txt",
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        for diff in [commit, compare] {
+            assert_eq!((diff.additions, diff.deletions), (1, 0));
+        }
     }
 
     #[tokio::test]

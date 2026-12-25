@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -181,6 +181,22 @@ pub struct RepoOrderItem {
     pub group_id: Option<String>,
     pub sort_order: i64,
     pub pinned_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBatchImportItem {
+    pub root_path: String,
+    pub name: String,
+    pub head_label: String,
+    pub group_id: Option<String>,
+    pub group_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchImportDbResult {
+    pub imported_repos: Vec<RepoRecord>,
+    pub created_groups: Vec<RepoGroupRecord>,
+    pub skipped_existing_count: usize,
 }
 
 fn map_repo_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoRecord> {
@@ -767,6 +783,146 @@ impl Database {
         tx.commit()?;
         Ok(())
     }
+
+    pub fn repo_import_batch(
+        &self,
+        items: &[ResolvedBatchImportItem],
+    ) -> Result<BatchImportDbResult, DbError> {
+        if items.is_empty() {
+            return Ok(BatchImportDbResult::default());
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let now = now_unix_millis();
+
+        let mut group_map: HashMap<String, String> = {
+            let mut stmt = tx.prepare("SELECT id, name FROM repo_groups")?;
+            let rows = stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                Ok((id, name))
+            })?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (id, name) = row?;
+                map.insert(name.to_lowercase(), id);
+            }
+            map
+        };
+
+        let mut next_group_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM repo_groups",
+            [],
+            |row| row.get(0),
+        )?;
+
+        let mut existing_paths: HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT path FROM repositories")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut set = HashSet::new();
+            for row in rows {
+                set.insert(row?);
+            }
+            set
+        };
+
+        let mut imported_repos = Vec::new();
+        let mut created_groups = Vec::new();
+        let mut skipped_existing_count = 0usize;
+
+        for item in items {
+            let trimmed_path = item.root_path.trim();
+            if trimmed_path.is_empty() {
+                continue;
+            }
+            if existing_paths.contains(trimmed_path) {
+                skipped_existing_count += 1;
+                continue;
+            }
+
+            let explicit_gid = item
+                .group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_group_id: Option<String> = if let Some(gid) = explicit_gid {
+                ensure_group_exists(&tx, self.locale(), gid)?;
+                Some(gid.to_string())
+            } else if let Some(gname) = item
+                .group_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let key = gname.to_lowercase();
+                if let Some(existing_gid) = group_map.get(&key) {
+                    Some(existing_gid.clone())
+                } else {
+                    let new_gid = Uuid::new_v4().to_string();
+                    tx.execute(
+                        "INSERT INTO repo_groups (id, name, sort_order, collapsed, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+                        params![new_gid, gname, next_group_order, now],
+                    )?;
+                    let created_group = tx.query_row(
+                        "SELECT id, name, sort_order, collapsed, created_at, updated_at
+                         FROM repo_groups
+                         WHERE id = ?1",
+                        params![new_gid],
+                        map_repo_group_row,
+                    )?;
+                    next_group_order += 1;
+                    group_map.insert(key, created_group.id.clone());
+                    created_groups.push(created_group);
+                    Some(new_gid)
+                }
+            } else {
+                None
+            };
+
+            let trimmed_name = item.name.trim();
+            let effective_name = if trimmed_name.is_empty() {
+                trimmed_path
+            } else {
+                trimmed_name
+            };
+            let effective_head = item.head_label.trim();
+            let sort_order = next_group_append_order(&tx, target_group_id.as_deref())?;
+            let new_repo_id = Uuid::new_v4().to_string();
+
+            tx.execute(
+                "INSERT INTO repositories (id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)",
+                params![
+                    new_repo_id,
+                    trimmed_path,
+                    effective_name,
+                    effective_head,
+                    target_group_id,
+                    sort_order,
+                    now
+                ],
+            )?;
+
+            let inserted = tx.query_row(
+                "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
+                 FROM repositories
+                 WHERE id = ?1",
+                params![new_repo_id],
+                map_repo_row,
+            )?;
+            existing_paths.insert(trimmed_path.to_string());
+            imported_repos.push(inserted);
+        }
+
+        tx.commit()?;
+        Ok(BatchImportDbResult {
+            imported_repos,
+            created_groups,
+            skipped_existing_count,
+        })
+    }
 }
 
 fn ensure_group_exists(conn: &Connection, locale: AppLocale, id: &str) -> Result<(), DbError> {
@@ -1136,5 +1292,94 @@ mod tests {
         assert_eq!(db.repo_find_id_by_path("   ").unwrap(), None);
 
         assert!(db.repo_upsert("   ", "blank", "main").is_err());
+    }
+
+    #[test]
+    fn repo_import_batch_creates_and_reuses_groups_and_skips_existing_safely() {
+        let db = Database::open_in_memory().unwrap();
+
+        let existing_group = db.repo_group_create("Work").unwrap();
+        let existing_repo = db
+            .repo_upsert_in_group("/repos/existing", "existing", "main", Some(&existing_group.id))
+            .unwrap();
+        let pinned_existing = db.repo_set_pinned(&existing_repo.id, true).unwrap();
+
+        let res = db
+            .repo_import_batch(&[
+                // Existing repo must be skipped without altering pinned_at/group/name
+                ResolvedBatchImportItem {
+                    root_path: "/repos/existing".to_string(),
+                    name: "renamed-ignored".to_string(),
+                    head_label: "other".to_string(),
+                    group_id: None,
+                    group_name: Some("Other".to_string()),
+                },
+                // Case-insensitive match to existing "Work" group
+                ResolvedBatchImportItem {
+                    root_path: "/repos/app-a".to_string(),
+                    name: "app-a".to_string(),
+                    head_label: "main".to_string(),
+                    group_id: None,
+                    group_name: Some("work".to_string()),
+                },
+                // Creates new group "Client / iOS" once and reuses it for app-c
+                ResolvedBatchImportItem {
+                    root_path: "/repos/app-b".to_string(),
+                    name: "app-b".to_string(),
+                    head_label: "develop".to_string(),
+                    group_id: None,
+                    group_name: Some("Client / iOS".to_string()),
+                },
+                ResolvedBatchImportItem {
+                    root_path: "/repos/app-c".to_string(),
+                    name: "app-c".to_string(),
+                    head_label: "main".to_string(),
+                    group_id: None,
+                    group_name: Some("client / ios".to_string()),
+                },
+                // Duplicate inside same batch skipped
+                ResolvedBatchImportItem {
+                    root_path: "/repos/app-b".to_string(),
+                    name: "app-b-dup".to_string(),
+                    head_label: "main".to_string(),
+                    group_id: None,
+                    group_name: None,
+                },
+                // Ungrouped
+                ResolvedBatchImportItem {
+                    root_path: "/repos/app-d".to_string(),
+                    name: "app-d".to_string(),
+                    head_label: "main".to_string(),
+                    group_id: None,
+                    group_name: None,
+                },
+            ])
+            .unwrap();
+
+        assert_eq!(res.skipped_existing_count, 2);
+        assert_eq!(res.created_groups.len(), 1);
+        assert_eq!(res.created_groups[0].name, "Client / iOS");
+        assert_eq!(res.imported_repos.len(), 4);
+
+        let all_groups = db.repo_group_list().unwrap();
+        assert_eq!(all_groups.len(), 2);
+
+        let all_repos = db.repo_list().unwrap();
+        assert_eq!(all_repos.len(), 5);
+        let kept = all_repos.iter().find(|r| r.id == pinned_existing.id).unwrap();
+        assert_eq!(kept.name, "existing");
+        assert!(kept.pinned_at.is_some());
+        assert_eq!(kept.group_id.as_deref(), Some(existing_group.id.as_str()));
+
+        let app_a = all_repos.iter().find(|r| r.path == "/repos/app-a").unwrap();
+        assert_eq!(app_a.group_id.as_deref(), Some(existing_group.id.as_str()));
+
+        let app_b = all_repos.iter().find(|r| r.path == "/repos/app-b").unwrap();
+        let app_c = all_repos.iter().find(|r| r.path == "/repos/app-c").unwrap();
+        assert_eq!(app_b.group_id, Some(res.created_groups[0].id.clone()));
+        assert_eq!(app_c.group_id, Some(res.created_groups[0].id.clone()));
+
+        let app_d = all_repos.iter().find(|r| r.path == "/repos/app-d").unwrap();
+        assert_eq!(app_d.group_id, None);
     }
 }

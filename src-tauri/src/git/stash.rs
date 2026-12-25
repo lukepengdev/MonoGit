@@ -52,14 +52,12 @@ pub struct StashApplyResult {
 
 /// 严格校验储藏引用格式（如 `stash@{0}`），防止注入非法参数。
 pub fn validate_stash_ref(reference: &str) -> bool {
-    let trimmed = reference.trim();
-    let Some(inner) = trimmed
-        .strip_prefix("stash@{")
-        .and_then(|s| s.strip_suffix('}'))
-    else {
-        return false;
-    };
-    !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit())
+    stash_index_digits(reference).is_some()
+}
+
+fn stash_index_digits(reference: &str) -> Option<&str> {
+    let digits = reference.trim().strip_prefix("stash@{")?.strip_suffix('}')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
 }
 
 fn parse_stash_subject(raw_subject: &str) -> (String, String) {
@@ -91,25 +89,20 @@ pub fn parse_stash_list(raw: &str) -> Vec<StashEntry> {
             continue;
         }
 
-        let fields: Vec<&str> = record.split('\x1f').collect();
+        let fields: Vec<&str> = record.splitn(5, '\x1f').collect();
         if fields.len() < 5 {
             continue;
         }
 
         let reference = fields[0].trim().to_string();
-        if !validate_stash_ref(&reference) {
+        let Some(digits) = stash_index_digits(&reference) else {
             continue;
-        }
-        let index = reference
-            .strip_prefix("stash@{")
-            .and_then(|s| s.strip_suffix('}'))
-            .and_then(|n| n.parse::<u32>().ok())
-            .unwrap_or(0);
+        };
+        let index = digits.parse().unwrap_or(0);
         let hash = fields[1].trim().to_string();
         let short_hash = fields[2].trim().to_string();
         let created_at = fields[3].trim().parse::<i64>().unwrap_or(0);
-        let raw_subject = fields[4..].join("\x1f");
-        let (branch, message) = parse_stash_subject(&raw_subject);
+        let (branch, message) = parse_stash_subject(fields[4]);
 
         entries.push(StashEntry {
             index,

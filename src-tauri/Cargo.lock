@@ -2098,10 +2098,11 @@ dependencies = [
 
 [[package]]
 name = "monogit"
-version = "0.1.0"
+version = "0.4.1"
 dependencies = [
  "notify",
  "notify-debouncer-mini",
+ "plist",
  "rusqlite",
  "serde",
  "serde_json",

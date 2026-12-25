@@ -51,7 +51,12 @@ import {
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
-import type { InProgressOpKind, RepoStatus, StatusFile } from '@/lib/tauri'
+import type {
+  InProgressOpKind,
+  RepoStatus,
+  StashPushMode,
+  StatusFile,
+} from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import {
   buildDefaultInProgressCommitMessage,
@@ -67,13 +72,13 @@ import {
 } from './rebase-helpers'
 import {
   changeFileKey,
-  resolveChangeFileStats,
   sumStatusStats,
   type ChangesReviewDisplayMode,
 } from './changes-review-helpers'
 import {
   CHANGES_STATUS_FILTERS,
   collectStashablePaths,
+  computeChangesStagedLayout,
   computeRangeSelection,
   countChangesStatusFilters,
   filterStatusFiles,
@@ -83,6 +88,7 @@ import {
   type ChangesStatusFilter,
   type ChangesViewMode,
 } from './changes-tree-helpers'
+import type { DiscardFilesScope } from './DiscardConfirmDialog'
 import { formatFileDir } from './diff-helpers'
 import { resolveWorkingImageSources } from './image-helpers'
 import { useCanvasBackground } from './image-preview'
@@ -113,9 +119,13 @@ export interface ChangesListPaneProps {
   onRefresh: () => void
   onStagePaths: (paths: string[]) => void
   onUnstagePaths: (paths: string[]) => void
-  onRequestDiscardFile: (file: StatusFile) => void
-  onRequestDiscardFiles?: (files: StatusFile[], label?: string) => void
+  onRequestDiscardFiles?: (
+    files: StatusFile[],
+    label?: string,
+    scope?: DiscardFilesScope,
+  ) => void
   onRequestStashPaths?: (paths: string[]) => void
+  onRequestCreateStash?: (defaultMode?: StashPushMode) => void
   viewMode?: ChangesViewMode
   onViewModeChange?: (mode: ChangesViewMode) => void
   initialDraft?: string
@@ -193,9 +203,9 @@ export function ChangesListPane({
   onRefresh,
   onStagePaths,
   onUnstagePaths,
-  onRequestDiscardFile,
   onRequestDiscardFiles,
   onRequestStashPaths,
+  onRequestCreateStash,
   viewMode: controlledViewMode,
   onViewModeChange,
   initialDraft = '',
@@ -224,6 +234,8 @@ export function ChangesListPane({
   const commitTextareaRef = useRef<HTMLTextAreaElement>(null)
   const commitMenuTriggerRef = useRef<HTMLButtonElement>(null)
   const commitMenuPanelRef = useRef<HTMLDivElement>(null)
+  const unstagedMenuTriggerRef = useRef<HTMLButtonElement>(null)
+  const unstagedMenuPanelRef = useRef<HTMLDivElement>(null)
   const filterMenuTriggerRef = useRef<HTMLButtonElement>(null)
   const filterMenuPanelRef = useRef<HTMLDivElement>(null)
 
@@ -240,6 +252,7 @@ export function ChangesListPane({
   const [amendMode, setAmendMode] = useState(false)
   const [noVerify, setNoVerify] = useState(false)
   const [commitMenuOpen, setCommitMenuOpen] = useState(false)
+  const [unstagedMenuOpen, setUnstagedMenuOpen] = useState(false)
   const draftBeforeAmendRef = useRef('')
   const handledDraftSeqRef = useRef(0)
   const prevRepoPathRef = useRef(repoPath)
@@ -276,6 +289,13 @@ export function ChangesListPane({
     }
   }, [])
 
+  const closeUnstagedMenu = useCallback((restoreFocus: boolean) => {
+    setUnstagedMenuOpen(false)
+    if (restoreFocus) {
+      unstagedMenuTriggerRef.current?.focus()
+    }
+  }, [])
+
   const closeFilterMenu = useCallback((restoreFocus: boolean) => {
     setFilterMenuOpen(false)
     if (restoreFocus) {
@@ -292,7 +312,19 @@ export function ChangesListPane({
     preferredSide: 'bottom',
     sideOffset: 6,
     preferredWidth: 256,
-    estimatedHeight: 204,
+    estimatedHeight: 280,
+  })
+
+  const unstagedMenuPosition = useFloatingPopover({
+    open: unstagedMenuOpen,
+    onClose: closeUnstagedMenu,
+    triggerRef: unstagedMenuTriggerRef,
+    panelRef: unstagedMenuPanelRef,
+    align: 'end',
+    preferredSide: 'bottom',
+    sideOffset: 6,
+    preferredWidth: 224,
+    estimatedHeight: 136,
   })
 
   const filterMenuPosition = useFloatingPopover({
@@ -314,6 +346,7 @@ export function ChangesListPane({
       setAmendMode(false)
       setNoVerify(false)
       setCommitMenuOpen(false)
+      setUnstagedMenuOpen(false)
       setFilterMenuOpen(false)
       setSearchQuery('')
       setStatusFilter('all')
@@ -555,6 +588,45 @@ export function ChangesListPane({
   const isMultiSelectActive = selectedFilesList.length >= 2
 
   useEffect(() => {
+    if (!unstagedMenuOpen) return
+    const timer = window.setTimeout(() => {
+      const first = unstagedMenuPanelRef.current?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled])',
+      )
+      first?.focus()
+    }, 0)
+
+    const handleMenuKeyDown = (event: globalThis.KeyboardEvent) => {
+      const panel = unstagedMenuPanelRef.current
+      if (!panel) return
+      const items = Array.from(
+        panel.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'),
+      )
+      if (items.length === 0) return
+      const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
+      if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        items[(currentIdx + 1) % items.length]?.focus()
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault()
+        items[(currentIdx - 1 + items.length) % items.length]?.focus()
+      } else if (event.key === 'Home') {
+        event.preventDefault()
+        items[0]?.focus()
+      } else if (event.key === 'End') {
+        event.preventDefault()
+        items[items.length - 1]?.focus()
+      }
+    }
+
+    window.addEventListener('keydown', handleMenuKeyDown)
+    return () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('keydown', handleMenuKeyDown)
+    }
+  }, [unstagedMenuOpen])
+
+  useEffect(() => {
     if (selectedKeys.size === 0) return
     const handleEscape = (event: globalThis.KeyboardEvent) => {
       if (
@@ -562,7 +634,8 @@ export function ChangesListPane({
         event.isComposing ||
         hasOpenDialog() ||
         filterMenuOpen ||
-        commitMenuOpen
+        commitMenuOpen ||
+        unstagedMenuOpen
       ) {
         return
       }
@@ -574,7 +647,25 @@ export function ChangesListPane({
     }
     window.addEventListener('keydown', handleEscape)
     return () => window.removeEventListener('keydown', handleEscape)
-  }, [commitMenuOpen, filterMenuOpen, selectedKeys.size])
+  }, [commitMenuOpen, filterMenuOpen, selectedKeys.size, unstagedMenuOpen])
+
+  const allUnstagedDiscardableFiles = useMemo(() => {
+    const source = isFilterActive ? filteredFiles.unstaged : unstaged
+    const { trackedPaths, untrackedPaths } = partitionDiscardFiles(source)
+    const allowed = new Set([...trackedPaths, ...untrackedPaths])
+    return source.filter((file) => !file.staged && allowed.has(file.path))
+  }, [filteredFiles.unstaged, isFilterActive, unstaged])
+
+  const allWorkspaceDiscardableFiles = useMemo(() => {
+    const combined = [...staged, ...unstaged]
+    return combined.filter((file) => file.status !== 'U')
+  }, [staged, unstaged])
+
+  useEffect(() => {
+    if (unstagedMenuOpen && filteredFiles.unstaged.length === 0) {
+      setUnstagedMenuOpen(false)
+    }
+  }, [filteredFiles.unstaged.length, unstagedMenuOpen])
 
   const batchUnstagedPaths = useMemo(
     () =>
@@ -597,16 +688,29 @@ export function ChangesListPane({
     return selectedFilesList.filter((file) => !file.staged && allowedSet.has(file.path))
   }, [selectedFilesList])
 
+  const stagedLayout = useMemo(
+    () => computeChangesStagedLayout(flatRows, stagedCollapsed),
+    [flatRows, stagedCollapsed],
+  )
+
   const virtualizer = useVirtualizer({
     count: flatRows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: (index) => (flatRows[index]?.type === 'dir' ? 28 : 32),
+    estimateSize: stagedLayout.getRowHeight,
     overscan: 12,
   })
 
   useEffect(() => {
     virtualizer.measure()
-  }, [collapsedDirs, flatRows.length, viewMode, virtualizer])
+  }, [
+    collapsedDirs,
+    flatRows.length,
+    stagedCollapsed,
+    stagedLayout.stagedRowCount,
+    unstagedCollapsed,
+    viewMode,
+    virtualizer,
+  ])
 
   const updateDraftMessage = useCallback(
     (nextText: string, markUserEdited = true) => {
@@ -630,30 +734,22 @@ export function ChangesListPane({
 
   const handleCommitSubmit = async () => {
     if (!canCommit) return
-    if (amendMode && onAmendCommit) {
-      const ok = noVerify
-        ? await onAmendCommit(commitMessage, { noVerify: true })
-        : await onAmendCommit(commitMessage)
-      if (ok) {
-        setAmendMode(false)
-        setNoVerify(false)
-        draftBeforeAmendRef.current = ''
-        userEditedDraftRef.current = false
-        setCommitMessage('')
-        onCommitDraftChange?.(repoPath, '')
-      }
-      return
-    }
+    const amend = amendMode && onAmendCommit
+    const submit = amend || onCommit
     const ok = noVerify
-      ? await onCommit(commitMessage, { noVerify: true })
-      : await onCommit(commitMessage)
-    if (ok) {
-      userEditedDraftRef.current = false
-      setCommitMessage('')
-      setNoVerify(false)
-      if (!isMerging) {
-        onCommitDraftChange?.(repoPath, '')
-      }
+      ? await submit(commitMessage, { noVerify: true })
+      : await submit(commitMessage)
+    if (!ok || prevRepoPathRef.current !== repoPath) return
+
+    if (amend) {
+      setAmendMode(false)
+      draftBeforeAmendRef.current = ''
+    }
+    userEditedDraftRef.current = false
+    setCommitMessage('')
+    setNoVerify(false)
+    if (amend || !isMerging) {
+      onCommitDraftChange?.(repoPath, '')
     }
   }
 
@@ -680,7 +776,7 @@ export function ChangesListPane({
   const hasPatchMenuItems = Boolean(
     onCopyAllDiff || onExportWorkspacePatch || onOpenApplyPatch,
   )
-  const showCommitActionsMenu = !inProgressOp
+  const showCommitActionsMenu = !inProgressOp || (totalCount > 0 && Boolean(onOpenReview))
 
   const handleTextareaKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (shortcuts.matches('commitStaged', event)) {
@@ -706,7 +802,7 @@ export function ChangesListPane({
     typeof document !== 'undefined'
       ? createPortal(
           <AnimatePresence>
-            {commitMenuOpen && commitMenuPosition && (
+            {commitMenuOpen && (
               <motion.div
                 ref={commitMenuPanelRef}
                 role="menu"
@@ -721,16 +817,45 @@ export function ChangesListPane({
                 }
                 style={{
                   position: 'fixed',
-                  top: `${commitMenuPosition.top}px`,
-                  left: `${commitMenuPosition.left}px`,
-                  width: `${commitMenuPosition.width}px`,
-                  maxWidth: `${commitMenuPosition.maxWidth}px`,
-                  maxHeight: `${commitMenuPosition.maxHeight}px`,
-                  transformOrigin: commitMenuPosition.transformOrigin,
+                  top: `${commitMenuPosition?.top ?? 0}px`,
+                  left: `${commitMenuPosition?.left ?? 0}px`,
+                  width: `${commitMenuPosition?.width ?? 256}px`,
+                  maxWidth: commitMenuPosition
+                    ? `${commitMenuPosition.maxWidth}px`
+                    : undefined,
+                  maxHeight: commitMenuPosition
+                    ? `${commitMenuPosition.maxHeight}px`
+                    : undefined,
+                  transformOrigin: commitMenuPosition?.transformOrigin ?? '100% 0%',
+                  visibility: commitMenuPosition ? 'visible' : 'hidden',
                 }}
                 className="z-[75] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
               >
-                {headCommit && hasHeadCommitMenuItems && (
+                {totalCount > 0 && onOpenReview && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        closeCommitMenu(false)
+                        onOpenReview('all')
+                      }}
+                      className={menuItemClass}
+                    >
+                      <Maximize2
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('workspace.changes.reviewAllTooltip')}</span>
+                    </button>
+                    {!inProgressOp && (
+                      <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    )}
+                  </>
+                )}
+
+                {!inProgressOp && headCommit && hasHeadCommitMenuItems && (
                   <>
                     <div className="mb-1 space-y-0.5 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
                       <div className="flex items-center justify-between gap-2">
@@ -830,38 +955,40 @@ export function ChangesListPane({
                   </>
                 )}
 
-                <button
-                  type="button"
-                  role="menuitemcheckbox"
-                  aria-checked={noVerify}
-                  disabled={committing}
-                  onClick={() => {
-                    setNoVerify((prev) => !prev)
-                    closeCommitMenu(false)
-                  }}
-                  className={cn(menuItemClass, 'justify-between')}
-                >
-                  <span className="flex min-w-0 items-center gap-2">
-                    <ShieldAlert
-                      aria-hidden="true"
-                      className={cn(
-                        'h-3.5 w-3.5 shrink-0',
-                        noVerify ? 'text-[var(--warning)]' : 'text-[var(--text-tertiary)]',
-                      )}
-                      strokeWidth={1.65}
-                    />
-                    <span className="truncate">{t('commitOptions.noVerifyToggle')}</span>
-                  </span>
-                  {noVerify && (
-                    <Check
-                      aria-hidden="true"
-                      className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]"
-                      strokeWidth={1.75}
-                    />
-                  )}
-                </button>
+                {!inProgressOp && (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={noVerify}
+                    disabled={committing}
+                    onClick={() => {
+                      setNoVerify((prev) => !prev)
+                      closeCommitMenu(false)
+                    }}
+                    className={cn(menuItemClass, 'justify-between')}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <ShieldAlert
+                        aria-hidden="true"
+                        className={cn(
+                          'h-3.5 w-3.5 shrink-0',
+                          noVerify ? 'text-[var(--warning)]' : 'text-[var(--text-tertiary)]',
+                        )}
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">{t('commitOptions.noVerifyToggle')}</span>
+                    </span>
+                    {noVerify && (
+                      <Check
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]"
+                        strokeWidth={1.75}
+                      />
+                    )}
+                  </button>
+                )}
 
-                {hasPatchMenuItems && (
+                {!inProgressOp && hasPatchMenuItems && (
                   <>
                     <div className="my-1 border-t border-[var(--border-subtle)]" />
                     {onCopyAllDiff && (
@@ -924,7 +1051,7 @@ export function ChangesListPane({
                   </>
                 )}
 
-                {onOpenRepoConfig && (
+                {!inProgressOp && onOpenRepoConfig && (
                   <>
                     <div className="my-1 border-t border-[var(--border-subtle)]" />
                     <button
@@ -942,6 +1069,215 @@ export function ChangesListPane({
                         strokeWidth={1.65}
                       />
                       <span className="truncate">{t('repoConfig.openAction')}</span>
+                    </button>
+                  </>
+                )}
+
+                {!inProgressOp &&
+                  onRequestDiscardFiles &&
+                  (allUnstagedDiscardableFiles.length > 0 ||
+                    (staged.length > 0 && allWorkspaceDiscardableFiles.length > 0)) && (
+                    <>
+                      <div className="my-1 border-t border-[var(--border-subtle)]" />
+                      {allUnstagedDiscardableFiles.length > 0 && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={mutating || committing}
+                          onClick={() => {
+                            closeCommitMenu(false)
+                            onRequestDiscardFiles(
+                              allUnstagedDiscardableFiles,
+                              isFilterActive
+                                ? t('workspace.changes.filteredScopeLabel')
+                                : undefined,
+                              'all-unstaged',
+                            )
+                          }}
+                          className={cn(
+                            menuItemClass,
+                            'text-[var(--danger)] hover:bg-[var(--danger-soft)]',
+                          )}
+                        >
+                          <RotateCcw
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {isFilterActive
+                              ? t('workspace.changes.discardFilteredUnstagedAction', {
+                                  count: allUnstagedDiscardableFiles.length,
+                                })
+                              : t('workspace.changes.discardAllUnstagedAction', {
+                                  count: allUnstagedDiscardableFiles.length,
+                                })}
+                          </span>
+                        </button>
+                      )}
+                      {staged.length > 0 && allWorkspaceDiscardableFiles.length > 0 && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={mutating || committing || unresolvedCount > 0}
+                          onClick={() => {
+                            closeCommitMenu(false)
+                            onRequestDiscardFiles(
+                              allWorkspaceDiscardableFiles,
+                              undefined,
+                              'all-workspace',
+                            )
+                          }}
+                          className={cn(
+                            menuItemClass,
+                            'text-[var(--danger)] hover:bg-[var(--danger-soft)]',
+                          )}
+                        >
+                          <RotateCcw
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">
+                            {t('workspace.changes.discardAllWorkspaceAction')}
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  )}
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body,
+        )
+      : null
+
+  const unstagedMenuStagePaths = (isFilterActive ? filteredFiles.unstaged : unstaged)
+    .filter((file) => !file.staged && file.status !== 'U')
+    .map((file) => file.path)
+  const unstagedMenuStashPaths = collectStashablePaths(
+    isFilterActive ? filteredFiles.unstaged : unstaged,
+  )
+
+  const unstagedGroupPopover =
+    typeof document !== 'undefined'
+      ? createPortal(
+          <AnimatePresence>
+            {unstagedMenuOpen && (
+              <motion.div
+                ref={unstagedMenuPanelRef}
+                role="menu"
+                aria-label={t('workspace.changes.unstagedGroupMenuAria')}
+                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+                animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+                transition={
+                  reducedMotion
+                    ? motionTransitions.reduced
+                    : motionTransitions.springSnappy
+                }
+                style={{
+                  position: 'fixed',
+                  top: `${unstagedMenuPosition?.top ?? 0}px`,
+                  left: `${unstagedMenuPosition?.left ?? 0}px`,
+                  width: `${unstagedMenuPosition?.width ?? 224}px`,
+                  maxWidth: unstagedMenuPosition
+                    ? `${unstagedMenuPosition.maxWidth}px`
+                    : undefined,
+                  maxHeight: unstagedMenuPosition
+                    ? `${unstagedMenuPosition.maxHeight}px`
+                    : undefined,
+                  transformOrigin: unstagedMenuPosition?.transformOrigin ?? '100% 0%',
+                  visibility: unstagedMenuPosition ? 'visible' : 'hidden',
+                }}
+                className="z-[75] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={mutating || unstagedMenuStagePaths.length === 0}
+                  onClick={() => {
+                    closeUnstagedMenu(false)
+                    if (isFilterActive) {
+                      if (unstagedMenuStagePaths.length > 0) {
+                        onStagePaths(unstagedMenuStagePaths)
+                      }
+                    } else {
+                      onStagePaths([])
+                    }
+                  }}
+                  className={menuItemClass}
+                >
+                  <Plus
+                    aria-hidden="true"
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                    strokeWidth={1.65}
+                  />
+                  <span className="truncate">{t('workspace.changes.stageAll')}</span>
+                </button>
+
+                {(onRequestCreateStash || onRequestStashPaths) && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={mutating || unstagedMenuStashPaths.length === 0}
+                    onClick={() => {
+                      closeUnstagedMenu(false)
+                      if (!isFilterActive && onRequestCreateStash) {
+                        onRequestCreateStash(staged.length > 0 ? 'keep-index' : 'all')
+                      } else if (onRequestStashPaths && unstagedMenuStashPaths.length > 0) {
+                        onRequestStashPaths(unstagedMenuStashPaths)
+                      }
+                    }}
+                    className={menuItemClass}
+                  >
+                    <Archive
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                    <span className="truncate">
+                      {t('workspace.changes.stashUnstagedAction')}
+                    </span>
+                  </button>
+                )}
+
+                {onRequestDiscardFiles && allUnstagedDiscardableFiles.length > 0 && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={mutating || committing}
+                      onClick={() => {
+                        closeUnstagedMenu(false)
+                        onRequestDiscardFiles(
+                          allUnstagedDiscardableFiles,
+                          isFilterActive
+                            ? t('workspace.changes.filteredScopeLabel')
+                            : undefined,
+                          'all-unstaged',
+                        )
+                      }}
+                      className={cn(
+                        menuItemClass,
+                        'text-[var(--danger)] hover:bg-[var(--danger-soft)]',
+                      )}
+                    >
+                      <RotateCcw
+                        aria-hidden="true"
+                        className="h-3.5 w-3.5 shrink-0"
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">
+                        {isFilterActive
+                          ? t('workspace.changes.discardFilteredUnstagedAction', {
+                              count: allUnstagedDiscardableFiles.length,
+                            })
+                          : t('workspace.changes.discardAllUnstagedAction', {
+                              count: allUnstagedDiscardableFiles.length,
+                            })}
+                      </span>
                     </button>
                   </>
                 )}
@@ -1027,24 +1363,33 @@ export function ChangesListPane({
 
   return (
     <section className="flex h-[280px] max-h-[48%] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:h-auto md:max-h-none md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">
-      {/* 头部（44px 与右侧 Diff 文件头水平齐平，内联增删行统计释放纵向空间） */}
-      <div className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="type-compact-medium truncate text-[var(--text-primary)]">
+      {/* 头部（44px 精简内联：短标题 + 总计数 + 总增删，右侧仅储藏/更多/刷新） */}
+      <div className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="type-compact-medium shrink-0 text-[var(--text-primary)]">
             {t('workspace.changes.title')}
           </span>
           {totalCount > 0 && (
-            <CapsuleBadge variant="subtle" mono>
+            <CapsuleBadge variant="subtle" mono className="shrink-0">
               {isFilterActive ? `${filteredTotalCount}/${totalCount}` : totalCount}
             </CapsuleBadge>
           )}
           {totalCount > 0 && (totalStats.additions > 0 || totalStats.deletions > 0) && (() => {
-            const statsLabel = t('workspace.changes.lineStatsAria', totalStats)
+            const hasBothGroups = staged.length > 0 && unstaged.length > 0
+            const statsLabel = hasBothGroups
+              ? t('workspace.changes.lineStatsBreakdownAria', {
+                  ...totalStats,
+                  stagedAdditions: stagedStats.additions,
+                  stagedDeletions: stagedStats.deletions,
+                  unstagedAdditions: unstagedStats.additions,
+                  unstagedDeletions: unstagedStats.deletions,
+                })
+              : t('workspace.changes.lineStatsAria', totalStats)
             return (
               <span
                 title={statsLabel}
                 aria-label={statsLabel}
-                className="type-meta-mono inline-flex min-w-0 shrink-0 items-center gap-1.5 tabular-nums"
+                className="type-meta-mono inline-flex shrink-0 items-center gap-1 tabular-nums"
               >
                 <span className="text-[var(--success)]">+{totalStats.additions}</span>
                 <span className="text-[var(--danger)]">−{totalStats.deletions}</span>
@@ -1053,20 +1398,7 @@ export function ChangesListPane({
           })()}
         </div>
 
-        <div className="flex items-center gap-1">
-          {totalCount > 0 && onOpenReview && (
-            <Tooltip content={t('workspace.changes.reviewAllTooltip')} side="bottom">
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                aria-label={t('workspace.changes.reviewAllAction')}
-                onClick={() => onOpenReview('all')}
-                className="h-7 w-7"
-              >
-                <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.65} />
-              </Button>
-            </Tooltip>
-          )}
+        <div className="flex shrink-0 items-center gap-0.5">
           {imageCount > 0 && (
             <Tooltip content={t('workspace.gallery.toggle')} side="bottom">
               <button
@@ -1418,7 +1750,7 @@ export function ChangesListPane({
       {/* 虚拟滚动变更列表 */}
       <div
         ref={scrollRef}
-        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 py-2"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2.5 py-2.5"
       >
         {loading && !status ? (
           <div className="flex h-full items-center justify-center p-4">
@@ -1453,6 +1785,14 @@ export function ChangesListPane({
             className="relative w-full"
             style={{ height: `${virtualizer.getTotalSize()}px` }}
           >
+            {stagedLayout.stagedRowCount > 0 && (
+              <div
+                aria-hidden="true"
+                data-staged-card="true"
+                style={{ top: 0, height: `${stagedLayout.stagedCardHeight}px` }}
+                className="pointer-events-none absolute inset-x-0 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)]"
+              />
+            )}
             {virtualizer.getVirtualItems().map((vItem) => {
               const row = flatRows[vItem.index]
               if (!row) return null
@@ -1476,6 +1816,13 @@ export function ChangesListPane({
                     (isStagedGroup
                       ? filteredStagedPaths.length === 0
                       : filteredStageableUnstagedPaths.length === 0))
+                const groupStatsTitle =
+                  row.additions > 0 || row.deletions > 0
+                    ? t('workspace.changes.lineStatsAria', {
+                        additions: row.additions,
+                        deletions: row.deletions,
+                      })
+                    : undefined
 
                 return (
                   <div
@@ -1483,70 +1830,132 @@ export function ChangesListPane({
                     style={{
                       position: 'absolute',
                       top: 0,
-                      left: 0,
-                      width: '100%',
+                      left: isStagedGroup ? '1px' : 0,
+                      width: isStagedGroup ? 'calc(100% - 2px)' : '100%',
                       height: `${vItem.size}px`,
                       transform: `translateY(${vItem.start}px)`,
                     }}
-                    className="flex items-center justify-between gap-1 px-1.5"
+                    className={cn(
+                      'z-[1] flex items-center justify-between gap-1',
+                      isStagedGroup
+                        ? cn(
+                            'px-2.5',
+                            !row.collapsed && 'border-b border-[var(--border-subtle)]',
+                          )
+                        : cn(
+                            'px-1.5',
+                            stagedLayout.stagedRowCount > 0 && 'pt-3',
+                          ),
+                    )}
                   >
                     <button
                       type="button"
+                      title={groupStatsTitle}
                       onClick={() =>
                         isStagedGroup
                           ? setStagedCollapsed((prev) => !prev)
                           : setUnstagedCollapsed((prev) => !prev)
                       }
-                      className="focus-ring inline-flex min-w-0 items-center gap-1 rounded-[var(--radius-xs)] px-1 py-0.5 text-left text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                      className="focus-ring inline-flex min-w-0 items-center gap-1.5 rounded-[var(--radius-xs)] px-1 py-0.5 text-left text-[var(--text-primary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] cursor-pointer"
                     >
                       {row.collapsed ? (
-                        <ChevronRight className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
                       ) : (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
                       )}
-                      <span className="type-compact-medium truncate">
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          'h-1.5 w-1.5 shrink-0 rounded-full',
+                          isStagedGroup ? 'bg-[var(--success)]' : 'bg-[var(--warning)]',
+                        )}
+                      />
+                      <span className="type-compact-medium truncate font-semibold text-[var(--text-primary)]">
                         {isStagedGroup
                           ? t('workspace.changes.stagedGroup')
                           : t('workspace.changes.unstagedGroup')}
                       </span>
-                      <span className="type-meta-mono text-[var(--text-tertiary)]">
+                      <span
+                        className={cn(
+                          'type-meta-mono rounded-[var(--radius-pill)] px-1.5 py-0.25 tabular-nums',
+                          isStagedGroup
+                            ? 'bg-[var(--success-soft)] text-[var(--success)]'
+                            : 'bg-[var(--surface-raised)] text-[var(--text-secondary)]',
+                        )}
+                      >
                         {row.count}
                       </span>
-                      {row.showGroupStats && (
-                        <span className="type-meta-mono ml-1 flex shrink-0 items-center gap-1 tabular-nums">
-                          <span className="text-[var(--success)]">+{row.additions}</span>
-                          <span className="text-[var(--danger)]">−{row.deletions}</span>
-                        </span>
-                      )}
                     </button>
 
-                    <button
-                      type="button"
-                      disabled={bulkDisabled}
-                      onClick={() => {
-                        if (isStagedGroup) {
-                          if (isFilterActive) {
-                            if (filteredStagedPaths.length > 0) {
-                              onUnstagePaths(filteredStagedPaths)
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <button
+                        type="button"
+                        disabled={bulkDisabled}
+                        onClick={() => {
+                          if (isStagedGroup) {
+                            if (isFilterActive) {
+                              if (filteredStagedPaths.length > 0) {
+                                onUnstagePaths(filteredStagedPaths)
+                              }
+                            } else {
+                              onUnstagePaths([])
+                            }
+                          } else if (isFilterActive) {
+                            if (filteredStageableUnstagedPaths.length > 0) {
+                              onStagePaths(filteredStageableUnstagedPaths)
                             }
                           } else {
-                            onUnstagePaths([])
+                            onStagePaths([])
                           }
-                        } else if (isFilterActive) {
-                          if (filteredStageableUnstagedPaths.length > 0) {
-                            onStagePaths(filteredStageableUnstagedPaths)
-                          }
-                        } else {
-                          onStagePaths([])
-                        }
-                      }}
-                      className="type-meta focus-ring shrink-0 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
-                    >
-                      {bulkLabel}
-                    </button>
+                        }}
+                        className="type-meta focus-ring shrink-0 rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+                      >
+                        {bulkLabel}
+                      </button>
+
+                      {!isStagedGroup && (
+                        <Tooltip
+                          content={t('workspace.changes.unstagedGroupMenuAria')}
+                          side="bottom"
+                        >
+                          <button
+                            ref={unstagedMenuTriggerRef}
+                            type="button"
+                            aria-haspopup="menu"
+                            aria-expanded={unstagedMenuOpen}
+                            aria-label={t('workspace.changes.unstagedGroupMenuAria')}
+                            onClick={() => setUnstagedMenuOpen((prev) => !prev)}
+                            className={cn(
+                              'focus-ring inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                              unstagedMenuOpen && 'bg-[var(--selected)] text-[var(--text-primary)]',
+                            )}
+                          >
+                            <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
+                          </button>
+                        </Tooltip>
+                      )}
+                    </div>
                   </div>
                 )
               }
+
+              const inStagedCard =
+                !stagedCollapsed &&
+                vItem.index > 0 &&
+                vItem.index < stagedLayout.stagedRowCount
+              const isFirstStagedItem = inStagedCard && vItem.index === 1
+              const isLastStagedItem =
+                inStagedCard && vItem.index === stagedLayout.stagedRowCount - 1
+              const stagedCardEdgeClass = inStagedCard
+                ? cn(
+                    'px-1.5',
+                    isFirstStagedItem && 'pt-1',
+                    isLastStagedItem && 'pb-1',
+                  )
+                : undefined
+              const rowActionBtnBg = inStagedCard
+                ? 'bg-[var(--bg)] border border-[var(--border-subtle)]'
+                : 'bg-[var(--surface)] border border-[var(--border-subtle)]'
 
               if (row.type === 'dir') {
                 const dirKey = `${row.group}:${row.dirPath}`
@@ -1555,30 +1964,22 @@ export function ChangesListPane({
                 const dirStagePaths = row.files
                   .filter((file) => !file.staged && file.status !== 'U')
                   .map((file) => file.path)
-                const dirStashPaths = collectStashablePaths(row.files)
-                const dirDiscardPartition = partitionDiscardFiles(row.files)
-                const dirDiscardAllowed = new Set([
-                  ...dirDiscardPartition.trackedPaths,
-                  ...dirDiscardPartition.untrackedPaths,
-                ])
-                const dirDiscardableFiles = row.files.filter(
-                  (file) => !file.staged && dirDiscardAllowed.has(file.path),
-                )
-                const unstagedBtnCount =
-                  (onRequestStashPaths && dirStashPaths.length > 0 ? 1 : 0) +
-                  (onRequestDiscardFiles && dirDiscardableFiles.length > 0 ? 1 : 0) +
-                  (dirStagePaths.length > 0 ? 1 : 0)
-                const stagedBtnCount =
-                  1 + (onRequestStashPaths && dirStashPaths.length > 0 ? 1 : 0)
-                const hoverBtnCount = isStagedDir ? stagedBtnCount : unstagedBtnCount
+                const dirPrimaryVisible = isStagedDir || dirStagePaths.length > 0
+                const dirHoverBtnCount =
+                  (dirPrimaryVisible ? 1 : 0) + (onOpenDirMenu ? 1 : 0)
                 const hoverPadClass =
-                  hoverBtnCount >= 3
-                    ? 'group-hover:pr-20 group-focus-within:pr-20'
-                    : hoverBtnCount === 2
-                      ? 'group-hover:pr-14 group-focus-within:pr-14'
-                      : hoverBtnCount === 1
-                        ? 'group-hover:pr-8 group-focus-within:pr-8'
-                        : ''
+                  dirHoverBtnCount >= 2
+                    ? 'group-hover:pr-14 group-focus-within:pr-14'
+                    : dirHoverBtnCount === 1
+                      ? 'group-hover:pr-8 group-focus-within:pr-8'
+                      : ''
+                const dirStatsTitle =
+                  row.additions > 0 || row.deletions > 0
+                    ? `${row.displayName} · ${t('workspace.changes.lineStatsAria', {
+                        additions: row.additions,
+                        deletions: row.deletions,
+                      })}`
+                    : row.displayName
 
                 return (
                   <div
@@ -1591,26 +1992,45 @@ export function ChangesListPane({
                       height: `${vItem.size}px`,
                       transform: `translateY(${vItem.start}px)`,
                     }}
-                    className="group relative flex items-center"
+                    className={cn('group relative z-[1] flex items-center', stagedCardEdgeClass)}
                   >
-                    <button
-                      type="button"
-                      aria-haspopup={onOpenDirMenu ? 'menu' : undefined}
-                      onClick={() =>
-                        setCollapsedDirs((prev) => {
-                          const next = new Set(prev)
-                          if (next.has(dirKey)) {
-                            next.delete(dirKey)
-                          } else {
-                            next.add(dirKey)
+                    <div className="relative flex w-full items-center">
+                      <button
+                        type="button"
+                        title={dirStatsTitle}
+                        aria-haspopup={onOpenDirMenu ? 'menu' : undefined}
+                        onClick={() =>
+                          setCollapsedDirs((prev) => {
+                            const next = new Set(prev)
+                            if (next.has(dirKey)) {
+                              next.delete(dirKey)
+                            } else {
+                              next.add(dirKey)
+                            }
+                            return next
+                          })
+                        }
+                        onKeyDown={(event) => {
+                          if (event.shiftKey && event.key === 'F10' && onOpenDirMenu) {
+                            event.preventDefault()
+                            const rect = event.currentTarget.getBoundingClientRect()
+                            onOpenDirMenu(
+                              {
+                                group: row.group,
+                                dirPath: row.dirPath,
+                                displayName: row.displayName,
+                                files: row.files,
+                              },
+                              rect.left + Math.min(rect.width * 0.5, 160),
+                              rect.bottom + 4,
+                              event.currentTarget,
+                            )
                           }
-                          return next
-                        })
-                      }
-                      onKeyDown={(event) => {
-                        if (event.shiftKey && event.key === 'F10' && onOpenDirMenu) {
+                        }}
+                        onContextMenu={(event) => {
+                          if (!onOpenDirMenu) return
                           event.preventDefault()
-                          const rect = event.currentTarget.getBoundingClientRect()
+                          event.stopPropagation()
                           onOpenDirMenu(
                             {
                               group: row.group,
@@ -1618,73 +2038,33 @@ export function ChangesListPane({
                               displayName: row.displayName,
                               files: row.files,
                             },
-                            rect.left + Math.min(rect.width * 0.5, 160),
-                            rect.bottom + 4,
+                            event.clientX,
+                            event.clientY,
                             event.currentTarget,
                           )
-                        }
-                      }}
-                      onContextMenu={(event) => {
-                        if (!onOpenDirMenu) return
-                        event.preventDefault()
-                        event.stopPropagation()
-                        onOpenDirMenu(
-                          {
-                            group: row.group,
-                            dirPath: row.dirPath,
-                            displayName: row.displayName,
-                            files: row.files,
-                          },
-                          event.clientX,
-                          event.clientY,
-                          event.currentTarget,
-                        )
-                      }}
-                      style={{ paddingLeft: `${8 + row.depth * 14}px` }}
-                      className={cn(
-                        'focus-ring flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] pr-2 text-left text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
-                        hoverPadClass,
-                      )}
-                    >
-                      {row.collapsed ? (
-                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-quaternary)]" strokeWidth={1.75} />
-                      ) : (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-quaternary)]" strokeWidth={1.75} />
-                      )}
-                      <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
-                      <span className="type-meta-mono min-w-0 flex-1 truncate text-[var(--text-secondary)]">
-                        {row.displayName}
-                      </span>
-                      <span className="type-meta-mono flex shrink-0 items-center gap-1 tabular-nums text-[var(--text-quaternary)] group-hover:hidden group-focus-within:hidden">
-                        <span>{row.fileCount}</span>
-                        {(row.additions > 0 || row.deletions > 0) && (
-                          <>
-                            <span className="text-[var(--success)]">+{row.additions}</span>
-                            <span className="text-[var(--danger)]">−{row.deletions}</span>
-                          </>
+                        }}
+                        style={{ paddingLeft: `${8 + row.depth * 14}px` }}
+                        className={cn(
+                          'focus-ring flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] pr-2 text-left text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                          hoverPadClass,
                         )}
-                      </span>
-                    </button>
+                      >
+                        {row.collapsed ? (
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-quaternary)]" strokeWidth={1.75} />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-quaternary)]" strokeWidth={1.75} />
+                        )}
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                        <span className="type-meta-mono min-w-0 flex-1 truncate text-[var(--text-secondary)]">
+                          {row.displayName}
+                        </span>
+                        <span className="type-meta-mono shrink-0 tabular-nums text-[var(--text-quaternary)] group-hover:hidden group-focus-within:hidden">
+                          {row.fileCount}
+                        </span>
+                      </button>
 
-                    <div className="pointer-events-none absolute right-1.5 flex items-center gap-0.5 opacity-0 transition-[opacity] duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
-                      {isStagedDir ? (
-                        <>
-                          {onRequestStashPaths && dirStashPaths.length > 0 && (
-                            <Tooltip content={t('workspace.changes.dir.stash')} side="top">
-                              <button
-                                type="button"
-                                disabled={mutating}
-                                onClick={(event) => {
-                                  event.stopPropagation()
-                                  onRequestStashPaths(dirStashPaths)
-                                }}
-                                aria-label={t('workspace.changes.dir.stash')}
-                                className="focus-ring inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
-                              >
-                                <Archive className="h-3 w-3" strokeWidth={1.75} />
-                              </button>
-                            </Tooltip>
-                          )}
+                      <div className="pointer-events-none absolute right-1.5 flex items-center gap-0.5 opacity-0 transition-[opacity] duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+                        {isStagedDir ? (
                           <Tooltip content={t('workspace.changes.dir.unstage')} side="top">
                             <button
                               type="button"
@@ -1694,47 +2074,16 @@ export function ChangesListPane({
                                 onUnstagePaths(dirPaths)
                               }}
                               aria-label={t('workspace.changes.dir.unstage')}
-                              className="focus-ring inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                              className={cn(
+                                'focus-ring inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40',
+                                rowActionBtnBg,
+                              )}
                             >
                               <Minus className="h-3 w-3" strokeWidth={1.75} />
                             </button>
                           </Tooltip>
-                        </>
-                      ) : (
-                        <>
-                          {onRequestStashPaths && dirStashPaths.length > 0 && (
-                            <Tooltip content={t('workspace.changes.dir.stash')} side="top">
-                              <button
-                                type="button"
-                                disabled={mutating}
-                                onClick={(event) => {
-                                  event.stopPropagation()
-                                  onRequestStashPaths(dirStashPaths)
-                                }}
-                                aria-label={t('workspace.changes.dir.stash')}
-                                className="focus-ring inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
-                              >
-                                <Archive className="h-3 w-3" strokeWidth={1.75} />
-                              </button>
-                            </Tooltip>
-                          )}
-                          {onRequestDiscardFiles && dirDiscardableFiles.length > 0 && (
-                            <Tooltip content={t('workspace.changes.dir.discard')} side="top">
-                              <button
-                                type="button"
-                                disabled={mutating}
-                                onClick={(event) => {
-                                  event.stopPropagation()
-                                  onRequestDiscardFiles(dirDiscardableFiles, row.displayName)
-                                }}
-                                aria-label={t('workspace.changes.dir.discard')}
-                                className="focus-ring inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:opacity-40"
-                              >
-                                <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
-                              </button>
-                            </Tooltip>
-                          )}
-                          {dirStagePaths.length > 0 && (
+                        ) : (
+                          dirStagePaths.length > 0 && (
                             <Tooltip content={t('workspace.changes.dir.stage')} side="top">
                               <button
                                 type="button"
@@ -1744,14 +2093,47 @@ export function ChangesListPane({
                                   onStagePaths(dirStagePaths)
                                 }}
                                 aria-label={t('workspace.changes.dir.stage')}
-                                className="focus-ring inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                                className={cn(
+                                  'focus-ring inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40',
+                                  rowActionBtnBg,
+                                )}
                               >
                                 <Plus className="h-3 w-3" strokeWidth={1.75} />
                               </button>
                             </Tooltip>
-                          )}
-                        </>
-                      )}
+                          )
+                        )}
+                        {onOpenDirMenu && (
+                          <Tooltip content={t('workspace.changes.dir.moreActions')} side="top">
+                            <button
+                              type="button"
+                              aria-haspopup="menu"
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                const rect = event.currentTarget.getBoundingClientRect()
+                                onOpenDirMenu(
+                                  {
+                                    group: row.group,
+                                    dirPath: row.dirPath,
+                                    displayName: row.displayName,
+                                    files: row.files,
+                                  },
+                                  rect.right,
+                                  rect.bottom + 4,
+                                  event.currentTarget,
+                                )
+                              }}
+                              aria-label={t('workspace.changes.dir.moreActions')}
+                              className={cn(
+                                'focus-ring inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                                rowActionBtnBg,
+                              )}
+                            >
+                              <MoreHorizontal className="h-3 w-3" strokeWidth={1.75} />
+                            </button>
+                          </Tooltip>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )
@@ -1765,7 +2147,10 @@ export function ChangesListPane({
               const statusColor =
                 STATUS_BADGE_CLASSES[file.status] ?? 'text-[var(--text-tertiary)]'
               const imageSources = resolveWorkingImageSources(file)
-              const fileStats = resolveChangeFileStats(file)
+              const fileStatsTitle =
+                (file.additions ?? 0) > 0 || (file.deletions ?? 0) > 0
+                  ? `${file.path} · +${file.additions ?? 0} −${file.deletions ?? 0}`
+                  : file.path
 
               return (
                 <div
@@ -1778,210 +2163,168 @@ export function ChangesListPane({
                     height: `${vItem.size}px`,
                     transform: `translateY(${vItem.start}px)`,
                   }}
-                  className="group relative flex items-center"
+                  className={cn('group relative z-[1] flex items-center', stagedCardEdgeClass)}
                 >
-                  <button
-                    type="button"
-                    aria-haspopup={onOpenFileMenu ? 'menu' : undefined}
-                    onClick={(event) => {
-                      if (event.metaKey || event.ctrlKey) {
-                        setSelectedKeys((prev) => {
-                          const next = new Set(prev)
-                          if (next.has(fileKey)) {
-                            next.delete(fileKey)
-                          } else {
-                            if (next.size === 0 && selectedFile) {
-                              const currentKey = changeFileKey(selectedFile)
-                              if (allFilesByKey.has(currentKey)) {
-                                next.add(currentKey)
+                  <div className="relative flex w-full items-center">
+                    <button
+                      type="button"
+                      title={fileStatsTitle}
+                      aria-haspopup={onOpenFileMenu ? 'menu' : undefined}
+                      onClick={(event) => {
+                        if (event.metaKey || event.ctrlKey) {
+                          setSelectedKeys((prev) => {
+                            const next = new Set(prev)
+                            if (next.has(fileKey)) {
+                              next.delete(fileKey)
+                            } else {
+                              if (next.size === 0 && selectedFile) {
+                                const currentKey = changeFileKey(selectedFile)
+                                if (allFilesByKey.has(currentKey)) {
+                                  next.add(currentKey)
+                                }
                               }
+                              next.add(fileKey)
                             }
-                            next.add(fileKey)
+                            return next
+                          })
+                          setAnchorKey(fileKey)
+                          onSelectFile(file)
+                          return
+                        }
+
+                        if (event.shiftKey) {
+                          setSelectedKeys((prev) => {
+                            const seed =
+                              prev.size === 0 && selectedFile
+                                ? new Set([changeFileKey(selectedFile)])
+                                : prev
+                            return computeRangeSelection(
+                              orderedVisibleFileKeys,
+                              anchorKey ?? (selectedFile ? changeFileKey(selectedFile) : null),
+                              fileKey,
+                              seed,
+                            )
+                          })
+                          if (!anchorKey) {
+                            setAnchorKey(fileKey)
                           }
-                          return next
-                        })
+                          onSelectFile(file)
+                          return
+                        }
+
+                        if (selectedKeys.size > 0) {
+                          setSelectedKeys(new Set())
+                        }
                         setAnchorKey(fileKey)
                         onSelectFile(file)
-                        return
-                      }
-
-                      if (event.shiftKey) {
-                        setSelectedKeys((prev) => {
-                          const seed =
-                            prev.size === 0 && selectedFile
-                              ? new Set([changeFileKey(selectedFile)])
-                              : prev
-                          return computeRangeSelection(
-                            orderedVisibleFileKeys,
-                            anchorKey ?? (selectedFile ? changeFileKey(selectedFile) : null),
-                            fileKey,
-                            seed,
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.shiftKey && event.key === 'F10' && onOpenFileMenu) {
+                          event.preventDefault()
+                          const rect = event.currentTarget.getBoundingClientRect()
+                          const contextBatch =
+                            isMultiSelectActive && selectedKeys.has(fileKey)
+                              ? selectedFilesList
+                              : undefined
+                          onOpenFileMenu(
+                            file,
+                            rect.left + Math.min(rect.width * 0.5, 160),
+                            rect.bottom + 4,
+                            event.currentTarget,
+                            contextBatch,
                           )
-                        })
-                        if (!anchorKey) {
-                          setAnchorKey(fileKey)
                         }
-                        onSelectFile(file)
-                        return
-                      }
-
-                      if (selectedKeys.size > 0) {
-                        setSelectedKeys(new Set())
-                      }
-                      setAnchorKey(fileKey)
-                      onSelectFile(file)
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.shiftKey && event.key === 'F10' && onOpenFileMenu) {
+                      }}
+                      onContextMenu={(event) => {
+                        if (!onOpenFileMenu) return
                         event.preventDefault()
-                        const rect = event.currentTarget.getBoundingClientRect()
+                        event.stopPropagation()
                         const contextBatch =
                           isMultiSelectActive && selectedKeys.has(fileKey)
                             ? selectedFilesList
                             : undefined
                         onOpenFileMenu(
                           file,
-                          rect.left + Math.min(rect.width * 0.5, 160),
-                          rect.bottom + 4,
+                          event.clientX,
+                          event.clientY,
                           event.currentTarget,
                           contextBatch,
                         )
-                      }
-                    }}
-                    onContextMenu={(event) => {
-                      if (!onOpenFileMenu) return
-                      event.preventDefault()
-                      event.stopPropagation()
-                      const contextBatch =
-                        isMultiSelectActive && selectedKeys.has(fileKey)
-                          ? selectedFilesList
-                          : undefined
-                      onOpenFileMenu(
-                        file,
-                        event.clientX,
-                        event.clientY,
-                        event.currentTarget,
-                        contextBatch,
-                      )
-                    }}
-                    aria-current={isSelected ? 'true' : undefined}
-                    style={{
-                      paddingLeft: row.insideTree ? `${8 + row.depth * 14}px` : undefined,
-                    }}
-                    className={cn(
-                      'focus-ring relative flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] border px-2 text-left cursor-pointer',
-                      'transition-[color,background-color,border-color] duration-150',
-                      file.staged || file.status === 'U'
-                        ? 'group-hover:pr-8 group-focus-within:pr-8'
-                        : 'group-hover:pr-14 group-focus-within:pr-14',
-                      isMultiSelected
-                        ? 'border-[var(--border)] bg-[var(--selected)] text-[var(--text-primary)]'
-                        : isSelected
-                          ? 'border-transparent bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0.5 before:top-2 before:bottom-2 before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
-                          : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
-                    )}
-                  >
-                    {isMultiSelectActive && (
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          'inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border transition-[background-color,border-color] duration-150',
-                          isMultiSelected
-                            ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]'
-                            : 'border-[var(--border-strong)] bg-[var(--surface)]',
-                        )}
-                      >
-                        {isMultiSelected && (
-                          <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
-                        )}
-                      </span>
-                    )}
-
-                    <span
+                      }}
+                      aria-current={isSelected ? 'true' : undefined}
+                      style={{
+                        paddingLeft: row.insideTree ? `${8 + row.depth * 14}px` : undefined,
+                      }}
                       className={cn(
-                        'type-badge w-3.5 shrink-0 text-center font-mono',
-                        statusColor,
+                        'focus-ring relative flex h-8 w-full items-center gap-2 rounded-[var(--radius-sm)] border px-2 text-left cursor-pointer',
+                        'transition-[color,background-color,border-color] duration-150',
+                        onOpenFileMenu
+                          ? 'group-hover:pr-14 group-focus-within:pr-14'
+                          : 'group-hover:pr-8 group-focus-within:pr-8',
+                        isMultiSelected
+                          ? 'border-[var(--border)] bg-[var(--selected)] text-[var(--text-primary)]'
+                          : isSelected
+                            ? 'border-transparent bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0.5 before:top-2 before:bottom-2 before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
+                            : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                       )}
                     >
-                      {file.status}
-                    </span>
-
-                    {imageSources && (
-                      <ImageMicroThumbnail
-                        repoPath={repoPath}
-                        source={imageSources.after ?? imageSources.before}
-                        background={thumbBackground}
-                        dimmed={!imageSources.after}
-                      />
-                    )}
-
-                    <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                      <span
-                        className={cn(
-                          'type-compact truncate text-[var(--text-primary)]',
-                          dirPath && !row.insideTree ? 'shrink-0 max-w-[65%]' : 'min-w-0',
-                          (isSelected || isMultiSelected) && 'font-medium',
-                        )}
-                      >
-                        {fileName}
-                      </span>
-                      {dirPath && !row.insideTree && (
-                        <span className="type-meta min-w-0 truncate text-[var(--text-quaternary)]">
-                          {dirPath}
+                      {isMultiSelectActive && (
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            'inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border transition-[background-color,border-color] duration-150',
+                            isMultiSelected
+                              ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]'
+                              : 'border-[var(--border-strong)] bg-[var(--surface)]',
+                          )}
+                        >
+                          {isMultiSelected && (
+                            <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
+                          )}
                         </span>
                       )}
-                    </span>
 
-                    {fileStats && (
-                      <span className="type-meta-mono flex shrink-0 items-center gap-1 tabular-nums group-hover:hidden group-focus-within:hidden">
-                        <span className="text-[var(--success)]">+{fileStats.additions}</span>
-                        <span className="text-[var(--danger)]">−{fileStats.deletions}</span>
+                      <span
+                        className={cn(
+                          'type-badge w-3.5 shrink-0 text-center font-mono',
+                          statusColor,
+                        )}
+                      >
+                        {file.status}
                       </span>
-                    )}
-                  </button>
 
-                  {/* 悬停快捷操作 */}
-                  <div className="pointer-events-none absolute right-1.5 flex items-center gap-0.5 opacity-0 transition-[opacity] duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
-                    {file.staged ? (
-                      <Tooltip
-                        content={t('workspace.changes.unstageFile')}
-                        side="top"
-                      >
-                        <button
-                          type="button"
-                          disabled={mutating}
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            onUnstagePaths([file.path])
-                          }}
-                          aria-label={t('workspace.changes.unstageFile')}
-                          className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+                      {imageSources && (
+                        <ImageMicroThumbnail
+                          repoPath={repoPath}
+                          source={imageSources.after ?? imageSources.before}
+                          background={thumbBackground}
+                          dimmed={!imageSources.after}
+                        />
+                      )}
+
+                      <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+                        <span
+                          className={cn(
+                            'type-compact truncate text-[var(--text-primary)]',
+                            dirPath && !row.insideTree ? 'shrink-0 max-w-[76%]' : 'min-w-0',
+                            (isSelected || isMultiSelected) && 'font-medium',
+                          )}
                         >
-                          <Minus className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        </button>
-                      </Tooltip>
-                    ) : file.status === 'U' ? (
-                      <Tooltip
-                        content={t('workspace.changes.markResolved')}
-                        side="top"
-                      >
-                        <button
-                          type="button"
-                          disabled={mutating}
-                          onClick={(event) => {
-                            event.stopPropagation()
-                            onStagePaths([file.path])
-                          }}
-                          aria-label={t('workspace.changes.markResolved')}
-                          className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
-                        >
-                          <CheckCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        </button>
-                      </Tooltip>
-                    ) : (
-                      <>
+                          {fileName}
+                        </span>
+                        {dirPath && !row.insideTree && (
+                          <span className="type-meta min-w-0 truncate text-[var(--text-quaternary)]">
+                            {dirPath}
+                          </span>
+                        )}
+                      </span>
+                    </button>
+
+                    {/* SourceTree 风格安全行尾动作：暂存/取消暂存 + 更多菜单（移除裸露丢弃防误触） */}
+                    <div className="pointer-events-none absolute right-1.5 flex items-center gap-0.5 opacity-0 transition-[opacity] duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+                      {file.staged ? (
                         <Tooltip
-                          content={t('workspace.changes.discardFile')}
+                          content={t('workspace.changes.unstageFile')}
                           side="top"
                         >
                           <button
@@ -1989,14 +2332,39 @@ export function ChangesListPane({
                             disabled={mutating}
                             onClick={(event) => {
                               event.stopPropagation()
-                              onRequestDiscardFile(file)
+                              onUnstagePaths([file.path])
                             }}
-                            aria-label={t('workspace.changes.discardFile')}
-                            className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] disabled:opacity-40 cursor-pointer"
+                            aria-label={t('workspace.changes.unstageFile')}
+                            className={cn(
+                              'focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer',
+                              rowActionBtnBg,
+                            )}
                           >
-                            <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                            <Minus className="h-3.5 w-3.5" strokeWidth={1.75} />
                           </button>
                         </Tooltip>
+                      ) : file.status === 'U' ? (
+                        <Tooltip
+                          content={t('workspace.changes.markResolved')}
+                          side="top"
+                        >
+                          <button
+                            type="button"
+                            disabled={mutating}
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              onStagePaths([file.path])
+                            }}
+                            aria-label={t('workspace.changes.markResolved')}
+                            className={cn(
+                              'focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer',
+                              rowActionBtnBg,
+                            )}
+                          >
+                            <CheckCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          </button>
+                        </Tooltip>
+                      ) : (
                         <Tooltip
                           content={t('workspace.changes.stageFile')}
                           side="top"
@@ -2009,13 +2377,50 @@ export function ChangesListPane({
                               onStagePaths([file.path])
                             }}
                             aria-label={t('workspace.changes.stageFile')}
-                            className="focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] bg-[var(--surface)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+                            className={cn(
+                              'focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer',
+                              rowActionBtnBg,
+                            )}
                           >
                             <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
                           </button>
                         </Tooltip>
-                      </>
-                    )}
+                      )}
+
+                      {onOpenFileMenu && (
+                        <Tooltip
+                          content={t('workspace.changes.moreFileActions')}
+                          side="top"
+                        >
+                          <button
+                            type="button"
+                            aria-haspopup="menu"
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              const rect = event.currentTarget.getBoundingClientRect()
+                              const contextBatch =
+                                isMultiSelectActive && selectedKeys.has(fileKey)
+                                  ? selectedFilesList
+                                  : undefined
+                              onOpenFileMenu(
+                                file,
+                                rect.right,
+                                rect.bottom + 4,
+                                event.currentTarget,
+                                contextBatch,
+                              )
+                            }}
+                            aria-label={t('workspace.changes.moreFileActions')}
+                            className={cn(
+                              'focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer',
+                              rowActionBtnBg,
+                            )}
+                          >
+                            <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          </button>
+                        </Tooltip>
+                      )}
+                    </div>
                   </div>
                 </div>
               )
@@ -2120,6 +2525,7 @@ export function ChangesListPane({
         </div>
       )}
       {commitPopover}
+      {unstagedGroupPopover}
       {filterPopover}
     </section>
   )

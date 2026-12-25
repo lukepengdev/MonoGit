@@ -109,6 +109,8 @@ describe('overview-helpers', () => {
     expect(mergeLiveStatus(summary('/r', { hasRemote: true }), '/r', status, false)?.hasRemote).toBe(
       false,
     )
+    const unborn = { ...status, isInitialCommit: true, headCommit: null, upstream: null }
+    expect(mergeLiveStatus(summary('/r', { lastCommitAt: 42 }), '/r', unborn)?.lastCommitAt).toBeNull()
     const cached = summary('/r')
     expect(mergeLiveStatus(cached, '/r', null)).toBe(cached)
   })
