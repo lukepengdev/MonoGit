@@ -2143,7 +2143,7 @@ export function ChangesListPane({
               const isSelected =
                 selectedFile?.path === file.path && selectedFile?.staged === file.staged
               const isMultiSelected = isMultiSelectActive && selectedKeys.has(fileKey)
-              const { fileName, dirPath } = formatFileDir(file.path)
+              const { fileName } = formatFileDir(file.path)
               const statusColor =
                 STATUS_BADGE_CLASSES[file.status] ?? 'text-[var(--text-tertiary)]'
               const imageSources = resolveWorkingImageSources(file)
@@ -2302,21 +2302,13 @@ export function ChangesListPane({
                         />
                       )}
 
-                      <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                        <span
-                          className={cn(
-                            'type-compact truncate text-[var(--text-primary)]',
-                            dirPath && !row.insideTree ? 'shrink-0 max-w-[76%]' : 'min-w-0',
-                            (isSelected || isMultiSelected) && 'font-medium',
-                          )}
-                        >
-                          {fileName}
-                        </span>
-                        {dirPath && !row.insideTree && (
-                          <span className="type-meta min-w-0 truncate text-[var(--text-quaternary)]">
-                            {dirPath}
-                          </span>
+                      <span
+                        className={cn(
+                          'type-compact min-w-0 flex-1 truncate text-[var(--text-primary)]',
+                          (isSelected || isMultiSelected) && 'font-medium',
                         )}
+                      >
+                        {fileName}
                       </span>
                     </button>
 

@@ -1058,4 +1058,27 @@ describe('ChangesListPane', () => {
       'all-workspace',
     )
   })
+
+  it('renders only file name without inline directory path in flat mode while preserving full path tooltip', () => {
+    const nestedFile = makeStatusFile('ExpenseTracke/App/AppFeature+AchievementCeremony.swift', {
+      additions: 1,
+      deletions: 1,
+    })
+
+    renderPane({
+      viewMode: 'flat',
+      status: makeStatus({
+        unstaged: [nestedFile],
+      }),
+    })
+
+    const fileBtn = Array.from(container.querySelectorAll('button')).find((btn) =>
+      (btn.textContent ?? '').includes('AppFeature+AchievementCeremony.swift'),
+    )
+    expect(fileBtn).toBeDefined()
+    expect(fileBtn?.textContent).not.toContain('ExpenseTracke/App')
+    expect(fileBtn?.getAttribute('title')).toBe(
+      'ExpenseTracke/App/AppFeature+AchievementCeremony.swift · +1 −1',
+    )
+  })
 })
