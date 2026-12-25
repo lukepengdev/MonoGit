@@ -97,6 +97,7 @@ const REF_PRIORITY: Record<CommitRef['kind'], number> = {
 }
 
 const EMPTY_SVG_PATHS: ReadonlySet<string> = new Set()
+const MAX_DETAIL_CACHE_ENTRIES = 200
 
 function pickPrimaryRef(refs: readonly CommitRef[]): CommitRef | null {
   if (refs.length === 0) return null
@@ -178,6 +179,8 @@ export function CommitDedicatedReviewView({
     }
     const cached = detailCacheRef.current.get(cacheKey)
     if (cached) {
+      detailCacheRef.current.delete(cacheKey)
+      detailCacheRef.current.set(cacheKey, cached)
       setLoadedDetail({ key: cacheKey, detail: cached })
       return
     }
@@ -185,7 +188,14 @@ export function CommitDedicatedReviewView({
     void repoCommitDetail(repoPath, commit.hash)
       .then((detail) => {
         if (!detail) return
-        detailCacheRef.current.set(cacheKey, detail)
+        const cache = detailCacheRef.current
+        cache.delete(cacheKey)
+        cache.set(cacheKey, detail)
+        while (cache.size > MAX_DETAIL_CACHE_ENTRIES) {
+          const oldestKey = cache.keys().next().value
+          if (oldestKey === undefined) break
+          cache.delete(oldestKey)
+        }
         if (detailSeqRef.current === seq) {
           setLoadedDetail({ key: cacheKey, detail })
         }

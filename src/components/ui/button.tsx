@@ -1,13 +1,11 @@
-import { forwardRef, type MouseEvent, type ReactNode } from 'react'
-import { motion, useReducedMotion, type HTMLMotionProps } from 'framer-motion'
+import { forwardRef, type ButtonHTMLAttributes, type MouseEvent, type ReactNode } from 'react'
 import { Loader2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { motionTransitions } from '@/lib/motion'
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'destructive'
 export type ButtonSize = 'sm' | 'md' | 'icon-sm' | 'icon'
 
-export interface ButtonProps extends Omit<HTMLMotionProps<'button'>, 'children'> {
+export interface ButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'children'> {
   variant?: ButtonVariant
   size?: ButtonSize
   isLoading?: boolean
@@ -59,7 +57,6 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
     },
     ref,
   ) => {
-    const reducedMotion = useReducedMotion()
     const isIconOnly = size === 'icon' || size === 'icon-sm'
     const isInteractive = !disabled && !isLoading
 
@@ -72,22 +69,20 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
     }
 
     return (
-      <motion.button
+      <button
         ref={ref}
         type={type}
         disabled={disabled}
         aria-busy={isLoading || undefined}
         aria-disabled={isLoading || disabled || undefined}
-        whileTap={isInteractive && !reducedMotion ? { scale: 0.97 } : undefined}
-        transition={reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy}
         onClick={handleClick}
         className={cn(
           'relative inline-flex items-center justify-center whitespace-nowrap select-none focus-ring',
-          'transition-[color,background-color,border-color,opacity] duration-150',
+          'transition-[transform,color,background-color,border-color,opacity] duration-150',
           variantClasses[variant],
           sizeClasses[size],
           fullWidth && 'w-full',
-          isInteractive && 'cursor-pointer',
+          isInteractive && 'cursor-pointer active:scale-[0.97] motion-reduce:active:scale-100',
           isLoading && 'cursor-wait pointer-events-none',
           disabled && !isLoading && 'opacity-40 cursor-not-allowed pointer-events-none',
           className,
@@ -116,7 +111,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
             <span className="inline-flex items-center gap-1.5">{children}</span>
           )
         )}
-      </motion.button>
+      </button>
     )
   },
 )

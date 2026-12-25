@@ -86,6 +86,9 @@ const EXT_LANG_MAP: Record<string, string> = {
 }
 
 const MAX_HIGHLIGHT_LINE_LEN = 600
+export const MAX_HIGHLIGHT_CACHE_ENTRIES = 2000
+
+const highlightCache = new Map<string, string | null>()
 
 export function detectLanguage(filePath: string): string | null {
   const base = filePath.split('/').pop()?.toLowerCase() ?? ''
@@ -104,9 +107,36 @@ export function highlightCodeLine(code: string, language: string | null): string
   if (!language || code.length > MAX_HIGHLIGHT_LINE_LEN || code.trim().length === 0) {
     return null
   }
-  try {
-    return hljs.highlight(code, { language, ignoreIllegals: true }).value
-  } catch {
-    return null
+  const cacheKey = `${language}\0${code}`
+  const cached = highlightCache.get(cacheKey)
+  if (cached !== undefined) {
+    highlightCache.delete(cacheKey)
+    highlightCache.set(cacheKey, cached)
+    return cached
   }
+
+  let result: string | null = null
+  try {
+    result = hljs.highlight(code, { language, ignoreIllegals: true }).value
+  } catch {
+    result = null
+  }
+
+  if (highlightCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES) {
+    const oldestKey = highlightCache.keys().next().value
+    if (oldestKey !== undefined) {
+      highlightCache.delete(oldestKey)
+    }
+  }
+  highlightCache.set(cacheKey, result)
+  return result
+}
+
+/** 清空语法高亮缓存（窗口退居后台或测试重置时调用）。 */
+export function clearHighlightCache(): void {
+  highlightCache.clear()
+}
+
+export function getHighlightCacheSizeForTest(): number {
+  return highlightCache.size
 }
