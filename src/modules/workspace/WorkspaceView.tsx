@@ -77,6 +77,7 @@ export interface WorkspaceViewProps {
   checkingGit: boolean
   status: RepoStatus | null
   loadingStatus: boolean
+  summaryChangeCount?: number | null
   mutating: boolean
   committing: boolean
   selectedFile: StatusFile | null
@@ -285,6 +286,7 @@ export function WorkspaceView({
   checkingGit,
   status,
   loadingStatus,
+  summaryChangeCount = null,
   mutating,
   committing,
   selectedFile,
@@ -625,7 +627,11 @@ export function WorkspaceView({
 
   const hasLocalChanges =
     (status?.staged.length ?? 0) + (status?.unstaged.length ?? 0) > 0
-  const isCleanWorkspace = status !== null && !hasLocalChanges
+  const isCleanWorkspace =
+    status !== null
+      ? !hasLocalChanges
+      : Boolean(loadingStatus && summaryChangeCount === 0)
+  const isStatusPending = status === null && loadingStatus && !isCleanWorkspace
   const currentBranchLabel = status?.branch ?? activeRepo.headLabel ?? 'HEAD'
   const unresolvedCount = (status?.unstaged ?? []).filter(
     (file) => file.status === 'U',
@@ -862,6 +868,7 @@ export function WorkspaceView({
               diffMode={diffMode}
               ignoreWhitespace={diffIgnoreWhitespace}
               wordWrap={diffWordWrap}
+              statusLoading={isStatusPending}
               isCleanWorkspace={isCleanWorkspace}
               cleanBranchLabel={currentBranchLabel}
               cleanHeadShortHash={commits[0]?.shortHash ?? null}

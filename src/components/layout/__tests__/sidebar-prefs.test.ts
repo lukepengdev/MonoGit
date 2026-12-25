@@ -251,4 +251,40 @@ describe('Sidebar zero-hiding, flat branches, and collapsed rail', () => {
     expect(html).toContain('aria-label="暂无分支，点击底部 + 新建"')
     expect(html).not.toContain('aria-haspopup="dialog"')
   })
+
+  it('suppresses false empty-branch notice and disabled rail styling while loadingBranches is true', () => {
+    const expandedLoadingHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(
+          Sidebar,
+          baseProps({
+            branches: [],
+            loadingBranches: true,
+          }),
+        ),
+      ),
+    )
+    expect(expandedLoadingHtml).not.toContain('暂无分支')
+    expect(expandedLoadingHtml).toContain('>分支<')
+
+    const railLoadingHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(
+          Sidebar,
+          baseProps({
+            collapsed: true,
+            branches: [],
+            loadingBranches: true,
+          }),
+        ),
+      ),
+    )
+    expect(railLoadingHtml).not.toContain('aria-disabled="true"')
+    expect(railLoadingHtml).not.toContain('暂无分支，点击底部 + 新建')
+    expect(railLoadingHtml).toContain('分支')
+  })
 })

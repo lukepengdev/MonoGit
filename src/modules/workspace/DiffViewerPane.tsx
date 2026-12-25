@@ -98,6 +98,7 @@ export interface DiffViewerPaneProps {
   diffMode: DiffViewMode
   ignoreWhitespace?: boolean
   wordWrap?: boolean
+  statusLoading?: boolean
   isCleanWorkspace?: boolean
   cleanBranchLabel?: string
   cleanHeadShortHash?: string | null
@@ -504,6 +505,7 @@ export function DiffViewerPane({
   diffMode,
   ignoreWhitespace: controlledIgnoreWhitespace,
   wordWrap: controlledWordWrap,
+  statusLoading = false,
   isCleanWorkspace = false,
   cleanBranchLabel,
   cleanHeadShortHash,
@@ -1324,7 +1326,11 @@ export function DiffViewerPane({
 
         {!selectedFile ? (
           <div className="flex flex-1 items-center justify-center p-6">
-            {!readOnly && isCleanWorkspace ? (
+            {!readOnly && statusLoading ? (
+              <span className="type-compact text-[var(--text-tertiary)]">
+                {t('workspace.changes.loading')}
+              </span>
+            ) : !readOnly && isCleanWorkspace ? (
               <EmptyState
                 variant="embedded"
                 eyebrow="CLEAN"

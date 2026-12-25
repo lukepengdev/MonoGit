@@ -10,12 +10,15 @@ import type {
   CommitSummary,
   FileDiff,
   RepoChangedEvent,
+  RepoGitConfig,
   RepoRecord,
   RepoStatus,
+  RepoStatusSummary,
   RemoteInfo,
   StashEntry,
   StashFileChange,
   SyncResult,
+  TagInfo,
   WorktreeInfo,
 } from '@/lib/tauri'
 import { BatchPushDialog } from '@/modules/overview/BatchPushDialog'
@@ -79,19 +82,28 @@ const tauriMocks = vi.hoisted(() => ({
   repoDiffFile: vi.fn<() => Promise<FileDiff>>(),
   repoCommit: vi.fn<() => Promise<CommitResult>>(),
   repoCommitAmend: vi.fn<() => Promise<CommitResult>>(),
-  repoStatusSummary: vi.fn(async () => []),
+  repoStatusSummary: vi.fn<(paths: string[]) => Promise<RepoStatusSummary[]>>(async () => []),
   repoFetch: vi.fn<() => Promise<SyncResult>>(),
   repoPull: vi.fn<() => Promise<SyncResult>>(),
   repoPush: vi.fn<() => Promise<SyncResult>>(),
   repoBranches: vi.fn<(path: string) => Promise<BranchInfo[]>>(async () => []),
-  repoTags: vi.fn(async () => []),
+  repoTags: vi.fn<(path: string) => Promise<TagInfo[]>>(async () => []),
   repoCreateTag: vi.fn(async () => {}),
   repoDeleteTag: vi.fn(async () => {}),
   repoPushTag: vi.fn(async () => ({ action: 'push-tag', summary: '' })),
   repoPushTags: vi.fn(async () => ({ action: 'push-tags', summary: '' })),
   repoDeleteRemoteTag: vi.fn(async () => ({ action: 'delete-remote-tag', summary: '' })),
   repoCommitDetail: vi.fn(async () => null),
-  repoRemotes: vi.fn<() => Promise<RemoteInfo[]>>(async () => []),
+  repoGitConfigGet: vi.fn<(path: string) => Promise<RepoGitConfig>>(async () => ({
+    userName: { local: null, global: 'Dawn', effective: 'Dawn', source: 'global' },
+    userEmail: { local: null, global: 'dawn@monogit.dev', effective: 'dawn@monogit.dev', source: 'global' },
+    pullRebase: { local: null, global: null, effective: null, source: 'unset' },
+    coreAutocrlf: { local: null, global: null, effective: null, source: 'unset' },
+    commitGpgsign: { local: null, global: null, effective: null, source: 'unset' },
+    gpgFormat: { local: null, global: null, effective: null, source: 'unset' },
+    userSigningkey: { local: null, global: null, effective: null, source: 'unset' },
+  })),
+  repoRemotes: vi.fn<(path: string) => Promise<RemoteInfo[]>>(async () => []),
   repoRemoteAdd: vi.fn(),
   repoRemoteUpdate: vi.fn(),
   repoRemoteRemove: vi.fn(async () => {}),
@@ -116,7 +128,7 @@ const tauriMocks = vi.hoisted(() => ({
   copyText: vi.fn(async (_text: string) => {}),
   readClipboardText: vi.fn(async () => null),
   parseRemoteInvokeError: (err: unknown) => ({ kind: null, message: String(err) }),
-  repoStashList: vi.fn<() => Promise<StashEntry[]>>(async () => []),
+  repoStashList: vi.fn<(path: string) => Promise<StashEntry[]>>(async () => []),
   repoStashPush: vi.fn(async () => {}),
   repoStashApply: vi.fn(async (_p: string, reference: string) => ({
     reference,
@@ -2126,5 +2138,277 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     expect(tauriMocks.repoTags).toHaveBeenCalledTimes(1)
     expect(tauriMocks.repoRemotes).toHaveBeenCalledTimes(1)
     expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves cached ahead badge, sidebar data, and status synchronously when switching back between tabs while revalidation is pending', async () => {
+    const repoA: RepoRecord = { ...makeRepo(), id: 'repo-a', path: '/repos/Alpha', name: 'Alpha' }
+    const repoB: RepoRecord = { ...makeRepo(), id: 'repo-b', path: '/repos/Beta', name: 'Beta' }
+    const commitA = makeCommit(makeHash(1), 'feat: unpushed A', [{ name: 'main', kind: 'head' }])
+    const commitB = makeCommit(makeHash(2), 'chore: clean B', [{ name: 'main', kind: 'head' }])
+
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    tauriMocks.repoList.mockResolvedValue([repoA, repoB])
+    tauriMocks.kvGet.mockImplementation(async (key) =>
+      key === 'workspace.openTabs'
+        ? {
+            value: JSON.stringify({ openIds: ['repo-a', 'repo-b'], activeId: 'repo-a' }),
+            isRaw: true,
+          }
+        : null,
+    )
+    tauriMocks.repoStatus.mockImplementation(async (path) => ({
+      ...makeStatus('main'),
+      upstream: path === repoA.path ? 'origin/main' : null,
+      ahead: path === repoA.path ? 3 : 0,
+      headCommit: {
+        hash: path === repoA.path ? commitA.hash : commitB.hash,
+        shortHash: path === repoA.path ? commitA.shortHash : commitB.shortHash,
+        subject: path === repoA.path ? commitA.subject : commitB.subject,
+        body: '',
+        parentCount: 0,
+        isMerge: false,
+        isPushed: path !== repoA.path,
+      },
+    }))
+    tauriMocks.repoBranches.mockImplementation(async (path) => [
+      makeBranch({ name: path === repoA.path ? 'main' : 'beta-main', isCurrent: true }),
+    ])
+    tauriMocks.repoTags.mockImplementation(async (path) =>
+      path === repoA.path
+        ? [
+            {
+              name: 'v1.0.0',
+              commitHash: commitA.hash,
+              shortHash: commitA.shortHash,
+              isAnnotated: false,
+              message: '',
+              taggerName: 'Dawn',
+              createdAt: 100,
+            },
+          ]
+        : [],
+    )
+    tauriMocks.repoRemotes.mockImplementation(async (path) =>
+      path === repoA.path
+        ? [
+            {
+              name: 'origin',
+              fetchUrl: 'https://github.com/org/alpha.git',
+              pushUrl: null,
+              protocol: 'https',
+              host: 'github.com',
+              webUrl: 'https://github.com/org/alpha',
+              isDefault: true,
+              trackedBranchCount: 1,
+            },
+          ]
+        : [],
+    )
+    tauriMocks.repoStashList.mockImplementation(async (path) =>
+      path === repoA.path ? [makeStash()] : [],
+    )
+    tauriMocks.repoLogPage.mockImplementation(async (path) => ({
+      commits: [path === repoA.path ? commitA : commitB],
+      hasMore: false,
+      nextSkip: 1,
+    }))
+
+    await act(async () => {
+      root!.render(createElement(App))
+      await flushAsync()
+    })
+
+    expect(workspace().effectiveRepoPath).toBe(repoA.path)
+    const pushBtnInitial = container.querySelector('[aria-label="推送"]')
+    expect(pushBtnInitial?.textContent).toContain('↑3')
+
+    const tabButtons = () =>
+      Array.from(container.querySelectorAll('button')).filter(
+        (btn) => btn.getAttribute('role') === 'tab',
+      )
+    const betaTab = tabButtons().find((btn) => (btn.textContent ?? '').includes('Beta'))
+    expect(betaTab).toBeDefined()
+
+    // Warm up Beta
+    await act(async () => {
+      clickButton(betaTab!)
+      await flushAsync()
+    })
+    expect(workspace().effectiveRepoPath).toBe(repoB.path)
+    expect(container.querySelector('[aria-label="推送"]')?.textContent).not.toContain('↑')
+
+    // Switch back to Alpha while all Alpha revalidation IPCs remain unresolved
+    let resolvePendingStatus!: (s: RepoStatus) => void
+    tauriMocks.repoStatus.mockImplementationOnce(
+      () => new Promise((resolve) => { resolvePendingStatus = resolve }),
+    )
+    tauriMocks.repoBranches.mockImplementationOnce(() => new Promise(() => {}))
+    tauriMocks.repoTags.mockImplementationOnce(() => new Promise(() => {}))
+    tauriMocks.repoRemotes.mockImplementationOnce(() => new Promise(() => {}))
+    tauriMocks.repoStashList.mockImplementationOnce(() => new Promise(() => {}))
+    tauriMocks.repoGitConfigGet.mockImplementationOnce(() => new Promise(() => {}))
+    tauriMocks.repoLogPage.mockImplementationOnce(() => new Promise(() => {}))
+
+    vi.mocked(WorkspaceView).mockClear()
+
+    const alphaTab = tabButtons().find((btn) => (btn.textContent ?? '').includes('Alpha'))
+    expect(alphaTab).toBeDefined()
+
+    await act(async () => {
+      clickButton(alphaTab!)
+      await Promise.resolve()
+    })
+
+    // Zero cross-repo intermediate frames: every WorkspaceView render for Alpha sees Alpha's cached snapshot
+    const workspaceCalls = vi.mocked(WorkspaceView).mock.calls
+    expect(workspaceCalls.length).toBeGreaterThan(0)
+    for (const [props] of workspaceCalls) {
+      expect(props.effectiveRepoPath).toBe(repoA.path)
+      expect(props.status?.ahead).toBe(3)
+      expect(props.loadingStatus).toBe(false)
+      expect(props.branches.map((b) => b.name)).toEqual(['main'])
+      expect((props.tags ?? []).map((t) => t.name)).toEqual(['v1.0.0'])
+      expect((props.remotes ?? []).map((r) => r.name)).toEqual(['origin'])
+      expect(props.stashes).toHaveLength(1)
+    }
+
+    // TopBar push badge & Sidebar never flash empty or loading while revalidation is pending
+    const pushBtnWhilePending = container.querySelector('[aria-label="推送"]')
+    expect(pushBtnWhilePending?.textContent).toContain('↑3')
+    const sidebarText = container.querySelector('aside')?.textContent ?? ''
+    expect(sidebarText).not.toContain('暂无分支')
+    expect(sidebarText).not.toContain('正在读取 Git 配置')
+    expect(sidebarText).toContain('v1.0.0')
+    expect(sidebarText).toContain('origin')
+
+    // Clean up pending status promise
+    await act(async () => {
+      resolvePendingStatus({
+        ...makeStatus('main'),
+        upstream: 'origin/main',
+        ahead: 3,
+      })
+      await flushAsync()
+    })
+  })
+
+  it('uses cached summary ahead/behind badges and suppresses false empty-branch flash on cold first-time tab switch', async () => {
+    const repoA: RepoRecord = { ...makeRepo(), id: 'repo-a', path: '/repos/Alpha', name: 'Alpha' }
+    const repoB: RepoRecord = { ...makeRepo(), id: 'repo-b', path: '/repos/Beta', name: 'Beta' }
+
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    tauriMocks.repoList.mockResolvedValue([repoA, repoB])
+    tauriMocks.kvGet.mockImplementation(async (key) =>
+      key === 'workspace.openTabs'
+        ? {
+            value: JSON.stringify({ openIds: ['repo-a', 'repo-b'], activeId: 'repo-a' }),
+            isRaw: true,
+          }
+        : null,
+    )
+    tauriMocks.repoStatusSummary.mockResolvedValue([
+      {
+        path: repoB.path,
+        branch: 'main',
+        isDetached: false,
+        upstream: 'origin/main',
+        ahead: 2,
+        behind: 1,
+        changeCount: 0,
+        lastCommitAt: 1760000000,
+        hasRemote: true,
+        error: null,
+      },
+    ])
+    tauriMocks.repoStatus.mockImplementation(async (path) => {
+      if (path === repoB.path) {
+        return new Promise(() => {})
+      }
+      return makeStatus('main')
+    })
+    tauriMocks.repoBranches.mockImplementation(async (path) => {
+      if (path === repoB.path) {
+        return new Promise(() => {})
+      }
+      return [makeBranch({ name: 'main', isCurrent: true })]
+    })
+    tauriMocks.repoLogPage.mockResolvedValue({ commits: [], hasMore: false, nextSkip: 0 })
+
+    await act(async () => {
+      root!.render(createElement(App))
+      await flushAsync()
+    })
+
+    const betaTab = Array.from(container.querySelectorAll('button')).find(
+      (btn) => btn.getAttribute('role') === 'tab' && (btn.textContent ?? '').includes('Beta'),
+    )
+    expect(betaTab).toBeDefined()
+
+    await act(async () => {
+      clickButton(betaTab!)
+      await Promise.resolve()
+    })
+
+    const pushBtn = container.querySelector('[aria-label="推送"]')
+    const pullBtn = container.querySelector('[aria-label="拉取"]')
+    expect(pushBtn?.textContent).toContain('↑2')
+    expect(pullBtn?.textContent).toContain('↓1')
+    const sidebarText = container.querySelector('aside')?.textContent ?? ''
+    expect(sidebarText).not.toContain('暂无分支')
+    expect(workspace().summaryChangeCount).toBe(0)
+  })
+
+  it('keeps two clean/empty repositories stable without resetting status, branches, or git config when switching back and forth', async () => {
+    const repoA: RepoRecord = { ...makeRepo(), id: 'repo-a', path: '/repos/EmptyA', name: 'EmptyA' }
+    const repoB: RepoRecord = { ...makeRepo(), id: 'repo-b', path: '/repos/EmptyB', name: 'EmptyB' }
+
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    tauriMocks.repoList.mockResolvedValue([repoA, repoB])
+    tauriMocks.kvGet.mockImplementation(async (key) =>
+      key === 'workspace.openTabs'
+        ? {
+            value: JSON.stringify({ openIds: ['repo-a', 'repo-b'], activeId: 'repo-a' }),
+            isRaw: true,
+          }
+        : null,
+    )
+    tauriMocks.repoStatus.mockImplementation(async () => makeStatus('main'))
+    tauriMocks.repoBranches.mockImplementation(async () => [
+      makeBranch({ name: 'main', isCurrent: true }),
+    ])
+    tauriMocks.repoLogPage.mockResolvedValue({ commits: [], hasMore: false, nextSkip: 0 })
+
+    await act(async () => {
+      root!.render(createElement(App))
+      await flushAsync()
+    })
+
+    const clickTabByName = async (name: string) => {
+      const btn = Array.from(container.querySelectorAll('button')).find(
+        (el) => el.getAttribute('role') === 'tab' && (el.textContent ?? '').includes(name),
+      )
+      expect(btn).toBeDefined()
+      await act(async () => {
+        clickButton(btn!)
+        await flushAsync()
+      })
+    }
+
+    // Warm up EmptyB
+    await clickTabByName('EmptyB')
+    expect(workspace().effectiveRepoPath).toBe(repoB.path)
+
+    // Switch back and forth with spy cleared; every render must keep non-null status & branches without loading flash
+    vi.mocked(WorkspaceView).mockClear()
+    await clickTabByName('EmptyA')
+    await clickTabByName('EmptyB')
+    await clickTabByName('EmptyA')
+
+    for (const [props] of vi.mocked(WorkspaceView).mock.calls) {
+      expect(props.status).not.toBeNull()
+      expect(props.loadingStatus).toBe(false)
+      expect(props.branches.length).toBeGreaterThan(0)
+    }
+    expect(container.querySelector('aside')?.textContent ?? '').not.toContain('正在读取 Git 配置')
   })
 })

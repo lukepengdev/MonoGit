@@ -784,24 +784,36 @@ function SidebarContent({
               <div className="my-1 w-6 border-t border-[var(--border-subtle)]" />
 
               {branches.length === 0 ? (
-                <Tooltip
-                  content={t('shell.sidebar.railNoBranchesTooltip')}
-                  side="right"
-                  className="block w-full"
-                >
-                  <button
-                    type="button"
-                    aria-disabled="true"
-                    aria-label={t('shell.sidebar.railNoBranchesTooltip')}
-                    onClick={(event) => event.preventDefault()}
-                    className="focus-ring relative mx-auto flex w-12 cursor-not-allowed flex-col items-center justify-center gap-0.5 rounded-[var(--radius-sm)] py-1.5 text-[var(--text-tertiary)] opacity-45"
+                loadingBranches ? (
+                  <div
+                    aria-hidden="true"
+                    className="mx-auto flex w-12 flex-col items-center justify-center gap-0.5 rounded-[var(--radius-sm)] py-1.5 text-[var(--text-tertiary)]"
                   >
                     <GitBranch className="h-4 w-4" strokeWidth={1.65} />
                     <span className="type-badge max-w-full truncate leading-[14px]">
                       {t('shell.sidebar.railBranches')}
                     </span>
-                  </button>
-                </Tooltip>
+                  </div>
+                ) : (
+                  <Tooltip
+                    content={t('shell.sidebar.railNoBranchesTooltip')}
+                    side="right"
+                    className="block w-full"
+                  >
+                    <button
+                      type="button"
+                      aria-disabled="true"
+                      aria-label={t('shell.sidebar.railNoBranchesTooltip')}
+                      onClick={(event) => event.preventDefault()}
+                      className="focus-ring relative mx-auto flex w-12 cursor-not-allowed flex-col items-center justify-center gap-0.5 rounded-[var(--radius-sm)] py-1.5 text-[var(--text-tertiary)] opacity-45"
+                    >
+                      <GitBranch className="h-4 w-4" strokeWidth={1.65} />
+                      <span className="type-badge max-w-full truncate leading-[14px]">
+                        {t('shell.sidebar.railBranches')}
+                      </span>
+                    </button>
+                  </Tooltip>
+                )
               ) : canUseBranchPopover &&
               onRequestSwitchBranch &&
               onRequestCreateBranch &&
@@ -1093,14 +1105,23 @@ function SidebarContent({
 
           {hasActiveRepo && <div className="border-t border-[var(--border-subtle)]" />}
 
-          {/* 分支单层去嵌套（空仓无记录不可展开且不渲染 0） */}
+          {/* 分支单层去嵌套（空仓无记录不可展开且不渲染 0；加载中保持静态占位避免误闪空态） */}
           {hasActiveRepo && (
             <div className="space-y-1.5">
               {branchSectionState.mode === 'empty' ? (
-                <div className="flex h-7 items-center gap-1.5 px-2.5 text-[var(--text-quaternary)]">
-                  <GitBranch aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
-                  <span className="type-meta truncate">{t('shell.sidebar.emptyBranches')}</span>
-                </div>
+                loadingBranches ? (
+                  <div className="flex h-7 items-center gap-1.5 px-2.5 text-[var(--text-tertiary)]">
+                    <GitBranch aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                    <span className="type-meta truncate font-medium">
+                      {t('shell.sidebar.branchesTitle')}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex h-7 items-center gap-1.5 px-2.5 text-[var(--text-quaternary)]">
+                    <GitBranch aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                    <span className="type-meta truncate">{t('shell.sidebar.emptyBranches')}</span>
+                  </div>
+                )
               ) : (
                 <>
                   <SidebarSectionHeader
@@ -1880,7 +1901,7 @@ function SidebarContent({
                     : 'border-[var(--border)] bg-[var(--surface)]',
               )}
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex min-h-5 items-center justify-between gap-2">
                 <span className="inline-flex min-w-0 items-center gap-1.5 text-[var(--text-primary)]">
                   <SlidersHorizontal
                     aria-hidden="true"

@@ -239,6 +239,7 @@ export function ChangesListPane({
   const filterMenuTriggerRef = useRef<HTMLButtonElement>(null)
   const filterMenuPanelRef = useRef<HTMLDivElement>(null)
 
+  const [trackedRepoPath, setTrackedRepoPath] = useState(repoPath)
   const [stagedCollapsed, setStagedCollapsed] = useState(false)
   const [unstagedCollapsed, setUnstagedCollapsed] = useState(false)
   const [localViewMode, setLocalViewMode] = useState<ChangesViewMode>('flat')
@@ -259,6 +260,21 @@ export function ChangesListPane({
   const userEditedDraftRef = useRef(false)
   const prevInProgressRef = useRef(false)
   const autoInProgressMessageRef = useRef<string | null>(null)
+
+  if (trackedRepoPath !== repoPath) {
+    setTrackedRepoPath(repoPath)
+    setAmendMode(false)
+    setNoVerify(false)
+    setCommitMenuOpen(false)
+    setUnstagedMenuOpen(false)
+    setFilterMenuOpen(false)
+    setSearchQuery('')
+    setStatusFilter('all')
+    setCollapsedDirs(new Set())
+    setSelectedKeys(new Set())
+    setAnchorKey(null)
+    setCommitMessage(initialDraft)
+  }
 
   const viewMode = controlledViewMode ?? localViewMode
   const handleToggleViewMode = () => {
@@ -343,19 +359,8 @@ export function ChangesListPane({
     const repoChanged = prevRepoPathRef.current !== repoPath
     prevRepoPathRef.current = repoPath
     if (repoChanged) {
-      setAmendMode(false)
-      setNoVerify(false)
-      setCommitMenuOpen(false)
-      setUnstagedMenuOpen(false)
-      setFilterMenuOpen(false)
-      setSearchQuery('')
-      setStatusFilter('all')
-      setCollapsedDirs(new Set())
-      setSelectedKeys(new Set())
-      setAnchorKey(null)
       draftBeforeAmendRef.current = ''
       userEditedDraftRef.current = false
-      setCommitMessage(initialDraft)
       return
     }
     if (!userEditedDraftRef.current && !amendMode && !isMerging) {

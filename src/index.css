@@ -233,4 +233,21 @@
     user-select: none;
     -webkit-user-select: none;
   }
+
+  /* 固定标签文字占用 medium 字重宽度，避免激活/非激活切换引起横向位移 */
+  .mono-tab-label {
+    display: inline-grid;
+    grid-template-rows: auto 0;
+    align-items: center;
+  }
+
+  .mono-tab-label::after {
+    content: attr(data-label);
+    font-weight: 500;
+    height: 0;
+    visibility: hidden;
+    overflow: hidden;
+    pointer-events: none;
+    user-select: none;
+  }
 }

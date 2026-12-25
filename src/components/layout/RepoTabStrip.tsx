@@ -200,7 +200,7 @@ export function RepoTabStrip({
   const measureKey = tabs
     .map(
       (repo) =>
-        `${repo.id}:${repo.name}:${summaries[repo.path]?.changeCount ?? 0}:${Boolean(summaries[repo.path]?.error)}:${repo.id === activeRepoTabId}`,
+        `${repo.id}:${repo.name}:${summaries[repo.path]?.changeCount ?? 0}:${Boolean(summaries[repo.path]?.error)}`,
     )
     .join('|')
 
@@ -785,7 +785,9 @@ export function RepoTabStrip({
     const count = summary?.changeCount ?? 0
     return (
       <>
-        <span className="whitespace-nowrap">{repo.name}</span>
+        <span data-label={repo.name} className="mono-tab-label whitespace-nowrap">
+          {repo.name}
+        </span>
         {hasError ? (
           <span
             aria-label={t(getRepoUnavailableLabelKey(summary))}
@@ -1077,7 +1079,9 @@ export function RepoTabStrip({
           )}
         >
           <LayoutGrid aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
-          <span>{t('tabs.overview')}</span>
+          <span data-label={t('tabs.overview')} className="mono-tab-label whitespace-nowrap">
+            {t('tabs.overview')}
+          </span>
         </button>
       </Tooltip>
 

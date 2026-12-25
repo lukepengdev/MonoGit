@@ -62,6 +62,8 @@ export function useRunManager() {
   const [inspectionByWorktree, setInspectionByWorktree] = useState<
     Record<string, RepoRunInspection>
   >({})
+  const inspectionByWorktreeRef = useRef(inspectionByWorktree)
+  inspectionByWorktreeRef.current = inspectionByWorktree
 
   const [devicesByKey, setDevicesByKey] = useState<Record<string, RunDevice[]>>({})
   const [loadingDevicesByKey, setLoadingDevicesByKey] = useState<Record<string, boolean>>({})
@@ -182,14 +184,19 @@ export function useRunManager() {
       worktreePath: string,
       force = false,
     ): Promise<RepoRunInspection> => {
-      if (!force && inspectionByWorktree[worktreePath]) {
-        return inspectionByWorktree[worktreePath]
+      const existing = inspectionByWorktreeRef.current[worktreePath]
+      if (!force && existing) {
+        return existing
       }
       const res = await runInspectProject(mainRepoPath, worktreePath)
+      inspectionByWorktreeRef.current = {
+        ...inspectionByWorktreeRef.current,
+        [worktreePath]: res,
+      }
       setInspectionByWorktree((prev) => ({ ...prev, [worktreePath]: res }))
       return res
     },
-    [inspectionByWorktree],
+    [],
   )
 
   const refreshDevices = useCallback(
