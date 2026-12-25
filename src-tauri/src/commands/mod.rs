@@ -122,6 +122,7 @@ pub fn kv_set(
         .kv_set(&key, &value, is_raw)
         .map_err(|e| e.to_localized_string(state.locale.current()))?;
     state.desktop_behavior.sync_kv(&key, Some(&value));
+    state.auto_fetch.sync_kv(&key, Some(&value));
     if key == KEY_LOCALE {
         state.locale.sync_kv(&key, Some(&value));
         tray::update_tray_locale(&app, state.locale.current());
@@ -148,6 +149,7 @@ pub fn kv_delete(
         .kv_delete(&key)
         .map_err(|e| e.to_localized_string(state.locale.current()))?;
     state.desktop_behavior.sync_kv(&key, None);
+    state.auto_fetch.sync_kv(&key, None);
     if key == KEY_LOCALE {
         state.locale.sync_kv(&key, None);
         tray::update_tray_locale(&app, state.locale.current());
@@ -1319,6 +1321,20 @@ pub fn repo_watch_start(
 #[tauri::command]
 pub fn repo_watch_stop(state: State<'_, AppState>) {
     state.watcher.stop();
+}
+
+#[tauri::command]
+pub fn repo_auto_fetch_set_targets(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    active_path: Option<String>,
+) {
+    state.auto_fetch.set_targets(paths, active_path);
+}
+
+#[tauri::command]
+pub fn repo_auto_fetch_set_paused(state: State<'_, AppState>, paused: bool) {
+    state.auto_fetch.set_paused(paused);
 }
 
 #[tauri::command]

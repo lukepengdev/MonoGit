@@ -734,9 +734,17 @@ export interface StashApplyResult {
   summary: string
 }
 
+export type RepoChangeScope = 'worktree' | 'index' | 'refs' | 'config'
+
 export interface RepoChangedEvent {
   path: string
   kind: string
+  scopes?: RepoChangeScope[]
+}
+
+export interface AutoFetchUpdatedEvent {
+  changedPaths: string[]
+  fetchedCount: number
 }
 
 export type RepoErrorKind = 'missing' | 'not-git' | 'other'
@@ -2703,6 +2711,19 @@ export async function repoWatchStop(): Promise<void> {
   await invoke<void>('repo_watch_stop')
 }
 
+export async function repoAutoFetchSetTargets(
+  paths: string[],
+  activePath: string | null,
+): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_auto_fetch_set_targets', { paths, activePath })
+}
+
+export async function repoAutoFetchSetPaused(paused: boolean): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_auto_fetch_set_paused', { paused })
+}
+
 export async function repoWorktrees(path: string): Promise<WorktreeInfo[]> {
   if (!isTauriRuntime()) {
     const trimmed = path.trim()
@@ -3151,6 +3172,17 @@ export async function onRepoChanged(
     return () => {}
   }
   return listen<RepoChangedEvent>('monogit://repo-changed', (event) => {
+    handler(event.payload)
+  })
+}
+
+export async function onAutoFetchUpdated(
+  handler: (payload: AutoFetchUpdatedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {}
+  }
+  return listen<AutoFetchUpdatedEvent>('monogit://auto-fetch-updated', (event) => {
     handler(event.payload)
   })
 }

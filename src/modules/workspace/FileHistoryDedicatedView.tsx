@@ -83,6 +83,7 @@ export interface FileHistoryDedicatedViewProps {
   diffMode: DiffViewMode
   isVisible: boolean
   mutating?: boolean
+  refreshToken?: number
   onDiffModeChange: (mode: DiffViewMode) => void
   onClose: () => void
   onInspectCommit: (hash: string) => void
@@ -125,6 +126,7 @@ export function FileHistoryDedicatedView({
   diffMode,
   isVisible,
   mutating = false,
+  refreshToken = 0,
   onDiffModeChange,
   onClose,
   onInspectCommit,
@@ -189,6 +191,9 @@ export function FileHistoryDedicatedView({
   const contextKeyRef = useRef(contextKey)
   contextKeyRef.current = contextKey
   const historyLoadedContextRef = useRef<string | null>(null)
+  const hasEntriesRef = useRef(false)
+  hasEntriesRef.current = entries.length > 0
+  const prevRefreshTokenRef = useRef(refreshToken)
 
   const timelineScrollRef = useRef<HTMLDivElement>(null)
   const diffScrollRef = useRef<HTMLDivElement>(null)
@@ -253,12 +258,14 @@ export function FileHistoryDedicatedView({
   )
 
   // 加载首页单文件历史
-  const loadInitialHistory = useCallback(async () => {
+  const loadInitialHistory = useCallback(async (silent = false) => {
     const seq = ++historyReqSeqRef.current
     const targetContext = `${repoPath}\0${filePath}`
     historyLoadedContextRef.current = targetContext
-    setLoadingHistory(true)
-    setHistoryError(null)
+    if (!silent) {
+      setLoadingHistory(true)
+      setHistoryError(null)
+    }
     try {
       const page = await repoFileHistory(repoPath, filePath, 0, FILE_HISTORY_PAGE_SIZE)
       if (historyReqSeqRef.current !== seq || contextKeyRef.current !== targetContext) return
@@ -272,7 +279,9 @@ export function FileHistoryDedicatedView({
       })
     } catch (err) {
       if (historyReqSeqRef.current !== seq || contextKeyRef.current !== targetContext) return
-      setHistoryError(formatInvokeError(err))
+      if (!silent) {
+        setHistoryError(formatInvokeError(err))
+      }
     } finally {
       if (historyReqSeqRef.current === seq) {
         setLoadingHistory(false)
@@ -421,19 +430,23 @@ export function FileHistoryDedicatedView({
   const previousBlameFrame = traceStack.length > 1 ? traceStack[traceStack.length - 2] : null
 
   const loadBlameForFrame = useCallback(
-    async (frame: BlameTraceFrame) => {
+    async (frame: BlameTraceFrame, silent = false) => {
       const seq = ++blameReqSeqRef.current
-      setLoadingBlame(true)
-      setBlameError(null)
-      setActiveBlameCommitHash(null)
+      if (!silent) {
+        setLoadingBlame(true)
+        setBlameError(null)
+        setActiveBlameCommitHash(null)
+      }
       try {
         const result = await repoFileBlame(repoPath, frame.filePath, frame.rev)
         if (blameReqSeqRef.current !== seq) return
         setBlameResult(result)
       } catch (err) {
         if (blameReqSeqRef.current !== seq) return
-        setBlameResult(null)
-        setBlameError(formatInvokeError(err))
+        if (!silent) {
+          setBlameResult(null)
+          setBlameError(formatInvokeError(err))
+        }
       } finally {
         if (blameReqSeqRef.current === seq) {
           setLoadingBlame(false)
@@ -447,6 +460,19 @@ export function FileHistoryDedicatedView({
     if (displayMode !== 'blame') return
     void loadBlameForFrame(currentBlameFrame)
   }, [currentBlameFrame, displayMode, loadBlameForFrame])
+
+  useEffect(() => {
+    if (refreshToken === prevRefreshTokenRef.current) return
+    prevRefreshTokenRef.current = refreshToken
+    if (displayMode === 'history') {
+      void loadInitialHistory(hasEntriesRef.current)
+    } else {
+      historyLoadedContextRef.current = null
+      if (displayMode === 'blame' && currentBlameFrame.rev === null) {
+        void loadBlameForFrame(currentBlameFrame, true)
+      }
+    }
+  }, [currentBlameFrame, displayMode, loadBlameForFrame, loadInitialHistory, refreshToken])
 
   const blameRows = useMemo(
     () => (blameResult ? buildBlameRows(blameResult.lines) : []),

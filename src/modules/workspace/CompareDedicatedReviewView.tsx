@@ -98,6 +98,7 @@ export interface CompareDedicatedReviewViewProps {
   wordWrap: boolean
   viewMode?: ChangesViewMode
   isVisible: boolean
+  refreshToken?: number
   onRefsChange: (nextBase: string, nextHead: string, nextMode: CompareMode) => void
   onDisplayModeChange: (next: 'single' | 'all') => void
   onDiffModeChange: (next: DiffViewMode) => void
@@ -154,6 +155,7 @@ export function CompareDedicatedReviewView({
   wordWrap,
   viewMode = 'flat',
   isVisible,
+  refreshToken = 0,
   onRefsChange,
   onDisplayModeChange,
   onDiffModeChange,
@@ -213,7 +215,7 @@ export function CompareDedicatedReviewView({
   const drawerScrollRef = useRef<HTMLDivElement>(null)
   const commitsScrollRef = useRef<HTMLDivElement>(null)
 
-  const fetchSummary = useCallback(() => {
+  const fetchSummary = useCallback((silent = false) => {
     const seq = ++summarySeqRef.current
     if (!repoPath || !baseRef || !headRef) {
       setSummary(null)
@@ -221,8 +223,10 @@ export function CompareDedicatedReviewView({
       setSummaryError(null)
       return
     }
-    setLoadingSummary(true)
-    setSummaryError(null)
+    if (!silent) {
+      setLoadingSummary(true)
+      setSummaryError(null)
+    }
     void repoCompareSummary(repoPath, baseRef, headRef, mode)
       .then((res) => {
         if (summarySeqRef.current !== seq) return
@@ -232,8 +236,10 @@ export function CompareDedicatedReviewView({
       })
       .catch((err) => {
         if (summarySeqRef.current !== seq) return
-        setSummary(null)
-        setSummaryError(formatInvokeError(err))
+        if (!silent) {
+          setSummary(null)
+          setSummaryError(formatInvokeError(err))
+        }
         setLoadingSummary(false)
       })
   }, [baseRef, headRef, mode, repoPath, requestKey])
@@ -242,8 +248,15 @@ export function CompareDedicatedReviewView({
     setFileIndex(0)
     setFileQuery('')
     setCollapsedDirs(new Set())
-    fetchSummary()
+    fetchSummary(false)
   }, [fetchSummary])
+
+  const prevRefreshTokenRef = useRef(refreshToken)
+  useEffect(() => {
+    if (refreshToken === prevRefreshTokenRef.current) return
+    prevRefreshTokenRef.current = refreshToken
+    fetchSummary(true)
+  }, [fetchSummary, refreshToken])
 
   useEffect(() => {
     return () => {
@@ -283,6 +296,11 @@ export function CompareDedicatedReviewView({
     return map
   }, [files])
 
+  const revisionKey =
+    summary?.requestKey === requestKey
+      ? `${summary.baseShortHash}:${summary.headShortHash}:${summary.mergeBaseHash ?? ''}`
+      : ''
+
   const { diffs, ensureLoaded, retryFile } = useCompareFileDiffs(
     repoPath,
     baseRef,
@@ -290,6 +308,7 @@ export function CompareDedicatedReviewView({
     mode,
     ignoreWhitespace,
     origPathByPath,
+    revisionKey,
   )
 
   useEffect(() => {
@@ -630,7 +649,7 @@ export function CompareDedicatedReviewView({
             title={t('review.loadFailed')}
             description={summaryError}
             action={
-              <Button variant="secondary" size="sm" onClick={fetchSummary}>
+              <Button variant="secondary" size="sm" onClick={() => fetchSummary(false)}>
                 {t('review.retry')}
               </Button>
             }

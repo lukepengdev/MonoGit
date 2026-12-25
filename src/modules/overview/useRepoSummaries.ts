@@ -14,8 +14,8 @@ import {
 
 // 与后端 repo_status_summary 的单次上限一致，按批串行，沿用后端并发限制。
 const MAX_STATUS_SUMMARY_PATHS = 200
-const FOCUS_REFRESH_DEBOUNCE_MS = 400
-const MIN_FOCUS_REFRESH_INTERVAL_MS = 3000
+const FOCUS_REFRESH_DEBOUNCE_MS = 180
+const MIN_FOCUS_REFRESH_INTERVAL_MS = 1500
 const MIN_REENTRY_REFRESH_INTERVAL_MS = 1500
 
 function pathSetKey(paths: readonly string[]) {

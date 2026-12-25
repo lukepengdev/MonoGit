@@ -1,3 +1,4 @@
+pub mod auto_fetch;
 pub mod blame;
 pub mod blob;
 pub mod branch;
@@ -269,10 +270,9 @@ impl GitService {
     pub async fn status(&self, repo_path: &Path) -> Result<RepoStatus, String> {
         self.ensure_repo_root(repo_path)?;
         let bytes = self
-            .run_git_raw(
+            .run_git_raw_no_locks(
                 Some(repo_path),
                 &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
-                None,
                 GIT_IO_TIMEOUT,
             )
             .await
@@ -1907,49 +1907,50 @@ impl GitService {
         let skip_arg = format!("--skip={skip}");
         let max_arg = format!("--max-count={fetch_limit}");
 
-        let has_head = self
-            .run_git_raw_no_locks(
-                Some(repo_path),
-                &["rev-parse", "--verify", "--quiet", "HEAD"],
-                GIT_PROBE_TIMEOUT,
-            )
-            .await
-            .is_ok();
+        let run_page = |include_all: bool, include_head: bool| {
+            let mut args = vec!["log"];
+            if include_all {
+                args.push("--all");
+            }
+            if include_head {
+                args.push("HEAD");
+            }
+            args.extend([
+                "--topo-order",
+                "--date-order",
+                "--decorate=full",
+                &skip_arg,
+                &max_arg,
+                "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b%x1e",
+                "--",
+            ]);
+            async move {
+                self.run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT)
+                    .await
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
 
-        if current_only && !has_head {
-            return Ok(CommitLogPage {
-                commits: Vec::new(),
-                has_more: false,
-                next_skip: skip,
-            });
-        }
-
-        let mut args = vec!["log"];
-        if !current_only {
-            args.push("--all");
-        }
-        if has_head {
-            args.push("HEAD");
-        }
-        args.extend([
-            "--topo-order",
-            "--date-order",
-            "--decorate=full",
-            &skip_arg,
-            &max_arg,
-            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b%x1e",
-        ]);
-
-        let output = self
-            .run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT)
-            .await
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        let output = match run_page(!current_only, true).await {
+            Ok(text) => Ok(text),
+            Err(err) if is_unborn_or_missing_head_error(&err) => {
+                if current_only {
+                    return Ok(CommitLogPage {
+                        commits: Vec::new(),
+                        has_more: false,
+                        next_skip: skip,
+                    });
+                }
+                // `--all HEAD` 在孤儿分支（HEAD 尚无提交但其他分支已有提交）下会报错，回退到 `--all`。
+                run_page(true, false).await
+            }
+            Err(err) => Err(err),
+        };
 
         let raw = match output {
             Ok(text) => text,
             Err(err) => {
-                let lower = err.to_ascii_lowercase();
-                if lower.contains("does not have any commits yet") || lower.contains("bad default revision") {
+                if is_unborn_or_missing_head_error(&err) {
                     return Ok(CommitLogPage {
                         commits: Vec::new(),
                         has_more: false,
@@ -2192,8 +2193,8 @@ impl GitService {
 
     pub async fn list_branches(&self, repo_path: &Path) -> Result<Vec<BranchInfo>, String> {
         self.ensure_repo_dir(repo_path)?;
-        let raw_bytes = self
-            .run_git_raw_no_locks(
+        let (local_res, merged_res, worktrees_res, remotes_res, remote_refs_res) = tokio::join!(
+            self.run_git_raw_no_locks(
                 Some(repo_path),
                 &[
                     "for-each-ref",
@@ -2203,8 +2204,27 @@ impl GitService {
                     "refs/heads",
                 ],
                 GIT_PROBE_TIMEOUT,
-            )
-            .await?;
+            ),
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["branch", "--merged", "HEAD", "--format=%(refname:lstrip=2)"],
+                GIT_PROBE_TIMEOUT,
+            ),
+            self.list_worktrees_raw(repo_path),
+            self.list_remotes(repo_path),
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &[
+                    "for-each-ref",
+                    "--sort=-committerdate",
+                    "--format=%(refname)%1f%(refname:short)%1f%(objectname:short)%1f%(subject)%1e",
+                    "refs/remotes",
+                ],
+                GIT_PROBE_TIMEOUT,
+            ),
+        );
+
+        let raw_bytes = local_res?;
         let raw = String::from_utf8_lossy(&raw_bytes);
 
         let mut branches = parse_branches_output(&raw);
@@ -2228,14 +2248,7 @@ impl GitService {
             }
         }
 
-        if let Ok(merged_bytes) = self
-            .run_git_raw_no_locks(
-                Some(repo_path),
-                &["branch", "--merged", "HEAD", "--format=%(refname:lstrip=2)"],
-                GIT_PROBE_TIMEOUT,
-            )
-            .await
-        {
+        if let Ok(merged_bytes) = merged_res {
             let merged_set: std::collections::HashSet<String> =
                 String::from_utf8_lossy(&merged_bytes)
                     .lines()
@@ -2248,7 +2261,7 @@ impl GitService {
             }
         }
 
-        if let Ok(worktrees) = self.list_worktrees_raw(repo_path).await {
+        if let Ok(worktrees) = worktrees_res {
             for branch in &mut branches {
                 if let Some(wt) = worktrees
                     .iter()
@@ -2260,20 +2273,8 @@ impl GitService {
             }
         }
 
-        let remotes = self.list_remotes(repo_path).await.unwrap_or_default();
-        if let Ok(remote_bytes) = self
-            .run_git_raw_no_locks(
-                Some(repo_path),
-                &[
-                    "for-each-ref",
-                    "--sort=-committerdate",
-                    "--format=%(refname)%1f%(refname:short)%1f%(objectname:short)%1f%(subject)%1e",
-                    "refs/remotes",
-                ],
-                GIT_PROBE_TIMEOUT,
-            )
-            .await
-        {
+        let remotes = remotes_res.unwrap_or_default();
+        if let Ok(remote_bytes) = remote_refs_res {
             let remote_raw = String::from_utf8_lossy(&remote_bytes);
             branches.extend(parse_remote_branches_output(&remote_raw, &remotes));
         }
@@ -4386,22 +4387,44 @@ impl GitService {
     pub async fn list_worktrees(&self, repo_path: &Path) -> Result<Vec<WorktreeInfo>, String> {
         self.ensure_repo_dir(repo_path)?;
         let mut worktrees = self.list_worktrees_raw(repo_path).await?;
+        let active_indices: Vec<usize> = worktrees
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, wt)| {
+                (wt.exists && !wt.is_bare && !wt.is_prunable).then_some(idx)
+            })
+            .collect();
 
-        for wt in &mut worktrees {
-            if !wt.exists || wt.is_bare || wt.is_prunable {
-                continue;
-            }
-            if let Ok(status_bytes) = self
-                .run_git_raw_no_locks(
-                    Some(Path::new(&wt.path)),
-                    &["status", "--porcelain=v1", "-z", "-uall"],
-                    Duration::from_secs(5),
-                )
-                .await
-            {
-                let count = count_porcelain_v1_z_changes(&status_bytes);
-                wt.change_count = count;
-                wt.is_dirty = count > 0;
+        if !active_indices.is_empty() {
+            let next_pos = AtomicUsize::new(0);
+            let worker = || async {
+                let mut results = Vec::new();
+                loop {
+                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                    let Some(&wt_idx) = active_indices.get(pos) else {
+                        break;
+                    };
+                    let wt_path = Path::new(&worktrees[wt_idx].path);
+                    if let Ok(status_bytes) = self
+                        .run_git_raw_no_locks(
+                            Some(wt_path),
+                            &["status", "--porcelain=v1", "-z", "-uall"],
+                            Duration::from_secs(5),
+                        )
+                        .await
+                    {
+                        let count = count_porcelain_v1_z_changes(&status_bytes);
+                        results.push((wt_idx, count));
+                    }
+                }
+                results
+            };
+            let (r0, r1, r2, r3) = tokio::join!(worker(), worker(), worker(), worker());
+            for (wt_idx, count) in r0.into_iter().chain(r1).chain(r2).chain(r3) {
+                if let Some(wt) = worktrees.get_mut(wt_idx) {
+                    wt.change_count = count;
+                    wt.is_dirty = count > 0;
+                }
             }
         }
 
@@ -5704,15 +5727,81 @@ impl GitService {
     }
 
     async fn list_remotes(&self, repo_path: &Path) -> Result<Vec<String>, String> {
-        let raw = self
-            .run_git(Some(repo_path), &["remote"], GIT_PROBE_TIMEOUT)
+        let bytes = self
+            .run_git_raw_no_locks(Some(repo_path), &["remote"], GIT_PROBE_TIMEOUT)
             .await?;
+        let raw = String::from_utf8_lossy(&bytes);
         Ok(raw
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .map(ToString::to_string)
             .collect())
+    }
+
+    async fn remote_refs_snapshot(&self, repo_path: &Path) -> Option<Vec<u8>> {
+        self.run_git_raw_no_locks(
+            Some(repo_path),
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)",
+                "refs/remotes",
+                "refs/tags",
+            ],
+            GIT_PROBE_TIMEOUT,
+        )
+        .await
+        .ok()
+    }
+
+    /// 后台静默获取远程更新（不触发交互式认证提示，保留本机已保存凭据）：
+    /// 若远端引用发生变化返回 `true`；无远端、无变化或静默失败返回 `false`。
+    pub async fn fetch_unattended_if_changed(&self, repo_path: &Path) -> bool {
+        if !repo_path.is_dir() {
+            return false;
+        }
+        let Ok(remotes) = self.list_remotes(repo_path).await else {
+            return false;
+        };
+        if remotes.is_empty() {
+            return false;
+        }
+
+        let before = self.remote_refs_snapshot(repo_path).await;
+        let envs = [
+            ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+            ("GIT_ASKPASS".to_string(), String::new()),
+            ("SSH_ASKPASS".to_string(), String::new()),
+            ("GCM_INTERACTIVE".to_string(), "never".to_string()),
+            ("SSH_ASKPASS_REQUIRE".to_string(), "never".to_string()),
+            ("LC_MESSAGES".to_string(), "C".to_string()),
+        ];
+
+        let Ok(output) = self
+            .run_git_output_with_options(
+                &["-c", "core.askPass=", "fetch", "--all", "--prune"],
+                GitExecOptions {
+                    cwd: Some(repo_path),
+                    extra_env: &envs,
+                    limit: Duration::from_secs(30),
+                    ..Default::default()
+                },
+            )
+            .await
+        else {
+            return false;
+        };
+
+        if !output.status.success() {
+            return false;
+        }
+
+        let after = self.remote_refs_snapshot(repo_path).await;
+        match (before, after) {
+            (Some(prev), Some(next)) => prev != next,
+            (None, Some(next)) => !next.is_empty(),
+            _ => false,
+        }
     }
 
     async fn ensure_has_remote(&self, repo_path: &Path) -> Result<(), String> {
@@ -7154,6 +7243,15 @@ struct GitExecOptions<'a> {
     extra_env: &'a [(String, String)],
     stdin_bytes: Option<&'a [u8]>,
     limit: Duration,
+}
+
+fn is_unborn_or_missing_head_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("does not have any commits yet")
+        || lower.contains("bad default revision")
+        || lower.contains("unknown revision")
+        || lower.contains("ambiguous argument 'head'")
+        || lower.contains("bad revision 'head'")
 }
 
 fn decode_tagged_error(raw: &str) -> (Option<RemoteErrorKind>, String) {
@@ -11903,5 +12001,89 @@ export function build(items: Item[]) {
 
         assert_eq!(suggest_existing_ancestor_dir("   "), None);
         assert_eq!(suggest_existing_ancestor_dir("/definitely-not-here-xyz"), None);
+    }
+
+    #[tokio::test]
+    async fn log_page_handles_empty_orphan_detached_and_normal_repos() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let empty_dir = init_temp_repo();
+
+        let p_empty_all = git.log_page(empty_dir.path(), 0, 20, false).await.unwrap();
+        assert!(p_empty_all.commits.is_empty());
+        assert!(!p_empty_all.has_more);
+
+        let p_empty_cur = git.log_page(empty_dir.path(), 0, 20, true).await.unwrap();
+        assert!(p_empty_cur.commits.is_empty());
+
+        std::fs::write(empty_dir.path().join("a.txt"), "one\n").unwrap();
+        git.stage_paths(empty_dir.path(), &[]).await.unwrap();
+        let c1 = git.commit(empty_dir.path(), "first").await.unwrap();
+
+        let p_normal = git.log_page(empty_dir.path(), 0, 20, false).await.unwrap();
+        assert_eq!(p_normal.commits.len(), 1);
+        assert_eq!(p_normal.commits[0].subject, "first");
+
+        // Detached HEAD with a commit not on any named branch still appears in `--all` log
+        fixture_git(empty_dir.path(), &["checkout", "--detach", &c1.hash]);
+        std::fs::write(empty_dir.path().join("b.txt"), "two\n").unwrap();
+        git.stage_paths(empty_dir.path(), &[]).await.unwrap();
+        let c2 = git.commit(empty_dir.path(), "detached commit").await.unwrap();
+
+        let p_detached = git.log_page(empty_dir.path(), 0, 20, false).await.unwrap();
+        assert!(p_detached
+            .commits
+            .iter()
+            .any(|c| c.short_hash == c2.hash || c.hash.starts_with(&c2.hash)));
+        assert!(p_detached
+            .commits
+            .iter()
+            .any(|c| c.short_hash == c1.hash || c.hash.starts_with(&c1.hash)));
+
+        // Orphan branch with unborn HEAD still falls back to `--all` cleanly
+        fixture_git(empty_dir.path(), &["checkout", "--orphan", "unborn"]);
+        let p_orphan_all = git.log_page(empty_dir.path(), 0, 20, false).await.unwrap();
+        assert_eq!(p_orphan_all.commits.len(), 1);
+        let p_orphan_cur = git.log_page(empty_dir.path(), 0, 20, true).await.unwrap();
+        assert!(p_orphan_cur.commits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_unattended_if_changed_detects_new_remote_commits_once() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let base = tempfile::tempdir().unwrap();
+        let remote = base.path().join("remote.git");
+        let clone_a = base.path().join("clone-a");
+        let clone_b = base.path().join("clone-b");
+
+        fixture_git(base.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        fixture_git(
+            base.path(),
+            &["clone", remote.to_str().unwrap(), clone_a.to_str().unwrap()],
+        );
+        fixture_git(&clone_a, &["config", "user.name", "Tester"]);
+        fixture_git(&clone_a, &["config", "user.email", "tester@example.com"]);
+        std::fs::write(clone_a.join("file.txt"), "v1\n").unwrap();
+        fixture_git(&clone_a, &["add", "."]);
+        fixture_git(&clone_a, &["commit", "-m", "init"]);
+        fixture_git(&clone_a, &["push", "-u", "origin", "HEAD"]);
+
+        fixture_git(
+            base.path(),
+            &["clone", remote.to_str().unwrap(), clone_b.to_str().unwrap()],
+        );
+        fixture_git(&clone_b, &["config", "user.name", "Tester"]);
+        fixture_git(&clone_b, &["config", "user.email", "tester@example.com"]);
+
+        // Initially up to date
+        assert!(!git.fetch_unattended_if_changed(&clone_b).await);
+
+        // Push a new commit from clone_a -> clone_b detects change once, then clean
+        std::fs::write(clone_a.join("file.txt"), "v2\n").unwrap();
+        fixture_git(&clone_a, &["add", "."]);
+        fixture_git(&clone_a, &["commit", "-m", "update"]);
+        fixture_git(&clone_a, &["push"]);
+
+        assert!(git.fetch_unattended_if_changed(&clone_b).await);
+        assert!(!git.fetch_unattended_if_changed(&clone_b).await);
     }
 }

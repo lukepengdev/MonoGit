@@ -456,6 +456,11 @@ pub fn show_main_window(app: &AppHandle) {
         let _ = window.set_focus();
     }
 
+    if let Some(state) = app.try_state::<AppState>() {
+        state.watcher.set_window_visible(app, true);
+        state.auto_fetch.set_window_visible(true);
+    }
+
     sync_hide_menu_enabled(app, true);
 }
 
@@ -467,7 +472,8 @@ pub fn open_settings(app: &AppHandle) {
 pub fn hide_main_window(app: &AppHandle) {
     let _ = app.emit_to(MAIN_WINDOW_LABEL, FLUSH_DRAFTS_EVENT, ());
     if let Some(state) = app.try_state::<AppState>() {
-        state.watcher.set_window_focused(app, false);
+        state.watcher.set_window_visible(app, false);
+        state.auto_fetch.set_window_visible(false);
     }
 
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {

@@ -12,10 +12,11 @@ export function useCompareFileDiffs(
   mode: CompareMode,
   ignoreWhitespace = false,
   origPathByPath?: ReadonlyMap<string, string | null>,
+  revisionKey = '',
 ) {
   const compareKey =
     repoPath && baseRef && headRef
-      ? buildCompareSessionKey(repoPath, baseRef, headRef, mode, ignoreWhitespace)
+      ? `${buildCompareSessionKey(repoPath, baseRef, headRef, mode, ignoreWhitespace)}\0${revisionKey}`
       : ''
   const origMapRef = useRef(origPathByPath)
   origMapRef.current = origPathByPath

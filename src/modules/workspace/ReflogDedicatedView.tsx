@@ -118,6 +118,8 @@ export function ReflogDedicatedView({
   const reqSeqRef = useRef(0)
   const detailSeqRef = useRef(0)
   const copiedTimerRef = useRef<number | null>(null)
+  const prevRefreshTokenRef = useRef(refreshToken)
+  const hasLoadedEntriesRef = useRef(false)
 
   const [targetRef, setTargetRef] = useState<string>('HEAD')
   const [filter, setFilter] = useState<ReflogFilter>('all')
@@ -152,11 +154,11 @@ export function ReflogDedicatedView({
   }, [currentBranch, isDetached, localBranches])
 
   const loadReflogPage = useCallback(
-    async (refName: string, skip: number, append: boolean) => {
+    async (refName: string, skip: number, append: boolean, silent = false) => {
       const seq = append ? reqSeqRef.current : ++reqSeqRef.current
       if (append) {
         setLoadingMore(true)
-      } else {
+      } else if (!silent) {
         setLoading(true)
         setError(null)
       }
@@ -165,6 +167,7 @@ export function ReflogDedicatedView({
         const page = await repoReflog(repoPath, refName, skip, REFLOG_PAGE_SIZE)
         if (reqSeqRef.current !== seq) return
 
+        hasLoadedEntriesRef.current = page.entries.length > 0
         setEntries((prev) => {
           const next = append ? [...prev, ...page.entries] : page.entries
           return next
@@ -182,8 +185,10 @@ export function ReflogDedicatedView({
         }
       } catch (err) {
         if (reqSeqRef.current === seq) {
-          setError(formatInvokeError(err))
-          if (!append) {
+          if (!silent) {
+            setError(formatInvokeError(err))
+          }
+          if (!append && !silent) {
             setEntries([])
             setHasMore(false)
             setNextSkip(0)
@@ -201,7 +206,9 @@ export function ReflogDedicatedView({
 
   useEffect(() => {
     if (!repoPath) return
-    void loadReflogPage(targetRef, 0, false)
+    const isTokenRefresh = refreshToken !== prevRefreshTokenRef.current
+    prevRefreshTokenRef.current = refreshToken
+    void loadReflogPage(targetRef, 0, false, isTokenRefresh && hasLoadedEntriesRef.current)
   }, [loadReflogPage, refreshToken, repoPath, targetRef])
 
   useEffect(() => {

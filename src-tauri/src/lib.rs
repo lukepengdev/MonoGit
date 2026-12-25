@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::db::Database;
+use crate::git::auto_fetch::AutoFetchManager;
 use crate::git::remote::CloneManager;
 use crate::git::watcher::RepoWatcher;
 use crate::git::GitService;
@@ -22,6 +23,7 @@ pub struct AppState {
     pub db: Database,
     pub git: GitService,
     pub watcher: RepoWatcher,
+    pub auto_fetch: AutoFetchManager,
     pub clone_manager: CloneManager,
     pub runner: RunManager,
     pub desktop_behavior: DesktopBehavior,
@@ -54,10 +56,13 @@ pub fn run() {
                 .unwrap_or_else(|| pkg.name.clone());
 
             let cache_dir = data_dir.join("run-cache");
+            let auto_fetch = AutoFetchManager::from_db(&db);
+            auto_fetch.start(app.handle().clone(), GitService::with_locale(locale.clone()));
             app.manage(AppState {
                 db,
                 git: GitService::with_locale(locale.clone()),
                 watcher: RepoWatcher::new(),
+                auto_fetch,
                 clone_manager: CloneManager::new(),
                 runner: RunManager::new(cache_dir),
                 desktop_behavior,
@@ -79,9 +84,32 @@ pub fn run() {
                     }
                     tauri::WindowEvent::Focused(focused) => {
                         if let Some(state) = window.app_handle().try_state::<AppState>() {
+                            let visible = *focused
+                                || (window.is_visible().unwrap_or(true)
+                                    && !window.is_minimized().unwrap_or(false));
+                            if *focused {
+                                state
+                                    .watcher
+                                    .set_window_focused(window.app_handle(), true);
+                            } else {
+                                state
+                                    .watcher
+                                    .set_window_focused(window.app_handle(), false);
+                                state
+                                    .watcher
+                                    .set_window_visible(window.app_handle(), visible);
+                            }
+                            state.auto_fetch.set_window_visible(visible);
+                        }
+                    }
+                    tauri::WindowEvent::Resized(_) => {
+                        if let Some(state) = window.app_handle().try_state::<AppState>() {
+                            let visible = window.is_visible().unwrap_or(true)
+                                && !window.is_minimized().unwrap_or(false);
                             state
                                 .watcher
-                                .set_window_focused(window.app_handle(), *focused);
+                                .set_window_visible(window.app_handle(), visible);
+                            state.auto_fetch.set_window_visible(visible);
                         }
                     }
                     _ => {}
@@ -179,6 +207,8 @@ pub fn run() {
             commands::repo_stash_restore_file,
             commands::repo_watch_start,
             commands::repo_watch_stop,
+            commands::repo_auto_fetch_set_targets,
+            commands::repo_auto_fetch_set_paused,
             commands::repo_worktrees,
             commands::repo_worktree_add,
             commands::repo_worktree_remove,
@@ -238,6 +268,7 @@ pub fn run() {
                 }
                 tauri::RunEvent::Exit => {
                     if let Some(state) = app_handle.try_state::<AppState>() {
+                        state.auto_fetch.stop();
                         state.runner.stop_all();
                     }
                 }

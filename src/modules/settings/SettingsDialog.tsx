@@ -97,6 +97,14 @@ import {
   extractFormValuesForScope,
   type RepoConfigFormValues,
 } from '@/modules/workspace/repo-config-helpers'
+import {
+  AUTO_FETCH_INTERVAL_KV_KEY,
+  AUTO_FETCH_INTERVAL_OPTIONS,
+  parseAutoFetchIntervalMinutes,
+  readInitialAutoFetchIntervalMinutes,
+  writeLocalAutoFetchIntervalMinutes,
+  type AutoFetchIntervalMinutes,
+} from '@/modules/workspace/refresh-helpers'
 import { ShortcutsSection } from './ShortcutsSection'
 
 export type SettingsSectionId = 'general' | 'git' | 'shortcuts' | 'environment'
@@ -173,6 +181,9 @@ export function SettingsDialog({
   const [closeToTray, setCloseToTray] = useState(() => getCloseToTrayPreference())
   const [hideDockWhenClosed, setHideDockWhenClosed] = useState(() =>
     getHideDockWhenClosedPreference(),
+  )
+  const [autoFetchInterval, setAutoFetchInterval] = useState<AutoFetchIntervalMinutes>(() =>
+    readInitialAutoFetchIntervalMinutes(),
   )
   const [envInfo, setEnvInfo] = useState<AppInfo | null>(null)
   const [refreshingGit, setRefreshingGit] = useState(false)
@@ -253,8 +264,9 @@ export function SettingsDialog({
       void Promise.all([
         kvGet(DESKTOP_CLOSE_TO_TRAY_KEY),
         kvGet(DESKTOP_HIDE_DOCK_WHEN_CLOSED_KEY),
+        kvGet(AUTO_FETCH_INTERVAL_KV_KEY),
       ])
-        .then(([closeEntry, hideDockEntry]) => {
+        .then(([closeEntry, hideDockEntry, autoFetchEntry]) => {
           if (!active) return
           if (closeEntry) {
             const val = parseBooleanPreference(closeEntry.value, true)
@@ -265,6 +277,11 @@ export function SettingsDialog({
             const val = parseBooleanPreference(hideDockEntry.value, false)
             setHideDockWhenClosed(val)
             writeLocalBoolPreference(DESKTOP_HIDE_DOCK_WHEN_CLOSED_KEY, val)
+          }
+          if (autoFetchEntry) {
+            const mins = parseAutoFetchIntervalMinutes(autoFetchEntry.value)
+            setAutoFetchInterval(mins)
+            writeLocalAutoFetchIntervalMinutes(mins)
           }
         })
         .catch(() => {
@@ -375,6 +392,13 @@ export function SettingsDialog({
     void kvSet(DESKTOP_HIDE_DOCK_WHEN_CLOSED_KEY, enabled ? 'true' : 'false', true).catch(
       () => {},
     )
+  }, [])
+
+  const handleAutoFetchIntervalChange = useCallback((raw: string) => {
+    const mins = parseAutoFetchIntervalMinutes(raw)
+    setAutoFetchInterval(mins)
+    writeLocalAutoFetchIntervalMinutes(mins)
+    void kvSet(AUTO_FETCH_INTERVAL_KV_KEY, String(mins), true).catch(() => {})
   }, [])
 
   const handleRefreshCacheStats = async () => {
@@ -646,6 +670,25 @@ export function SettingsDialog({
         ],
       },
       {
+        id: 'gitAutoFetch',
+        section: 'git',
+        sectionLabel: t('settings.cat.git.label'),
+        title: t('settings.git.autoFetchLabel'),
+        description: t('settings.git.autoFetchDesc'),
+        keywords: [
+          'git',
+          'fetch',
+          'auto',
+          'remote',
+          'sync',
+          'background',
+          '自动获取',
+          '远端',
+          '远程',
+          '同步',
+        ],
+      },
+      {
         id: 'shortcutsOverview',
         section: 'shortcuts',
         sectionLabel: t('settings.cat.shortcuts.label'),
@@ -709,6 +752,18 @@ export function SettingsDialog({
         item.keywords.some((kw) => kw.includes(trimmedQuery)),
     )
   }, [isSearching, searchItems, trimmedQuery])
+
+  const autoFetchOptions = useMemo(
+    () =>
+      AUTO_FETCH_INTERVAL_OPTIONS.map((mins) => ({
+        value: String(mins),
+        label:
+          mins === 0
+            ? t('settings.git.autoFetchOff')
+            : t('settings.git.autoFetchMinutes', { minutes: mins }),
+      })),
+    [t],
+  )
 
   const themeOptions = useMemo(
     () => [
@@ -1191,6 +1246,24 @@ export function SettingsDialog({
                 )}
               </div>
             )}
+
+            <div className="space-y-2">
+              <SectionHeader eyebrow="REMOTE SYNC" title={t('settings.git.autoFetchSection')} />
+              <SettingCard className="rounded-[var(--radius-subpanel)]">
+                <SettingRow
+                  label={t('settings.git.autoFetchLabel')}
+                  description={t('settings.git.autoFetchDesc')}
+                >
+                  <Select
+                    value={String(autoFetchInterval)}
+                    options={autoFetchOptions}
+                    ariaLabel={t('settings.git.autoFetchLabel')}
+                    onChange={handleAutoFetchIntervalChange}
+                    className="w-full sm:w-44"
+                  />
+                </SettingRow>
+              </SettingCard>
+            </div>
 
             <GitConfigForm
               scope="global"

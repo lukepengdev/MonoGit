@@ -1032,6 +1032,11 @@ const zhCnMessages = {
   'settings.git.globalUnsetOption': '未设置（Git 默认）',
   'settings.git.unsavedBridgeGuardTitle': '当前有 {count} 项未保存的全局配置更改',
   'settings.git.unsavedBridgeGuardDesc': '前往编辑仓库覆写前，请选择如何处理这些全局修改。',
+  'settings.git.autoFetchSection': '远端自动同步',
+  'settings.git.autoFetchLabel': '后台自动获取（Fetch）',
+  'settings.git.autoFetchDesc': '按周期静默获取已打开仓库的远端引用，不会弹出认证窗口。',
+  'settings.git.autoFetchOff': '关闭',
+  'settings.git.autoFetchMinutes': '每 {minutes} 分钟',
 
   'settings.shortcuts.group.navigation': '全局与导航',
   'settings.shortcuts.group.changes': '工作区变更',
@@ -3032,6 +3037,11 @@ const enMessages: Record<MessageKey, string> = {
   'settings.git.globalUnsetOption': 'Unset (Git Default)',
   'settings.git.unsavedBridgeGuardTitle': '{count} unsaved global config changes',
   'settings.git.unsavedBridgeGuardDesc': 'Choose what to do with your global edits before opening repository overrides.',
+  'settings.git.autoFetchSection': 'Remote Auto-Fetch',
+  'settings.git.autoFetchLabel': 'Background Auto-Fetch',
+  'settings.git.autoFetchDesc': 'Silently fetch remote refs for open repositories on a schedule without auth prompts.',
+  'settings.git.autoFetchOff': 'Off',
+  'settings.git.autoFetchMinutes': 'Every {minutes} min',
 
   'settings.shortcuts.group.navigation': 'Global & Navigation',
   'settings.shortcuts.group.changes': 'Working Tree Changes',

@@ -2,6 +2,7 @@ import { act, createElement, StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
+  AutoFetchUpdatedEvent,
   BranchInfo,
   CommitFileChange,
   CommitResult,
@@ -146,9 +147,14 @@ const tauriMocks = vi.hoisted(() => ({
   repoCheckoutCommit: vi.fn(async (_path: string, hash: string) => hash.slice(0, 7)),
   repoWatchStart: vi.fn(async () => {}),
   repoWatchStop: vi.fn(async () => {}),
+  repoAutoFetchSetTargets: vi.fn(async () => {}),
+  repoAutoFetchSetPaused: vi.fn(async () => {}),
   onRepoChanged: vi.fn<(handler: (payload: RepoChangedEvent) => void) => Promise<() => void>>(
     async () => () => {},
   ),
+  onAutoFetchUpdated: vi.fn<
+    (handler: (payload: AutoFetchUpdatedEvent) => void) => Promise<() => void>
+  >(async () => () => {}),
   kvGet: vi.fn<(key: string) => Promise<{ value: string; isRaw: boolean } | null>>(async () => null),
   kvSet: vi.fn(async () => {}),
   setAppLocale: vi.fn(async () => {}),
@@ -861,6 +867,8 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     lastVirtualizerCount = 0
     tauriMocks.isTauriRuntime.mockReturnValue(false)
     tauriMocks.kvGet.mockResolvedValue(null)
+    tauriMocks.onRepoChanged.mockImplementation(async () => () => {})
+    tauriMocks.onAutoFetchUpdated.mockImplementation(async () => () => {})
     dom = installMinimalDom()
     container = document.createElement('div')
     document.body.appendChild(container)
@@ -1835,5 +1843,183 @@ describe('Branch switch -> commit timeline selection & scroll integration', () =
     expect(getInspectorSubject(container)).toBe('feat: deep branch head')
     expect(tauriMocks.repoCommitFiles).not.toHaveBeenCalled()
     expect(scrollToIndexMock).not.toHaveBeenCalled()
+  })
+
+  it('skips history and ref reloads for scoped worktree-only watcher events', async () => {
+    let repoChangedListener: ((payload: RepoChangedEvent) => void) | null = null
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    tauriMocks.onRepoChanged.mockImplementation(async (cb) => {
+      repoChangedListener = cb
+      return () => {
+        repoChangedListener = null
+      }
+    })
+
+    const headHash = makeHash(1)
+    tauriMocks.repoList.mockResolvedValue([makeRepo()])
+    tauriMocks.repoStatus.mockResolvedValue(makeStatus('main'))
+    tauriMocks.repoBranches.mockResolvedValue([
+      makeBranch({ name: 'main', isCurrent: true, commitHash: headHash.slice(-7) }),
+    ])
+    tauriMocks.repoWorktrees.mockResolvedValue([])
+    tauriMocks.repoLogPage.mockResolvedValue({
+      commits: [makeCommit(headHash, 'init', [{ name: 'main', kind: 'head' }])],
+      hasMore: false,
+      nextSkip: 1,
+    })
+
+    await act(async () => {
+      root!.render(createElement(App))
+      await flushAsync()
+    })
+    await act(async () => {
+      dom.dispatchWindowKeyDown({ key: '2', metaKey: true })
+      await flushAsync()
+    })
+
+    tauriMocks.repoStatus.mockClear()
+    tauriMocks.repoLogPage.mockClear()
+    tauriMocks.repoBranches.mockClear()
+    tauriMocks.repoTags.mockClear()
+    tauriMocks.repoRemotes.mockClear()
+    tauriMocks.repoStashList.mockClear()
+    tauriMocks.repoWorktrees.mockClear()
+
+    await act(async () => {
+      repoChangedListener!({
+        path: '/repos/MonoGit',
+        kind: 'fs',
+        scopes: ['worktree'],
+      })
+      await flushAsync()
+    })
+
+    expect(tauriMocks.repoStatus).toHaveBeenCalledTimes(1)
+    expect(tauriMocks.repoLogPage).not.toHaveBeenCalled()
+    expect(tauriMocks.repoBranches).not.toHaveBeenCalled()
+    expect(tauriMocks.repoTags).not.toHaveBeenCalled()
+    expect(tauriMocks.repoRemotes).not.toHaveBeenCalled()
+    expect(tauriMocks.repoStashList).not.toHaveBeenCalled()
+    expect(tauriMocks.repoWorktrees).not.toHaveBeenCalled()
+  })
+
+  it('marks history dirty on scoped refs events while on changes view and refreshes immediately when switching to history', async () => {
+    let repoChangedListener: ((payload: RepoChangedEvent) => void) | null = null
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    tauriMocks.onRepoChanged.mockImplementation(async (cb) => {
+      repoChangedListener = cb
+      return () => {
+        repoChangedListener = null
+      }
+    })
+
+    const initialHash = makeHash(1)
+    const externalCommitHash = makeHash(2)
+    let commitsPayload = [makeCommit(initialHash, 'init', [{ name: 'main', kind: 'head' }])]
+
+    tauriMocks.repoList.mockResolvedValue([makeRepo()])
+    tauriMocks.repoStatus.mockResolvedValue(makeStatus('main'))
+    tauriMocks.repoBranches.mockResolvedValue([
+      makeBranch({ name: 'main', isCurrent: true, commitHash: initialHash.slice(-7) }),
+    ])
+    tauriMocks.repoWorktrees.mockResolvedValue([])
+    tauriMocks.repoLogPage.mockImplementation(async () => ({
+      commits: commitsPayload,
+      hasMore: false,
+      nextSkip: commitsPayload.length,
+    }))
+
+    await act(async () => {
+      root!.render(createElement(App))
+      await flushAsync()
+    })
+
+    expect(workspace().activeView).toBe('changes')
+    tauriMocks.repoLogPage.mockClear()
+    tauriMocks.repoStatus.mockClear()
+    tauriMocks.repoBranches.mockClear()
+
+    // External commit arrives while user is still on Changes view
+    commitsPayload = [
+      makeCommit(externalCommitHash, 'feat: external commit', [{ name: 'main', kind: 'head' }]),
+      makeCommit(initialHash, 'init'),
+    ]
+    await act(async () => {
+      repoChangedListener!({
+        path: '/repos/MonoGit',
+        kind: 'fs',
+        scopes: ['refs'],
+      })
+      await flushAsync()
+    })
+
+    expect(tauriMocks.repoStatus).toHaveBeenCalledTimes(1)
+    expect(tauriMocks.repoBranches).toHaveBeenCalledTimes(1)
+    expect(tauriMocks.repoLogPage).not.toHaveBeenCalled()
+
+    // Switching to History view catches up immediately without waiting for another event
+    await act(async () => {
+      dom.dispatchWindowKeyDown({ key: '2', metaKey: true })
+      await flushAsync()
+    })
+
+    expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(1)
+    expect(workspace().commits[0]?.hash).toBe(externalCommitHash)
+  })
+
+  it('refreshes active repository refs, history, and summaries on onAutoFetchUpdated', async () => {
+    let autoFetchListener: ((payload: AutoFetchUpdatedEvent) => void) | null = null
+    tauriMocks.isTauriRuntime.mockReturnValue(true)
+    tauriMocks.onAutoFetchUpdated.mockImplementation(async (cb) => {
+      autoFetchListener = cb
+      return () => {
+        autoFetchListener = null
+      }
+    })
+
+    const headHash = makeHash(1)
+    tauriMocks.repoList.mockResolvedValue([makeRepo()])
+    tauriMocks.repoStatus.mockResolvedValue(makeStatus('main'))
+    tauriMocks.repoBranches.mockResolvedValue([
+      makeBranch({ name: 'main', isCurrent: true, commitHash: headHash.slice(-7) }),
+    ])
+    tauriMocks.repoWorktrees.mockResolvedValue([])
+    tauriMocks.repoLogPage.mockResolvedValue({
+      commits: [makeCommit(headHash, 'init', [{ name: 'main', kind: 'head' }])],
+      hasMore: false,
+      nextSkip: 1,
+    })
+
+    await act(async () => {
+      root!.render(createElement(App))
+      await flushAsync()
+    })
+    await act(async () => {
+      dom.dispatchWindowKeyDown({ key: '2', metaKey: true })
+      await flushAsync()
+    })
+
+    tauriMocks.repoStatus.mockClear()
+    tauriMocks.repoBranches.mockClear()
+    tauriMocks.repoTags.mockClear()
+    tauriMocks.repoRemotes.mockClear()
+    tauriMocks.repoLogPage.mockClear()
+    tauriMocks.repoStatusSummary.mockClear()
+
+    expect(autoFetchListener).not.toBeNull()
+    await act(async () => {
+      autoFetchListener!({
+        changedPaths: ['/repos/MonoGit'],
+        fetchedCount: 1,
+      })
+      await flushAsync()
+    })
+
+    expect(tauriMocks.repoStatusSummary).toHaveBeenCalledWith(['/repos/MonoGit'])
+    expect(tauriMocks.repoStatus).toHaveBeenCalledTimes(1)
+    expect(tauriMocks.repoBranches).toHaveBeenCalledTimes(1)
+    expect(tauriMocks.repoTags).toHaveBeenCalledTimes(1)
+    expect(tauriMocks.repoRemotes).toHaveBeenCalledTimes(1)
+    expect(tauriMocks.repoLogPage).toHaveBeenCalledTimes(1)
   })
 })

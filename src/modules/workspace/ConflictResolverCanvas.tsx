@@ -39,6 +39,7 @@ import {
   type ConflictContextSegment,
   type ConflictFileData,
 } from '@/lib/tauri'
+import { resolveRepoRefreshPlan } from './refresh-helpers'
 import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import {
@@ -157,7 +158,7 @@ export function useConflictFile(
 
     void onRepoChanged((payload) => {
       if (cancelled) return
-      if (payload.path === repoPath) {
+      if (payload.path === repoPath && resolveRepoRefreshPlan(payload).conflict) {
         setRefreshTick((tick) => tick + 1)
       }
     }).then((fn) => {
