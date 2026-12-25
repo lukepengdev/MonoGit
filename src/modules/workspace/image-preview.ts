@@ -10,8 +10,8 @@ import { imageMimeType, isVectorImage, type ImageSource } from './image-helpers'
  */
 
 const THUMB_EDGE = 320
-const MAX_IDLE_FULL = 6
-const MAX_IDLE_THUMBS = 240
+const MAX_IDLE_FULL = 2
+const MAX_IDLE_THUMBS = 80
 const THUMB_CONCURRENCY = 3
 
 export interface LoadedImage {
@@ -37,11 +37,15 @@ interface CacheEntry<T> {
   lastUsed: number
 }
 
-class BlobUrlCache<T extends { url: string }> {
+export class BlobUrlCache<T extends { url: string }> {
   private entries = new Map<string, CacheEntry<T>>()
   private pending = new Map<string, Promise<T>>()
 
   constructor(private readonly maxIdle: number) {}
+
+  get size(): number {
+    return this.entries.size
+  }
 
   async acquire(key: string, persist: boolean, load: () => Promise<T>): Promise<T> {
     const hit = this.entries.get(key)
@@ -78,6 +82,17 @@ class BlobUrlCache<T extends { url: string }> {
     this.trim()
   }
 
+  purgeIdle(): number {
+    let purged = 0
+    for (const [key, entry] of [...this.entries]) {
+      if (entry.refs <= 0) {
+        this.drop(key, entry)
+        purged += 1
+      }
+    }
+    return purged
+  }
+
   private trim() {
     const idle = [...this.entries].filter(([, entry]) => entry.refs <= 0)
     if (idle.length <= this.maxIdle) return
@@ -95,6 +110,12 @@ class BlobUrlCache<T extends { url: string }> {
 
 const fullCache = new BlobUrlCache<LoadedImage>(MAX_IDLE_FULL)
 const thumbCache = new BlobUrlCache<LoadedThumbnail>(MAX_IDLE_THUMBS)
+
+/** 释放所有当前未被挂载引用（refs <= 0）的图片与缩略图缓存。 */
+export function purgeIdleImageCaches(): void {
+  fullCache.purgeIdle()
+  thumbCache.purgeIdle()
+}
 
 let activeThumbJobs = 0
 const thumbQueue: (() => void)[] = []

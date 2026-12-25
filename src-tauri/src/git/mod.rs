@@ -60,7 +60,8 @@ use conflict::{
     MAX_CONFLICT_FILE_BYTES,
 };
 use diff::{
-    build_hunk_patch, build_untracked_file_diff, parse_unified_diff, FileDiff, MAX_DIFF_BYTES,
+    build_hunk_patch, build_untracked_file_diff, parse_unified_diff,
+    parse_unified_diff_with_options, FileDiff, MAX_DIFF_BYTES,
 };
 pub use compare::{CompareMode, CompareSummary};
 use log::{
@@ -550,15 +551,24 @@ impl GitService {
         args.push("--");
         args.push(file_path);
 
-        let raw_bytes = self
-            .run_git_raw(Some(repo_path), &args, None, GIT_IO_TIMEOUT)
-            .await?;
-        if raw_bytes.len() > MAX_DIFF_BYTES {
-            return Ok(FileDiff {
-                too_large: true,
-                ..diff::empty_diff(file_path, staged, false, raw_bytes.len())
-            });
-        }
+        let raw_bytes = match self
+            .run_git_raw_bounded(
+                Some(repo_path),
+                false,
+                &args,
+                GIT_IO_TIMEOUT,
+                MAX_DIFF_BYTES,
+            )
+            .await?
+        {
+            BoundedGitStdout::Complete(bytes) => bytes,
+            BoundedGitStdout::ExceededLimit(bytes) => {
+                return Ok(FileDiff {
+                    too_large: true,
+                    ..diff::empty_diff(file_path, staged, false, bytes)
+                });
+            }
+        };
         let text = String::from_utf8_lossy(&raw_bytes);
         let mut diff = parse_unified_diff(&text, file_path, staged);
         if matches!(text, std::borrow::Cow::Owned(_)) {
@@ -2053,11 +2063,28 @@ impl GitService {
         args.push("--");
         args.push(file_path);
 
-        let raw_bytes = self
-            .run_git_raw(Some(repo_path), &args, None, GIT_IO_TIMEOUT)
-            .await?;
+        let raw_bytes = match self
+            .run_git_raw_bounded(
+                Some(repo_path),
+                true,
+                &args,
+                GIT_IO_TIMEOUT,
+                MAX_DIFF_BYTES,
+            )
+            .await?
+        {
+            BoundedGitStdout::Complete(bytes) => bytes,
+            BoundedGitStdout::ExceededLimit(bytes) => {
+                return Ok(FileDiff {
+                    too_large: true,
+                    ..diff::empty_diff(file_path, false, false, bytes)
+                });
+            }
+        };
         let raw_text = String::from_utf8_lossy(&raw_bytes);
-        Ok(parse_unified_diff(&raw_text, file_path, false))
+        Ok(parse_unified_diff_with_options(
+            &raw_text, file_path, false, false,
+        ))
     }
 
     async fn blob_spec(
@@ -4293,11 +4320,28 @@ impl GitService {
         args.extend(orig_path);
         args.push(file_path);
 
-        let raw_bytes = self
-            .run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT)
-            .await?;
+        let raw_bytes = match self
+            .run_git_raw_bounded(
+                Some(repo_path),
+                true,
+                &args,
+                GIT_IO_TIMEOUT,
+                MAX_DIFF_BYTES,
+            )
+            .await?
+        {
+            BoundedGitStdout::Complete(bytes) => bytes,
+            BoundedGitStdout::ExceededLimit(bytes) => {
+                return Ok(FileDiff {
+                    too_large: true,
+                    ..diff::empty_diff(file_path, false, false, bytes)
+                });
+            }
+        };
         let raw_text = String::from_utf8_lossy(&raw_bytes);
-        Ok(parse_unified_diff(&raw_text, file_path, false))
+        Ok(parse_unified_diff_with_options(
+            &raw_text, file_path, false, false,
+        ))
     }
 
     pub async fn stash_restore_file(
@@ -6365,6 +6409,164 @@ impl GitService {
         self.run_git_raw_inner(cwd, true, args, None, limit).await
     }
 
+    pub(super) async fn run_git_raw_bounded(
+        &self,
+        cwd: Option<&Path>,
+        no_optional_locks: bool,
+        args: &[&str],
+        limit: Duration,
+        max_stdout_bytes: usize,
+    ) -> Result<BoundedGitStdout, String> {
+        const MAX_BOUNDED_STDERR_BYTES: usize = 64 * 1024;
+        enum BoundedReadErr {
+            Exceeded(usize),
+            Io(String),
+        }
+
+        let locale = self.locale.current();
+        let mut cmd = Command::new("git");
+        cmd.arg("-c").arg("core.quotepath=false");
+        if no_optional_locks {
+            cmd.arg("--no-optional-locks");
+        }
+        cmd.args(args);
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.stdin(Stdio::null());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+
+        cmd.kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                pick(
+                    locale,
+                    "未在本机 PATH 中找到 git 可执行文件",
+                    "git executable not found in PATH",
+                )
+                .to_string()
+            } else {
+                match locale {
+                    AppLocale::ZhCn => format!("启动 git 失败: {err}"),
+                    AppLocale::En => format!("Failed to spawn git: {err}"),
+                }
+            }
+        })?;
+
+        let mut stdout = child.stdout.take().ok_or_else(|| {
+            pick(locale, "无法捕获 Git 输出流", "Failed to capture git stdout").to_string()
+        })?;
+        let mut stderr = child.stderr.take().ok_or_else(|| {
+            pick(locale, "无法捕获 Git 错误流", "Failed to capture git stderr").to_string()
+        })?;
+
+        let read_stdout = async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 16 * 1024];
+            loop {
+                let n = stdout.read(&mut chunk).await.map_err(|err| {
+                    BoundedReadErr::Io(match locale {
+                        AppLocale::ZhCn => format!("读取 Git 输出失败: {err}"),
+                        AppLocale::En => format!("Failed to read git stdout: {err}"),
+                    })
+                })?;
+                if n == 0 {
+                    break;
+                }
+                let next_len = buf.len().saturating_add(n);
+                if next_len > max_stdout_bytes {
+                    return Err(BoundedReadErr::Exceeded(next_len));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Ok(buf)
+        };
+
+        let read_stderr = async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stderr.read(&mut chunk).await.map_err(|err| {
+                    BoundedReadErr::Io(match locale {
+                        AppLocale::ZhCn => format!("读取 Git 错误输出失败: {err}"),
+                        AppLocale::En => format!("Failed to read git stderr: {err}"),
+                    })
+                })?;
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < MAX_BOUNDED_STDERR_BYTES {
+                    let keep = n.min(MAX_BOUNDED_STDERR_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..keep]);
+                }
+            }
+            Ok(buf)
+        };
+
+        let (stdout_bytes, stderr_bytes) = match timeout(limit, async {
+            tokio::try_join!(read_stdout, read_stderr)
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(BoundedReadErr::Exceeded(total))) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Ok(BoundedGitStdout::ExceededLimit(total));
+            }
+            Ok(Err(BoundedReadErr::Io(msg))) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(msg);
+            }
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(pick(
+                    locale,
+                    "执行 Git 命令超时，请稍后重试",
+                    "Git command timed out",
+                )
+                .to_string());
+            }
+        };
+
+        let status = timeout(limit, child.wait())
+            .await
+            .map_err(|_| {
+                let _ = child.start_kill();
+                pick(
+                    locale,
+                    "执行 Git 命令超时，请稍后重试",
+                    "Git command timed out",
+                )
+                .to_string()
+            })?
+            .map_err(|err| match locale {
+                AppLocale::ZhCn => format!("等待 git 进程失败: {err}"),
+                AppLocale::En => format!("Failed waiting on git process: {err}"),
+            })?;
+
+        if !status.success() {
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+            let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+            let detail = if !stderr_text.is_empty() {
+                stderr_text
+            } else {
+                stdout_text
+            };
+            return Err(if detail.is_empty() {
+                pick(locale, "Git 命令执行失败", "Git command failed").to_string()
+            } else {
+                detail
+            });
+        }
+
+        Ok(BoundedGitStdout::Complete(stdout_bytes))
+    }
+
     async fn run_git_raw_inner(
         &self,
         cwd: Option<&Path>,
@@ -7243,6 +7445,11 @@ struct GitExecOptions<'a> {
     extra_env: &'a [(String, String)],
     stdin_bytes: Option<&'a [u8]>,
     limit: Duration,
+}
+
+pub(super) enum BoundedGitStdout {
+    Complete(Vec<u8>),
+    ExceededLimit(usize),
 }
 
 fn is_unborn_or_missing_head_error(err: &str) -> bool {
@@ -12085,5 +12292,40 @@ export function build(items: Item[]) {
 
         assert!(git.fetch_unattended_if_changed(&clone_b).await);
         assert!(!git.fetch_unattended_if_changed(&clone_b).await);
+    }
+
+    #[tokio::test]
+    async fn large_diff_is_truncated_via_bounded_stdout_for_working_tree_and_commit() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let file_path = dir.path().join("large.txt");
+
+        std::fs::write(&file_path, "seed\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let first_commit = git.commit(dir.path(), "init").await.unwrap();
+        assert!(!first_commit.hash.is_empty());
+
+        // 构造约 1.3 MB 变更文本，触发 MAX_DIFF_BYTES (1 MB) 流式截断保护。
+        let large_body = "0123456789abcdef0123456789abcdef\n".repeat(42_000);
+        std::fs::write(&file_path, &large_body).unwrap();
+
+        let working_diff = git
+            .diff_file(dir.path(), "large.txt", false, false)
+            .await
+            .unwrap();
+        assert!(working_diff.too_large);
+        assert!(working_diff.hunks.is_empty());
+        assert!(working_diff.byte_size > MAX_DIFF_BYTES);
+
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let large_commit = git.commit(dir.path(), "large change").await.unwrap();
+
+        let commit_diff = git
+            .commit_diff_file(dir.path(), &large_commit.hash, "large.txt")
+            .await
+            .unwrap();
+        assert!(commit_diff.too_large);
+        assert!(commit_diff.hunks.is_empty());
+        assert!(commit_diff.byte_size > MAX_DIFF_BYTES);
     }
 }

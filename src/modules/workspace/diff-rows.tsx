@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useLayoutEffect,
   useRef,
@@ -166,6 +167,59 @@ export function renderCodeContent(
 
   return <span>{content || ' '}</span>
 }
+
+function areFindHighlightsEqual(
+  a?: DiffFindHighlightOptions | null,
+  b?: DiffFindHighlightOptions | null,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.query === b.query &&
+    a.caseSensitive === b.caseSensitive &&
+    (a.activeRange?.start ?? null) === (b.activeRange?.start ?? null) &&
+    (a.activeRange?.end ?? null) === (b.activeRange?.end ?? null)
+  )
+}
+
+function areLineSelectionsEqual(
+  a?: DiffLineSelectionControl,
+  b?: DiffLineSelectionControl,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.enabled === b.enabled &&
+    a.selected === b.selected &&
+    a.hunkHasSelection === b.hunkHasSelection &&
+    a.disabled === b.disabled &&
+    a.onToggle === b.onToggle
+  )
+}
+
+const MemoCodeContent = memo(
+  function MemoCodeContent({
+    content,
+    kind,
+    language,
+    segments,
+    findHighlight,
+  }: {
+    content: string
+    kind: DiffLineKind
+    language: string | null
+    segments?: readonly WordSegment[]
+    findHighlight?: DiffFindHighlightOptions | null
+  }) {
+    return <>{renderCodeContent(content, kind, language, segments, findHighlight)}</>
+  },
+  (prev, next) =>
+    prev.content === next.content &&
+    prev.kind === next.kind &&
+    prev.language === next.language &&
+    prev.segments === next.segments &&
+    areFindHighlightsEqual(prev.findHighlight, next.findHighlight),
+)
 
 function SyncedCodeBox({
   className,
@@ -462,24 +516,27 @@ export function ContextExpandRow({
   )
 }
 
-/** 统一视图（Unified）单行渲染 */
-export function UnifiedLineRow({
-  row,
-  language,
-  lineSelection,
-  wordWrap = false,
-  findHighlight,
-  scrollInsideCell = false,
-  codeScrollKey,
-  initialScrollLeft,
-  onCodeScroll,
-}: CodeScrollSyncProps & {
+export type UnifiedLineRowProps = CodeScrollSyncProps & {
   row: Extract<UnifiedRow, { type: 'line' }>
   language: string | null
   lineSelection?: DiffLineSelectionControl
   wordWrap?: boolean
   findHighlight?: DiffFindHighlightOptions | null
-}) {
+}
+
+/** 统一视图（Unified）单行渲染 */
+export const UnifiedLineRow = memo(
+  function UnifiedLineRow({
+    row,
+    language,
+    lineSelection,
+    wordWrap = false,
+    findHighlight,
+    scrollInsideCell = false,
+    codeScrollKey,
+    initialScrollLeft,
+    onCodeScroll,
+  }: UnifiedLineRowProps) {
   const { t } = useI18n()
   const { rowBg, marker, markerColor } = lineVisuals(row.kind)
   const selectionEnabled = Boolean(lineSelection?.enabled) && !row.isExpandedContext
@@ -538,7 +595,13 @@ export function UnifiedLineRow({
           onCodeScroll={onCodeScroll}
           className="type-code flex min-w-0 flex-1 items-center whitespace-pre pr-4 text-[var(--text-primary)]"
         >
-          {renderCodeContent(row.content, row.kind, language, row.segments, findHighlight)}
+          <MemoCodeContent
+            content={row.content}
+            kind={row.kind}
+            language={language}
+            segments={row.segments}
+            findHighlight={findHighlight}
+          />
         </SyncedCodeBox>
       </div>
     )
@@ -629,11 +692,28 @@ export function UnifiedLineRow({
         onCodeScroll={onCodeScroll}
         className="type-code flex min-w-0 flex-1 items-center whitespace-pre pr-4 text-[var(--text-primary)]"
       >
-        {renderCodeContent(row.content, row.kind, language, row.segments, findHighlight)}
+        <MemoCodeContent
+          content={row.content}
+          kind={row.kind}
+          language={language}
+          segments={row.segments}
+          findHighlight={findHighlight}
+        />
       </SyncedCodeBox>
     </div>
   )
-}
+},
+  (prev, next) =>
+    prev.row === next.row &&
+    prev.language === next.language &&
+    prev.wordWrap === next.wordWrap &&
+    prev.scrollInsideCell === next.scrollInsideCell &&
+    prev.codeScrollKey === next.codeScrollKey &&
+    prev.initialScrollLeft === next.initialScrollLeft &&
+    prev.onCodeScroll === next.onCodeScroll &&
+    areFindHighlightsEqual(prev.findHighlight, next.findHighlight) &&
+    areLineSelectionsEqual(prev.lineSelection, next.lineSelection),
+)
 
 /** 分栏视图（Split）单侧单元格渲染 */
 export function SplitCellView({
@@ -728,7 +808,13 @@ export function SplitCellView({
           onCodeScroll={onCodeScroll}
           className="type-code flex min-w-0 flex-1 items-center whitespace-pre pr-3 text-[var(--text-primary)]"
         >
-          {renderCodeContent(cell.content, cell.kind, language, cell.segments, findHighlight)}
+          <MemoCodeContent
+            content={cell.content}
+            kind={cell.kind}
+            language={language}
+            segments={cell.segments}
+            findHighlight={findHighlight}
+          />
         </SyncedCodeBox>
       </div>
     )
@@ -807,27 +893,19 @@ export function SplitCellView({
         onCodeScroll={onCodeScroll}
         className="type-code flex min-w-0 flex-1 items-center whitespace-pre pr-3 text-[var(--text-primary)]"
       >
-        {renderCodeContent(cell.content, cell.kind, language, cell.segments, findHighlight)}
+        <MemoCodeContent
+          content={cell.content}
+          kind={cell.kind}
+          language={language}
+          segments={cell.segments}
+          findHighlight={findHighlight}
+        />
       </SyncedCodeBox>
     </div>
   )
 }
 
-/** 分栏视图（Split）双侧行渲染 */
-export function SplitLineRow({
-  row,
-  language,
-  leftSelection,
-  rightSelection,
-  wordWrap = false,
-  leftFindHighlight,
-  rightFindHighlight,
-  scrollInsideCell = false,
-  codeScrollKey,
-  initialScrollLeft = 0,
-  initialScrollLeftRight = initialScrollLeft,
-  onCodeScroll,
-}: CodeScrollSyncProps & {
+export type SplitLineRowProps = CodeScrollSyncProps & {
   row: Extract<SplitRow, { type: 'split-line' }>
   language: string | null
   leftSelection?: DiffLineSelectionControl
@@ -836,41 +914,72 @@ export function SplitLineRow({
   leftFindHighlight?: DiffFindHighlightOptions | null
   rightFindHighlight?: DiffFindHighlightOptions | null
   initialScrollLeftRight?: number
-}) {
-  return (
-    <div
-      className={cn(
-        'grid grid-cols-2 divide-x divide-[var(--border)]',
-        wordWrap ? 'min-h-full' : 'h-full',
-      )}
-    >
-      <SplitCellView
-        cell={row.left}
-        language={language}
-        lineSelection={leftSelection}
-        wordWrap={wordWrap}
-        findHighlight={leftFindHighlight}
-        isExpandedContext={row.isExpandedContext}
-        scrollInsideCell={scrollInsideCell}
-        codeScrollKey={codeScrollKey ? `${codeScrollKey}:L` : undefined}
-        initialScrollLeft={initialScrollLeft}
-        onCodeScroll={onCodeScroll}
-      />
-      <SplitCellView
-        cell={row.right}
-        language={language}
-        lineSelection={rightSelection}
-        wordWrap={wordWrap}
-        findHighlight={rightFindHighlight}
-        isExpandedContext={row.isExpandedContext}
-        scrollInsideCell={scrollInsideCell}
-        codeScrollKey={codeScrollKey ? `${codeScrollKey}:R` : undefined}
-        initialScrollLeft={initialScrollLeftRight}
-        onCodeScroll={onCodeScroll}
-      />
-    </div>
-  )
 }
+
+/** 分栏视图（Split）双侧行渲染 */
+export const SplitLineRow = memo(
+  function SplitLineRow({
+    row,
+    language,
+    leftSelection,
+    rightSelection,
+    wordWrap = false,
+    leftFindHighlight,
+    rightFindHighlight,
+    scrollInsideCell = false,
+    codeScrollKey,
+    initialScrollLeft = 0,
+    initialScrollLeftRight = initialScrollLeft,
+    onCodeScroll,
+  }: SplitLineRowProps) {
+    return (
+      <div
+        className={cn(
+          'grid grid-cols-2 divide-x divide-[var(--border)]',
+          wordWrap ? 'min-h-full' : 'h-full',
+        )}
+      >
+        <SplitCellView
+          cell={row.left}
+          language={language}
+          lineSelection={leftSelection}
+          wordWrap={wordWrap}
+          findHighlight={leftFindHighlight}
+          isExpandedContext={row.isExpandedContext}
+          scrollInsideCell={scrollInsideCell}
+          codeScrollKey={codeScrollKey ? `${codeScrollKey}:L` : undefined}
+          initialScrollLeft={initialScrollLeft}
+          onCodeScroll={onCodeScroll}
+        />
+        <SplitCellView
+          cell={row.right}
+          language={language}
+          lineSelection={rightSelection}
+          wordWrap={wordWrap}
+          findHighlight={rightFindHighlight}
+          isExpandedContext={row.isExpandedContext}
+          scrollInsideCell={scrollInsideCell}
+          codeScrollKey={codeScrollKey ? `${codeScrollKey}:R` : undefined}
+          initialScrollLeft={initialScrollLeftRight}
+          onCodeScroll={onCodeScroll}
+        />
+      </div>
+    )
+  },
+  (prev, next) =>
+    prev.row === next.row &&
+    prev.language === next.language &&
+    prev.wordWrap === next.wordWrap &&
+    prev.scrollInsideCell === next.scrollInsideCell &&
+    prev.codeScrollKey === next.codeScrollKey &&
+    prev.initialScrollLeft === next.initialScrollLeft &&
+    prev.initialScrollLeftRight === next.initialScrollLeftRight &&
+    prev.onCodeScroll === next.onCodeScroll &&
+    areFindHighlightsEqual(prev.leftFindHighlight, next.leftFindHighlight) &&
+    areFindHighlightsEqual(prev.rightFindHighlight, next.rightFindHighlight) &&
+    areLineSelectionsEqual(prev.leftSelection, next.leftSelection) &&
+    areLineSelectionsEqual(prev.rightSelection, next.rightSelection),
+)
 
 /**
  * 可交互的 34px Hunk 标题栏（工作区单文件、全幅单文件与全部文件审阅共用）：

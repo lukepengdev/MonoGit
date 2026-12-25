@@ -74,6 +74,25 @@ import { detectLanguage } from './syntax'
 
 const FILE_HISTORY_PAGE_SIZE = 100
 const BLAME_LEGEND_TIERS: readonly BlameAgeTier[] = [0, 1, 2, 3]
+const MAX_DIFF_CACHE_ENTRIES = 16
+const MAX_SNAPSHOT_CACHE_ENTRIES = 6
+
+function setBoundedMapEntry<K, V>(
+  prev: Map<K, V>,
+  key: K,
+  value: V,
+  maxSize: number,
+): Map<K, V> {
+  const next = new Map(prev)
+  next.delete(key)
+  next.set(key, value)
+  while (next.size > maxSize) {
+    const oldestKey = next.keys().next().value
+    if (oldestKey === undefined) break
+    next.delete(oldestKey)
+  }
+  return next
+}
 
 export interface FileHistoryDedicatedViewProps {
   repoPath: string
@@ -349,8 +368,12 @@ export function FileHistoryDedicatedView({
       }
       const targetContext = contextKeyRef.current
       setDiffCache((prev) => {
-        const next = new Map(prev)
-        next.set(cacheKey, { status: 'loading' })
+        const next = setBoundedMapEntry(
+          prev,
+          cacheKey,
+          { status: 'loading' },
+          MAX_DIFF_CACHE_ENTRIES,
+        )
         diffCacheRef.current = next
         return next
       })
@@ -358,16 +381,24 @@ export function FileHistoryDedicatedView({
         const diff = await repoCommitDiffFile(repoPath, entry.hash, entry.pathAtCommit)
         if (contextKeyRef.current !== targetContext) return
         setDiffCache((prev) => {
-          const next = new Map(prev)
-          next.set(cacheKey, { status: 'ready', diff })
+          const next = setBoundedMapEntry(
+            prev,
+            cacheKey,
+            { status: 'ready', diff },
+            MAX_DIFF_CACHE_ENTRIES,
+          )
           diffCacheRef.current = next
           return next
         })
       } catch (err) {
         if (contextKeyRef.current !== targetContext) return
         setDiffCache((prev) => {
-          const next = new Map(prev)
-          next.set(cacheKey, { status: 'error', message: formatInvokeError(err) })
+          const next = setBoundedMapEntry(
+            prev,
+            cacheKey,
+            { status: 'error', message: formatInvokeError(err) },
+            MAX_DIFF_CACHE_ENTRIES,
+          )
           diffCacheRef.current = next
           return next
         })
@@ -385,8 +416,12 @@ export function FileHistoryDedicatedView({
       }
       const targetContext = contextKeyRef.current
       setSnapshotCache((prev) => {
-        const next = new Map(prev)
-        next.set(cacheKey, { status: 'loading' })
+        const next = setBoundedMapEntry(
+          prev,
+          cacheKey,
+          { status: 'loading' },
+          MAX_SNAPSHOT_CACHE_ENTRIES,
+        )
         snapshotCacheRef.current = next
         return next
       })
@@ -394,16 +429,24 @@ export function FileHistoryDedicatedView({
         const snapshot = await repoFileAtCommit(repoPath, entry.hash, entry.pathAtCommit)
         if (contextKeyRef.current !== targetContext) return
         setSnapshotCache((prev) => {
-          const next = new Map(prev)
-          next.set(cacheKey, { status: 'ready', snapshot })
+          const next = setBoundedMapEntry(
+            prev,
+            cacheKey,
+            { status: 'ready', snapshot },
+            MAX_SNAPSHOT_CACHE_ENTRIES,
+          )
           snapshotCacheRef.current = next
           return next
         })
       } catch (err) {
         if (contextKeyRef.current !== targetContext) return
         setSnapshotCache((prev) => {
-          const next = new Map(prev)
-          next.set(cacheKey, { status: 'error', message: formatInvokeError(err) })
+          const next = setBoundedMapEntry(
+            prev,
+            cacheKey,
+            { status: 'error', message: formatInvokeError(err) },
+            MAX_SNAPSHOT_CACHE_ENTRIES,
+          )
           snapshotCacheRef.current = next
           return next
         })

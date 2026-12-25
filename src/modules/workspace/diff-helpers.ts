@@ -214,6 +214,15 @@ function contextGapAt(
   return { gapId, ...segments }
 }
 
+interface CachedRowsEntry<TRow> {
+  supportsContextExpand: boolean
+  expandedContext: ExpandedContextEntry | null
+  rows: TRow[]
+}
+
+const unifiedRowsCache = new WeakMap<FileDiff, CachedRowsEntry<UnifiedRow>>()
+const splitRowsCache = new WeakMap<FileDiff, CachedRowsEntry<SplitRow>>()
+
 /** 将结构化 FileDiff 展平为虚拟滚动统一视图行序列（含相邻删改行词级高亮与可选上下文展开）。 */
 export function buildUnifiedRows(
   diff: FileDiff,
@@ -222,9 +231,18 @@ export function buildUnifiedRows(
     expandedContext?: ExpandedContextEntry | null
   },
 ): UnifiedRow[] {
-  const rows: UnifiedRow[] = []
   const allowExpand = Boolean(options?.supportsContextExpand && diff.hunks.length > 0)
   const expandedEntry = options?.expandedContext ?? null
+  const cached = unifiedRowsCache.get(diff)
+  if (
+    cached &&
+    cached.supportsContextExpand === allowExpand &&
+    cached.expandedContext === expandedEntry
+  ) {
+    return cached.rows
+  }
+
+  const rows: UnifiedRow[] = []
 
   const pushGap = (index: number) => {
     const gap = contextGapAt(diff.hunks, index, expandedEntry)
@@ -332,6 +350,11 @@ export function buildUnifiedRows(
 
   if (allowExpand) pushGap(diff.hunks.length)
 
+  unifiedRowsCache.set(diff, {
+    supportsContextExpand: allowExpand,
+    expandedContext: expandedEntry,
+    rows,
+  })
   return rows
 }
 
@@ -343,9 +366,18 @@ export function buildSplitRows(
     expandedContext?: ExpandedContextEntry | null
   },
 ): SplitRow[] {
-  const rows: SplitRow[] = []
   const allowExpand = Boolean(options?.supportsContextExpand && diff.hunks.length > 0)
   const expandedEntry = options?.expandedContext ?? null
+  const cached = splitRowsCache.get(diff)
+  if (
+    cached &&
+    cached.supportsContextExpand === allowExpand &&
+    cached.expandedContext === expandedEntry
+  ) {
+    return cached.rows
+  }
+
+  const rows: SplitRow[] = []
 
   const pushGap = (index: number) => {
     const gap = contextGapAt(diff.hunks, index, expandedEntry)
@@ -485,6 +517,11 @@ export function buildSplitRows(
 
   if (allowExpand) pushGap(diff.hunks.length)
 
+  splitRowsCache.set(diff, {
+    supportsContextExpand: allowExpand,
+    expandedContext: expandedEntry,
+    rows,
+  })
   return rows
 }
 

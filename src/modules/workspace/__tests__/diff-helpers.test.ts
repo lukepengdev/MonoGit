@@ -107,6 +107,46 @@ describe('buildUnifiedRows & buildSplitRows', () => {
       expect(paddedRow.right?.content).toBe('extraLine')
     }
   })
+
+  it('reuses cached rows for identical FileDiff reference and options, and invalidates on context change', () => {
+    const unifiedFirst = buildUnifiedRows(sampleDiff)
+    const unifiedSecond = buildUnifiedRows(sampleDiff)
+    expect(unifiedSecond).toBe(unifiedFirst)
+
+    const splitFirst = buildSplitRows(sampleDiff)
+    const splitSecond = buildSplitRows(sampleDiff)
+    expect(splitSecond).toBe(splitFirst)
+
+    const expandedUnified = buildUnifiedRows(sampleDiff, {
+      supportsContextExpand: true,
+      expandedContext: null,
+    })
+    expect(expandedUnified).not.toBe(unifiedFirst)
+    expect(
+      buildUnifiedRows(sampleDiff, {
+        supportsContextExpand: true,
+        expandedContext: null,
+      }),
+    ).toBe(expandedUnified)
+
+    const expandedEntry = {
+      lines: new Map([[1, 'ctx']]),
+      totalLines: 10,
+      loadingGapIds: new Set<string>(),
+      errorByGapId: new Map<string, string>(),
+    }
+    const withExpanded = buildUnifiedRows(sampleDiff, {
+      supportsContextExpand: true,
+      expandedContext: expandedEntry,
+    })
+    expect(withExpanded).not.toBe(expandedUnified)
+    expect(
+      buildUnifiedRows(sampleDiff, {
+        supportsContextExpand: true,
+        expandedContext: expandedEntry,
+      }),
+    ).toBe(withExpanded)
+  })
 })
 
 describe('formatFileDir', () => {

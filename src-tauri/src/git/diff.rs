@@ -140,8 +140,18 @@ fn split_diff_line(line: &str, prefix_width: usize) -> (DiffLineKind, &str) {
     (kind, content)
 }
 
-/// 解析 `git diff --no-ext-diff --no-color --unified=3` 输出，保留完整 file_header 与各 hunk 的 raw_patch。
+/// 解析 `git diff --no-ext-diff --no-color --unified=3` 输出，保留完整 file_header 并按需保留各 hunk 的 raw_patch。
 pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
+    parse_unified_diff_with_options(raw, path, staged, true)
+}
+
+/// 解析 unified diff；只读场景（提交/对比/储藏审阅）可关闭 `include_raw_patch` 以消除重复补丁文本占用。
+pub fn parse_unified_diff_with_options(
+    raw: &str,
+    path: &str,
+    staged: bool,
+    include_raw_patch: bool,
+) -> FileDiff {
     let byte_size = raw.len();
     if byte_size > MAX_DIFF_BYTES {
         let mut out = empty_diff(path, staged, false, byte_size);
@@ -191,7 +201,11 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
                 old_lines,
                 new_start,
                 new_lines,
-                raw_patch: raw_line.to_string(),
+                raw_patch: if include_raw_patch {
+                    raw_line.to_string()
+                } else {
+                    String::new()
+                },
                 lines: Vec::new(),
             };
             current_hunk = Some((hunk, old_start, new_start, prefix_width));
@@ -208,7 +222,9 @@ pub fn parse_unified_diff(raw: &str, path: &str, staged: bool) -> FileDiff {
                 return out;
             }
 
-            hunk.raw_patch.push_str(raw_line);
+            if include_raw_patch {
+                hunk.raw_patch.push_str(raw_line);
+            }
 
             let (kind, content) = split_diff_line(clean_line, prefix_width);
             let mut line = DiffLine {
@@ -325,13 +341,9 @@ pub fn build_untracked_file_diff(bytes: &[u8], path: &str) -> FileDiff {
 
     let mut lines = Vec::with_capacity(line_count);
     let line_count = line_count as u32;
-    let mut raw_patch = format!("@@ -0,0 +1,{line_count} @@\n");
 
     for (idx, line) in text.lines().enumerate() {
         let clean = line.strip_suffix('\r').unwrap_or(line);
-        raw_patch.push('+');
-        raw_patch.push_str(clean);
-        raw_patch.push('\n');
         lines.push(DiffLine {
             kind: DiffLineKind::Add,
             old_line: None,
@@ -347,7 +359,7 @@ pub fn build_untracked_file_diff(bytes: &[u8], path: &str) -> FileDiff {
         old_lines: 0,
         new_start: 1,
         new_lines: line_count,
-        raw_patch,
+        raw_patch: String::new(),
         lines,
     };
 
@@ -488,12 +500,36 @@ index 1111111..2222222 100644
         assert!(text_diff.is_untracked);
         assert!(!text_diff.is_binary);
         assert_eq!(text_diff.additions, 2);
+        assert!(text_diff.hunks[0].raw_patch.is_empty());
         assert_eq!(text_diff.hunks[0].lines[0].content, "第一行");
         assert_eq!(text_diff.hunks[0].lines[1].content, "第二行");
 
         let bin_diff = build_untracked_file_diff(&[0x89, 0x50, 0x4e, 0x47, 0x00, 0x01], "pic.png");
         assert!(bin_diff.is_binary);
         assert!(bin_diff.is_untracked);
+    }
+
+    #[test]
+    fn omits_raw_patch_for_readonly_diffs_while_preserving_header_and_lines() {
+        let raw = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1111111..2222222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1,2 @@ fn init()
+-let a = 1;
++let a = 2;
++let b = 3;
+";
+        let full = parse_unified_diff(raw, "src/lib.rs", false);
+        let compact = parse_unified_diff_with_options(raw, "src/lib.rs", false, false);
+
+        assert_eq!(compact.file_header, full.file_header);
+        assert_eq!(compact.additions, full.additions);
+        assert_eq!(compact.deletions, full.deletions);
+        assert_eq!(compact.hunks.len(), full.hunks.len());
+        assert!(compact.hunks[0].raw_patch.is_empty());
+        assert_eq!(compact.hunks[0].lines, full.hunks[0].lines);
     }
 
     #[test]

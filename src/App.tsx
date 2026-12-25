@@ -332,6 +332,8 @@ import {
   formatRebaseStepBadge,
   type RebaseRequestTarget,
 } from '@/modules/workspace/rebase-helpers'
+import { purgeIdleImageCaches } from '@/modules/workspace/image-preview'
+import { clearHighlightCache } from '@/modules/workspace/syntax'
 import {
   CreateBranchFromStashDialog,
   CreateStashDialog,
@@ -6125,13 +6127,19 @@ function MonoGitWorkspace() {
     }
   }, [])
 
-  // 托盘退居后台、关闭窗口或退出前同步刷盘提交草稿
+  // 托盘退居后台、关闭窗口或退出前同步刷盘提交草稿，并无感释放空闲缓存
   useEffect(() => {
     let active = true
     let unlisten: (() => void) | null = null
+    const purgeIdleCaches = () => {
+      purgeIdleImageCaches()
+      clearHighlightCache()
+    }
     if (isTauriRuntime()) {
       void onFlushDrafts(() => {
-        if (active) flushDraftsNow()
+        if (!active) return
+        flushDraftsNow()
+        purgeIdleCaches()
       }).then((fn) => {
         if (active) {
           unlisten = fn
@@ -6141,11 +6149,18 @@ function MonoGitWorkspace() {
       })
     }
     const handlePageHide = () => flushDraftsNow()
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        purgeIdleCaches()
+      }
+    }
     window.addEventListener('pagehide', handlePageHide)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
     return () => {
       active = false
       unlisten?.()
       window.removeEventListener('pagehide', handlePageHide)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
       flushDraftsNow()
     }
   }, [flushDraftsNow])
