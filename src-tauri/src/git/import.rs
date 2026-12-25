@@ -85,6 +85,107 @@ pub struct BatchImportResult {
     pub failed: Vec<BatchImportFailure>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropNewRepoCandidate {
+    pub path: String,
+    pub name: String,
+    pub head_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropExistingRepoMatch {
+    pub path: String,
+    pub repo_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropNonGitDir {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifiedDropResult {
+    pub new_repos: Vec<DropNewRepoCandidate>,
+    pub existing_repos: Vec<DropExistingRepoMatch>,
+    pub non_git_dirs: Vec<DropNonGitDir>,
+    pub ignored_files: Vec<String>,
+}
+
+/// 将外部拖放或 CLI 传入路径列表批量去重，并分类为未收录 Git 仓库、已收录仓库、非 Git 目录与被忽略项。
+pub fn classify_dropped_paths(
+    paths: &[String],
+    existing_repos: &[RepoRecord],
+) -> ClassifiedDropResult {
+    let mut existing_by_path: HashMap<PathBuf, &RepoRecord> = HashMap::new();
+    for repo in existing_repos {
+        let raw_buf = PathBuf::from(&repo.path);
+        if let Ok(canon) = fs::canonicalize(&raw_buf) {
+            existing_by_path.insert(canon, repo);
+        }
+        existing_by_path.entry(raw_buf).or_insert(repo);
+    }
+
+    let mut result = ClassifiedDropResult::default();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        if !path.is_dir() {
+            result.ignored_files.push(trimmed.to_string());
+            continue;
+        }
+
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !seen_dirs.insert(canon.clone()) {
+            continue;
+        }
+
+        let canon_str = canon.to_string_lossy().into_owned();
+        let fallback_name = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| canon_str.clone());
+
+        if let Some((git_dir, _common_dir)) = resolve_git_dirs(&canon) {
+            if let Some(existing) = existing_by_path
+                .get(&canon)
+                .or_else(|| existing_by_path.get(path))
+            {
+                result.existing_repos.push(DropExistingRepoMatch {
+                    path: canon_str,
+                    repo_id: existing.id.clone(),
+                    name: existing.name.clone(),
+                });
+            } else {
+                result.new_repos.push(DropNewRepoCandidate {
+                    path: canon_str,
+                    name: fallback_name,
+                    head_label: read_head_label_from_git_dir(&git_dir),
+                });
+            }
+        } else {
+            result.non_git_dirs.push(DropNonGitDir {
+                path: canon_str,
+                name: fallback_name,
+            });
+        }
+    }
+
+    result
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawSourceTreeBookmark {
     pub name: String,
@@ -1091,5 +1192,62 @@ mod tests {
         let tmp = tempdir().unwrap();
         let non_existent = tmp.path().join("browser.plist");
         assert!(scan_sourcetree_repos(Some(&non_existent), &HashMap::new(), AppLocale::En).is_err());
+    }
+
+    #[test]
+    fn classifies_dropped_paths_into_new_existing_non_git_and_ignored() {
+        let tmp = tempdir().unwrap();
+        let existing_dir = tmp.path().join("existing-repo");
+        let new_dir = tmp.path().join("new-repo");
+        let plain_dir = tmp.path().join("plain-folder");
+        let regular_file = tmp.path().join("notes.txt");
+
+        fs::create_dir_all(existing_dir.join(".git")).unwrap();
+        fs::write(existing_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(new_dir.join(".git")).unwrap();
+        fs::write(new_dir.join(".git/HEAD"), "ref: refs/heads/feat/drop\n").unwrap();
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::write(&regular_file, "hello").unwrap();
+
+        let existing_record = RepoRecord {
+            id: "repo-1".to_string(),
+            path: fs::canonicalize(&existing_dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            name: "Existing Bookmark".to_string(),
+            head_label: Some("main".to_string()),
+            group_id: None,
+            sort_order: 0,
+            pinned_at: None,
+            last_opened_at: 0,
+            created_at: 0,
+        };
+
+        let inputs = vec![
+            existing_dir.to_string_lossy().into_owned(),
+            new_dir.to_string_lossy().into_owned(),
+            new_dir.to_string_lossy().into_owned(), // duplicate should be deduped
+            plain_dir.to_string_lossy().into_owned(),
+            regular_file.to_string_lossy().into_owned(),
+            tmp.path().join("missing-dir").to_string_lossy().into_owned(),
+        ];
+
+        let classified = classify_dropped_paths(&inputs, &[existing_record]);
+        assert_eq!(classified.existing_repos.len(), 1);
+        assert_eq!(classified.existing_repos[0].repo_id, "repo-1");
+        assert_eq!(classified.existing_repos[0].name, "Existing Bookmark");
+
+        assert_eq!(classified.new_repos.len(), 1);
+        assert_eq!(classified.new_repos[0].name, "new-repo");
+        assert_eq!(
+            classified.new_repos[0].head_label.as_deref(),
+            Some("feat/drop")
+        );
+
+        assert_eq!(classified.non_git_dirs.len(), 1);
+        assert_eq!(classified.non_git_dirs[0].name, "plain-folder");
+
+        assert_eq!(classified.ignored_files.len(), 2);
     }
 }

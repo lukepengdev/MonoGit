@@ -15,6 +15,7 @@ import type {
   FileDiff,
   GitEnvironment,
   InProgressOpKind,
+  MergeStrategy,
   NativeIdeInfo,
   RemoteInfo,
   RepoRecord,
@@ -43,10 +44,16 @@ import {
   type PendingDiscard,
 } from './DiscardConfirmDialog'
 import type { FileHistoryDisplayMode, HistorySearchFilters } from './file-history-helpers'
+import type { InteractiveRebaseRequest } from './rebase-helpers'
 import { HistoryView, type HistoryScrollRequest } from './HistoryView'
 import { isImagePath, resolveWorkingImageSources, stepIndex } from './image-helpers'
 import type { ImageNav } from './ImageCompareCanvas'
 import { ImageGalleryPane } from './ImageGalleryPane'
+import {
+  LockWorktreeDialog,
+  MergeAndCleanupWorktreeDialog,
+  RemoveWorktreeDialog,
+} from './WorktreeActionDialogs'
 import { WorktreesView } from './WorktreesView'
 
 export type { DiscardConfirmOptions, DiscardFilesScope, PendingDiscard }
@@ -84,6 +91,8 @@ export interface WorkspaceViewProps {
   worktrees: readonly WorktreeInfo[]
   loadingWorktrees: boolean
   pendingRemoveWorktree: WorktreeInfo | null
+  pendingMergeWorktree?: WorktreeInfo | null
+  pendingLockWorktree?: WorktreeInfo | null
   branches: readonly BranchInfo[]
   tags?: readonly TagInfo[]
   remotes?: readonly RemoteInfo[]
@@ -173,8 +182,26 @@ export interface WorkspaceViewProps {
     branchName?: string
   }) => Promise<boolean>
   onRequestRemoveWorktree: (wt: WorktreeInfo) => void
-  onConfirmRemoveWorktree: () => Promise<void>
+  onConfirmRemoveWorktree: (options: {
+    force: boolean
+    unlockIfLocked: boolean
+    deleteBranch: boolean
+    forceDeleteBranch: boolean
+  }) => Promise<void>
   onCancelRemoveWorktree: () => void
+  onRequestMergeWorktree?: (wt: WorktreeInfo) => void
+  onConfirmMergeWorktree?: (params: {
+    worktreePath: string
+    strategy: MergeStrategy
+    squashCommitMessage: string | null
+    removeWorktree: boolean
+    deleteBranch: boolean
+  }) => Promise<boolean>
+  onCancelMergeWorktree?: () => void
+  onRequestLockWorktree?: (wt: WorktreeInfo) => void
+  onConfirmLockWorktree?: (reason: string | null) => Promise<void>
+  onCancelLockWorktree?: () => void
+  onUnlockWorktree?: (wt: WorktreeInfo) => void
   onPruneWorktrees: () => Promise<void>
   onHistoryScopeChange: (currentOnly: boolean) => void
   onRefreshHistory: () => void
@@ -223,6 +250,8 @@ export interface WorkspaceViewProps {
     triggerEl: HTMLElement | null,
   ) => void
   onCompareCommits?: (baseCommit: CommitSummary, headCommit: CommitSummary) => void
+  hasInProgressOp?: boolean
+  onRequestInteractiveRebase?: (request: InteractiveRebaseRequest) => void
   onCompareWorktree?: (wt: WorktreeInfo) => void
   onReviewWorktreeChanges?: (wt: WorktreeInfo) => void
   nativeIde?: NativeIdeInfo | null
@@ -270,6 +299,8 @@ export function WorkspaceView({
   worktrees,
   loadingWorktrees,
   pendingRemoveWorktree,
+  pendingMergeWorktree = null,
+  pendingLockWorktree = null,
   branches,
   tags = [],
   remotes = [],
@@ -342,6 +373,13 @@ export function WorkspaceView({
   onRequestRemoveWorktree,
   onConfirmRemoveWorktree,
   onCancelRemoveWorktree,
+  onRequestMergeWorktree,
+  onConfirmMergeWorktree,
+  onCancelMergeWorktree,
+  onRequestLockWorktree,
+  onConfirmLockWorktree,
+  onCancelLockWorktree,
+  onUnlockWorktree,
   onPruneWorktrees,
   onHistoryScopeChange,
   onRefreshHistory,
@@ -364,6 +402,8 @@ export function WorkspaceView({
   onOpenFileHistory,
   onOpenCommitFileMenu,
   onCompareCommits,
+  hasInProgressOp = false,
+  onRequestInteractiveRebase,
   onCompareWorktree,
   onReviewWorktreeChanges,
   nativeIde,
@@ -675,6 +715,8 @@ export function WorkspaceView({
           onOpenFileHistory={onOpenFileHistory}
           onOpenCommitFileMenu={onOpenCommitFileMenu}
           onCompareCommits={onCompareCommits}
+          hasInProgressOp={hasInProgressOp}
+          onRequestInteractiveRebase={onRequestInteractiveRebase}
         />
       ) : activeView === 'worktrees' ? (
         <WorktreesView
@@ -688,6 +730,9 @@ export function WorkspaceView({
           onSelectWorktree={onSelectWorktree}
           onCreateWorktree={onCreateWorktree}
           onRequestRemoveWorktree={onRequestRemoveWorktree}
+          onRequestMergeWorktree={onRequestMergeWorktree}
+          onRequestLockWorktree={onRequestLockWorktree}
+          onUnlockWorktree={onUnlockWorktree}
           onPruneWorktrees={onPruneWorktrees}
           onCopyPath={onCopyPath}
           onRevealPath={onRevealPath}
@@ -891,35 +936,39 @@ export function WorkspaceView({
         onConfirm={onConfirmDropStash}
       />
 
-      {/* 移除 Worktree 确认弹窗（脏工作树强制提示） */}
-      <ConfirmDialog
+      {/* 移除 Worktree 确认弹窗（合并状态 / 解锁确认 / 本地分支连带清理） */}
+      <RemoveWorktreeDialog
         open={pendingRemoveWorktree !== null}
-        onOpenChange={(open) => {
-          if (!open && !mutating) onCancelRemoveWorktree()
-        }}
-        title={t('worktree.remove.title')}
-        description={
-          pendingRemoveWorktree
-            ? pendingRemoveWorktree.isPrunable || !pendingRemoveWorktree.exists
-              ? t('worktree.remove.descPrunable', { path: pendingRemoveWorktree.path })
-              : pendingRemoveWorktree.isDirty
-                ? t('worktree.remove.descDirty', {
-                    path: pendingRemoveWorktree.path,
-                    count: pendingRemoveWorktree.changeCount,
-                  })
-                : t('worktree.remove.descClean', { path: pendingRemoveWorktree.path })
-            : ''
-        }
-        confirmText={
-          pendingRemoveWorktree?.isPrunable || (pendingRemoveWorktree && !pendingRemoveWorktree.exists)
-            ? t('worktree.remove.confirmPrune')
-            : pendingRemoveWorktree?.isDirty
-              ? t('worktree.remove.confirmForce')
-              : t('worktree.remove.confirmClean')
-        }
-        destructive
-        isLoading={mutating}
+        target={pendingRemoveWorktree}
+        mutating={mutating}
+        onClose={onCancelRemoveWorktree}
         onConfirm={onConfirmRemoveWorktree}
+      />
+
+      {/* Worktree 合入主分支并清理弹窗 */}
+      <MergeAndCleanupWorktreeDialog
+        open={pendingMergeWorktree !== null}
+        target={pendingMergeWorktree}
+        mainWorktree={worktrees.find((wt) => wt.isMain) ?? null}
+        mutating={mutating}
+        onClose={() => onCancelMergeWorktree?.()}
+        onGoReviewWorktree={onSelectWorktree}
+        onSubmit={async (params) =>
+          onConfirmMergeWorktree ? onConfirmMergeWorktree(params) : false
+        }
+      />
+
+      {/* Worktree 锁定原因弹窗 */}
+      <LockWorktreeDialog
+        open={pendingLockWorktree !== null}
+        target={pendingLockWorktree}
+        mutating={mutating}
+        onClose={() => onCancelLockWorktree?.()}
+        onConfirm={async (reason) => {
+          if (onConfirmLockWorktree) {
+            await onConfirmLockWorktree(reason)
+          }
+        }}
       />
     </>
   )

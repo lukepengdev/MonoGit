@@ -1,5 +1,7 @@
 use serde::Serialize;
 
+use crate::git::branch::MergeResult;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeInfo {
@@ -20,6 +22,40 @@ pub struct WorktreeInfo {
     pub exists: bool,
     pub change_count: u32,
     pub is_dirty: bool,
+    pub ahead_of_main: u32,
+    pub is_merged_into_main: bool,
+    pub main_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeRemoveResult {
+    pub worktree_removed: bool,
+    pub branch_deleted: bool,
+    pub branch_name: Option<String>,
+    pub branch_delete_error: Option<String>,
+    pub freed_cache_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeMergeCleanupResult {
+    pub merge_result: MergeResult,
+    pub main_branch: String,
+    pub source_branch: String,
+    pub worktree_removed: bool,
+    pub branch_deleted: bool,
+    pub branch_delete_error: Option<String>,
+    pub freed_cache_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedWorktreeOutcome {
+    pub main_wt: WorktreeInfo,
+    pub source_wt: WorktreeInfo,
+    pub main_branch: String,
+    pub source_branch: String,
+    pub merge_result: MergeResult,
 }
 
 /// 根据工作树路径特征识别来源（主工作树 / Codex / Antigravity / Claude Code / Cursor / 普通 Linked Worktree）。
@@ -109,6 +145,9 @@ impl StanzaBuilder {
             exists: true,
             change_count: 0,
             is_dirty: false,
+            ahead_of_main: 0,
+            is_merged_into_main: false,
+            main_branch: None,
         })
     }
 }
