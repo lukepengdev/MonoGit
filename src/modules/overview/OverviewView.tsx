@@ -87,6 +87,7 @@ export interface OverviewViewProps {
   fetchingAll: boolean
   /** 仓库列表与标签是否已完成水合；未完成前不渲染 EmptyState，避免冷启动首帧闪烁 */
   hydrated?: boolean
+  dropHoverGroupId?: string | null
   viewMode?: OverviewViewMode
   onViewModeChange?: (mode: OverviewViewMode) => void
   onOpenRepo: (id: string) => void
@@ -178,6 +179,7 @@ export function OverviewView({
   focusSearchToken,
   fetchingAll,
   hydrated = true,
+  dropHoverGroupId = null,
   viewMode: controlledViewMode,
   onViewModeChange,
   onOpenRepo,
@@ -1329,7 +1331,15 @@ export function OverviewView({
               const groupPushCounts = countBatchPushRepos(groupRepos, summaries)
 
               return (
-                <section key={group.id} className="relative">
+                <section
+                  key={group.id}
+                  data-overview-group-id={group.id}
+                  className={cn(
+                    'relative rounded-[var(--radius-card)] transition-[background-color,border-color] duration-150',
+                    dropHoverGroupId === group.id &&
+                      '-mx-2 border border-dashed border-[var(--border-hover)] bg-[var(--accent-soft)] p-2',
+                  )}
+                >
                   {groupDropPos === 'before' && <DropLineHorizontal className="mb-2" />}
                   <div
                     className={cn(

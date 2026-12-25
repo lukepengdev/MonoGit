@@ -1623,82 +1623,149 @@ export function ChangesListPane({
         </div>
       )}
 
-      {/* 进行中操作状态横幅（MERGE / CHERRY-PICK / REVERT / REBASE 四态统一） */}
+      {/* 进行中操作状态横幅（MERGE / CHERRY-PICK / REVERT / REBASE / INTERACTIVE REBASE） */}
       {inProgressOp &&
-        (isRebase ? (
-          <div
-            className={cn(
-              'mx-3 mt-3 shrink-0 space-y-2 rounded-[var(--radius-control)] border px-3 py-2.5',
-              unresolvedCount > 0
-                ? 'border-[var(--warning-border)] bg-[var(--warning-soft)]'
-                : 'border-[var(--success-border)] bg-[var(--success-soft)]',
-            )}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <Eyebrow
-                className={
-                  unresolvedCount > 0
-                    ? 'text-[var(--warning)]'
-                    : 'text-[var(--success)]'
-                }
-              >
-                REBASE IN PROGRESS
-              </Eyebrow>
-              {rebaseStepBadge && (
-                <CapsuleBadge variant="subtle" mono>
-                  {rebaseStepBadge}
-                </CapsuleBadge>
+        (isRebase ? (() => {
+          const rebaseProgress = inProgressOp.rebaseProgress ?? null
+          const isInteractiveRebase = Boolean(rebaseProgress?.isInteractive)
+          const totalSteps = rebaseProgress?.totalSteps ?? 0
+          const currentStep = rebaseProgress?.currentStep ?? 0
+          const currentAction = rebaseProgress?.currentAction ?? null
+
+          return (
+            <div
+              className={cn(
+                'mx-3 mt-3 shrink-0 space-y-2 rounded-[var(--radius-control)] border px-3 py-2.5',
+                unresolvedCount > 0
+                  ? 'border-[var(--warning-border)] bg-[var(--warning-soft)]'
+                  : 'border-[var(--success-border)] bg-[var(--success-soft)]',
               )}
-            </div>
-            {rebaseCommitLine && (
-              <p
-                title={rebaseCommitLine}
-                className="type-meta-mono truncate text-[var(--text-secondary)]"
-              >
-                {rebaseCommitLine}
-              </p>
-            )}
-            <p className="type-compact text-[var(--text-primary)]">
-              {unresolvedCount > 0
-                ? t('workspace.rebase.inProgressDesc', { count: unresolvedCount })
-                : t('workspace.rebase.readyToContinueDesc')}
-            </p>
-            <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
-              {onRequestAbortOperation && (
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  disabled={mutating || committing}
-                  onClick={() => onRequestAbortOperation('rebase')}
-                >
-                  {t('workspace.rebase.abortAction')}
-                </Button>
-              )}
-              {onRequestSkipRebase && (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={mutating || committing}
-                  onClick={onRequestSkipRebase}
-                >
-                  {t('workspace.rebase.skipAction')}
-                </Button>
-              )}
-              {onContinueRebase && (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={
-                    !canContinueRebase(unresolvedCount, mutating || committing)
+            >
+              <div className="flex items-center justify-between gap-2">
+                <Eyebrow
+                  className={
+                    unresolvedCount > 0
+                      ? 'text-[var(--warning)]'
+                      : 'text-[var(--success)]'
                   }
-                  onClick={onContinueRebase}
                 >
-                  {t('workspace.rebase.continueAction')}
-                </Button>
+                  {isInteractiveRebase
+                    ? 'INTERACTIVE REBASE IN PROGRESS'
+                    : 'REBASE IN PROGRESS'}
+                </Eyebrow>
+                <div className="flex items-center gap-1.5">
+                  {currentAction && (
+                    <CapsuleBadge variant="subtle" mono>
+                      {currentAction}
+                    </CapsuleBadge>
+                  )}
+                  {rebaseStepBadge && (
+                    <CapsuleBadge variant="subtle" mono>
+                      {rebaseStepBadge}
+                    </CapsuleBadge>
+                  )}
+                </div>
+              </div>
+              {isInteractiveRebase && totalSteps > 0 && (
+                totalSteps <= 16 ? (
+                  <div
+                    className="flex items-center gap-1"
+                    role="progressbar"
+                    aria-valuemin={1}
+                    aria-valuemax={totalSteps}
+                    aria-valuenow={Math.min(Math.max(currentStep, 1), totalSteps)}
+                  >
+                    {Array.from({ length: totalSteps }).map((_, idx) => {
+                      const stepNum = idx + 1
+                      const isDone = stepNum < currentStep
+                      const isCurrent = stepNum === currentStep
+                      return (
+                        <span
+                          key={stepNum}
+                          className={cn(
+                            'h-1.5 flex-1 rounded-full transition-[background-color] duration-150',
+                            isDone
+                              ? 'bg-[var(--text-primary)]'
+                              : isCurrent
+                                ? unresolvedCount > 0
+                                  ? 'bg-[var(--warning)]'
+                                  : 'bg-[var(--success)]'
+                                : 'bg-[var(--border)]',
+                          )}
+                        />
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <div
+                    className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--border)]"
+                    role="progressbar"
+                    aria-valuemin={1}
+                    aria-valuemax={totalSteps}
+                    aria-valuenow={Math.min(Math.max(currentStep, 1), totalSteps)}
+                  >
+                    <div
+                      className={cn(
+                        'h-full rounded-full transition-[width] duration-150',
+                        unresolvedCount > 0 ? 'bg-[var(--warning)]' : 'bg-[var(--success)]',
+                      )}
+                      style={{
+                        width: `${Math.min(100, Math.max(4, Math.round((currentStep / totalSteps) * 100)))}%`,
+                      }}
+                    />
+                  </div>
+                )
               )}
+              {rebaseCommitLine && (
+                <p
+                  title={rebaseCommitLine}
+                  className="type-meta-mono truncate text-[var(--text-secondary)]"
+                >
+                  {rebaseCommitLine}
+                </p>
+              )}
+              <p className="type-compact text-[var(--text-primary)]">
+                {unresolvedCount > 0
+                  ? t('workspace.rebase.inProgressDesc', { count: unresolvedCount })
+                  : t('workspace.rebase.readyToContinueDesc')}
+              </p>
+              <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
+                {onRequestAbortOperation && (
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    disabled={mutating || committing}
+                    onClick={() => onRequestAbortOperation('rebase')}
+                  >
+                    {t('workspace.rebase.abortAction')}
+                  </Button>
+                )}
+                {onRequestSkipRebase && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={mutating || committing}
+                    onClick={onRequestSkipRebase}
+                  >
+                    {t('workspace.rebase.skipAction')}
+                  </Button>
+                )}
+                {onContinueRebase && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={
+                      !canContinueRebase(unresolvedCount, mutating || committing)
+                    }
+                    onClick={onContinueRebase}
+                  >
+                    {t('workspace.rebase.continueAction')}
+                  </Button>
+                )}
+              </div>
             </div>
-          </div>
-        ) : (
+          )
+        })() : (
           <div className="mx-3 mt-3 shrink-0 space-y-2 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3 py-2.5">
             <div className="flex items-center justify-between gap-2">
               <Eyebrow className="text-[var(--warning)]">

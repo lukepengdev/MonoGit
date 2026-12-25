@@ -68,9 +68,11 @@ import {
   kvGet,
   kvSet,
   onAutoFetchUpdated,
+  onCliOpenPaths,
   onFlushDrafts,
   onOpenSettings,
   onRepoChanged,
+  onWebviewDragDrop,
   openDirectoryDialog,
   openExternalUrl,
   parseCommitInvokeError,
@@ -86,6 +88,7 @@ import {
   repoCheckoutRemoteBranch,
   repoCherryPick,
   repoCherryPickAbort,
+  repoClassifyPaths,
   repoCommit,
   repoCommitAmend,
   repoCommitDetail,
@@ -108,6 +111,7 @@ import {
   repoGroupList,
   repoGroupRename,
   repoGroupToggleCollapse,
+  repoImportBatch,
   repoInitCheckPath,
   repoList,
   repoLogPage,
@@ -120,6 +124,7 @@ import {
   repoPushBranches,
   repoPushTag,
   repoPushTags,
+  repoInteractiveRebase,
   repoRebase,
   repoRebaseAbort,
   repoRebaseContinue,
@@ -154,14 +159,19 @@ import {
   repoWatchStart,
   repoWatchStop,
   repoWorktreeAdd,
+  repoWorktreeLock,
+  repoWorktreeMergeAndCleanup,
   repoWorktreePrune,
   repoWorktreeRemove,
+  repoWorktreeUnlock,
   repoWorktrees,
   repoWriteResolvedFile,
   revealInFileManager,
   savePatchFileDialog,
+  takePendingCliPaths,
   type BatchImportResult,
   type BranchInfo,
+  type ClassifiedDropResult,
   type CommitFileChange,
   type CommitOpResult,
   type CommitLogPage,
@@ -169,6 +179,7 @@ import {
   type CompareMode,
   type ConflictResolution,
   type DiffHunk,
+  type DropNewRepoCandidate,
   type FileDiff,
   type GitEnvironment,
   type GitignoreAppendResult,
@@ -211,7 +222,13 @@ import {
 } from '@/modules/runner/run-config'
 import { useRunManager } from '@/modules/runner/useRunManager'
 import { BatchPushDialog } from '@/modules/overview/BatchPushDialog'
+import { DropReposOverlay } from '@/modules/overview/DropReposOverlay'
+import { DropReposSummaryDialog } from '@/modules/overview/DropReposSummaryDialog'
 import { ImportReposDialog } from '@/modules/overview/ImportReposDialog'
+import {
+  resolveDropRouteDecision,
+  resolveHoveredOverviewGroupId,
+} from '@/modules/overview/drop-repos-helpers'
 import {
   resolveBatchPushTargetRemotes,
   type BatchPushCandidate,
@@ -249,6 +266,8 @@ import { InitRepoDialog } from '@/modules/remote/InitRepoDialog'
 import { RemoteConfigDialog } from '@/modules/remote/RemoteConfigDialog'
 import { extractRemoteHostForAuth } from '@/modules/remote/remote-helpers'
 import { SettingsDialog, type SettingsSectionId } from '@/modules/settings/SettingsDialog'
+import { UpdateDialog } from '@/modules/settings/UpdateDialog'
+import { useAppUpdater } from '@/modules/settings/useAppUpdater'
 import {
   CreateBranchDialog,
   DeleteBranchDialog,
@@ -324,12 +343,15 @@ import {
 import { GitContextMenu, type GitContextMenuState } from '@/modules/workspace/GitContextMenu'
 import { GitignoreDialog } from '@/modules/workspace/GitignoreDialog'
 import type { HistoryScrollRequest } from '@/modules/workspace/HistoryView'
+import { InteractiveRebaseDialog } from '@/modules/workspace/InteractiveRebaseDialog'
 import { RebaseDialog } from '@/modules/workspace/RebaseDialog'
 import { ReflogDedicatedView } from '@/modules/workspace/ReflogDedicatedView'
 import { RepoGitConfigDialog } from '@/modules/workspace/RepoGitConfigDialog'
 import { SyncConfirmDialog } from '@/modules/workspace/SyncConfirmDialog'
 import {
+  computeInteractiveRebaseStats,
   formatRebaseStepBadge,
+  type InteractiveRebaseRequest,
   type RebaseRequestTarget,
 } from '@/modules/workspace/rebase-helpers'
 import { purgeIdleImageCaches } from '@/modules/workspace/image-preview'
@@ -486,6 +508,13 @@ function MonoGitWorkspace() {
   const [fetchingAll, setFetchingAll] = useState(false)
   const [batchPushScope, setBatchPushScope] = useState<BatchPushScope | null>(null)
   const [importDialogOpen, setImportDialogOpen] = useState(false)
+  const [dragDropOverlayVisible, setDragDropOverlayVisible] = useState(false)
+  const [dropHoverGroupId, setDropHoverGroupId] = useState<string | null>(null)
+  const [dropSummaryState, setDropSummaryState] = useState<{
+    classified: ClassifiedDropResult
+    targetGroupId: string | null
+  } | null>(null)
+  const [importingDropped, setImportingDropped] = useState(false)
   const [pendingRemoveRepo, setPendingRemoveRepo] = useState<RepoRecord | null>(null)
   const [removingRepo, setRemovingRepo] = useState(false)
   const [activeRepoUnavailable, setActiveRepoUnavailable] = useState<{
@@ -512,6 +541,7 @@ function MonoGitWorkspace() {
   const [checkingGit, setCheckingGit] = useState(true)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsSection, setSettingsSection] = useState<SettingsSectionId>('general')
+  const appUpdater = useAppUpdater()
   const [paletteState, setPaletteState] = useState<{
     open: boolean
     mode: CommandPaletteMode
@@ -639,6 +669,8 @@ function MonoGitWorkspace() {
     null,
   )
   const [rebaseTarget, setRebaseTarget] = useState<RebaseRequestTarget | null>(null)
+  const [interactiveRebaseRequest, setInteractiveRebaseRequest] =
+    useState<InteractiveRebaseRequest | null>(null)
   const [pendingSkipRebase, setPendingSkipRebase] = useState(false)
   const [commitDraftSeed, setCommitDraftSeed] = useState<{ text: string; seq: number } | null>(
     null,
@@ -668,6 +700,8 @@ function MonoGitWorkspace() {
   const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([])
   const [loadingWorktrees, setLoadingWorktrees] = useState(false)
   const [pendingRemoveWorktree, setPendingRemoveWorktree] = useState<WorktreeInfo | null>(null)
+  const [pendingMergeWorktree, setPendingMergeWorktree] = useState<WorktreeInfo | null>(null)
+  const [pendingLockWorktree, setPendingLockWorktree] = useState<WorktreeInfo | null>(null)
 
   // 提交历史与 Commit Diff（M2）
   const [commits, setCommits] = useState<CommitSummary[]>([])
@@ -803,6 +837,9 @@ function MonoGitWorkspace() {
   pushRemotesByRepoRef.current = pushRemotesByRepo
 
   const showOverview = tabs.activeId === null
+  const showOverviewRef = useRef(showOverview)
+  showOverviewRef.current = showOverview
+  const pendingCliDrainedRef = useRef(false)
   const allRepoPaths = useMemo(() => repos.map((item) => item.path), [repos])
   const trackedRepoPaths = useMemo(() => {
     const pathById = new Map(repos.map((item) => [item.id, item.path]))
@@ -2208,47 +2245,222 @@ function MonoGitWorkspace() {
     [effectiveRepoPath, loadBranches, loadWorktrees, mainWorktreePath, t, toast],
   )
 
-  const handleConfirmRemoveWorktree = useCallback(async () => {
-    const target = pendingRemoveWorktree
-    const hostPath = mainWorktreePath ?? effectiveRepoPath
-    if (!target || !hostPath) return
+  const handleConfirmRemoveWorktree = useCallback(
+    async (options: {
+      force: boolean
+      unlockIfLocked: boolean
+      deleteBranch: boolean
+      forceDeleteBranch: boolean
+    }) => {
+      const target = pendingRemoveWorktree
+      const hostPath = mainWorktreePath ?? effectiveRepoPath
+      if (!target || !hostPath) return
 
-    setMutating(true)
-    try {
-      const removingActive = target.path === effectiveRepoPath
-      await repoWorktreeRemove(hostPath, target.path, target.isDirty)
-      setPendingRemoveWorktree(null)
-      toast({
-        title: t('worktree.removedToast', { name: target.name }),
-        variant: 'neutral',
-        duration: 2200,
-      })
-      if (removingActive) {
-        setActiveWorktreePath(hostPath)
-      } else {
-        await Promise.all([
-          loadWorktrees(hostPath),
-          loadBranches(hostPath),
-        ])
+      setMutating(true)
+      try {
+        const removingActive = target.path === effectiveRepoPath
+        const res = await repoWorktreeRemove(hostPath, target.path, options.force, {
+          unlockIfLocked: options.unlockIfLocked,
+          deleteBranch: options.deleteBranch,
+          forceDeleteBranch: options.forceDeleteBranch,
+        })
+        setPendingRemoveWorktree(null)
+        if (res.branchDeleted && res.branchName) {
+          toast({
+            title: t('worktree.removedWithBranchToast', {
+              name: target.name,
+              branch: res.branchName,
+            }),
+            variant: 'neutral',
+            duration: 2600,
+          })
+        } else {
+          toast({
+            title: t('worktree.removedToast', { name: target.name }),
+            description: res.branchDeleteError ?? undefined,
+            variant: res.branchDeleteError ? 'warning' : 'neutral',
+            duration: res.branchDeleteError ? 3400 : 2200,
+          })
+        }
+        if (removingActive) {
+          setActiveWorktreePath(hostPath)
+        } else {
+          await Promise.all([loadWorktrees(hostPath), loadBranches(hostPath)])
+        }
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setMutating(false)
       }
-    } catch (err) {
-      toast({
-        title: t('workspace.toast.operationFailed'),
-        description: formatInvokeError(err),
-        variant: 'danger',
-      })
-    } finally {
-      setMutating(false)
-    }
-  }, [
-    effectiveRepoPath,
-    loadBranches,
-    loadWorktrees,
-    mainWorktreePath,
-    pendingRemoveWorktree,
-    t,
-    toast,
-  ])
+    },
+    [
+      effectiveRepoPath,
+      loadBranches,
+      loadWorktrees,
+      mainWorktreePath,
+      pendingRemoveWorktree,
+      t,
+      toast,
+    ],
+  )
+
+  const handleConfirmLockWorktree = useCallback(
+    async (reason: string | null) => {
+      const target = pendingLockWorktree
+      const hostPath = mainWorktreePath ?? effectiveRepoPath
+      if (!target || !hostPath) return
+
+      setMutating(true)
+      try {
+        await repoWorktreeLock(hostPath, target.path, reason)
+        setPendingLockWorktree(null)
+        toast({
+          title: t('worktree.lockedToast', { name: formatWorktreeShortLabel(target) }),
+          variant: 'success',
+          duration: 2200,
+        })
+        await loadWorktrees(hostPath)
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadWorktrees, mainWorktreePath, pendingLockWorktree, t, toast],
+  )
+
+  const handleUnlockWorktree = useCallback(
+    async (target: WorktreeInfo) => {
+      const hostPath = mainWorktreePath ?? effectiveRepoPath
+      if (!hostPath || mutating) return
+
+      setMutating(true)
+      try {
+        await repoWorktreeUnlock(hostPath, target.path)
+        toast({
+          title: t('worktree.unlockedToast', { name: formatWorktreeShortLabel(target) }),
+          variant: 'success',
+          duration: 2200,
+        })
+        await loadWorktrees(hostPath)
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setMutating(false)
+      }
+    },
+    [effectiveRepoPath, loadWorktrees, mainWorktreePath, mutating, t, toast],
+  )
+
+  const handleConfirmMergeWorktree = useCallback(
+    async (params: {
+      worktreePath: string
+      strategy: MergeStrategy
+      squashCommitMessage: string | null
+      removeWorktree: boolean
+      deleteBranch: boolean
+    }): Promise<boolean> => {
+      const hostPath = mainWorktreePath ?? effectiveRepoPath
+      if (!hostPath) return false
+      setMutating(true)
+      try {
+        const res = await repoWorktreeMergeAndCleanup({
+          mainRepoPath: hostPath,
+          worktreePath: params.worktreePath,
+          strategy: params.strategy,
+          squashCommitMessage: params.squashCommitMessage,
+          removeWorktree: params.removeWorktree,
+          deleteBranch: params.deleteBranch,
+        })
+
+        if (res.mergeResult.hasConflicts) {
+          setPendingMergeWorktree(null)
+          setActiveWorktreePath(hostPath)
+          setHistoryReview(null)
+          setCompareSession(null)
+          setActiveView('changes')
+          toast({
+            title: t('worktree.mergeConflictToast', { branch: res.sourceBranch }),
+            description: res.mergeResult.summary || undefined,
+            variant: 'warning',
+            duration: 3800,
+          })
+          await Promise.all([
+            refreshRepoStatus(hostPath),
+            loadBranches(hostPath),
+            loadWorktrees(hostPath),
+            refreshHistory(hostPath, false),
+          ])
+          return true
+        }
+
+        if (res.worktreeRemoved && params.worktreePath === effectiveRepoPath) {
+          setActiveWorktreePath(hostPath)
+        }
+
+        if (res.branchDeleteError) {
+          toast({
+            title: t('worktree.mergedBranchDeleteFailed', {
+              reason: res.branchDeleteError,
+            }),
+            variant: 'warning',
+            duration: 3600,
+          })
+        } else {
+          toast({
+            title: res.worktreeRemoved
+              ? t('worktree.mergedCleanedToast', { branch: res.sourceBranch })
+              : t('worktree.mergedSuccessToast', {
+                  branch: res.sourceBranch,
+                  main: res.mainBranch,
+                }),
+            description: res.mergeResult.summary || undefined,
+            variant: 'success',
+            duration: 2800,
+          })
+        }
+
+        await Promise.all([
+          refreshRepoStatus(hostPath),
+          loadBranches(hostPath),
+          loadWorktrees(hostPath),
+          refreshHistory(hostPath, false),
+        ])
+        return true
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [
+      effectiveRepoPath,
+      loadBranches,
+      loadWorktrees,
+      mainWorktreePath,
+      refreshHistory,
+      refreshRepoStatus,
+      t,
+      toast,
+    ],
+  )
 
   const handlePruneWorktrees = useCallback(async () => {
     const hostPath = mainWorktreePath ?? effectiveRepoPath
@@ -3537,6 +3749,45 @@ function MonoGitWorkspace() {
       }
     },
     [applyRebaseOutcome, effectiveRepoPath, rebaseTarget?.displayName, t, toast],
+  )
+
+  const handleExecuteInteractiveRebase = useCallback(
+    async (params: {
+      baseHash: string | null
+      isRoot: boolean
+      entries: Parameters<typeof repoInteractiveRebase>[3]
+      autostash: boolean
+      stats: ReturnType<typeof computeInteractiveRebaseStats>
+    }): Promise<boolean> => {
+      if (!effectiveRepoPath) return false
+      setMutating(true)
+      try {
+        const res = await repoInteractiveRebase(
+          effectiveRepoPath,
+          params.baseHash,
+          params.isRoot,
+          params.entries,
+          params.autostash,
+        )
+        await applyRebaseOutcome(
+          effectiveRepoPath,
+          res,
+          t('irebase.toast.success', { count: params.stats.resultCount }),
+          t('irebase.toast.conflict'),
+        )
+        return true
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.operationFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+        return false
+      } finally {
+        setMutating(false)
+      }
+    },
+    [applyRebaseOutcome, effectiveRepoPath, t, toast],
   )
 
   const handleContinueRebase = useCallback(async () => {
@@ -5777,6 +6028,124 @@ function MonoGitWorkspace() {
     [refreshSummaries, t, toast],
   )
 
+  const handleIncomingRepoPaths = useCallback(
+    async (paths: string[], targetGroupId: string | null) => {
+      if (paths.length === 0) return
+      try {
+        const classified = await repoClassifyPaths(paths)
+        const decision = resolveDropRouteDecision(classified)
+
+        if (decision.kind === 'empty') {
+          if (decision.ignoredCount > 0) {
+            toast({
+              title: t('overview.drop.ignoredToast', { count: decision.ignoredCount }),
+              variant: 'info',
+              duration: 2400,
+            })
+          }
+          return
+        }
+
+        if (decision.kind === 'single-existing') {
+          handleSelectRepoEntry(decision.repoId)
+          return
+        }
+
+        if (decision.kind === 'single-new') {
+          const added = await repoAdd(decision.path, targetGroupId)
+          registerRepo(added, true, targetGroupId)
+          void refreshSummaries([added.path])
+          toast({
+            title: t('workspace.toast.repoAdded', { name: added.name }),
+            variant: 'success',
+            duration: 2400,
+          })
+          return
+        }
+
+        if (decision.kind === 'single-non-git') {
+          setInitDialogState({
+            open: true,
+            groupId: targetGroupId,
+            initialPath: decision.path,
+            openTab: true,
+            fromNonGitFallback: true,
+          })
+          return
+        }
+
+        setDropSummaryState({
+          classified: decision.classified,
+          targetGroupId,
+        })
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.repoAddFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      }
+    },
+    [handleSelectRepoEntry, refreshSummaries, registerRepo, t, toast],
+  )
+
+  const handleIncomingRepoPathsRef = useRef(handleIncomingRepoPaths)
+  handleIncomingRepoPathsRef.current = handleIncomingRepoPaths
+
+  const handleImportDroppedRepos = useCallback(
+    async (
+      candidates: DropNewRepoCandidate[],
+      groupId: string | null,
+      openFirst: boolean,
+    ) => {
+      if (candidates.length === 0) return
+      setImportingDropped(true)
+      try {
+        const res = await repoImportBatch(
+          candidates.map((c) => ({
+            path: c.path,
+            name: c.name,
+            groupId,
+          })),
+        )
+        const [nextRepos, nextGroups] = await Promise.all([repoList(), repoGroupList()])
+        setRepos(nextRepos)
+        setGroups(nextGroups)
+
+        if (res.importedRepos.length > 0) {
+          void refreshSummaries(res.importedRepos.map((r) => r.path))
+          if (openFirst) {
+            setTabs((prev) => openRepoTab(prev, res.importedRepos[0].id))
+          }
+          if (groupId && nextGroups.find((g) => g.id === groupId)?.collapsed) {
+            void handleToggleGroupCollapse(groupId, false)
+          }
+          toast({
+            title: t('overview.drop.importedToast', { count: res.importedRepos.length }),
+            variant: 'success',
+            duration: 2600,
+          })
+        } else if (res.failed.length > 0) {
+          toast({
+            title: t('workspace.toast.repoAddFailed'),
+            description: res.failed[0].reason,
+            variant: 'danger',
+          })
+        }
+        setDropSummaryState(null)
+      } catch (err) {
+        toast({
+          title: t('workspace.toast.repoAddFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setImportingDropped(false)
+      }
+    },
+    [handleToggleGroupCollapse, refreshSummaries, t, toast],
+  )
+
   const handleUndoGitignore = useCallback(
     async (repoPath: string, snapshot: GitignoreUndoSnapshot) => {
       try {
@@ -6164,6 +6533,76 @@ function MonoGitWorkspace() {
       flushDraftsNow()
     }
   }, [flushDraftsNow])
+
+  // 全局 Webview 拖放监听 + 终端 CLI 单实例二次唤醒路径事件
+  useEffect(() => {
+    if (!isTauriRuntime()) return
+    let active = true
+    let unlistenDrop: (() => void) | null = null
+    let unlistenCli: (() => void) | null = null
+
+    void onWebviewDragDrop((event) => {
+      if (!active) return
+      if (event.type === 'enter' || event.type === 'over') {
+        setDragDropOverlayVisible(true)
+        setDropHoverGroupId(
+          showOverviewRef.current
+            ? resolveHoveredOverviewGroupId(event.position.x, event.position.y)
+            : null,
+        )
+        return
+      }
+      if (event.type === 'leave') {
+        setDragDropOverlayVisible(false)
+        setDropHoverGroupId(null)
+        return
+      }
+      if (event.type === 'drop') {
+        const hoveredGroupId = showOverviewRef.current
+          ? resolveHoveredOverviewGroupId(event.position.x, event.position.y)
+          : null
+        setDragDropOverlayVisible(false)
+        setDropHoverGroupId(null)
+        void handleIncomingRepoPathsRef.current(event.paths, hoveredGroupId)
+      }
+    }).then((fn) => {
+      if (active) {
+        unlistenDrop = fn
+      } else {
+        fn()
+      }
+    })
+
+    void onCliOpenPaths((paths) => {
+      if (!active) return
+      void handleIncomingRepoPathsRef.current(paths, null)
+    }).then((fn) => {
+      if (active) {
+        unlistenCli = fn
+      } else {
+        fn()
+      }
+    })
+
+    return () => {
+      active = false
+      unlistenDrop?.()
+      unlistenCli?.()
+    }
+  }, [])
+
+  // 冷启动完成水合后消费 CLI 传入路径
+  useEffect(() => {
+    if (!tabsHydrated || pendingCliDrainedRef.current || !isTauriRuntime()) return
+    pendingCliDrainedRef.current = true
+    void takePendingCliPaths()
+      .then((paths) => {
+        if (paths.length > 0) {
+          void handleIncomingRepoPathsRef.current(paths, null)
+        }
+      })
+      .catch(() => {})
+  }, [tabsHydrated])
 
   const {
     inspectWorktree,
@@ -7728,6 +8167,17 @@ function MonoGitWorkspace() {
           onMoveRepo: (id, index) => setTabs((prev) => moveRepoTab(prev, id, index)),
           onNewTab: handleNewTab,
           onOpenSettings: () => setSettingsOpen(true),
+          updateBadge:
+            appUpdater.showPill && appUpdater.checkResult
+              ? {
+                  version: appUpdater.checkResult.latestVersion,
+                  phase:
+                    appUpdater.phase === 'downloading' || appUpdater.phase === 'ready'
+                      ? appUpdater.phase
+                      : 'available',
+                  onClick: () => appUpdater.setDialogOpen(true),
+                }
+              : null,
           onOpenRepoGitConfig: (repo) => handleOpenRepoGitConfigFor(repo),
           onRelocateRepo: (repo) => void handleRelocateRepo(repo, { source: 'menu' }),
           onRemoveRepo: setPendingRemoveRepo,
@@ -7744,6 +8194,7 @@ function MonoGitWorkspace() {
             focusSearchToken={focusSearchToken}
             fetchingAll={fetchingAll}
             hydrated={tabsHydrated}
+            dropHoverGroupId={dropHoverGroupId}
             viewMode={overviewViewMode}
             onViewModeChange={handleOverviewViewModeChange}
             onOpenRepo={handleSelectRepoEntry}
@@ -8139,6 +8590,8 @@ function MonoGitWorkspace() {
           worktrees={worktrees}
           loadingWorktrees={loadingWorktrees}
           pendingRemoveWorktree={pendingRemoveWorktree}
+          pendingMergeWorktree={pendingMergeWorktree}
+          pendingLockWorktree={pendingLockWorktree}
           branches={branches}
           tags={tags}
           remotes={remotes}
@@ -8245,6 +8698,13 @@ function MonoGitWorkspace() {
           onRequestRemoveWorktree={setPendingRemoveWorktree}
           onConfirmRemoveWorktree={handleConfirmRemoveWorktree}
           onCancelRemoveWorktree={() => setPendingRemoveWorktree(null)}
+          onRequestMergeWorktree={setPendingMergeWorktree}
+          onConfirmMergeWorktree={handleConfirmMergeWorktree}
+          onCancelMergeWorktree={() => setPendingMergeWorktree(null)}
+          onRequestLockWorktree={setPendingLockWorktree}
+          onConfirmLockWorktree={handleConfirmLockWorktree}
+          onCancelLockWorktree={() => setPendingLockWorktree(null)}
+          onUnlockWorktree={(wt) => void handleUnlockWorktree(wt)}
           onPruneWorktrees={handlePruneWorktrees}
           onHistoryScopeChange={handleHistoryScopeChange}
           onRefreshHistory={() => {
@@ -8271,6 +8731,8 @@ function MonoGitWorkspace() {
           onOpenFileHistory={handleOpenFileHistory}
           onOpenCommitFileMenu={openCommitFileContextMenu}
           onCompareCommits={handleCompareCommits}
+          hasInProgressOp={hasInProgressOp}
+          onRequestInteractiveRebase={setInteractiveRebaseRequest}
           onCompareWorktree={handleCompareWorktree}
           onReviewWorktreeChanges={handleReviewWorktreeChanges}
           nativeIde={activeRunInspection?.nativeIde ?? null}
@@ -8311,6 +8773,7 @@ function MonoGitWorkspace() {
         onRequestSwitchBranch={handleRequestSwitchBranch}
         onRequestMerge={(target) => openMergeDialog(target)}
         onRequestRebase={setRebaseTarget}
+        onRequestInteractiveRebase={setInteractiveRebaseRequest}
         onRequestCherryPick={(commit) => setCherryPickDialogCommit(commit)}
         onRequestRevertCommit={(commit) => setRevertDialogCommit(commit)}
         onRequestResetToCommit={(commit) => setResetDialogCommit(commit)}
@@ -8580,6 +9043,17 @@ function MonoGitWorkspace() {
         onSubmit={handleExecuteRebase}
       />
 
+      <InteractiveRebaseDialog
+        open={interactiveRebaseRequest !== null}
+        repoPath={effectiveRepoPath}
+        request={interactiveRebaseRequest}
+        isDetached={Boolean(status?.isDetached)}
+        hasInProgressOp={hasInProgressOp}
+        mutating={mutating}
+        onClose={() => setInteractiveRebaseRequest(null)}
+        onSubmit={handleExecuteInteractiveRebase}
+      />
+
       <UndoCommitDialog
         open={pendingUndoOpen}
         headCommit={status?.headCommit ?? null}
@@ -8667,6 +9141,30 @@ function MonoGitWorkspace() {
             void loadActiveRepoGitConfig(effectiveRepoPath)
           }
         }}
+        updater={{
+          phase: appUpdater.phase,
+          latestVersion: appUpdater.checkResult?.available
+            ? appUpdater.checkResult.latestVersion
+            : null,
+          autoCheck: appUpdater.autoCheck,
+          onCheckUpdates: appUpdater.openUpdater,
+          onToggleAutoCheck: (enabled) => void appUpdater.setAutoCheckEnabled(enabled),
+        }}
+      />
+
+      <UpdateDialog
+        open={appUpdater.dialogOpen}
+        phase={appUpdater.phase}
+        checkResult={appUpdater.checkResult}
+        progress={appUpdater.progress}
+        installResult={appUpdater.installResult}
+        errorMessage={appUpdater.errorMessage}
+        onClose={() => appUpdater.setDialogOpen(false)}
+        onRetryCheck={() => void appUpdater.checkNow(false)}
+        onStartDownload={() => void appUpdater.startDownload()}
+        onCancelDownload={() => void appUpdater.cancelDownload()}
+        onInstallAndRelaunch={() => void appUpdater.installAndRelaunch()}
+        onIgnoreVersion={() => void appUpdater.ignoreCurrentVersion()}
       />
 
       <RepoGitConfigDialog
@@ -8809,6 +9307,39 @@ function MonoGitWorkspace() {
         onOpenChange={setImportDialogOpen}
         groups={groups}
         onImported={handleReposImported}
+      />
+
+      <DropReposOverlay
+        visible={dragDropOverlayVisible}
+        hoverGroupName={
+          showOverview && dropHoverGroupId
+            ? groups.find((g) => g.id === dropHoverGroupId)?.name ?? null
+            : null
+        }
+      />
+
+      <DropReposSummaryDialog
+        open={dropSummaryState !== null}
+        classified={dropSummaryState?.classified ?? null}
+        groups={groups}
+        initialGroupId={dropSummaryState?.targetGroupId ?? null}
+        mutating={importingDropped}
+        onClose={() => setDropSummaryState(null)}
+        onImportNewRepos={handleImportDroppedRepos}
+        onOpenExistingRepo={(repoId) => {
+          setDropSummaryState(null)
+          handleSelectRepoEntry(repoId)
+        }}
+        onInitNonGitDir={(dirPath, groupId) => {
+          setDropSummaryState(null)
+          setInitDialogState({
+            open: true,
+            groupId,
+            initialPath: dirPath,
+            openTab: true,
+            fromNonGitFallback: true,
+          })
+        }}
       />
 
       <CredentialPromptDialog

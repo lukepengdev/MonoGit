@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Search,
   SlidersHorizontal,
+  Terminal,
   X,
   type LucideIcon,
 } from 'lucide-react'
@@ -70,6 +71,9 @@ import {
 } from '@/lib/shortcuts'
 import {
   appInfo,
+  cliToolInstall,
+  cliToolStatus,
+  cliToolUninstall,
   copyText,
   formatInvokeError,
   gitEnvironment,
@@ -81,6 +85,7 @@ import {
   runCacheClear,
   runCacheStats,
   type AppInfo,
+  type CliToolStatus,
   type GitEnvironment,
   type RepoGitConfig,
   type RunCacheStats,
@@ -120,6 +125,13 @@ export interface SettingsDialogProps {
   activeRepoConfig?: RepoGitConfig | null
   onOpenActiveRepoConfig?: () => void
   onGlobalGitConfigSaved?: (config: RepoGitConfig) => void
+  updater?: {
+    phase: 'idle' | 'checking' | 'available' | 'downloading' | 'ready' | 'up-to-date' | 'error'
+    latestVersion: string | null
+    autoCheck: boolean
+    onCheckUpdates: () => void
+    onToggleAutoCheck: (enabled: boolean) => void
+  }
 }
 
 interface SettingsSearchItem {
@@ -153,6 +165,7 @@ export function SettingsDialog({
   activeRepoConfig = null,
   onOpenActiveRepoConfig,
   onGlobalGitConfigSaved,
+  updater,
 }: SettingsDialogProps) {
   const {
     preference,
@@ -193,6 +206,10 @@ export function SettingsDialog({
   const [loadingCacheStats, setLoadingCacheStats] = useState(false)
   const [clearingCache, setClearingCache] = useState(false)
   const [confirmClearCacheOpen, setConfirmClearCacheOpen] = useState(false)
+  const [cliStatus, setCliStatus] = useState<CliToolStatus | null>(null)
+  const [cliMutating, setCliMutating] = useState(false)
+  const [cliFallbackSuggested, setCliFallbackSuggested] = useState(false)
+  const [cliFeedbackMsg, setCliFeedbackMsg] = useState<string | null>(null)
   const [globalConfig, setGlobalConfig] = useState<RepoGitConfig | null>(null)
   const [globalInitial, setGlobalInitial] = useState<RepoConfigFormValues>(
     EMPTY_CONFIG_FORM_VALUES,
@@ -258,6 +275,14 @@ export function SettingsDialog({
         .finally(() => {
           if (active) setLoadingCacheStats(false)
         })
+
+      setCliFallbackSuggested(false)
+      setCliFeedbackMsg(null)
+      void cliToolStatus()
+        .then((st) => {
+          if (active) setCliStatus(st)
+        })
+        .catch(() => {})
     }
 
     if (desktopRuntime) {
@@ -730,12 +755,28 @@ export function SettingsDialog({
         keywords: ['sqlite', 'db', 'database', '数据库', '版本'],
       },
       {
+        id: 'appUpdates',
+        section: 'environment',
+        sectionLabel: t('settings.cat.environment.label'),
+        title: t('settings.env.updateCheckLabel'),
+        description: t('settings.env.updateAutoLabel'),
+        keywords: ['update', 'release', 'version', 'upgrade', '更新', '版本', '升级'],
+      },
+      {
         id: 'runCache',
         section: 'environment',
         sectionLabel: t('settings.cat.environment.label'),
         title: t('settings.env.runCacheSection'),
         description: t('settings.env.runCacheLabel'),
         keywords: ['cache', 'deriveddata', 'spm', 'cargo', 'worktree', '缓存', '构建'],
+      },
+      {
+        id: 'commandLine',
+        section: 'environment',
+        sectionLabel: t('settings.cat.environment.label'),
+        title: t('settings.env.cliSection'),
+        description: t('settings.env.cliLabel'),
+        keywords: ['cli', 'monogit', 'terminal', 'command', 'path', '命令行', '终端', '唤起'],
       },
     ],
     [shortcuts, t],
@@ -1389,6 +1430,54 @@ export function SettingsDialog({
               </span>
             </SettingRow>
 
+            {updater && (
+              <>
+                <CardDivider inset />
+                <SettingRow
+                  label={t('settings.env.updateCheckLabel')}
+                  description={
+                    updater.phase === 'available' || updater.phase === 'ready'
+                      ? t('settings.env.updateAvailableDesc', {
+                          version: `v${(updater.latestVersion ?? '').replace(/^[vV]+/, '')}`,
+                        })
+                      : updater.phase === 'up-to-date'
+                        ? t('settings.env.updateUpToDateDesc')
+                        : t('settings.env.updateCheckDesc')
+                  }
+                >
+                  <div className="flex items-center gap-2">
+                    {(updater.phase === 'available' || updater.phase === 'ready') &&
+                      updater.latestVersion && (
+                        <CapsuleBadge variant="info" mono>
+                          ↑ v{updater.latestVersion.replace(/^[vV]+/, '')}
+                        </CapsuleBadge>
+                      )}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      isLoading={updater.phase === 'checking'}
+                      onClick={updater.onCheckUpdates}
+                    >
+                      {t('settings.env.updateCheckBtn')}
+                    </Button>
+                  </div>
+                </SettingRow>
+
+                <CardDivider inset />
+
+                <SettingRow
+                  label={t('settings.env.updateAutoLabel')}
+                  description={t('settings.env.updateAutoDesc')}
+                >
+                  <Switch
+                    checked={updater.autoCheck}
+                    onCheckedChange={updater.onToggleAutoCheck}
+                    aria-label={t('settings.env.updateAutoLabel')}
+                  />
+                </SettingRow>
+              </>
+            )}
+
             <CardDivider inset />
 
             <SettingRow label={t('settings.env.dbPathLabel')}>
@@ -1421,6 +1510,214 @@ export function SettingsDialog({
             </SettingRow>
           </SettingCard>
         </div>
+
+        {desktopRuntime && (
+          <div>
+            <SectionHeader eyebrow="COMMAND LINE" title={t('settings.env.cliSection')} />
+            <SettingCard className="rounded-[var(--radius-subpanel)]">
+              <SettingRow
+                label={t('settings.env.cliLabel')}
+                description={
+                  cliStatus?.installed && cliStatus.installPath
+                    ? t('settings.env.cliInstalledDesc', { path: cliStatus.installPath })
+                    : t('settings.env.cliNotInstalledDesc', {
+                        path: cliStatus?.recommendedPath ?? '/usr/local/bin/monogit',
+                      })
+                }
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <CapsuleBadge
+                    variant={
+                      cliStatus?.installed
+                        ? cliStatus.managedByMonogit
+                          ? 'success'
+                          : 'warning'
+                        : 'subtle'
+                    }
+                    dot
+                  >
+                    {cliStatus?.installed
+                      ? cliStatus.managedByMonogit
+                        ? t('settings.env.cliBadgeInstalled')
+                        : t('settings.env.cliBadgeUnmanaged')
+                      : t('settings.env.cliBadgeNotInstalled')}
+                  </CapsuleBadge>
+                  {cliStatus?.installed ? (
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      disabled={cliMutating || !cliStatus.managedByMonogit}
+                      isLoading={cliMutating}
+                      onClick={() => {
+                        setCliMutating(true)
+                        setCliFeedbackMsg(null)
+                        void cliToolUninstall()
+                          .then((next) => {
+                            setCliStatus(next)
+                            setCliFallbackSuggested(false)
+                            toast({
+                              title: t('settings.env.cliUninstalledToast'),
+                              variant: 'neutral',
+                              duration: 2200,
+                            })
+                          })
+                          .catch((err) => {
+                            toast({
+                              title: t('error.actionFailed'),
+                              description: formatInvokeError(err),
+                              variant: 'danger',
+                            })
+                          })
+                          .finally(() => setCliMutating(false))
+                      }}
+                    >
+                      {t('settings.env.cliUninstallBtn')}
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={cliMutating}
+                      isLoading={cliMutating}
+                      leftIcon={<Terminal className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                      onClick={() => {
+                        setCliMutating(true)
+                        setCliFeedbackMsg(null)
+                        void cliToolInstall(false)
+                          .then((res) => {
+                            setCliStatus(res.status)
+                            if (res.permissionDenied) {
+                              setCliFallbackSuggested(true)
+                              setCliFeedbackMsg(res.message)
+                            } else {
+                              setCliFallbackSuggested(false)
+                              toast({
+                                title: res.message,
+                                variant: 'success',
+                                duration: 2400,
+                              })
+                            }
+                          })
+                          .catch((err) => {
+                            toast({
+                              title: t('error.actionFailed'),
+                              description: formatInvokeError(err),
+                              variant: 'danger',
+                            })
+                          })
+                          .finally(() => setCliMutating(false))
+                      }}
+                    >
+                      {t('settings.env.cliInstallBtn')}
+                    </Button>
+                  )}
+                </div>
+              </SettingRow>
+
+              {cliFallbackSuggested && (
+                <>
+                  <CardDivider inset />
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                    <p className="type-compact min-w-0 flex-1 text-[var(--warning)]">
+                      {cliFeedbackMsg || t('settings.env.cliPermissionFallbackDesc')}
+                    </p>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      isLoading={cliMutating}
+                      onClick={() => {
+                        setCliMutating(true)
+                        void cliToolInstall(true)
+                          .then((res) => {
+                            setCliStatus(res.status)
+                            setCliFallbackSuggested(false)
+                            setCliFeedbackMsg(null)
+                            toast({
+                              title: res.message,
+                              variant: 'success',
+                              duration: 2600,
+                            })
+                          })
+                          .catch((err) => {
+                            toast({
+                              title: t('error.actionFailed'),
+                              description: formatInvokeError(err),
+                              variant: 'danger',
+                            })
+                          })
+                          .finally(() => setCliMutating(false))
+                      }}
+                    >
+                      {t('settings.env.cliInstallUserDirBtn')}
+                    </Button>
+                  </div>
+                </>
+              )}
+
+              {cliStatus?.installed && cliStatus.pathExportHint && (
+                <>
+                  <CardDivider inset />
+                  <SettingRow
+                    label={t('settings.env.cliPathHintLabel')}
+                    description={t('settings.env.cliPathHintDesc')}
+                  >
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      leftIcon={
+                        copiedKey === 'cliPathHint' ? (
+                          <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" strokeWidth={1.65} />
+                        )
+                      }
+                      onClick={() =>
+                        void handleCopy(
+                          'cliPathHint',
+                          'PATH',
+                          cliStatus.pathExportHint ?? '',
+                        )
+                      }
+                    >
+                      {copiedKey === 'cliPathHint'
+                        ? t('settings.env.copied')
+                        : t('settings.env.cliCopyExportBtn')}
+                    </Button>
+                  </SettingRow>
+                </>
+              )}
+
+              <CardDivider inset />
+
+              <SettingRow
+                label={t('settings.env.cliUsageLabel')}
+                description={t('settings.env.cliUsageDesc')}
+              >
+                <div className="flex items-center gap-2">
+                  <code className="type-meta-mono rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] px-2.5 py-1 text-[var(--text-primary)]">
+                    monogit .
+                  </code>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    leftIcon={
+                      copiedKey === 'cliUsage' ? (
+                        <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" strokeWidth={1.65} />
+                      )
+                    }
+                    onClick={() =>
+                      void handleCopy('cliUsage', 'monogit .', 'monogit .')
+                    }
+                  >
+                    {copiedKey === 'cliUsage' ? t('settings.env.copied') : t('settings.env.copy')}
+                  </Button>
+                </div>
+              </SettingRow>
+            </SettingCard>
+          </div>
+        )}
 
         {desktopRuntime && (
           <div>

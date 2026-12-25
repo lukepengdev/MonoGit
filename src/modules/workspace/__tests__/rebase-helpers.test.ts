@@ -1,13 +1,26 @@
 import { describe, expect, it } from 'vitest'
-import type { RebasePreview, RebaseProgress } from '@/lib/tauri'
+import type {
+  InteractiveRebaseCommitItem,
+  InteractiveRebasePreview,
+  RebasePreview,
+  RebaseProgress,
+} from '@/lib/tauri'
 import {
+  buildCombinedSquashMessage,
+  buildInitialInteractivePlan,
+  buildInteractiveRebaseEntries,
   canContinueRebase,
   canSubmitRebase,
+  computeInteractiveRebaseStats,
+  findOldestKeptIndex,
   formatRebaseCommitLine,
   formatRebaseStepBadge,
+  getInteractiveRebaseBlockReason,
   getRebaseBlockReason,
   isProtectedBranchName,
   isProtectedPushBranch,
+  moveInteractivePlanItem,
+  normalizeInteractivePlan,
 } from '../rebase-helpers'
 
 function makePreview(overrides: Partial<RebasePreview> = {}): RebasePreview {
@@ -154,5 +167,120 @@ describe('rebase-helpers', () => {
     expect(canContinueRebase(1, false)).toBe(false)
     expect(canContinueRebase(0, true)).toBe(false)
     expect(canContinueRebase(0, false)).toBe(true)
+  })
+
+  it('builds, normalizes, reorders, and validates interactive rebase plans', () => {
+    const makeItem = (
+      idx: number,
+      overrides: Partial<InteractiveRebaseCommitItem> = {},
+    ): InteractiveRebaseCommitItem => ({
+      hash: `hash${idx}000000000000000000000000000000000000`.slice(0, 40),
+      shortHash: `hash${idx}00`.slice(0, 7),
+      subject: `feat: commit ${idx}`,
+      body: idx === 2 ? 'detail two' : '',
+      authorName: 'Dawn',
+      authoredAt: 1_700_000_000 + idx,
+      parentCount: 1,
+      isPushed: idx === 3,
+      ...overrides,
+    })
+
+    // Preview commits are newest-first: [3 (HEAD), 2, 1 (oldest)]
+    const preview: InteractiveRebasePreview = {
+      baseHash: 'base000000000000000000000000000000000000',
+      baseShortHash: 'base000',
+      isRoot: false,
+      currentBranch: 'feat/interactive',
+      currentHeadShortHash: 'hash300',
+      isDetached: false,
+      isProtectedBranch: false,
+      dirtyCount: 0,
+      hasMergeCommits: false,
+      mergeCommitCount: 0,
+      commits: [makeItem(3), makeItem(2), makeItem(1)],
+    }
+
+    // Dual select squash preset between commit 1 (oldest) and commit 2 (squashHeadHash)
+    const seeded = buildInitialInteractivePlan(preview, 'hash2000')
+    expect(seeded.map((r) => r.action)).toEqual(['pick', 'squash', 'pick'])
+
+    // Dropping oldest kept forces next oldest to stay pick/reword rather than squash
+    const droppedOldest = normalizeInteractivePlan([
+      seeded[0],
+      seeded[1],
+      { ...seeded[2], action: 'drop' },
+    ])
+    expect(findOldestKeptIndex(droppedOldest)).toBe(1)
+    expect(droppedOldest[1].action).toBe('pick')
+
+    // Reordering keeps normalization invariant
+    const moved = moveInteractivePlanItem(
+      normalizeInteractivePlan([
+        { ...seeded[0], action: 'pick' },
+        { ...seeded[1], action: 'squash' },
+        { ...seeded[2], action: 'pick' },
+      ]),
+      2,
+      0,
+    )
+    expect(moved[2].action).toBe('pick')
+
+    // Combined squash message preserves chronological older -> newer order
+    const combined = buildCombinedSquashMessage(seeded, 2)
+    expect(combined.title).toBe('feat: commit 1')
+    expect(combined.body).toContain('feat: commit 2')
+    expect(combined.body).toContain('detail two')
+
+    // Stats and pushed rewrite detection
+    const stats = computeInteractiveRebaseStats(seeded)
+    expect(stats.originalCount).toBe(3)
+    expect(stats.resultCount).toBe(2)
+    expect(stats.squashedCount).toBe(1)
+    expect(stats.touchedPushedCount).toBe(1)
+    expect(stats.hasChanges).toBe(true)
+
+    expect(
+      getInteractiveRebaseBlockReason({
+        preview: { ...preview, hasMergeCommits: true, mergeCommitCount: 1 },
+        stats,
+        autostash: false,
+        isDetached: false,
+        hasInProgressOp: false,
+      }),
+    ).toBe('merge-commits')
+
+    expect(
+      getInteractiveRebaseBlockReason({
+        preview: { ...preview, dirtyCount: 2 },
+        stats,
+        autostash: false,
+        isDetached: false,
+        hasInProgressOp: false,
+      }),
+    ).toBe('dirty')
+
+    expect(
+      getInteractiveRebaseBlockReason({
+        preview: { ...preview, dirtyCount: 2 },
+        stats,
+        autostash: true,
+        isDetached: false,
+        hasInProgressOp: false,
+      }),
+    ).toBeNull()
+
+    const editedRows = seeded.map((row, idx) =>
+      idx === 2
+        ? {
+            ...row,
+            customTitle: 'feat: combined title',
+            customBody: 'custom body',
+            messageEdited: true,
+          }
+        : row,
+    )
+    const entries = buildInteractiveRebaseEntries(editedRows)
+    expect(entries[2].customMessage).toBe('feat: combined title\n\ncustom body')
+    expect(entries[1].customMessage).toBeNull()
   })
 })

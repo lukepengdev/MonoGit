@@ -13,6 +13,7 @@ import {
   GitCompareArrows,
   GitMerge,
   History,
+  Layers,
   Maximize2,
   MoreHorizontal,
   RefreshCw,
@@ -47,6 +48,7 @@ import { cn } from '@/lib/utils'
 import { buildCommitWebLink, resolveRemoteForCommit } from '@/modules/remote/hosting-links'
 import { computeCommitAncestors, resolveHeadCommitHash } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
+import type { InteractiveRebaseRequest } from './rebase-helpers'
 import type { CreateTagDialogRequest } from './TagDialogs'
 import { formatTagTooltip } from './tag-helpers'
 import {
@@ -156,6 +158,8 @@ export interface HistoryViewProps {
     triggerEl: HTMLElement | null,
   ) => void
   onCompareCommits?: (baseCommit: CommitSummary, headCommit: CommitSummary) => void
+  hasInProgressOp?: boolean
+  onRequestInteractiveRebase?: (request: InteractiveRebaseRequest) => void
 }
 
 const COMMIT_ROW_HEIGHT = 40
@@ -332,6 +336,8 @@ export function HistoryView({
   onOpenFileHistory,
   onOpenCommitFileMenu,
   onCompareCommits,
+  hasInProgressOp = false,
+  onRequestInteractiveRebase,
 }: HistoryViewProps) {
   const { locale, t } = useI18n()
   const reducedMotion = useReducedMotion()
@@ -1717,6 +1723,44 @@ export function HistoryView({
               >
                 {t('workspace.history.compareOpenReview')}
               </Button>
+              {onRequestInteractiveRebase &&
+                (() => {
+                  const canSquashRange =
+                    !mutating &&
+                    !isDetached &&
+                    !hasInProgressOp &&
+                    Boolean(
+                      headAncestors?.has(comparePair.base.hash) &&
+                        headAncestors?.has(comparePair.head.hash),
+                    )
+                  return (
+                    <Tooltip
+                      content={
+                        canSquashRange
+                          ? t('workspace.history.squashCompareTooltip')
+                          : t('workspace.history.squashCompareDisabledHint')
+                      }
+                      side="top"
+                    >
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={!canSquashRange}
+                        leftIcon={<Layers className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                        onClick={() =>
+                          onRequestInteractiveRebase({
+                            startCommitHash: comparePair.base.hash,
+                            startShortHash: comparePair.base.shortHash,
+                            squashHeadHash: comparePair.head.hash,
+                          })
+                        }
+                        className="w-full justify-center"
+                      >
+                        {t('workspace.history.squashCompareCommits')}
+                      </Button>
+                    </Tooltip>
+                  )
+                })()}
               <Button
                 variant="secondary"
                 size="sm"

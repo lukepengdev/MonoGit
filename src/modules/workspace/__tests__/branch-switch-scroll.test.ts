@@ -228,9 +228,114 @@ const tauriMocks = vi.hoisted(() => ({
   })),
   runCacheClear: vi.fn(async () => 0),
   onRunEvent: vi.fn(async () => () => {}),
+  onWebviewDragDrop: vi.fn(async () => () => {}),
+  onCliOpenPaths: vi.fn(async () => () => {}),
+  takePendingCliPaths: vi.fn(async () => []),
+  repoClassifyPaths: vi.fn(async () => ({
+    newRepos: [],
+    existingRepos: [],
+    nonGitDirs: [],
+    ignoredFiles: [],
+  })),
+  repoImportBatch: vi.fn(async () => ({
+    importedRepos: [],
+    createdGroups: [],
+    skippedExistingCount: 0,
+    failed: [],
+  })),
+  cliToolStatus: vi.fn(async () => ({
+    installed: false,
+    installPath: null,
+    managedByMonogit: false,
+    inPath: false,
+    appExecutable: '',
+    recommendedPath: '/usr/local/bin/monogit',
+    userFallbackPath: '~/.local/bin/monogit',
+    pathExportHint: null,
+  })),
+  cliToolInstall: vi.fn(async () => ({
+    status: {
+      installed: true,
+      installPath: '/usr/local/bin/monogit',
+      managedByMonogit: true,
+      inPath: true,
+      appExecutable: '',
+      recommendedPath: '/usr/local/bin/monogit',
+      userFallbackPath: '~/.local/bin/monogit',
+      pathExportHint: null,
+    },
+    permissionDenied: false,
+    message: '',
+  })),
+  cliToolUninstall: vi.fn(async () => ({
+    installed: false,
+    installPath: null,
+    managedByMonogit: false,
+    inPath: false,
+    appExecutable: '',
+    recommendedPath: '/usr/local/bin/monogit',
+    userFallbackPath: '~/.local/bin/monogit',
+    pathExportHint: null,
+  })),
+  onUpdateProgress: vi.fn(async () => () => {}),
+  onOpenUpdater: vi.fn(async () => () => {}),
+  appCheckUpdate: vi.fn(async () => ({
+    available: false,
+    currentVersion: '0.4.2',
+    latestVersion: '0.4.2',
+    publishedAt: null,
+    releaseUrl: 'https://github.com/lukepengdev/MonoGit/releases',
+    downloadUrl: null,
+    assetName: null,
+    assetSize: null,
+    mode: 'github-dmg',
+    notes: { added: [], improved: [], fixed: [], raw: '' },
+  })),
+  appDownloadUpdate: vi.fn(async () => ({
+    downloadedBytes: 0,
+    totalBytes: null,
+    percent: null,
+    phase: 'ready',
+  })),
+  appCancelUpdateDownload: vi.fn(async () => {}),
+  appInstallAndRelaunch: vi.fn(async () => ({
+    mode: 'github-dmg',
+    relaunched: false,
+    openedInstallerPath: null,
+  })),
+  repoInteractiveRebase: vi.fn(async () => ({
+    action: 'interactive-rebase',
+    summary: '',
+    hasConflicts: false,
+    conflictedFiles: [],
+    pendingCommit: false,
+  })),
+  repoWorktreeLock: vi.fn(async () => {}),
+  repoWorktreeUnlock: vi.fn(async () => {}),
+  repoWorktreeMergeAndCleanup: vi.fn(async () => ({
+    mergeResult: {
+      action: 'merge',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: false,
+    },
+    mainBranch: 'main',
+    sourceBranch: 'feat',
+    worktreeRemoved: false,
+    branchDeleted: false,
+    branchDeleteError: null,
+    freedCacheBytes: 0,
+  })),
 }))
 
-vi.mock('@/lib/tauri', () => tauriMocks)
+vi.mock('@/lib/tauri', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/tauri')>()
+  return {
+    ...actual,
+    ...tauriMocks,
+  }
+})
 
 import App from '@/App'
 

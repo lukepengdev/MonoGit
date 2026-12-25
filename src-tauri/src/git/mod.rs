@@ -20,7 +20,7 @@ pub mod tag;
 pub mod watcher;
 pub mod worktree;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -73,7 +73,10 @@ use patch::{
     PatchExportResult, PatchPreviewResult, RawDiffScope, MAX_IMPORT_PATCH_BYTES, MAX_PATCH_BYTES,
 };
 use rebase::{
-    is_protected_branch_name, read_rebase_progress_from_git_dir, PullStrategy, RebasePreview,
+    build_interactive_rebase_artifacts, cleanup_interactive_rebase_dir, is_protected_branch_name,
+    parse_interactive_commits_output, posix_single_quote, read_rebase_progress_from_git_dir,
+    InteractiveRebaseCommitItem, InteractiveRebasePlanEntry, InteractiveRebasePreview,
+    PullStrategy, RebasePreview, INTERACTIVE_REBASE_TEMP_DIR,
 };
 use reflog::{
     parse_name_rev_orphans, parse_reflog_output, validate_reflog_target, ReflogPage,
@@ -96,7 +99,10 @@ use status::{
     parse_last_commit_line, parse_porcelain_v2_z, RepoErrorKind, RepoStatus, RepoStatusSummary,
 };
 use tag::{parse_tags_output, validate_tag_name, TagInfo};
-use worktree::{count_porcelain_v1_z_changes, parse_worktree_list_porcelain_z, WorktreeInfo};
+use worktree::{
+    count_porcelain_v1_z_changes, parse_worktree_list_porcelain_z, MergedWorktreeOutcome,
+    WorktreeInfo,
+};
 
 pub(super) const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const GIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1412,6 +1418,419 @@ impl GitService {
         Ok(())
     }
 
+    /// 预览从指定提交到 HEAD 的交互式变基范围、各提交已推送状态与合并提交检测。
+    pub async fn interactive_rebase_preview(
+        &self,
+        repo_path: &Path,
+        start_commit_hash: &str,
+    ) -> Result<InteractiveRebasePreview, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = start_commit_hash.trim();
+        if !validate_commit_hash(trimmed) {
+            return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
+        }
+
+        let resolved_bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-parse", "--verify", &format!("{trimmed}^{{commit}}")],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .map_err(|_| pick(locale, "未找到指定提交", "Target commit not found").to_string())?;
+        let start_full = String::from_utf8_lossy(&resolved_bytes).trim().to_string();
+
+        if self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["merge-base", "--is-ancestor", &start_full, "HEAD"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .is_err()
+        {
+            return Err(pick(
+                locale,
+                "只能对当前分支历史上的提交发起交互式变基",
+                "Interactive rebase can only target commits in HEAD history",
+            )
+            .to_string());
+        }
+
+        let parents_bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-list", "--parents", "-n", "1", &start_full],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?;
+        let parents_line = String::from_utf8_lossy(&parents_bytes);
+        let mut parent_tokens = parents_line.split_whitespace();
+        let _self_sha = parent_tokens.next();
+        let first_parent = parent_tokens.next().map(ToString::to_string);
+        let is_root = first_parent.is_none();
+
+        let (base_hash, base_short_hash) = if let Some(ref p) = first_parent {
+            let short = self
+                .run_git_raw_no_locks(
+                    Some(repo_path),
+                    &["rev-parse", "--short", p],
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                .filter(|s| !s.is_empty());
+            (Some(p.clone()), short)
+        } else {
+            (None, None)
+        };
+
+        let rev_range = if let Some(ref base) = base_hash {
+            format!("{base}..HEAD")
+        } else {
+            "HEAD".to_string()
+        };
+
+        let log_args = [
+            "log",
+            rev_range.as_str(),
+            "--topo-order",
+            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%b%x1e",
+        ];
+        let remote_args = [
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "refs/remotes",
+        ];
+        let unpushed_args = ["rev-list", rev_range.as_str(), "--not", "--remotes"];
+
+        let (status_res, log_res, remotes_res, unpushed_res) = tokio::join!(
+            self.status(repo_path),
+            self.run_git_raw_no_locks(Some(repo_path), &log_args, GIT_IO_TIMEOUT),
+            self.run_git_raw_no_locks(Some(repo_path), &remote_args, GIT_PROBE_TIMEOUT),
+            self.run_git_raw_no_locks(Some(repo_path), &unpushed_args, GIT_PROBE_TIMEOUT),
+        );
+
+        let status = status_res?;
+        let dirty_count = count_changed_paths(&status);
+        let is_detached = status.is_detached;
+        let current_branch = status.branch;
+        let current_head_short_hash = status
+            .head_commit
+            .as_ref()
+            .map(|c| c.short_hash.clone())
+            .unwrap_or_default();
+        let is_protected_branch = !is_detached && is_protected_branch_name(&current_branch);
+        let has_remote_refs = remotes_res
+            .map(|bytes| !String::from_utf8_lossy(&bytes).trim().is_empty())
+            .unwrap_or(false);
+
+        let unpushed_hashes: HashSet<String> = unpushed_res
+            .map(|bytes| {
+                String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let log_raw = String::from_utf8_lossy(&log_res?).into_owned();
+        let commits: Vec<InteractiveRebaseCommitItem> =
+            parse_interactive_commits_output(&log_raw, &unpushed_hashes, has_remote_refs);
+
+        let merge_commit_count = commits.iter().filter(|c| c.parent_count > 1).count() as u32;
+        let has_merge_commits = merge_commit_count > 0;
+
+        Ok(InteractiveRebasePreview {
+            base_hash,
+            base_short_hash,
+            is_root,
+            current_branch,
+            current_head_short_hash,
+            is_detached,
+            is_protected_branch,
+            dirty_count,
+            has_merge_commits,
+            merge_commit_count,
+            commits,
+        })
+    }
+
+    /// 执行预设序列的交互式变基（通过 `GIT_SEQUENCE_EDITOR` + `exec` 非交互完成重排/改写/压缩/静默并入/丢弃）。
+    pub async fn interactive_rebase(
+        &self,
+        repo_path: &Path,
+        base_hash: Option<&str>,
+        is_root: bool,
+        entries: Vec<InteractiveRebasePlanEntry>,
+        autostash: bool,
+    ) -> Result<CommitOpResult, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+
+        let status = self.status(repo_path).await?;
+        if status.in_progress_op.is_some() {
+            return Err(pick(
+                locale,
+                "当前存在未完成的合并、变基、拣选或还原操作，请先完成或中止",
+                "Another merge, rebase, cherry-pick, or revert operation is in progress",
+            )
+            .to_string());
+        }
+        if status.is_initial_commit {
+            return Err(pick(
+                locale,
+                "当前分支尚无提交记录，无法执行变基",
+                "Current branch has no commits yet",
+            )
+            .to_string());
+        }
+        if status.is_detached {
+            return Err(pick(
+                locale,
+                "当前处于分离头指针状态，请先切回本地分支再执行变基",
+                "HEAD is detached; switch to a local branch before rebasing",
+            )
+            .to_string());
+        }
+
+        let dirty_count = count_changed_paths(&status);
+        if dirty_count > 0 && !autostash {
+            return Err(match locale {
+                AppLocale::ZhCn => format!(
+                    "工作区存在 {dirty_count} 处未提交改动，请先储藏变更或勾选自动储藏（--autostash）后再变基"
+                ),
+                AppLocale::En => format!(
+                    "Working tree has {dirty_count} uncommitted change(s); stash them or enable --autostash before rebasing"
+                ),
+            });
+        }
+
+        let rev_range = if is_root {
+            "HEAD".to_string()
+        } else {
+            let base = base_hash
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    pick(locale, "缺少变基基准提交哈希", "Missing base commit hash").to_string()
+                })?;
+            if !validate_commit_hash(base) {
+                return Err(pick(locale, "无效的变基基准提交", "Invalid rebase base commit").to_string());
+            }
+            if self
+                .run_git_raw_no_locks(
+                    Some(repo_path),
+                    &["merge-base", "--is-ancestor", base, "HEAD"],
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await
+                .is_err()
+            {
+                return Err(pick(
+                    locale,
+                    "变基基准不在当前分支历史中",
+                    "Rebase base is not an ancestor of HEAD",
+                )
+                .to_string());
+            }
+            format!("{base}..HEAD")
+        };
+
+        let merges_out = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-list", "--merges", "--count", rev_range.as_str()],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .ok()
+            .and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        if merges_out > 0 {
+            return Err(pick(
+                locale,
+                "待整理区间包含合并提交，已拦截交互式变基以保护分支拓扑",
+                "Range contains merge commits; interactive rebase is blocked to preserve topology",
+            )
+            .to_string());
+        }
+
+        let msg_raw = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["log", rev_range.as_str(), "--format=%H%x1f%s%x1f%b%x1e"],
+                GIT_IO_TIMEOUT,
+            )
+            .await?;
+        let mut commit_messages_by_hash = HashMap::new();
+        for rec in String::from_utf8_lossy(&msg_raw).split('\x1e') {
+            let trimmed = rec.trim_start_matches(['\r', '\n']);
+            if trimmed.trim().is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = trimmed.split('\x1f').collect();
+            if fields.len() >= 3 {
+                let h = fields[0].trim().to_string();
+                let composed = compose_commit_message(fields[1], &fields[2..].join("\x1f"));
+                commit_messages_by_hash.insert(h, composed);
+            }
+        }
+
+        let git_dir = self.read_git_dir_path(repo_path).await.ok_or_else(|| {
+            pick(locale, "无法定位仓库 .git 目录", "Failed to locate repository .git directory")
+                .to_string()
+        })?;
+        cleanup_interactive_rebase_dir(&git_dir);
+
+        let irebase_dir = git_dir.join(INTERACTIVE_REBASE_TEMP_DIR);
+        std::fs::create_dir_all(&irebase_dir).map_err(|err| match locale {
+            AppLocale::ZhCn => format!("创建变基临时目录失败: {err}"),
+            AppLocale::En => format!("Failed to create temporary rebase directory: {err}"),
+        })?;
+
+        let artifacts = match build_interactive_rebase_artifacts(
+            &entries,
+            &commit_messages_by_hash,
+            &irebase_dir,
+            locale,
+        ) {
+            Ok(art) => art,
+            Err(err) => {
+                cleanup_interactive_rebase_dir(&git_dir);
+                return Err(err);
+            }
+        };
+
+        let todo_path = irebase_dir.join("todo");
+        let actions_path = irebase_dir.join("actions.tsv");
+        let seq_editor_path = irebase_dir.join("seq-editor.sh");
+
+        let write_files_res: Result<(), std::io::Error> = (|| {
+            std::fs::write(&todo_path, &artifacts.todo_content)?;
+            std::fs::write(&actions_path, &artifacts.actions_tsv)?;
+            for (path, content) in &artifacts.message_files {
+                std::fs::write(path, content)?;
+            }
+            let script = format!(
+                "#!/bin/sh\ncp {} \"$1\"\n",
+                posix_single_quote(&todo_path.to_string_lossy())
+            );
+            std::fs::write(&seq_editor_path, script)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::Permissions::from_mode(0o700);
+                std::fs::set_permissions(&seq_editor_path, perms)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = write_files_res {
+            cleanup_interactive_rebase_dir(&git_dir);
+            return Err(match locale {
+                AppLocale::ZhCn => format!("写入变基编排脚本失败: {err}"),
+                AppLocale::En => format!("Failed to write rebase sequence script: {err}"),
+            });
+        }
+
+        let mut args: Vec<&str> = vec!["rebase", "-i"];
+        if autostash {
+            args.push("--autostash");
+        }
+        let target_arg = if is_root {
+            "--root".to_string()
+        } else {
+            base_hash.unwrap_or("").trim().to_string()
+        };
+        args.push(&target_arg);
+
+        let envs = [
+            (
+                "GIT_SEQUENCE_EDITOR".to_string(),
+                posix_single_quote(&seq_editor_path.to_string_lossy()),
+            ),
+            ("GIT_EDITOR".to_string(), "true".to_string()),
+            ("LC_MESSAGES".to_string(), "C".to_string()),
+        ];
+
+        let output = self
+            .run_git_output_with_options(
+                &args,
+                GitExecOptions {
+                    cwd: Some(repo_path),
+                    extra_env: &envs,
+                    limit: GIT_IO_TIMEOUT,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        match output {
+            Ok(out) if out.status.success() => {
+                cleanup_interactive_rebase_dir(&git_dir);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let summary = summarize_sync_output(&stdout, || {
+                    pick(locale, "已完成交互式变基", "Interactive rebase completed").to_string()
+                });
+                Ok(CommitOpResult {
+                    action: "interactive-rebase".to_string(),
+                    summary,
+                    has_conflicts: false,
+                    conflicted_files: Vec::new(),
+                    pending_commit: false,
+                })
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                if let Ok(st) = self.status(repo_path).await {
+                    let is_rebasing = st
+                        .in_progress_op
+                        .as_ref()
+                        .map(|op| op.kind == "rebase")
+                        .unwrap_or(false);
+                    if is_rebasing {
+                        let conflicted_files: Vec<String> = st
+                            .unstaged
+                            .iter()
+                            .filter(|f| f.status == "U")
+                            .map(|f| f.path.clone())
+                            .collect();
+                        let summary = Self::format_rebase_conflict_summary(
+                            locale,
+                            &st,
+                            conflicted_files.len(),
+                        );
+                        return Ok(CommitOpResult {
+                            action: "interactive-rebase".to_string(),
+                            summary,
+                            has_conflicts: true,
+                            conflicted_files,
+                            pending_commit: true,
+                        });
+                    }
+                }
+                cleanup_interactive_rebase_dir(&git_dir);
+                Err(if detail.is_empty() {
+                    pick(locale, "交互式变基执行失败", "Interactive rebase failed").to_string()
+                } else {
+                    detail
+                })
+            }
+            Err(err) => {
+                cleanup_interactive_rebase_dir(&git_dir);
+                Err(err)
+            }
+        }
+    }
+
     /// 预检将当前分支变基到目标分支/提交的影响范围（待重放提交数、其中已推送提交数、目标 ahead、是否已祖先、脏文件数、当前分支是否受保护）。
     pub async fn rebase_preview(
         &self,
@@ -1766,6 +2185,9 @@ impl GitService {
             .await
         {
             Ok(output) => {
+                if let Some(git_dir) = self.read_git_dir_path(repo_path).await {
+                    cleanup_interactive_rebase_dir(&git_dir);
+                }
                 let summary = summarize_sync_output(&output, || {
                     pick(locale, "变基已完成", "Rebase completed").to_string()
                 });
@@ -1849,6 +2271,9 @@ impl GitService {
             .await
         {
             Ok(output) => {
+                if let Some(git_dir) = self.read_git_dir_path(repo_path).await {
+                    cleanup_interactive_rebase_dir(&git_dir);
+                }
                 let summary = summarize_sync_output(&output, || {
                     pick(locale, "已跳过当前提交并完成变基", "Skipped commit and completed rebase")
                         .to_string()
@@ -1901,6 +2326,9 @@ impl GitService {
         self.ensure_repo_dir(repo_path)?;
         self.run_git(Some(repo_path), &["rebase", "--abort"], GIT_IO_TIMEOUT)
             .await?;
+        if let Some(git_dir) = self.read_git_dir_path(repo_path).await {
+            cleanup_interactive_rebase_dir(&git_dir);
+        }
         Ok(())
     }
 
@@ -4431,6 +4859,15 @@ impl GitService {
     pub async fn list_worktrees(&self, repo_path: &Path) -> Result<Vec<WorktreeInfo>, String> {
         self.ensure_repo_dir(repo_path)?;
         let mut worktrees = self.list_worktrees_raw(repo_path).await?;
+        let main_branch = worktrees
+            .iter()
+            .find(|wt| wt.is_main)
+            .and_then(|wt| wt.branch.clone());
+
+        for wt in &mut worktrees {
+            wt.main_branch = main_branch.clone();
+        }
+
         let active_indices: Vec<usize> = worktrees
             .iter()
             .enumerate()
@@ -4448,26 +4885,63 @@ impl GitService {
                     let Some(&wt_idx) = active_indices.get(pos) else {
                         break;
                     };
-                    let wt_path = Path::new(&worktrees[wt_idx].path);
-                    if let Ok(status_bytes) = self
-                        .run_git_raw_no_locks(
-                            Some(wt_path),
-                            &["status", "--porcelain=v1", "-z", "-uall"],
-                            Duration::from_secs(5),
-                        )
-                        .await
-                    {
-                        let count = count_porcelain_v1_z_changes(&status_bytes);
-                        results.push((wt_idx, count));
-                    }
+                    let wt = &worktrees[wt_idx];
+                    let wt_path = Path::new(&wt.path);
+
+                    let status_fut = self.run_git_raw_no_locks(
+                        Some(wt_path),
+                        &["status", "--porcelain=v1", "-z", "-uall"],
+                        Duration::from_secs(5),
+                    );
+
+                    let rev_list_range = (!wt.is_main)
+                        .then_some(main_branch.as_deref())
+                        .flatten()
+                        .and_then(|mb| {
+                            let target_ref = wt
+                                .branch
+                                .as_ref()
+                                .filter(|_| !wt.is_detached)
+                                .map(|b| format!("refs/heads/{b}"))
+                                .or_else(|| (!wt.head.is_empty()).then(|| wt.head.clone()))?;
+                            Some(format!("refs/heads/{mb}..{target_ref}"))
+                        });
+
+                    let ahead_fut = async {
+                        if let Some(ref range) = rev_list_range {
+                            if let Ok(raw) = self
+                                .run_git_raw_no_locks(
+                                    Some(repo_path),
+                                    &["rev-list", "--count", range],
+                                    Duration::from_secs(3),
+                                )
+                                .await
+                            {
+                                return String::from_utf8_lossy(&raw).trim().parse::<u32>().ok();
+                            }
+                        }
+                        None
+                    };
+
+                    let (status_res, ahead_opt) = tokio::join!(status_fut, ahead_fut);
+                    let count_opt = status_res
+                        .ok()
+                        .map(|bytes| count_porcelain_v1_z_changes(&bytes));
+                    results.push((wt_idx, count_opt, ahead_opt));
                 }
                 results
             };
             let (r0, r1, r2, r3) = tokio::join!(worker(), worker(), worker(), worker());
-            for (wt_idx, count) in r0.into_iter().chain(r1).chain(r2).chain(r3) {
+            for (wt_idx, count_opt, ahead_opt) in r0.into_iter().chain(r1).chain(r2).chain(r3) {
                 if let Some(wt) = worktrees.get_mut(wt_idx) {
-                    wt.change_count = count;
-                    wt.is_dirty = count > 0;
+                    if let Some(count) = count_opt {
+                        wt.change_count = count;
+                        wt.is_dirty = count > 0;
+                    }
+                    if let Some(ahead) = ahead_opt {
+                        wt.ahead_of_main = ahead;
+                        wt.is_merged_into_main = ahead == 0;
+                    }
                 }
             }
         }
@@ -4607,17 +5081,18 @@ impl GitService {
             })
     }
 
-    pub async fn remove_worktree(
+    pub async fn find_worktree_entry(
         &self,
         repo_path: &Path,
         worktree_path: &str,
-        force: bool,
-    ) -> Result<(), String> {
+    ) -> Result<WorktreeInfo, String> {
         let locale = self.locale.current();
         self.ensure_repo_dir(repo_path)?;
         let trimmed = worktree_path.trim();
         if trimmed.is_empty() {
-            return Err(pick(locale, "工作树路径不能为空", "Worktree path cannot be empty").to_string());
+            return Err(
+                pick(locale, "工作树路径不能为空", "Worktree path cannot be empty").to_string(),
+            );
         }
 
         let canon_req = std::fs::canonicalize(Path::new(trimmed))
@@ -4625,8 +5100,116 @@ impl GitService {
             .map(|p| p.to_string_lossy().into_owned());
 
         let worktrees = self.list_worktrees_raw(repo_path).await?;
-        let target = worktrees
+        worktrees
+            .into_iter()
+            .find(|wt| {
+                wt.path == trimmed
+                    || wt.raw_path == trimmed
+                    || canon_req.as_deref() == Some(wt.path.as_str())
+            })
+            .ok_or_else(|| {
+                pick(
+                    locale,
+                    "未找到指定的工作树条目",
+                    "Target worktree entry not found",
+                )
+                .to_string()
+            })
+    }
+
+    pub async fn lock_worktree(
+        &self,
+        repo_path: &Path,
+        worktree_path: &str,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        let locale = self.locale.current();
+        let target = self.find_worktree_entry(repo_path, worktree_path).await?;
+        if target.is_main {
+            return Err(pick(
+                locale,
+                "不能锁定仓库的主工作树",
+                "Cannot lock the main repository worktree",
+            )
+            .to_string());
+        }
+        if target.is_locked {
+            return Err(pick(
+                locale,
+                "该工作树已处于锁定状态",
+                "Worktree is already locked",
+            )
+            .to_string());
+        }
+        let cleaned_reason = reason.map(str::trim).filter(|s| !s.is_empty());
+        let mut args = vec!["worktree", "lock"];
+        if let Some(r) = cleaned_reason {
+            args.push("--reason");
+            args.push(r);
+        }
+        args.push(&target.raw_path);
+        self.run_git(Some(repo_path), &args, GIT_IO_TIMEOUT).await?;
+        Ok(())
+    }
+
+    pub async fn unlock_worktree(
+        &self,
+        repo_path: &Path,
+        worktree_path: &str,
+    ) -> Result<(), String> {
+        let locale = self.locale.current();
+        let target = self.find_worktree_entry(repo_path, worktree_path).await?;
+        if target.is_main {
+            return Err(pick(
+                locale,
+                "主工作树不支持解锁操作",
+                "Main worktree cannot be unlocked",
+            )
+            .to_string());
+        }
+        if !target.is_locked {
+            return Ok(());
+        }
+        self.run_git(
+            Some(repo_path),
+            &["worktree", "unlock", &target.raw_path],
+            GIT_IO_TIMEOUT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn merge_worktree_into_main(
+        &self,
+        main_repo_path: &Path,
+        worktree_path: &str,
+        strategy: MergeStrategy,
+        squash_commit_message: Option<&str>,
+        will_remove_worktree: bool,
+    ) -> Result<MergedWorktreeOutcome, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(main_repo_path)?;
+        let trimmed = worktree_path.trim();
+        if trimmed.is_empty() {
+            return Err(
+                pick(locale, "工作树路径不能为空", "Worktree path cannot be empty").to_string(),
+            );
+        }
+
+        let canon_req = std::fs::canonicalize(Path::new(trimmed))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        let worktrees = self.list_worktrees(main_repo_path).await?;
+
+        let main_wt = worktrees
             .iter()
+            .find(|wt| wt.is_main)
+            .cloned()
+            .ok_or_else(|| {
+                pick(locale, "未找到主工作树", "Main worktree not found").to_string()
+            })?;
+        let source_wt = worktrees
+            .into_iter()
             .find(|wt| {
                 wt.path == trimmed
                     || wt.raw_path == trimmed
@@ -4640,6 +5223,143 @@ impl GitService {
                 )
                 .to_string()
             })?;
+
+        if source_wt.is_main {
+            return Err(pick(
+                locale,
+                "无法将主工作树合入自身",
+                "Cannot merge the main worktree into itself",
+            )
+            .to_string());
+        }
+        if !source_wt.exists || source_wt.is_bare || source_wt.is_prunable {
+            return Err(pick(
+                locale,
+                "目标工作树目录不可用或已失效",
+                "Target worktree is missing or invalid",
+            )
+            .to_string());
+        }
+        if will_remove_worktree && source_wt.is_locked {
+            return Err(match (&source_wt.lock_reason, locale) {
+                (Some(reason), AppLocale::ZhCn) => {
+                    format!("工作树已锁定（{reason}），请先解锁再勾选合入后移除")
+                }
+                (Some(reason), AppLocale::En) => {
+                    format!("Worktree is locked ({reason}); unlock it before merging with removal")
+                }
+                (None, AppLocale::ZhCn) => {
+                    "工作树已锁定，请先解锁再勾选合入后移除".to_string()
+                }
+                (None, AppLocale::En) => {
+                    "Worktree is locked; unlock it before merging with removal".to_string()
+                }
+            });
+        }
+        if source_wt.is_dirty || source_wt.change_count > 0 {
+            return Err(match locale {
+                AppLocale::ZhCn => format!(
+                    "工作树「{}」仍有 {} 处未提交改动，请先审阅并提交或储藏后再合入",
+                    source_wt.name, source_wt.change_count
+                ),
+                AppLocale::En => format!(
+                    "Worktree \"{}\" has {} uncommitted change(s). Commit or stash them before merging.",
+                    source_wt.name, source_wt.change_count
+                ),
+            });
+        }
+        if main_wt.is_dirty || main_wt.change_count > 0 {
+            return Err(match locale {
+                AppLocale::ZhCn => format!(
+                    "主工作树仍有 {} 处未提交改动，请先处理后再合入分支",
+                    main_wt.change_count
+                ),
+                AppLocale::En => format!(
+                    "Main worktree has {} uncommitted change(s). Clean it before merging.",
+                    main_wt.change_count
+                ),
+            });
+        }
+
+        let main_branch = main_wt.branch.clone().ok_or_else(|| {
+            pick(
+                locale,
+                "主工作树处于游离 HEAD 状态，请先切回本地分支后再合入",
+                "Main worktree is in detached HEAD state; checkout a local branch first",
+            )
+            .to_string()
+        })?;
+        let source_branch = source_wt
+            .branch
+            .clone()
+            .filter(|_| !source_wt.is_detached)
+            .ok_or_else(|| {
+                pick(
+                    locale,
+                    "目标工作树处于游离 HEAD 状态，请先创建或切入本地分支后再合入",
+                    "Target worktree is in detached HEAD state; attach a branch before merging",
+                )
+                .to_string()
+            })?;
+        if source_branch == main_branch {
+            return Err(pick(
+                locale,
+                "目标工作树与主工作树处于同一分支",
+                "Target worktree is already on the main branch",
+            )
+            .to_string());
+        }
+
+        let main_dir = Path::new(&main_wt.path);
+        let mut merge_result = self
+            .merge_target(main_dir, &source_branch, strategy, false)
+            .await?;
+
+        if merge_result.has_conflicts {
+            return Ok(MergedWorktreeOutcome {
+                main_wt,
+                source_wt,
+                main_branch,
+                source_branch,
+                merge_result,
+            });
+        }
+
+        if strategy == MergeStrategy::Squash && merge_result.pending_commit {
+            let msg = squash_commit_message
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("chore: squash merge {source_branch}"));
+            let commit_res = self.commit_with_options(main_dir, &msg, false).await?;
+            merge_result.pending_commit = false;
+            merge_result.summary = match locale {
+                AppLocale::ZhCn => {
+                    format!("已将 {source_branch} 压缩合入 {main_branch}（{}）", commit_res.hash)
+                }
+                AppLocale::En => {
+                    format!("Squashed {source_branch} into {main_branch} ({})", commit_res.hash)
+                }
+            };
+        }
+
+        Ok(MergedWorktreeOutcome {
+            main_wt,
+            source_wt,
+            main_branch,
+            source_branch,
+            merge_result,
+        })
+    }
+
+    pub async fn remove_worktree(
+        &self,
+        repo_path: &Path,
+        worktree_path: &str,
+        force: bool,
+    ) -> Result<(), String> {
+        let locale = self.locale.current();
+        let target = self.find_worktree_entry(repo_path, worktree_path).await?;
 
         if target.is_main {
             return Err(pick(
@@ -9508,6 +10228,123 @@ export function build(items: Item[]) {
     }
 
     #[tokio::test]
+    async fn worktree_lock_ahead_status_and_merge_cleanup_handle_clean_and_conflict() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let main_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let wt_root = tempfile::tempdir().unwrap();
+
+        std::fs::write(main_dir.join("README.md"), "# MonoGit Test\n").unwrap();
+        git.stage_paths(&main_dir, &[]).await.unwrap();
+        git.commit(&main_dir, "chore: initial").await.unwrap();
+
+        // 1. Add a worktree on feat/clean and commit a new file
+        let wt_clean_path = wt_root.path().join("clean-branch");
+        let wt_clean = git
+            .add_worktree(
+                &main_dir,
+                wt_clean_path.to_str().unwrap(),
+                "new-branch",
+                Some("feat/clean"),
+                None,
+            )
+            .await
+            .unwrap();
+        std::fs::write(Path::new(&wt_clean.path).join("feature.txt"), "clean feature\n").unwrap();
+        git.stage_paths(Path::new(&wt_clean.path), &[])
+            .await
+            .unwrap();
+        git.commit(Path::new(&wt_clean.path), "feat: clean addition")
+            .await
+            .unwrap();
+
+        // Verify ahead_of_main and lock/unlock lifecycle
+        let listed = git.list_worktrees(&main_dir).await.unwrap();
+        let wt_entry = listed.iter().find(|w| w.path == wt_clean.path).unwrap();
+        assert_eq!(wt_entry.ahead_of_main, 1);
+        assert!(!wt_entry.is_merged_into_main);
+        assert_eq!(wt_entry.main_branch.as_deref(), Some("main"));
+
+        git.lock_worktree(&main_dir, &wt_clean.path, Some("agent testing"))
+            .await
+            .unwrap();
+        assert!(git
+            .remove_worktree(&main_dir, &wt_clean.path, false)
+            .await
+            .is_err());
+        git.unlock_worktree(&main_dir, &wt_clean.path)
+            .await
+            .unwrap();
+
+        // Squash merge & auto-commit + cleanup removes worktree and allows force branch deletion
+        let outcome = git
+            .merge_worktree_into_main(
+                &main_dir,
+                &wt_clean.path,
+                MergeStrategy::Squash,
+                Some("feat: squashed clean feature"),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.merge_result.has_conflicts);
+        assert!(!outcome.merge_result.pending_commit);
+        git.remove_worktree(&main_dir, &outcome.source_wt.path, false)
+            .await
+            .unwrap();
+        git.delete_branch(&main_dir, &outcome.source_branch, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(main_dir.join("feature.txt")).unwrap(),
+            "clean feature\n"
+        );
+
+        // 2. Conflict guard: merge conflict preserves source worktree & branch intact
+        let wt_conflict_path = wt_root.path().join("conflict-branch");
+        let wt_conflict = git
+            .add_worktree(
+                &main_dir,
+                wt_conflict_path.to_str().unwrap(),
+                "new-branch",
+                Some("feat/conflict"),
+                None,
+            )
+            .await
+            .unwrap();
+        std::fs::write(main_dir.join("shared.txt"), "main line\n").unwrap();
+        git.stage_paths(&main_dir, &[]).await.unwrap();
+        git.commit(&main_dir, "main: shared change").await.unwrap();
+
+        std::fs::write(Path::new(&wt_conflict.path).join("shared.txt"), "wt line\n").unwrap();
+        git.stage_paths(Path::new(&wt_conflict.path), &[])
+            .await
+            .unwrap();
+        git.commit(Path::new(&wt_conflict.path), "wt: shared change")
+            .await
+            .unwrap();
+
+        let conflict_outcome = git
+            .merge_worktree_into_main(
+                &main_dir,
+                &wt_conflict.path,
+                MergeStrategy::Default,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(conflict_outcome.merge_result.has_conflicts);
+        assert!(Path::new(&wt_conflict.path).exists());
+        assert!(git
+            .list_worktrees(&main_dir)
+            .await
+            .unwrap()
+            .iter()
+            .any(|w| w.path == wt_conflict.path));
+    }
+
+    #[tokio::test]
     async fn tag_create_list_push_fetch_commit_detail_and_delete_flow() {
         let remote_dir = tempdir().expect("create bare remote dir");
         assert!(StdCommand::new("git")
@@ -11079,6 +11916,212 @@ export function build(items: Item[]) {
         assert_eq!(wt_prog.branch_name.as_deref(), Some("feat/wt"));
         git.rebase_abort(&wt_path).await.unwrap();
         assert!(git.status(&wt_path).await.unwrap().in_progress_op.is_none());
+    }
+
+    #[tokio::test]
+    async fn interactive_rebase_preview_executes_reorder_squash_reword_drop_root_and_conflict() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+
+        std::fs::write(dir.path().join("f1.txt"), "root\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "chore: root").await.unwrap();
+
+        std::fs::write(dir.path().join("f2.txt"), "a1\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: first").await.unwrap();
+
+        std::fs::write(dir.path().join("f3.txt"), "drop\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "wip: remove me").await.unwrap();
+
+        std::fs::write(dir.path().join("f4.txt"), "b1\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: second").await.unwrap();
+
+        std::fs::write(dir.path().join("f5.txt"), "c1\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "fix: typo").await.unwrap();
+
+        // Preview starting from `feat: first` (newest-first: c1, b1, drop, a1)
+        let page = git.log_page(dir.path(), 0, 10, true).await.unwrap();
+        let first_hash = page.commits[3].hash.clone();
+        let preview = git
+            .interactive_rebase_preview(dir.path(), &first_hash)
+            .await
+            .unwrap();
+        assert!(!preview.is_root);
+        assert!(!preview.has_merge_commits);
+        assert_eq!(preview.commits.len(), 4);
+        assert_eq!(preview.commits[0].subject, "fix: typo");
+        assert_eq!(preview.commits[3].subject, "feat: first");
+
+        // Reorder c1 below b1? Wait: newest-first [b1 (squash), drop, c1 (fixup), a1 (reword)]
+        let plan = vec![
+            InteractiveRebasePlanEntry {
+                hash: preview.commits[1].hash.clone(), // feat: second
+                action: "squash".to_string(),
+                custom_message: None,
+            },
+            InteractiveRebasePlanEntry {
+                hash: preview.commits[2].hash.clone(), // wip: remove me
+                action: "drop".to_string(),
+                custom_message: None,
+            },
+            InteractiveRebasePlanEntry {
+                hash: preview.commits[0].hash.clone(), // fix: typo
+                action: "fixup".to_string(),
+                custom_message: None,
+            },
+            InteractiveRebasePlanEntry {
+                hash: preview.commits[3].hash.clone(), // feat: first
+                action: "reword".to_string(),
+                custom_message: Some("feat: unified feature\n\nAll cleaned up".to_string()),
+            },
+        ];
+
+        let res = git
+            .interactive_rebase(
+                dir.path(),
+                preview.base_hash.as_deref(),
+                preview.is_root,
+                plan,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!res.has_conflicts);
+
+        let after = git.log_page(dir.path(), 0, 10, true).await.unwrap();
+        assert_eq!(after.commits.len(), 2);
+        assert_eq!(after.commits[0].subject, "feat: unified feature");
+        assert_eq!(after.commits[0].body, "All cleaned up");
+        assert_eq!(after.commits[1].subject, "chore: root");
+        assert!(!dir.path().join("f3.txt").exists());
+        assert!(!dir.path().join(".git").join(INTERACTIVE_REBASE_TEMP_DIR).exists());
+
+        // Root commit preview & reword
+        let root_hash = after.commits[1].hash.clone();
+        let root_preview = git
+            .interactive_rebase_preview(dir.path(), &root_hash)
+            .await
+            .unwrap();
+        assert!(root_preview.is_root);
+        assert_eq!(root_preview.base_hash, None);
+        assert_eq!(root_preview.commits.len(), 2);
+
+        let root_plan = vec![
+            InteractiveRebasePlanEntry {
+                hash: root_preview.commits[0].hash.clone(),
+                action: "pick".to_string(),
+                custom_message: None,
+            },
+            InteractiveRebasePlanEntry {
+                hash: root_preview.commits[1].hash.clone(),
+                action: "reword".to_string(),
+                custom_message: Some("chore: initial root updated".to_string()),
+            },
+        ];
+        let root_res = git
+            .interactive_rebase(dir.path(), None, true, root_plan, false)
+            .await
+            .unwrap();
+        assert!(!root_res.has_conflicts);
+        let after_root = git.log_page(dir.path(), 0, 10, true).await.unwrap();
+        assert_eq!(after_root.commits.len(), 2);
+        assert_eq!(after_root.commits[1].subject, "chore: initial root updated");
+
+        // Conflict when dropping an earlier commit that modifies shared line, then continue with reword intact
+        std::fs::write(dir.path().join("seq.txt"), "line1\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "c1: add seq").await.unwrap();
+
+        std::fs::write(dir.path().join("seq.txt"), "line1\nline2\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "c2: touch seq").await.unwrap();
+
+        std::fs::write(dir.path().join("seq.txt"), "line1\nline2\nline3\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "c3: extend seq").await.unwrap();
+
+        let p_c1 = git.log_page(dir.path(), 0, 10, true).await.unwrap();
+        let c1_hash = p_c1.commits[2].hash.clone();
+        let c_prev = git.interactive_rebase_preview(dir.path(), &c1_hash).await.unwrap();
+        let conflict_plan = vec![
+            InteractiveRebasePlanEntry {
+                hash: c_prev.commits[0].hash.clone(), // c3
+                action: "reword".to_string(),
+                custom_message: Some("c3: preserved reword after conflict".to_string()),
+            },
+            InteractiveRebasePlanEntry {
+                hash: c_prev.commits[1].hash.clone(), // c2
+                action: "drop".to_string(),
+                custom_message: None,
+            },
+            InteractiveRebasePlanEntry {
+                hash: c_prev.commits[2].hash.clone(), // c1
+                action: "pick".to_string(),
+                custom_message: None,
+            },
+        ];
+        let c_res = git
+            .interactive_rebase(
+                dir.path(),
+                c_prev.base_hash.as_deref(),
+                false,
+                conflict_plan,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(c_res.has_conflicts);
+        let st_mid = git.status(dir.path()).await.unwrap();
+        let prog = st_mid.in_progress_op.unwrap().rebase_progress.unwrap();
+        assert!(prog.is_interactive);
+
+        std::fs::write(dir.path().join("seq.txt"), "line1\nline3\n").unwrap();
+        git.stage_paths(dir.path(), &["seq.txt".to_string()])
+            .await
+            .unwrap();
+        let cont = git.rebase_continue(dir.path()).await.unwrap();
+        assert!(!cont.has_conflicts);
+        let after_cont = git.log_page(dir.path(), 0, 10, true).await.unwrap();
+        assert_eq!(after_cont.commits[0].subject, "c3: preserved reword after conflict");
+        assert!(!dir.path().join(".git").join(INTERACTIVE_REBASE_TEMP_DIR).exists());
+
+        // Merge commit in range must be flagged and blocked
+        git.create_branch(dir.path(), "side", None, true).await.unwrap();
+        std::fs::write(dir.path().join("side.txt"), "side\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "side commit").await.unwrap();
+        git.checkout_branch(dir.path(), "main").await.unwrap();
+        std::fs::write(dir.path().join("main_only.txt"), "m\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "main commit").await.unwrap();
+        git.merge_target(dir.path(), "side", MergeStrategy::NoFf, false)
+            .await
+            .unwrap();
+
+        let p_merge = git.log_page(dir.path(), 0, 10, true).await.unwrap();
+        let merge_preview = git
+            .interactive_rebase_preview(dir.path(), &p_merge.commits[0].hash)
+            .await
+            .unwrap();
+        assert!(merge_preview.has_merge_commits);
+        assert!(git
+            .interactive_rebase(
+                dir.path(),
+                merge_preview.base_hash.as_deref(),
+                false,
+                vec![InteractiveRebasePlanEntry {
+                    hash: p_merge.commits[0].hash.clone(),
+                    action: "pick".to_string(),
+                    custom_message: None,
+                }],
+                false,
+            )
+            .await
+            .is_err());
     }
 
     #[tokio::test]

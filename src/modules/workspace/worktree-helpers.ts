@@ -113,3 +113,52 @@ export function resolveWorktreeReviewBranchLabel(
   const trimmedFallback = fallbackBranchLabel.trim()
   return trimmedFallback || 'HEAD'
 }
+
+/** 判断工作树是否允许执行锁定 / 解锁操作。 */
+export function canLockOrUnlockWorktree(
+  wt: Pick<WorktreeInfo, 'isMain' | 'isBare' | 'isLocked' | 'exists' | 'isPrunable'>,
+): boolean {
+  if (wt.isMain || wt.isBare) return false
+  return wt.isLocked || (wt.exists && !wt.isPrunable)
+}
+
+/** 判断工作树是否支持一键合入主工作树。 */
+export function canMergeWorktreeToMain(
+  wt: Pick<WorktreeInfo, 'isMain' | 'isBare' | 'isPrunable' | 'exists' | 'isDetached' | 'branch'>,
+  mainWt?: Pick<WorktreeInfo, 'branch' | 'isDetached'> | null,
+): boolean {
+  if (wt.isMain || wt.isBare || wt.isPrunable || !wt.exists || wt.isDetached || !wt.branch) {
+    return false
+  }
+  if (mainWt?.isDetached) return false
+  if (mainWt?.branch && mainWt.branch === wt.branch) return false
+  return true
+}
+
+export type WorktreeMergeBlockReason =
+  | 'detached'
+  | 'main-detached'
+  | 'locked'
+  | 'source-dirty'
+  | 'main-dirty'
+
+/** 校验工作树合入主分支前的阻断状态。 */
+export function getWorktreeMergeBlockReason(params: {
+  target: Pick<WorktreeInfo, 'isDetached' | 'branch' | 'isLocked' | 'isDirty' | 'changeCount'>
+  mainWorktree?: Pick<WorktreeInfo, 'isDetached' | 'branch' | 'isDirty' | 'changeCount'> | null
+  removeWorktree: boolean
+}): WorktreeMergeBlockReason | null {
+  const { target, mainWorktree, removeWorktree } = params
+  if (target.isDetached || !target.branch) return 'detached'
+  if (mainWorktree && (mainWorktree.isDetached || !mainWorktree.branch)) return 'main-detached'
+  if (removeWorktree && target.isLocked) return 'locked'
+  if (target.isDirty || target.changeCount > 0) return 'source-dirty'
+  if (mainWorktree && (mainWorktree.isDirty || mainWorktree.changeCount > 0)) return 'main-dirty'
+  return null
+}
+
+/** 为 Worktree 压缩合入生成默认提交说明。 */
+export function formatDefaultSquashMessage(branchName: string | null | undefined): string {
+  const trimmed = branchName?.trim()
+  return trimmed ? `chore: squash merge ${trimmed}` : ''
+}

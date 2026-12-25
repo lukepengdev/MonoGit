@@ -9,6 +9,7 @@ import {
   FolderTree,
   GitBranch,
   GitCompareArrows,
+  GitMerge,
   Loader2,
   Lock,
   Maximize2,
@@ -19,6 +20,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Unlock,
 } from 'lucide-react'
 import {
   Button,
@@ -47,6 +49,8 @@ import {
 import { cn } from '@/lib/utils'
 import {
   WORKTREE_FILTERS,
+  canLockOrUnlockWorktree,
+  canMergeWorktreeToMain,
   canReviewWorktreeChanges,
   countWorktreeFilters,
   filterWorktrees,
@@ -77,6 +81,9 @@ export interface WorktreesViewProps {
     branchName?: string
   }) => Promise<boolean>
   onRequestRemoveWorktree: (wt: WorktreeInfo) => void
+  onRequestMergeWorktree?: (wt: WorktreeInfo) => void
+  onRequestLockWorktree?: (wt: WorktreeInfo) => void
+  onUnlockWorktree?: (wt: WorktreeInfo) => void
   onPruneWorktrees: () => Promise<void>
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
@@ -352,6 +359,9 @@ export function WorktreesView({
   onSelectWorktree,
   onCreateWorktree,
   onRequestRemoveWorktree,
+  onRequestMergeWorktree,
+  onRequestLockWorktree,
+  onUnlockWorktree,
   onPruneWorktrees,
   onCopyPath,
   onRevealPath,
@@ -401,6 +411,10 @@ export function WorktreesView({
   const visibleWorktrees = useMemo(
     () => filterWorktrees(worktrees, filter),
     [filter, worktrees],
+  )
+  const mainWorktree = useMemo(
+    () => worktrees.find((item) => item.isMain) ?? null,
+    [worktrees],
   )
 
   return (
@@ -516,7 +530,13 @@ export function WorktreesView({
                   const hasChanges = wt.isDirty || wt.changeCount > 0
                   const canReview = canReviewWorktreeChanges(wt) && Boolean(onReviewWorktreeChanges)
                   const canSwitch = wt.exists && !wt.isBare && !isActive
-                  const canRemove = !wt.isMain && !wt.isLocked
+                  const canRemove = !wt.isMain
+                  const canMerge =
+                    Boolean(onRequestMergeWorktree) &&
+                    canMergeWorktreeToMain(wt, mainWorktree)
+                  const canLockToggle =
+                    canLockOrUnlockWorktree(wt) &&
+                    Boolean(wt.isLocked ? onUnlockWorktree : onRequestLockWorktree)
                   const runSession = runSessionsByWorktree?.[wt.path]
                   const canRunThisWorktree =
                     !isMissing && !wt.isBare && Boolean(onRunWorktree || onStopWorktreeRun)
@@ -604,6 +624,35 @@ export function WorktreesView({
                             </>
                           )}
 
+                          {!wt.isMain &&
+                            !isMissing &&
+                            !wt.isBare &&
+                            !wt.isDetached &&
+                            wt.mainBranch &&
+                            (wt.isMergedIntoMain || (wt.aheadOfMain ?? 0) > 0) && (
+                              <>
+                                <span aria-hidden="true" className="text-[var(--text-quaternary)]">
+                                  ·
+                                </span>
+                                <span
+                                  className={cn(
+                                    'type-meta-mono',
+                                    wt.isMergedIntoMain
+                                      ? 'text-[var(--success)]'
+                                      : 'text-[var(--text-secondary)]',
+                                  )}
+                                >
+                                  {wt.isMergedIntoMain
+                                    ? t('worktree.mergedIntoMainBadge', {
+                                        target: wt.mainBranch,
+                                      })
+                                    : t('worktree.aheadBadge', {
+                                        count: wt.aheadOfMain ?? 0,
+                                      })}
+                                </span>
+                              </>
+                            )}
+
                           {runSession && (
                             <>
                               <span aria-hidden="true" className="text-[var(--text-quaternary)]">
@@ -645,6 +694,36 @@ export function WorktreesView({
                       <div className="ml-auto flex shrink-0 items-center gap-3">
                         {/* 左侧悬停图标槽（空槽占位以保证纵向对齐） */}
                         <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100">
+                          {canMerge ? (
+                            <Tooltip content={t('worktree.mergeMainTooltip')} side="top">
+                              <button
+                                type="button"
+                                disabled={mutating}
+                                aria-label={t('worktree.mergeMainTooltip')}
+                                onClick={() => onRequestMergeWorktree?.(wt)}
+                                className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                              >
+                                <GitMerge className="h-3.5 w-3.5" strokeWidth={1.65} />
+                              </button>
+                            </Tooltip>
+                          ) : (
+                            <span aria-hidden="true" className="h-7 w-7 shrink-0" />
+                          )}
+
+                          {canLockToggle && !wt.isLocked ? (
+                            <Tooltip content={t('worktree.lockTooltip')} side="top">
+                              <button
+                                type="button"
+                                disabled={mutating}
+                                aria-label={t('worktree.lockTooltip')}
+                                onClick={() => onRequestLockWorktree?.(wt)}
+                                className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                              >
+                                <Lock className="h-3.5 w-3.5" strokeWidth={1.65} />
+                              </button>
+                            </Tooltip>
+                          ) : null}
+
                           {!wt.isMain && !isMissing && !wt.isBare && onCompareWorktree ? (
                             <Tooltip content={t('worktree.compareMainTooltip')} side="top">
                               <button
@@ -767,8 +846,21 @@ export function WorktreesView({
                           )}
                         </div>
 
-                        {/* 行内直达运行 + 全幅审阅入口 + 最右 84px 固定主操作/状态列 */}
+                        {/* 行内直达运行 + 全幅审阅入口 + 锁定态解锁 + 最右 84px 固定主操作/状态列 */}
                         <div className="flex shrink-0 items-center gap-2">
+                          {canLockToggle && wt.isLocked && (
+                            <Tooltip content={t('worktree.unlockTooltip')} side="top">
+                              <button
+                                type="button"
+                                disabled={mutating}
+                                aria-label={t('worktree.unlockTooltip')}
+                                onClick={() => onUnlockWorktree?.(wt)}
+                                className="focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)] transition-[color,background-color] duration-150 hover:opacity-85 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                              >
+                                <Unlock className="h-3.5 w-3.5" strokeWidth={1.7} />
+                              </button>
+                            </Tooltip>
+                          )}
                           {canRunThisWorktree ? (
                             runSession?.isActive ? (
                               <Tooltip content={t('runner.worktree.stopTooltip')} side="top">

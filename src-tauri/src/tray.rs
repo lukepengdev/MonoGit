@@ -18,9 +18,11 @@ pub const TRAY_SHOW_ID: &str = "tray_show_window";
 pub const TRAY_HIDE_ID: &str = "tray_hide_window";
 pub const TRAY_SETTINGS_ID: &str = "tray_open_settings";
 pub const APP_SETTINGS_ID: &str = "app_open_settings";
+pub const APP_CHECK_UPDATE_ID: &str = "app_check_update";
 pub const TRAY_QUIT_ID: &str = "tray_quit";
 pub const FLUSH_DRAFTS_EVENT: &str = "monogit://flush-drafts";
 pub const OPEN_SETTINGS_EVENT: &str = "monogit://open-settings";
+pub const OPEN_UPDATER_EVENT: &str = "monogit://open-updater";
 
 pub const KEY_CLOSE_TO_TRAY: &str = "monogit.desktop.closeToTray";
 pub const KEY_HIDE_DOCK_WHEN_CLOSED: &str = "monogit.desktop.hideDockWhenClosed";
@@ -145,6 +147,7 @@ pub fn tray_labels(locale: AppLocale) -> TrayLabels {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppMenuLabels {
     pub about: &'static str,
+    pub check_updates: &'static str,
     pub settings: &'static str,
     pub services: &'static str,
     pub hide: &'static str,
@@ -172,6 +175,7 @@ pub fn app_menu_labels(locale: AppLocale) -> AppMenuLabels {
     match locale {
         AppLocale::ZhCn => AppMenuLabels {
             about: "关于 MonoGit",
+            check_updates: "检查更新…",
             settings: "设置…",
             services: "服务",
             hide: "隐藏 MonoGit",
@@ -196,6 +200,7 @@ pub fn app_menu_labels(locale: AppLocale) -> AppMenuLabels {
         },
         AppLocale::En => AppMenuLabels {
             about: "About MonoGit",
+            check_updates: "Check for Updates…",
             settings: "Settings…",
             services: "Services",
             hide: "Hide MonoGit",
@@ -240,6 +245,7 @@ fn build_app_menu(app: &AppHandle, locale: AppLocale) -> tauri::Result<Menu<taur
         true,
         &[
             &PredefinedMenuItem::about(app, Some(labels.about), Some(about_metadata))?,
+            &MenuItem::with_id(app, APP_CHECK_UPDATE_ID, labels.check_updates, true, None::<&str>)?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, APP_SETTINGS_ID, labels.settings, true, None::<&str>)?,
             &PredefinedMenuItem::separator(app)?,
@@ -410,6 +416,7 @@ pub fn init_tray(app: &tauri::App) -> tauri::Result<()> {
             TRAY_SHOW_ID => show_main_window(app),
             TRAY_HIDE_ID => hide_main_window(app),
             TRAY_SETTINGS_ID | APP_SETTINGS_ID => open_settings(app),
+            APP_CHECK_UPDATE_ID => open_updater(app),
             TRAY_QUIT_ID => quit_app(app),
             _ => {}
         })
@@ -467,6 +474,11 @@ pub fn show_main_window(app: &AppHandle) {
 pub fn open_settings(app: &AppHandle) {
     show_main_window(app);
     let _ = app.emit_to(MAIN_WINDOW_LABEL, OPEN_SETTINGS_EVENT, ());
+}
+
+pub fn open_updater(app: &AppHandle) {
+    show_main_window(app);
+    let _ = app.emit_to(MAIN_WINDOW_LABEL, OPEN_UPDATER_EVENT, ());
 }
 
 pub fn hide_main_window(app: &AppHandle) {
@@ -620,12 +632,14 @@ mod tests {
     #[test]
     fn app_menu_labels_returns_localized_menu_strings() {
         let zh = app_menu_labels(AppLocale::ZhCn);
+        assert_eq!(zh.check_updates, "检查更新…");
         assert_eq!(zh.settings, "设置…");
         assert_eq!(zh.file, "文件");
         assert_eq!(zh.edit, "编辑");
         assert_eq!(zh.window, "窗口");
 
         let en = app_menu_labels(AppLocale::En);
+        assert_eq!(en.check_updates, "Check for Updates…");
         assert_eq!(en.settings, "Settings…");
         assert_eq!(en.file, "File");
         assert_eq!(en.edit, "Edit");

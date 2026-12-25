@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { getCurrentWebview, type DragDropEvent } from '@tauri-apps/api/webview'
 import {
   readText as readClipboardTextPlugin,
   writeText as writeClipboardText,
@@ -79,6 +80,41 @@ export interface RebaseProgress {
   branchName: string | null
   currentCommit: string | null
   currentSubject: string | null
+  isInteractive?: boolean
+  currentAction?: string | null
+}
+
+export type InteractiveRebaseAction = 'pick' | 'reword' | 'squash' | 'fixup' | 'drop'
+
+export interface InteractiveRebaseCommitItem {
+  hash: string
+  shortHash: string
+  subject: string
+  body: string
+  authorName: string
+  authoredAt: number
+  parentCount: number
+  isPushed: boolean
+}
+
+export interface InteractiveRebasePreview {
+  baseHash: string | null
+  baseShortHash: string | null
+  isRoot: boolean
+  currentBranch: string
+  currentHeadShortHash: string
+  isDetached: boolean
+  isProtectedBranch: boolean
+  dirtyCount: number
+  hasMergeCommits: boolean
+  mergeCommitCount: number
+  commits: InteractiveRebaseCommitItem[]
+}
+
+export interface InteractiveRebasePlanEntry {
+  hash: string
+  action: InteractiveRebaseAction
+  customMessage?: string | null
 }
 
 export interface InProgressOperation {
@@ -684,6 +720,33 @@ export interface WorktreeInfo {
   exists: boolean
   changeCount: number
   isDirty: boolean
+  aheadOfMain?: number
+  isMergedIntoMain?: boolean
+  mainBranch?: string | null
+}
+
+export interface WorktreeRemoveOptions {
+  unlockIfLocked?: boolean
+  deleteBranch?: boolean
+  forceDeleteBranch?: boolean
+}
+
+export interface WorktreeRemoveResult {
+  worktreeRemoved: boolean
+  branchDeleted: boolean
+  branchName: string | null
+  branchDeleteError: string | null
+  freedCacheBytes: number
+}
+
+export interface WorktreeMergeCleanupResult {
+  mergeResult: MergeResult
+  mainBranch: string
+  sourceBranch: string
+  worktreeRemoved: boolean
+  branchDeleted: boolean
+  branchDeleteError: string | null
+  freedCacheBytes: number
 }
 
 export interface SyncResult {
@@ -2514,6 +2577,56 @@ export async function repoRebaseAbort(path: string): Promise<void> {
   await invoke<void>('repo_rebase_abort', { path })
 }
 
+export async function repoInteractiveRebasePreview(
+  path: string,
+  startCommitHash: string,
+): Promise<InteractiveRebasePreview> {
+  if (!isTauriRuntime()) {
+    return {
+      baseHash: null,
+      baseShortHash: null,
+      isRoot: false,
+      currentBranch: 'main',
+      currentHeadShortHash: '0000000',
+      isDetached: false,
+      isProtectedBranch: false,
+      dirtyCount: 0,
+      hasMergeCommits: false,
+      mergeCommitCount: 0,
+      commits: [],
+    }
+  }
+  return invoke<InteractiveRebasePreview>('repo_interactive_rebase_preview', {
+    path,
+    startCommitHash,
+  })
+}
+
+export async function repoInteractiveRebase(
+  path: string,
+  baseHash: string | null,
+  isRoot: boolean,
+  entries: InteractiveRebasePlanEntry[],
+  autostash = false,
+): Promise<CommitOpResult> {
+  if (!isTauriRuntime()) {
+    return {
+      action: 'interactive-rebase',
+      summary: '',
+      hasConflicts: false,
+      conflictedFiles: [],
+      pendingCommit: false,
+    }
+  }
+  return invoke<CommitOpResult>('repo_interactive_rebase', {
+    path,
+    baseHash,
+    isRoot,
+    entries,
+    autostash,
+  })
+}
+
 export async function repoFetch(
   path: string,
   options?: { remote?: string | null; auth?: RemoteAuthInput | null },
@@ -2796,9 +2909,78 @@ export async function repoWorktreeRemove(
   path: string,
   worktreePath: string,
   force = false,
+  options?: WorktreeRemoveOptions,
+): Promise<WorktreeRemoveResult> {
+  if (!isTauriRuntime()) {
+    return {
+      worktreeRemoved: true,
+      branchDeleted: false,
+      branchName: null,
+      branchDeleteError: null,
+      freedCacheBytes: 0,
+    }
+  }
+  return invoke<WorktreeRemoveResult>('repo_worktree_remove', {
+    path,
+    worktreePath,
+    force,
+    unlockIfLocked: options?.unlockIfLocked ?? null,
+    deleteBranch: options?.deleteBranch ?? null,
+    forceDeleteBranch: options?.forceDeleteBranch ?? null,
+  })
+}
+
+export async function repoWorktreeLock(
+  path: string,
+  worktreePath: string,
+  reason?: string | null,
 ): Promise<void> {
   if (!isTauriRuntime()) return
-  await invoke<void>('repo_worktree_remove', { path, worktreePath, force })
+  await invoke<void>('repo_worktree_lock', {
+    path,
+    worktreePath,
+    reason: reason ?? null,
+  })
+}
+
+export async function repoWorktreeUnlock(path: string, worktreePath: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('repo_worktree_unlock', { path, worktreePath })
+}
+
+export async function repoWorktreeMergeAndCleanup(params: {
+  mainRepoPath: string
+  worktreePath: string
+  strategy: MergeStrategy
+  squashCommitMessage?: string | null
+  removeWorktree: boolean
+  deleteBranch: boolean
+}): Promise<WorktreeMergeCleanupResult> {
+  if (!isTauriRuntime()) {
+    return {
+      mergeResult: {
+        action: 'merge',
+        summary: '',
+        hasConflicts: false,
+        conflictedFiles: [],
+        pendingCommit: false,
+      },
+      mainBranch: 'main',
+      sourceBranch: '',
+      worktreeRemoved: params.removeWorktree,
+      branchDeleted: params.deleteBranch,
+      branchDeleteError: null,
+      freedCacheBytes: 0,
+    }
+  }
+  return invoke<WorktreeMergeCleanupResult>('repo_worktree_merge_and_cleanup', {
+    mainRepoPath: params.mainRepoPath,
+    worktreePath: params.worktreePath,
+    strategy: params.strategy,
+    squashCommitMessage: params.squashCommitMessage ?? null,
+    removeWorktree: params.removeWorktree,
+    deleteBranch: params.deleteBranch,
+  })
 }
 
 export async function repoWorktreePrune(path: string): Promise<void> {
@@ -3316,6 +3498,201 @@ export async function copyText(text: string): Promise<void> {
     throw new Error(t('error.actionFailed'))
   }
   await navigator.clipboard.writeText(text)
+}
+
+export interface DropNewRepoCandidate {
+  path: string
+  name: string
+  headLabel: string | null
+}
+
+export interface DropExistingRepoMatch {
+  path: string
+  repoId: string
+  name: string
+}
+
+export interface DropNonGitDir {
+  path: string
+  name: string
+}
+
+export interface ClassifiedDropResult {
+  newRepos: DropNewRepoCandidate[]
+  existingRepos: DropExistingRepoMatch[]
+  nonGitDirs: DropNonGitDir[]
+  ignoredFiles: string[]
+}
+
+export interface CliToolStatus {
+  installed: boolean
+  installPath: string | null
+  managedByMonogit: boolean
+  inPath: boolean
+  appExecutable: string
+  recommendedPath: string
+  userFallbackPath: string
+  pathExportHint: string | null
+}
+
+export interface CliInstallResult {
+  status: CliToolStatus
+  permissionDenied: boolean
+  message: string
+}
+
+export type WebviewDragDropPayload = DragDropEvent
+
+export async function repoClassifyPaths(paths: string[]): Promise<ClassifiedDropResult> {
+  if (!isTauriRuntime()) {
+    return { newRepos: [], existingRepos: [], nonGitDirs: [], ignoredFiles: [] }
+  }
+  return invoke<ClassifiedDropResult>('repo_classify_paths', { paths })
+}
+
+export async function takePendingCliPaths(): Promise<string[]> {
+  if (!isTauriRuntime()) return []
+  return invoke<string[]>('take_pending_cli_paths')
+}
+
+export async function cliToolStatus(): Promise<CliToolStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      installed: false,
+      installPath: null,
+      managedByMonogit: false,
+      inPath: false,
+      appExecutable: '',
+      recommendedPath: '/usr/local/bin/monogit',
+      userFallbackPath: '~/.local/bin/monogit',
+      pathExportHint: null,
+    }
+  }
+  return invoke<CliToolStatus>('cli_tool_status')
+}
+
+export async function cliToolInstall(preferUserDir = false): Promise<CliInstallResult> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('error.actionFailed'))
+  }
+  return invoke<CliInstallResult>('cli_tool_install', { preferUserDir })
+}
+
+export async function cliToolUninstall(): Promise<CliToolStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('error.actionFailed'))
+  }
+  return invoke<CliToolStatus>('cli_tool_uninstall')
+}
+
+export function onCliOpenPaths(handler: (paths: string[]) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {})
+  }
+  return listen<string[]>('monogit://cli-open-paths', (event) => {
+    handler(Array.isArray(event.payload) ? event.payload : [])
+  })
+}
+
+export function onWebviewDragDrop(
+  handler: (event: WebviewDragDropPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {})
+  }
+  return getCurrentWebview().onDragDropEvent((event) => {
+    handler(event.payload)
+  })
+}
+
+export interface UpdateReleaseNotes {
+  added: string[]
+  improved: string[]
+  fixed: string[]
+  raw: string
+}
+
+export interface UpdateCheckResult {
+  available: boolean
+  currentVersion: string
+  latestVersion: string
+  publishedAt: string | null
+  releaseUrl: string
+  downloadUrl: string | null
+  assetName: string | null
+  assetSize: number | null
+  mode: 'plugin' | 'github-dmg' | string
+  notes: UpdateReleaseNotes
+}
+
+export interface UpdateDownloadProgress {
+  downloadedBytes: number
+  totalBytes: number | null
+  percent: number | null
+  phase: 'downloading' | 'verifying' | 'ready' | 'cancelled' | string
+}
+
+export interface UpdateInstallResult {
+  mode: 'plugin' | 'github-dmg' | string
+  relaunched: boolean
+  openedInstallerPath: string | null
+}
+
+export async function appCheckUpdate(): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    return {
+      available: false,
+      currentVersion: '0.4.2',
+      latestVersion: '0.4.2',
+      publishedAt: null,
+      releaseUrl: 'https://github.com/lukepengdev/MonoGit/releases',
+      downloadUrl: null,
+      assetName: null,
+      assetSize: null,
+      mode: 'github-dmg',
+      notes: { added: [], improved: [], fixed: [], raw: '' },
+    }
+  }
+  return invoke<UpdateCheckResult>('app_check_update')
+}
+
+export async function appDownloadUpdate(): Promise<UpdateDownloadProgress> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('error.actionFailed'))
+  }
+  return invoke<UpdateDownloadProgress>('app_download_update')
+}
+
+export async function appCancelUpdateDownload(): Promise<void> {
+  if (!isTauriRuntime()) return
+  await invoke<void>('app_cancel_update_download')
+}
+
+export async function appInstallAndRelaunch(): Promise<UpdateInstallResult> {
+  if (!isTauriRuntime()) {
+    throw new Error(t('error.actionFailed'))
+  }
+  return invoke<UpdateInstallResult>('app_install_and_relaunch')
+}
+
+export function onUpdateProgress(
+  handler: (progress: UpdateDownloadProgress) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {})
+  }
+  return listen<UpdateDownloadProgress>('monogit://update-progress', (event) => {
+    handler(event.payload)
+  })
+}
+
+export function onOpenUpdater(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return Promise.resolve(() => {})
+  }
+  return listen('monogit://open-updater', () => {
+    handler()
+  })
 }
 
 const ERR_TAG_REGEX = /^\[\[MONOGIT_ERR:([a-z-]+)\]\]([\s\S]*)$/

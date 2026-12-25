@@ -24,6 +24,7 @@ import {
   GitMerge,
   GitPullRequest,
   History,
+  Layers,
   Minus,
   Pencil,
   Play,
@@ -67,7 +68,7 @@ import { canDeleteLocalBranch, createBranchRefResolver } from './branch-helpers'
 import type { CreateBranchDialogRequest, MergeRequestTarget } from './BranchDialogs'
 import type { ChangeDirContextTarget } from './ChangesListPane'
 import { collectStashablePaths, partitionDiscardFiles } from './changes-tree-helpers'
-import type { RebaseRequestTarget } from './rebase-helpers'
+import type { InteractiveRebaseRequest, RebaseRequestTarget } from './rebase-helpers'
 import type { FileHistoryDisplayMode } from './file-history-helpers'
 import type { CreateTagDialogRequest } from './TagDialogs'
 import { buildTagStartPointRef } from './tag-helpers'
@@ -150,6 +151,7 @@ export interface GitContextMenuProps {
   onRequestSwitchBranch: (branch: BranchInfo) => void
   onRequestMerge: (target: MergeRequestTarget) => void
   onRequestRebase?: (target: RebaseRequestTarget) => void
+  onRequestInteractiveRebase?: (request: InteractiveRebaseRequest) => void
   onRequestCherryPick?: (commit: CommitSummary) => void
   onRequestRevertCommit?: (commit: CommitSummary) => void
   onRequestResetToCommit?: (commit: CommitSummary) => void
@@ -232,6 +234,7 @@ export function GitContextMenu({
   onRequestSwitchBranch,
   onRequestMerge,
   onRequestRebase,
+  onRequestInteractiveRebase,
   onRequestCherryPick,
   onRequestRevertCommit,
   onRequestResetToCommit,
@@ -1337,12 +1340,43 @@ export function GitContextMenu({
                     </>
                   )}
 
-                  {(onRequestRevertCommit || onRequestResetToCommit) && (
+                  {(onRequestInteractiveRebase || onRequestRevertCommit || onRequestResetToCommit) && (
                     <>
                       <div className="my-1 border-t border-[var(--border-subtle)]" />
                       <div className="type-eyebrow px-2.5 py-0.5 text-[var(--text-quaternary)]">
                         {t('history.menu.remedySection')}
                       </div>
+                      {onRequestInteractiveRebase && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={mutating || isDetached || hasInProgressOp || !isAncestor}
+                          onClick={() => {
+                            onClose(false)
+                            onRequestInteractiveRebase({
+                              startCommitHash: commit.hash,
+                              startShortHash: commit.shortHash,
+                            })
+                          }}
+                          className={itemClass}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Layers
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                            <span className="truncate">
+                              {t('history.menu.interactiveRebaseFrom', { target: commit.shortHash })}
+                            </span>
+                          </span>
+                          {!isAncestor && (
+                            <span className="type-meta shrink-0 text-[var(--text-quaternary)]">
+                              {t('history.menu.notAncestorHint')}
+                            </span>
+                          )}
+                        </button>
+                      )}
                       {onRequestRevertCommit && (
                         <button
                           type="button"

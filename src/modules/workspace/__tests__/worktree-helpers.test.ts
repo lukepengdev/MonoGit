@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import type { WorktreeInfo } from '@/lib/tauri'
 import {
+  canLockOrUnlockWorktree,
+  canMergeWorktreeToMain,
   canReviewWorktreeChanges,
   countWorktreeFilters,
   filterWorktrees,
+  formatDefaultSquashMessage,
   formatWorktreeShortLabel,
+  getWorktreeMergeBlockReason,
   resolveWorktreeReviewBranchLabel,
   sanitizeWorktreeSlug,
   splitWorktreePath,
@@ -162,5 +166,79 @@ describe('worktree-helpers', () => {
     expect(resolveWorktreeReviewBranchLabel('', 'abcdef1')).toBe('abcdef1')
     expect(resolveWorktreeReviewBranchLabel('   ', '   ')).toBe('HEAD')
     expect(resolveWorktreeReviewBranchLabel(null, 'main')).toBe('main')
+  })
+
+  it('evaluates lock, merge eligibility, merge block reasons, and default squash messages', () => {
+    const mainWt: WorktreeInfo = {
+      path: '/repo',
+      rawPath: '/repo',
+      name: 'MonoGit',
+      agent: 'main',
+      head: '1111111',
+      shortHead: '1111111',
+      branch: 'main',
+      isMain: true,
+      isDetached: false,
+      isBare: false,
+      isLocked: false,
+      lockReason: null,
+      isPrunable: false,
+      pruneReason: null,
+      exists: true,
+      changeCount: 0,
+      isDirty: false,
+    }
+    const featWt: WorktreeInfo = {
+      ...mainWt,
+      path: '/wt-feat',
+      rawPath: '/wt-feat',
+      name: 'feat',
+      agent: 'linked',
+      branch: 'feat/demo',
+      isMain: false,
+      aheadOfMain: 2,
+      isMergedIntoMain: false,
+      mainBranch: 'main',
+    }
+
+    expect(canLockOrUnlockWorktree(mainWt)).toBe(false)
+    expect(canLockOrUnlockWorktree(featWt)).toBe(true)
+    expect(canLockOrUnlockWorktree({ ...featWt, exists: false, isLocked: true })).toBe(true)
+
+    expect(canMergeWorktreeToMain(featWt, mainWt)).toBe(true)
+    expect(canMergeWorktreeToMain({ ...featWt, isDetached: true }, mainWt)).toBe(false)
+    expect(canMergeWorktreeToMain(featWt, { ...mainWt, isDetached: true })).toBe(false)
+
+    expect(
+      getWorktreeMergeBlockReason({
+        target: { ...featWt, isLocked: true },
+        mainWorktree: mainWt,
+        removeWorktree: true,
+      }),
+    ).toBe('locked')
+    expect(
+      getWorktreeMergeBlockReason({
+        target: { ...featWt, isLocked: true },
+        mainWorktree: mainWt,
+        removeWorktree: false,
+      }),
+    ).toBeNull()
+    expect(
+      getWorktreeMergeBlockReason({
+        target: { ...featWt, isDirty: true, changeCount: 3 },
+        mainWorktree: mainWt,
+        removeWorktree: true,
+      }),
+    ).toBe('source-dirty')
+    expect(
+      getWorktreeMergeBlockReason({
+        target: featWt,
+        mainWorktree: { ...mainWt, isDirty: true, changeCount: 1 },
+        removeWorktree: true,
+      }),
+    ).toBe('main-dirty')
+
+    expect(formatDefaultSquashMessage('feat/demo')).toBe('chore: squash merge feat/demo')
+    expect(formatDefaultSquashMessage('  ')).toBe('')
   })
 })

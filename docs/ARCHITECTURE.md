@@ -17,9 +17,10 @@ flowchart LR
   end
 
   subgraph Backend["Backend (Tauri 2 + Rust)"]
-    Commands["commands/mod.rs\n119 个 IPC Commands"]
-    Git["git/{mod,status,diff,blob,log,blame,branch,commit_ops,compare,config,patch,rebase,reflog,conflict,init_ignore,remote,stash,tag,worktree}.rs\nGitService (tokio::process)"]
+    Commands["commands/mod.rs\n152 个 IPC Commands"]
+    Git["git/{mod,status,diff,blob,log,blame,branch,commit_ops,compare,config,patch,rebase,reflog,conflict,init_ignore,remote,stash,tag,worktree,import}.rs\nGitService (tokio::process)"]
     ExtToolsBE["external_tools.rs\nIDE 与终端安全探测/参数数组拉起"]
+    CliUpdater["cli.rs / updater.rs\n单实例 CLI 与双轨更新引擎"]
     Watcher["git/watcher.rs\nnotify-debouncer-mini (400ms)"]
     DB["db/mod.rs\nSQLite WAL + schema_migrations"]
     Locale["i18n.rs\nAtomicU8 LocaleState"]
@@ -35,6 +36,7 @@ flowchart LR
   IPC <--> Commands
   Commands --> Git
   Commands --> ExtToolsBE
+  Commands --> CliUpdater
   Commands --> Watcher
   Commands --> DB
   Commands --> Locale
@@ -96,9 +98,9 @@ flowchart LR
 
 ## 5. IPC 契约清单
 
-### 5.1 已注册 IPC Commands（共 112 个，参数为前端 invoke camelCase 键名）
+### 5.1 已注册 IPC Commands（共 152 个，参数为前端 invoke camelCase 键名）
 
-#### 应用、托盘与键值配置（7 个）
+#### 应用、托盘、命令行、更新与键值配置（15 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -109,6 +111,14 @@ flowchart LR
 | `kv_set` | `key, value, isRaw` | `()` | 写入配置并实时同步桌面驻留与语言原子状态 |
 | `kv_get_all` | 无 | `HashMap<String, KvEntry>` | 读取全部键值配置 |
 | `kv_delete` | `key` | `()` | 删除配置项并重置对应运行态偏好 |
+| `take_pending_cli_paths` | 无 | `Vec<String>` | 拉取并清空冷启动时通过命令行参数传入的路径列表 |
+| `cli_tool_status` | 无 | `CliToolStatus` | 检测 `monogit` 受管命令行脚本安装路径、托管标记与 `PATH` 状态 |
+| `cli_tool_install` | `preferUserDir?` | `CliInstallResult` | 安装带 `# Managed by MonoGit` 标记的终端脚本（支持用户目录免 sudo 回退） |
+| `cli_tool_uninstall` | 无 | `CliToolStatus` | 仅卸载带受管标记的 `monogit` 脚本 |
+| `app_check_update` | 无 | `UpdateCheckResult` | 双轨检查更新（有效公钥时走 `tauri-plugin-updater`，否则通过异步 `curl` 查询 GitHub Releases） |
+| `app_download_update` | 无 | `UpdateDownloadProgress` | 流式下载更新包并推送 `monogit://update-progress` 进度 |
+| `app_cancel_update_download` | 无 | `()` | 取消进行中的更新包下载并清理 `.part` 临时文件 |
+| `app_install_and_relaunch` | 无 | `UpdateInstallResult` | 先触发 `monogit://flush-drafts` 落盘，随后执行插件重启更新或打开已校验 `.dmg` 安装包 |
 
 #### Git 环境、仓库书签与分组排序（11 个）
 
@@ -136,7 +146,7 @@ flowchart LR
 | `repo_gitignore_append` | `repoPath, pattern, target` | `GitignoreAppendResult` | 安全追加忽略规则至 `.gitignore`（`gitignore`）或 Worktree 兼容的 `info/exclude`（`exclude`），返回字节级撤销快照 |
 | `repo_gitignore_undo` | `repoPath, snapshot` | `()` | 按快照安全回滚刚写入的忽略规则 |
 
-#### 工作区变更、行/块级暂存与提交补救（18 个）
+#### 工作区变更、行/块级暂存与提交补救（22 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -163,7 +173,7 @@ flowchart LR
 | `repo_apply_patch_preview` | `path, patchPath` | `PatchPreviewResult` | 预检补丁受影响文件与增删行数、`format-patch` 邮件格式识别及干跑冲突检测 |
 | `repo_apply_patch` | `path, patchPath, threeWay?, reverse?` | `PatchApplyResult` | 应用本地 `.patch`/`.diff` 补丁文件（支持 `--3way` 与 `--reverse`） |
 
-#### 变基、分支、合并与冲突裁决（23 个）
+#### 变基、分支、合并与冲突裁决（25 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -172,6 +182,8 @@ flowchart LR
 | `repo_rebase_continue` | `path` | `CommitOpResult` | 注入 `GIT_EDITOR=true` 非交互继续变基，未清冲突时拦截 |
 | `repo_rebase_skip` | `path` | `CommitOpResult` | 跳过当前冲突提交继续变基 |
 | `repo_rebase_abort` | `path` | `()` | 中止进行中的变基并还原原分支与 HEAD |
+| `repo_interactive_rebase_preview` | `path, startCommitHash` | `InteractiveRebasePreview` | 预检交互式变基区间提交列表、已推送标记、合并提交阻断与根提交状态 |
+| `repo_interactive_rebase` | `path, baseHash?, isRoot, entries, autostash?` | `CommitOpResult` | 构造零弹窗 `GIT_SEQUENCE_EDITOR` + `exec amend` 序列执行交互式变基并返回冲突态 |
 | `repo_branches` | `path` | `Vec<BranchInfo>` | 列出本地分支、远程跟踪分支及上游 `ahead / behind` 状态 |
 | `repo_checkout` | `path, branch` | `()` | 校验分支名后执行 `git switch` 并同步 HEAD 缓存 |
 | `repo_create_branch` | `path, name, startPoint?, checkout?` | `()` | 新建分支并按需切换（兼容 unborn HEAD 与指定起止提交/标签） |
@@ -226,7 +238,7 @@ flowchart LR
 | `repo_clone_start` | `request, auth?` | `CloneStartResult` | 后台启动 `git clone --progress` 任务并通过 `monogit://clone-progress` 推送流式进度与纳管结果 |
 | `repo_clone_cancel` | `taskId` | `bool` | 向指定克隆任务发送即时取消信号并在新建目录下执行安全回滚清理 |
 | `default_clone_dir` | 无 | `Option<String>` | 读取最近记忆的克隆父目录或回退至系统用户文档目录 |
-#### 标签、储藏、文件监听、多 Agent Worktree 与外部工具（25 个）
+#### 标签、储藏、文件监听、多 Agent Worktree 与外部工具（29 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -248,15 +260,19 @@ flowchart LR
 | `repo_stash_restore_file` | `path, reference, filePath, isUntracked` | `()` | 将储藏中的单个文件恢复到当前工作区 |
 | `repo_watch_start` | `path` | `()` | 启动 `notify-debouncer-mini`（400ms 防抖 + 失焦降频）监听 |
 | `repo_watch_stop` | 无 | `()` | 停止当前仓库文件监听 |
-| `repo_worktrees` | `path` | `Vec<WorktreeInfo>` | 枚举全部主/外部 Agent 工作树（识别 Codex / Antigravity / Claude / Cursor 与各目录脏状态） |
+| `repo_worktrees` | `path` | `Vec<WorktreeInfo>` | 枚举全部主/外部 Agent 工作树（识别 Codex / Antigravity / Claude / Cursor、脏状态与领先主分支/合入状态） |
 | `repo_worktree_add` | `path, targetPath, mode, branchName?, startPoint?` | `WorktreeInfo` | 创建工作树（`mode` 支持 `new-branch` / `existing-branch` / `detached`） |
-| `repo_worktree_remove` | `path, worktreePath, force` | `()` | 安全移除工作树（禁止主工作树，拒绝锁定工作树，脏目录支持确认后 `--force`） |
+| `repo_worktree_remove` | `path, worktreePath, force, unlockIfLocked?, deleteBranch?, forceDeleteBranch?` | `WorktreeRemoveResult` | 安全移除工作树，支持解锁确认、清理运行缓存与可选联动删除本地分支 |
+| `repo_worktree_lock` | `path, worktreePath, reason?` | `()` | 锁定非主工作树并记录可选锁定原因 |
+| `repo_worktree_unlock` | `path, worktreePath` | `()` | 解锁已锁定的非主工作树 |
+| `repo_worktree_merge_and_cleanup` | `mainRepoPath, worktreePath, strategy?, squashCommitMessage?, removeWorktree, deleteBranch` | `WorktreeMergeCleanupResult` | 将工作树分支合入主分支（支持 `--squash` 自动提交），仅在零冲突后按需清理工作树、缓存与本地分支 |
 | `repo_worktree_prune` | `path` | `()` | 清理已丢失磁盘目录的失效 Worktree 元数据 |
+| `repo_classify_paths` | `paths` | `ClassifiedDropResult` | 校验去重外部拖放或 CLI 传入路径并分类为新仓库、已收录仓库、非 Git 目录与忽略项 |
 | `detect_external_tools` | 无 | `DetectedExternalTools` | 探测本机已安装代码编辑器（Cursor/VS Code/Zed/Antigravity/Winc/Xcode/Sublime Text/System Default）与终端（iTerm2/Terminal.app/Warp/Ghostty） |
 | `open_in_external_editor` | `filePath, line?, toolId?, customCommand?` | `()` | 参数数组安全拉起外部编辑器并按需定位行号（零 Shell 拼接注入） |
 | `open_in_terminal` | `dirPath, toolId?` | `()` | 参数数组安全在指定仓库或 Worktree 目录打开外部终端 |
 
-> 当前 `src-tauri/src/lib.rs` 共注册 **119 个 IPC Commands**（除上表外还涵盖仓库分组排序、Reflog/配置/补丁扩展及多远端 `push_branches`/`push_tags` 鉴权与 `--force-with-lease`）。
+> 当前 `src-tauri/src/lib.rs` 共注册 **152 个 IPC Commands**（含上表核心命令以及仓库分组排序、批量扫描导入、路径重定位、Reflog/配置/补丁扩展与 Worktree 全端构建运行管理命令）。
 
 ### 5.2 Tauri 后端事件清单
 
@@ -265,7 +281,10 @@ flowchart LR
 | `monogit://repo-changed` | `src-tauri/src/git/watcher.rs` | `{ path, kind }`（`kind` 为 `"fs"` 或失焦回流 `"focus-flush"`），通知主窗口刷新工作区/历史 |
 | `monogit://clone-progress` | `src-tauri/src/git/mod.rs` / `commands/mod.rs` | `CloneProgressPayload`，以 `100ms` 节流推送克隆进度、阶段、完成纳管记录或错误/取消态 |
 | `monogit://open-settings` | `src-tauri/src/tray.rs` | 由原生应用菜单或状态栏托盘菜单「设置…」触发，唤起主窗口并打开设置弹窗 |
-| `monogit://flush-drafts` | `src-tauri/src/tray.rs` | 窗口隐藏至后台或退出应用前触发前端草稿落盘 |
+| `monogit://flush-drafts` | `src-tauri/src/tray.rs` / `updater.rs` | 窗口隐藏至后台、退出应用或更新重启前触发前端草稿落盘 |
+| `monogit://cli-open-paths` | `src-tauri/src/lib.rs` | 单实例二次唤醒时向已运行主窗口发送 `Vec<String>` 传入路径 |
+| `monogit://open-updater` | `src-tauri/src/tray.rs` | macOS 原生应用菜单「检查更新…」触发，唤起主窗口并打开更新弹窗 |
+| `monogit://update-progress` | `src-tauri/src/updater.rs` | `UpdateDownloadProgress`，实时推送更新下载进度、校验阶段与就绪/取消状态 |
 
 ### 5.3 M3 后续预留扩展接口（规划）
 - **M3 后续**：本地 AI 提交摘要与变更审阅命令
@@ -281,4 +300,4 @@ flowchart LR
 | **M0** | `tauri`、`tauri-plugin-{dialog,clipboard-manager,opener}`、`rusqlite`、`tokio`、`serde`、`serde_json`、`uuid` | `react`、`react-dom`、`framer-motion`、`lucide-react`、`clsx`、`tailwind-merge`、`tailwindcss` | 基础壳层、SQLite 持久化、托盘与仓库管理 |
 | **M1** | 启用 `tokio` `io-util`（标准输入管道，零新增 crate） | `@tanstack/react-virtual`、`highlight.js`（按需注册 18 种常用语言） | 变更文件列表、Unified/Split 虚拟化 Diff 与 Hunk 级操作 |
 | **M2** | `notify`、`notify-debouncer-mini`（`tokio` 启用 `sync` 特性支持克隆即时取消） | 复用 `@tanstack/react-virtual` | 工作区自动刷新（400ms 防抖 + 失焦降频）、提交历史图与远程仓库克隆/配置闭环 |
-| **M3（当前）** | 零新增第三方 crate（复用 `tokio::process` 与原生安全进程拉起） | 零新增第三方 npm 依赖（复用 `@tanstack/react-virtual` 与快捷键/主题基础设施） | 多 Agent Worktree 协同、冲突块裁决画布、行级暂存/取消/丢弃、全仓历史检索与单文件历史/Blame、变更目录树/多选/草稿持久化、Diff 查找/上下文展开/`-w`/软换行、区间对比审阅、Reflog 恢复中心、仓库级 Git 配置、补丁导入/导出、GPG/SSH 签名徽章、托管平台直达、统一命令面板（`⌘K`）、提交补救与变基闭环、外部编辑器/终端联动及快捷键自定义 |
+| **M3（当前）** | 新增 `tauri-plugin-{single-instance,updater,process}` 与 `tokio` `macros`/`time` | 复用 `@tanstack/react-virtual` 与 `@tauri-apps/api/webview` | 多 Agent Worktree 协同与收口闭环（`lock/unlock`、合入主分支清理）、交互式变基（`Pick / Reword / Squash / Fixup / Drop`）、全局拖放文件夹归类与 `monogit .` 命令行工具、应用内双轨检查更新、冲突块裁决画布、行级暂存/取消/丢弃、全仓历史检索与单文件历史/Blame、变更目录树/多选/草稿持久化、Diff 查找/上下文展开/`-w`/软换行、区间对比审阅、Reflog 恢复中心、仓库级 Git 配置、补丁导入/导出、GPG/SSH 签名徽章、托管平台直达、统一命令面板（`⌘K`）、提交补救与变基闭环、外部编辑器/终端联动及快捷键自定义 |

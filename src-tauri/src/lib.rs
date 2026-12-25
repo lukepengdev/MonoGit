@@ -1,3 +1,4 @@
+pub mod cli;
 pub mod commands;
 pub mod db;
 pub mod external_tools;
@@ -5,10 +6,12 @@ pub mod git;
 pub mod i18n;
 pub mod runner;
 pub mod tray;
+pub mod updater;
 
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::db::Database;
 use crate::git::auto_fetch::AutoFetchManager;
@@ -18,6 +21,7 @@ use crate::git::GitService;
 use crate::i18n::LocaleState;
 use crate::runner::RunManager;
 use crate::tray::DesktopBehavior;
+use crate::updater::UpdateManager;
 
 pub struct AppState {
     pub db: Database,
@@ -27,9 +31,26 @@ pub struct AppState {
     pub clone_manager: CloneManager,
     pub runner: RunManager,
     pub desktop_behavior: DesktopBehavior,
+    pub updater: UpdateManager,
     pub locale: Arc<LocaleState>,
+    pub pending_cli_paths: Mutex<Vec<String>>,
     pub app_name: String,
     pub app_version: String,
+}
+
+fn has_configured_updater(config: &tauri::Config) -> bool {
+    let Some(val) = config.plugins.0.get("updater") else {
+        return false;
+    };
+    let pubkey_ok = val
+        .get("pubkey")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let endpoints_ok = val
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    pubkey_ok && endpoints_ok
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -43,9 +64,17 @@ pub fn run() {
     tauri::async_runtime::set(_runtime.handle().clone());
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            let paths = cli::extract_cli_paths_from_args(&argv, Some(Path::new(&cwd)));
+            tray::show_main_window(app);
+            if !paths.is_empty() {
+                let _ = app.emit_to(tray::MAIN_WINDOW_LABEL, cli::CLI_OPEN_PATHS_EVENT, paths);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -63,6 +92,17 @@ pub fn run() {
                 .clone()
                 .unwrap_or_else(|| pkg.name.clone());
 
+            let raw_args: Vec<String> = std::env::args().collect();
+            let current_dir = std::env::current_dir().ok();
+            let startup_cli_paths =
+                cli::extract_cli_paths_from_args(&raw_args, current_dir.as_deref());
+
+            let updater_plugin_enabled = has_configured_updater(app.config());
+            if updater_plugin_enabled {
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
+
             let cache_dir = data_dir.join("run-cache");
             let auto_fetch = AutoFetchManager::from_db(&db);
             auto_fetch.start(app.handle().clone(), GitService::with_locale(locale.clone()));
@@ -74,7 +114,9 @@ pub fn run() {
                 clone_manager: CloneManager::new(),
                 runner: RunManager::new(cache_dir),
                 desktop_behavior,
+                updater: UpdateManager::new(updater_plugin_enabled),
                 locale,
+                pending_cli_paths: Mutex::new(startup_cli_paths),
                 app_name,
                 app_version: pkg.version.to_string(),
             });
@@ -171,6 +213,8 @@ pub fn run() {
             commands::repo_rebase_continue,
             commands::repo_rebase_skip,
             commands::repo_rebase_abort,
+            commands::repo_interactive_rebase_preview,
+            commands::repo_interactive_rebase,
             commands::repo_log_page,
             commands::repo_log_search,
             commands::repo_file_history,
@@ -220,6 +264,9 @@ pub fn run() {
             commands::repo_worktrees,
             commands::repo_worktree_add,
             commands::repo_worktree_remove,
+            commands::repo_worktree_lock,
+            commands::repo_worktree_unlock,
+            commands::repo_worktree_merge_and_cleanup,
             commands::repo_worktree_prune,
             commands::repo_tags,
             commands::repo_create_tag,
@@ -265,6 +312,15 @@ pub fn run() {
             commands::run_sync_worktree_files,
             commands::run_cache_stats,
             commands::run_cache_clear,
+            commands::repo_classify_paths,
+            commands::take_pending_cli_paths,
+            commands::cli_tool_status,
+            commands::cli_tool_install,
+            commands::cli_tool_uninstall,
+            commands::app_check_update,
+            commands::app_download_update,
+            commands::app_cancel_update_download,
+            commands::app_install_and_relaunch,
         ])
         .build(tauri::generate_context!())
         .expect("构建 MonoGit 桌面应用失败")

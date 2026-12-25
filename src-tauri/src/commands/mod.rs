@@ -4,6 +4,7 @@ use std::path::Path;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::cli::{self, CliInstallResult, CliToolStatus};
 use crate::db::{
     KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord, ResolvedBatchImportItem,
 };
@@ -20,11 +21,14 @@ use crate::git::commit_ops::{
 use crate::git::compare::{CompareMode, CompareSummary};
 use crate::git::config::{RepoGitConfig, UpdateRepoGitConfigRequest};
 use crate::git::conflict::ConflictFileData;
-use crate::git::rebase::{PullStrategy, RebasePreview};
+use crate::git::rebase::{
+    InteractiveRebasePlanEntry, InteractiveRebasePreview, PullStrategy, RebasePreview,
+};
 use crate::git::diff::FileDiff;
 use crate::git::import::{
-    scan_folder_for_repos, scan_sourcetree_repos, BatchImportFailure, BatchImportItem,
-    BatchImportResult, ScanFolderResult, SourceTreeScanResult, DEFAULT_SCAN_DEPTH,
+    classify_dropped_paths, scan_folder_for_repos, scan_sourcetree_repos, BatchImportFailure,
+    BatchImportItem, BatchImportResult, ClassifiedDropResult, ScanFolderResult,
+    SourceTreeScanResult, DEFAULT_SCAN_DEPTH,
 };
 use crate::git::init_ignore::{
     GitignoreAppendResult, GitignorePreviewResult, GitignoreTarget, GitignoreTemplate,
@@ -41,7 +45,9 @@ use crate::git::remote::{
 use crate::git::stash::{StashApplyResult, StashEntry, StashFileChange, StashPushMode};
 use crate::git::status::{RepoStatus, RepoStatusSummary};
 use crate::git::tag::TagInfo;
-use crate::git::worktree::WorktreeInfo;
+use crate::git::worktree::{
+    MergedWorktreeOutcome, WorktreeInfo, WorktreeMergeCleanupResult, WorktreeRemoveResult,
+};
 use crate::git::{CommitResult, GitEnvironment, GitService, HunkAction, MAX_STATUS_SUMMARY_PATHS};
 use crate::i18n::{pick, LocaleState, KEY_LOCALE};
 use crate::runner::{
@@ -52,6 +58,9 @@ use crate::runner::{
     RunLogsResponse, RunManager, RunRequest, RunSessionSnapshot, ShutdownEmulatorTarget,
 };
 use crate::tray;
+use crate::updater::{
+    UpdateCheckResult, UpdateDownloadProgress, UpdateInstallResult,
+};
 use crate::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -636,6 +645,39 @@ pub async fn repo_rebase_abort(
     path: String,
 ) -> Result<(), String> {
     state.git.rebase_abort(Path::new(path.trim())).await
+}
+
+#[tauri::command]
+pub async fn repo_interactive_rebase_preview(
+    state: State<'_, AppState>,
+    path: String,
+    start_commit_hash: String,
+) -> Result<InteractiveRebasePreview, String> {
+    state
+        .git
+        .interactive_rebase_preview(Path::new(path.trim()), &start_commit_hash)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_interactive_rebase(
+    state: State<'_, AppState>,
+    path: String,
+    base_hash: Option<String>,
+    is_root: bool,
+    entries: Vec<InteractiveRebasePlanEntry>,
+    autostash: Option<bool>,
+) -> Result<CommitOpResult, String> {
+    state
+        .git
+        .interactive_rebase(
+            Path::new(path.trim()),
+            base_hash.as_deref(),
+            is_root,
+            entries,
+            autostash.unwrap_or(false),
+        )
+        .await
 }
 
 #[tauri::command]
@@ -1372,15 +1414,161 @@ pub async fn repo_worktree_remove(
     path: String,
     worktree_path: String,
     force: bool,
-) -> Result<(), String> {
+    unlock_if_locked: Option<bool>,
+    delete_branch: Option<bool>,
+    force_delete_branch: Option<bool>,
+) -> Result<WorktreeRemoveResult, String> {
+    let repo_dir = Path::new(path.trim());
     let wt_trimmed = worktree_path.trim().to_string();
+    let entry = state.git.find_worktree_entry(repo_dir, &wt_trimmed).await?;
+    let branch_name = entry.branch.clone().filter(|_| !entry.is_detached);
+
+    if unlock_if_locked.unwrap_or(false) && entry.is_locked {
+        state.git.unlock_worktree(repo_dir, &wt_trimmed).await?;
+    }
+
     state.runner.stop_for_worktree(Path::new(&wt_trimmed)).await;
     state
         .git
-        .remove_worktree(Path::new(path.trim()), &wt_trimmed, force)
+        .remove_worktree(repo_dir, &wt_trimmed, force)
         .await?;
-    state.runner.cleanup_worktree_cache(Path::new(&wt_trimmed));
-    Ok(())
+    let freed_cache_bytes = state.runner.cleanup_worktree_cache(Path::new(&wt_trimmed));
+
+    let mut branch_deleted = false;
+    let mut branch_delete_error = None;
+    if delete_branch.unwrap_or(false) {
+        if let Some(ref b_name) = branch_name {
+            match state
+                .git
+                .delete_branch(repo_dir, b_name, force_delete_branch.unwrap_or(false))
+                .await
+            {
+                Ok(()) => branch_deleted = true,
+                Err(err) => branch_delete_error = Some(err),
+            }
+        }
+    }
+
+    Ok(WorktreeRemoveResult {
+        worktree_removed: true,
+        branch_deleted,
+        branch_name,
+        branch_delete_error,
+        freed_cache_bytes,
+    })
+}
+
+#[tauri::command]
+pub async fn repo_worktree_lock(
+    state: State<'_, AppState>,
+    path: String,
+    worktree_path: String,
+    reason: Option<String>,
+) -> Result<(), String> {
+    state
+        .git
+        .lock_worktree(Path::new(path.trim()), worktree_path.trim(), reason.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_worktree_unlock(
+    state: State<'_, AppState>,
+    path: String,
+    worktree_path: String,
+) -> Result<(), String> {
+    state
+        .git
+        .unlock_worktree(Path::new(path.trim()), worktree_path.trim())
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_worktree_merge_and_cleanup(
+    state: State<'_, AppState>,
+    main_repo_path: String,
+    worktree_path: String,
+    strategy: Option<String>,
+    squash_commit_message: Option<String>,
+    remove_worktree: bool,
+    delete_branch: bool,
+) -> Result<WorktreeMergeCleanupResult, String> {
+    let parsed_strategy =
+        MergeStrategy::parse(strategy.as_deref().unwrap_or("")).ok_or_else(|| {
+            pick(
+                state.locale.current(),
+                "不支持的合并策略",
+                "Unsupported merge strategy",
+            )
+            .to_string()
+        })?;
+    let main_dir = Path::new(main_repo_path.trim());
+    let MergedWorktreeOutcome {
+        main_wt,
+        source_wt,
+        main_branch,
+        source_branch,
+        merge_result,
+    } = state
+        .git
+        .merge_worktree_into_main(
+            main_dir,
+            worktree_path.trim(),
+            parsed_strategy,
+            squash_commit_message.as_deref(),
+            remove_worktree,
+        )
+        .await?;
+
+    if merge_result.has_conflicts {
+        return Ok(WorktreeMergeCleanupResult {
+            merge_result,
+            main_branch,
+            source_branch,
+            worktree_removed: false,
+            branch_deleted: false,
+            branch_delete_error: None,
+            freed_cache_bytes: 0,
+        });
+    }
+
+    let main_wt_dir = Path::new(&main_wt.path);
+    let mut worktree_removed = false;
+    let mut freed_cache_bytes = 0u64;
+    if remove_worktree {
+        let src_dir = Path::new(&source_wt.path);
+        state.runner.stop_for_worktree(src_dir).await;
+        state
+            .git
+            .remove_worktree(main_wt_dir, &source_wt.path, false)
+            .await?;
+        freed_cache_bytes = state.runner.cleanup_worktree_cache(src_dir);
+        worktree_removed = true;
+    }
+
+    let mut branch_deleted = false;
+    let mut branch_delete_error = None;
+    if delete_branch {
+        let force_del = parsed_strategy == MergeStrategy::Squash;
+        match state
+            .git
+            .delete_branch(main_wt_dir, &source_branch, force_del)
+            .await
+        {
+            Ok(()) => branch_deleted = true,
+            Err(err) => branch_delete_error = Some(err),
+        }
+    }
+
+    Ok(WorktreeMergeCleanupResult {
+        merge_result,
+        main_branch,
+        source_branch,
+        worktree_removed,
+        branch_deleted,
+        branch_delete_error,
+        freed_cache_bytes,
+    })
 }
 
 #[tauri::command]
@@ -2290,4 +2478,92 @@ pub async fn run_cache_clear(
     tokio::task::spawn_blocking(move || RunManager::new(cache_root).clear_cache(scope.as_deref()))
         .await
         .map_err(|err| format!("Failed to clear run cache: {err}"))?
+}
+
+#[tauri::command]
+pub async fn repo_classify_paths(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<ClassifiedDropResult, String> {
+    let locale = state.locale.current();
+    let existing = state
+        .db
+        .repo_list()
+        .map_err(|e| e.to_localized_string(locale))?;
+    tokio::task::spawn_blocking(move || classify_dropped_paths(&paths, &existing))
+        .await
+        .map_err(|err| format!("Failed to classify paths: {err}"))
+}
+
+#[tauri::command]
+pub fn take_pending_cli_paths(state: State<'_, AppState>) -> Vec<String> {
+    let Ok(mut pending) = state.pending_cli_paths.lock() else {
+        return Vec::new();
+    };
+    std::mem::take(&mut *pending)
+}
+
+#[tauri::command]
+pub async fn cli_tool_status() -> Result<CliToolStatus, String> {
+    tokio::task::spawn_blocking(cli::get_cli_status)
+        .await
+        .map_err(|err| format!("Failed to inspect CLI status: {err}"))
+}
+
+#[tauri::command]
+pub async fn cli_tool_install(
+    state: State<'_, AppState>,
+    prefer_user_dir: Option<bool>,
+) -> Result<CliInstallResult, String> {
+    let locale = state.locale.current();
+    let prefer_user = prefer_user_dir.unwrap_or(false);
+    tokio::task::spawn_blocking(move || cli::install_cli_tool(prefer_user, locale))
+        .await
+        .map_err(|err| format!("Failed to install CLI tool: {err}"))
+}
+
+#[tauri::command]
+pub async fn cli_tool_uninstall(state: State<'_, AppState>) -> Result<CliToolStatus, String> {
+    let locale = state.locale.current();
+    tokio::task::spawn_blocking(move || cli::uninstall_cli_tool(locale))
+        .await
+        .map_err(|err| format!("Failed to uninstall CLI tool: {err}"))?
+}
+
+#[tauri::command]
+pub async fn app_check_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateCheckResult, String> {
+    state
+        .updater
+        .check_update(&app, &state.app_version, state.locale.current())
+        .await
+}
+
+#[tauri::command]
+pub async fn app_download_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateDownloadProgress, String> {
+    state
+        .updater
+        .download_update(&app, state.locale.current())
+        .await
+}
+
+#[tauri::command]
+pub fn app_cancel_update_download(state: State<'_, AppState>) {
+    state.updater.cancel_download();
+}
+
+#[tauri::command]
+pub async fn app_install_and_relaunch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateInstallResult, String> {
+    state
+        .updater
+        .install_and_relaunch(&app, state.locale.current())
+        .await
 }

@@ -19,6 +19,7 @@ import {
   type MotionValue,
 } from 'framer-motion'
 import {
+  ArrowUp,
   ChevronDown,
   Copy,
   FolderGit2,
@@ -78,6 +79,11 @@ export interface RepoTabStripProps {
   onMoveRepo: (id: string, targetIndex: number) => void
   onNewTab: () => void
   onOpenSettings: () => void
+  updateBadge?: {
+    version: string
+    phase: 'available' | 'downloading' | 'ready'
+    onClick: () => void
+  } | null
   onOpenRepoGitConfig?: (repo: RepoRecord) => void
   onRelocateRepo?: (repo: RepoRecord) => void
   onRemoveRepo?: (repo: RepoRecord) => void
@@ -148,6 +154,7 @@ export function RepoTabStrip({
   onMoveRepo,
   onNewTab,
   onOpenSettings,
+  updateBadge = null,
   onOpenRepoGitConfig,
   onRelocateRepo,
   onRemoveRepo,
@@ -1258,6 +1265,26 @@ export function RepoTabStrip({
           </button>
         </Tooltip>
       </div>
+
+      {updateBadge && (
+        <Tooltip
+          content={t('tabs.updatePillTooltip', {
+            version: `v${updateBadge.version.replace(/^[vV]+/, '')}`,
+          })}
+          side="bottom"
+          disabled={isDraggingAny}
+          className={cn('no-drag shrink-0', isDraggingAny && 'pointer-events-none')}
+        >
+          <button
+            type="button"
+            onClick={updateBadge.onClick}
+            className="no-drag focus-ring inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--info-border)] bg-[var(--info-soft)] px-2.5 type-badge font-mono text-[var(--info)] transition-[background-color,opacity] duration-150 hover:opacity-90"
+          >
+            <ArrowUp aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={2} />
+            <span>v{updateBadge.version.replace(/^[vV]+/, '')}</span>
+          </button>
+        </Tooltip>
+      )}
 
       <Tooltip
         content={appendShortcutHint(t('shell.settings.ariaLabel'), shortcuts.format('openSettings'), locale)}
