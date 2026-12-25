@@ -23,10 +23,12 @@ import {
   Copy,
   FolderGit2,
   FolderOpen,
+  FolderSearch,
   LayoutGrid,
   Plus,
   Settings,
   SlidersHorizontal,
+  Trash2,
   X,
 } from 'lucide-react'
 import { Tooltip, useFloatingPopover } from '@/components/ui'
@@ -36,6 +38,10 @@ import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import { isTauriRuntime, type RepoRecord, type RepoStatusSummary } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import {
+  getRepoUnavailableLabelKey,
+  getRepoUnavailableReason,
+} from '@/modules/overview/overview-helpers'
 import {
   applyTabDragBounds,
   computeDragBounds,
@@ -73,6 +79,8 @@ export interface RepoTabStripProps {
   onNewTab: () => void
   onOpenSettings: () => void
   onOpenRepoGitConfig?: (repo: RepoRecord) => void
+  onRelocateRepo?: (repo: RepoRecord) => void
+  onRemoveRepo?: (repo: RepoRecord) => void
   onRevealRepoPath: (path: string) => void
   onCopyRepoPath: (path: string) => void
 }
@@ -141,6 +149,8 @@ export function RepoTabStrip({
   onNewTab,
   onOpenSettings,
   onOpenRepoGitConfig,
+  onRelocateRepo,
+  onRemoveRepo,
   onRevealRepoPath,
   onCopyRepoPath,
 }: RepoTabStripProps) {
@@ -183,7 +193,7 @@ export function RepoTabStrip({
   const measureKey = tabs
     .map(
       (repo) =>
-        `${repo.id}:${repo.name}:${summaries[repo.path]?.changeCount ?? 0}:${repo.id === activeRepoTabId}`,
+        `${repo.id}:${repo.name}:${summaries[repo.path]?.changeCount ?? 0}:${Boolean(summaries[repo.path]?.error)}:${repo.id === activeRepoTabId}`,
     )
     .join('|')
 
@@ -763,18 +773,28 @@ export function RepoTabStrip({
   }
 
   const renderTabBody = (repo: RepoRecord) => {
-    const count = summaries[repo.path]?.changeCount ?? 0
+    const summary = summaries[repo.path]
+    const hasError = Boolean(summary?.error)
+    const count = summary?.changeCount ?? 0
     return (
       <>
         <span className="whitespace-nowrap">{repo.name}</span>
-        {count > 0 && (
-          <span className="type-meta-mono inline-flex items-center gap-1 font-normal text-[var(--text-tertiary)]">
-            <span
-              aria-hidden="true"
-              className="h-[5px] w-[5px] rounded-[var(--radius-pill)] bg-[var(--warning)]"
-            />
-            {count}
-          </span>
+        {hasError ? (
+          <span
+            aria-label={t(getRepoUnavailableLabelKey(summary))}
+            title={summary?.error ?? t(getRepoUnavailableLabelKey(summary))}
+            className="h-[5px] w-[5px] shrink-0 rounded-[var(--radius-pill)] bg-[var(--danger)]"
+          />
+        ) : (
+          count > 0 && (
+            <span className="type-meta-mono inline-flex items-center gap-1 font-normal text-[var(--text-tertiary)]">
+              <span
+                aria-hidden="true"
+                className="h-[5px] w-[5px] rounded-[var(--radius-pill)] bg-[var(--warning)]"
+              />
+              {count}
+            </span>
+          )
         )}
       </>
     )
@@ -844,45 +864,88 @@ export function RepoTabStrip({
             <span className="truncate">{t('tabs.closeOthers')}</span>
           </button>
           <div className="my-1 border-t border-[var(--border-subtle)]" />
-          {onOpenRepoGitConfig && (
-            <button
-              type="button"
-              role="menuitem"
-              className={MENU_ITEM_CLASS}
-              onClick={() => {
-                const target = tabMenu.repo
-                setTabMenu(null)
-                onOpenRepoGitConfig(target)
-              }}
-            >
-              <SlidersHorizontal aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
-              <span className="truncate">{t('repoConfig.openAction')}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            role="menuitem"
-            className={MENU_ITEM_CLASS}
-            onClick={() => {
-              setTabMenu(null)
-              onRevealRepoPath(tabMenu.repo.path)
-            }}
-          >
-            <FolderOpen aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
-            <span className="truncate">{t('topbar.revealInFinder')}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className={MENU_ITEM_CLASS}
-            onClick={() => {
-              setTabMenu(null)
-              onCopyRepoPath(tabMenu.repo.path)
-            }}
-          >
-            <Copy aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
-            <span className="truncate">{t('topbar.copyPath')}</span>
-          </button>
+          {(() => {
+            const tabUnavailable =
+              getRepoUnavailableReason(summaries[tabMenu.repo.path]) !== null
+            return (
+              <>
+                {tabUnavailable && onRelocateRepo && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={MENU_ITEM_CLASS}
+                    onClick={() => {
+                      const target = tabMenu.repo
+                      setTabMenu(null)
+                      onRelocateRepo(target)
+                    }}
+                  >
+                    <FolderSearch aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                    <span className="truncate">{t('shell.sidebar.relocateRepo')}</span>
+                  </button>
+                )}
+                {onOpenRepoGitConfig && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={tabUnavailable}
+                    className={cn(MENU_ITEM_CLASS, 'disabled:cursor-not-allowed disabled:opacity-40')}
+                    onClick={() => {
+                      const target = tabMenu.repo
+                      setTabMenu(null)
+                      onOpenRepoGitConfig(target)
+                    }}
+                  >
+                    <SlidersHorizontal aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                    <span className="truncate">{t('repoConfig.openAction')}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={tabUnavailable}
+                  className={cn(MENU_ITEM_CLASS, 'disabled:cursor-not-allowed disabled:opacity-40')}
+                  onClick={() => {
+                    setTabMenu(null)
+                    onRevealRepoPath(tabMenu.repo.path)
+                  }}
+                >
+                  <FolderOpen aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                  <span className="truncate">{t('topbar.revealInFinder')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={MENU_ITEM_CLASS}
+                  onClick={() => {
+                    setTabMenu(null)
+                    onCopyRepoPath(tabMenu.repo.path)
+                  }}
+                >
+                  <Copy aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.65} />
+                  <span className="truncate">{t('topbar.copyPath')}</span>
+                </button>
+                {tabUnavailable && onRemoveRepo && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="type-compact focus-ring flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--danger)] transition-[background-color,color] duration-150 hover:bg-[var(--danger-soft)]"
+                      onClick={() => {
+                        const target = tabMenu.repo
+                        setTabMenu(null)
+                        onRemoveRepo(target)
+                      }}
+                    >
+                      <Trash2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                      <span className="truncate">{t('repoMissing.removeAction')}</span>
+                    </button>
+                  </>
+                )}
+              </>
+            )
+          })()}
         </motion.div>
       )}
     </AnimatePresence>
@@ -942,7 +1005,15 @@ export function RepoTabStrip({
                   strokeWidth={1.65}
                 />
                 <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{repo.name}</span>
-                {(changeCount > 0 || ahead > 0 || behind > 0) && (
+                {summary?.error ? (
+                  <span className="type-meta ml-auto inline-flex shrink-0 items-center gap-1.5 pl-2 text-[var(--danger)]">
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--danger)]"
+                    />
+                    {t(getRepoUnavailableLabelKey(summary))}
+                  </span>
+                ) : (changeCount > 0 || ahead > 0 || behind > 0) && (
                   <span className="ml-auto flex shrink-0 items-center gap-2 pl-2">
                     {changeCount > 0 && (
                       <span className="type-meta-mono inline-flex items-center gap-1 text-[var(--text-secondary)]">

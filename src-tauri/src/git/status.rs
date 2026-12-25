@@ -196,7 +196,35 @@ pub struct RepoStatus {
     pub unstaged: Vec<StatusFile>,
 }
 
-/// 总览台与仓库标签使用的轻量仓库状态摘要；单仓失败时以 error 字段返回，不影响同批其他仓库。
+pub const REPO_ERR_TAG_PREFIX: &str = "[[MONOGIT_REPO_ERR:";
+pub const REPO_ERR_TAG_SUFFIX: &str = "]]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepoErrorKind {
+    Missing,
+    NotGit,
+    Other,
+}
+
+impl RepoErrorKind {
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::NotGit => "not-git",
+            Self::Other => "other",
+        }
+    }
+}
+
+pub fn encode_repo_error(kind: RepoErrorKind, message: &str) -> String {
+    format!(
+        "{REPO_ERR_TAG_PREFIX}{}{REPO_ERR_TAG_SUFFIX}{message}",
+        kind.as_tag()
+    )
+}
+
+/// 总览台与仓库标签使用的轻量仓库状态摘要；单仓失败时以 error / error_kind 字段返回，不影响同批其他仓库。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoStatusSummary {
@@ -210,10 +238,12 @@ pub struct RepoStatusSummary {
     pub last_commit_at: Option<i64>,
     pub has_remote: bool,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<RepoErrorKind>,
 }
 
 impl RepoStatusSummary {
-    pub fn failed(path: &str, error: String) -> Self {
+    pub fn failed_with_kind(path: &str, error: String, kind: RepoErrorKind) -> Self {
         Self {
             path: path.to_string(),
             branch: None,
@@ -225,6 +255,7 @@ impl RepoStatusSummary {
             last_commit_at: None,
             has_remote: false,
             error: Some(error),
+            error_kind: Some(kind),
         }
     }
 }

@@ -469,4 +469,56 @@ describe('useRepoSummaries', () => {
     expect(latestHook?.summaries['/repos/A']?.changeCount).toBe(0)
     expect(dom.store.get(OVERVIEW_SUMMARIES_STORAGE_KEY)).toContain('"lastCommitAt":1766500000')
   })
+
+  it('patches missing/not-git errors immediately, invalidates in-flight scans, and returns fetched list from refresh', async () => {
+    let resolveInFlight!: (items: RepoStatusSummary[]) => void
+    repoStatusSummaryMock.mockImplementationOnce(
+      () =>
+        new Promise<RepoStatusSummary[]>((resolve) => {
+          resolveInFlight = resolve
+        }),
+    )
+
+    await act(async () => {
+      const container = document.createElement('div') as unknown as HTMLElement
+      root = createRoot(container)
+      root.render(
+        createElement(Harness, {
+          allPaths: ['/repos/A'],
+          trackedPaths: ['/repos/A'],
+          overviewVisible: true,
+        }),
+      )
+      await flushMicrotasks()
+    })
+
+    // Active tab detects missing directory while overview scan is still in flight
+    await act(async () => {
+      latestHook!.patchError('/repos/A', 'missing', 'Repository directory does not exist')
+      await flushMicrotasks()
+    })
+
+    expect(latestHook?.summaries['/repos/A']?.errorKind).toBe('missing')
+    expect(latestHook?.summaries['/repos/A']?.error).toBe('Repository directory does not exist')
+
+    // Stale in-flight scan resolves later -> must be ignored
+    await act(async () => {
+      resolveInFlight([makeSummary('/repos/A', { branch: 'main', error: null })])
+      await flushMicrotasks()
+    })
+
+    expect(latestHook?.summaries['/repos/A']?.errorKind).toBe('missing')
+
+    // Explicit refresh returns the newly fetched summaries for retry flows
+    const recovered = makeSummary('/repos/A', { branch: 'main', error: null })
+    repoStatusSummaryMock.mockResolvedValueOnce([recovered])
+    let returned: RepoStatusSummary[] = []
+    await act(async () => {
+      returned = await latestHook!.refresh(['/repos/A'])
+      await flushMicrotasks()
+    })
+
+    expect(returned).toEqual([recovered])
+    expect(latestHook?.summaries['/repos/A']?.error).toBeNull()
+  })
 })

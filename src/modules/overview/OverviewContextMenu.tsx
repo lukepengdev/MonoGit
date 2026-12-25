@@ -10,9 +10,11 @@ import {
   Copy,
   FolderOpen,
   FolderPlus,
+  FolderSearch,
   Pin,
   PinOff,
   Plus,
+  RefreshCw,
   SlidersHorizontal,
   Terminal,
   Trash2,
@@ -35,7 +37,8 @@ import {
 } from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
-import type { RepoGroupRecord, RepoRecord } from '@/lib/tauri'
+import type { RepoGroupRecord, RepoRecord, RepoStatusSummary } from '@/lib/tauri'
+import { getRepoUnavailableReason } from './overview-helpers'
 
 export type OverviewContextMenuState =
   | {
@@ -57,11 +60,14 @@ export interface OverviewContextMenuProps {
   menu: OverviewContextMenuState | null
   groups: readonly RepoGroupRecord[]
   repos: readonly RepoRecord[]
+  summaries?: Readonly<Record<string, RepoStatusSummary>>
   onClose: (restoreFocus: boolean) => void
   onAddRepo: (groupId?: string | null) => void
   onCloneRepo: (groupId?: string | null) => void
   onConfigureRemotes: (repo: RepoRecord) => void
   onOpenRepoGitConfig?: (repo: RepoRecord) => void
+  onRelocateRepo?: (repo: RepoRecord) => void
+  onRecheckRepo?: (repo: RepoRecord) => void
   onRemoveRepo: (repo: RepoRecord) => void
   onTogglePinRepo: (repo: RepoRecord) => void
   onCopyRepoPath: (path: string) => void
@@ -96,11 +102,14 @@ export function OverviewContextMenu({
   menu,
   groups,
   repos,
+  summaries,
   onClose,
   onAddRepo,
   onCloneRepo,
   onConfigureRemotes,
   onOpenRepoGitConfig,
+  onRelocateRepo,
+  onRecheckRepo,
   onRemoveRepo,
   onTogglePinRepo,
   onCopyRepoPath,
@@ -223,6 +232,7 @@ export function OverviewContextMenu({
 
   const renderRepoItems = (target: RepoRecord) => {
     const isPinned = target.pinnedAt !== null
+    const isUnavailable = getRepoUnavailableReason(summaries?.[target.path]) !== null
     const { canMoveUp, canMoveDown } = canStepMoveRepo(groups, repos, target.id)
     const commitMove = (res: ReturnType<typeof stepMoveRepo>, toastMessage?: string) => {
       if (!res.changed) return
@@ -231,10 +241,44 @@ export function OverviewContextMenu({
 
     return (
       <>
+        {isUnavailable && (onRelocateRepo || onRecheckRepo) && (
+          <>
+            {onRelocateRepo && (
+              <button
+                type="button"
+                role="menuitem"
+                className={ITEM_CLASS}
+                onClick={() => {
+                  onClose(false)
+                  onRelocateRepo(target)
+                }}
+              >
+                <FolderSearch aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+                <span className="truncate">{t('shell.sidebar.relocateRepo')}</span>
+              </button>
+            )}
+            {onRecheckRepo && (
+              <button
+                type="button"
+                role="menuitem"
+                className={ITEM_CLASS}
+                onClick={() => {
+                  onClose(false)
+                  onRecheckRepo(target)
+                }}
+              >
+                <RefreshCw aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+                <span className="truncate">{t('shell.sidebar.recheckRepo')}</span>
+              </button>
+            )}
+            <Divider />
+          </>
+        )}
         {onOpenRepoInEditor && (
           <button
             type="button"
             role="menuitem"
+            disabled={isUnavailable}
             className={ITEM_CLASS}
             onClick={() => {
               onClose(false)
@@ -251,6 +295,7 @@ export function OverviewContextMenu({
           <button
             type="button"
             role="menuitem"
+            disabled={isUnavailable}
             className={ITEM_CLASS}
             onClick={() => {
               onClose(false)
@@ -266,6 +311,7 @@ export function OverviewContextMenu({
         <button
           type="button"
           role="menuitem"
+          disabled={isUnavailable}
           className={ITEM_CLASS}
           onClick={() => {
             onClose(false)
@@ -290,6 +336,7 @@ export function OverviewContextMenu({
         <button
           type="button"
           role="menuitem"
+          disabled={isUnavailable}
           className={ITEM_CLASS}
           onClick={() => {
             onClose(false)
@@ -303,6 +350,7 @@ export function OverviewContextMenu({
           <button
             type="button"
             role="menuitem"
+            disabled={isUnavailable}
             className={ITEM_CLASS}
             onClick={() => {
               onClose(false)

@@ -24,6 +24,10 @@ import {
   type RunSessionSnapshot,
 } from '@/lib/tauri'
 import {
+  migratePathRecord,
+  removePathRecord,
+} from '@/modules/overview/repo-relocate-helpers'
+import {
   REPO_RUN_CONFIGS_KV_KEY,
   parseRepoRunConfigMap,
   projectNeedsDeviceSelection,
@@ -155,6 +159,22 @@ export function useRunManager() {
     },
     [],
   )
+
+  const migrateRepoPath = useCallback((oldPath: string, newPath: string) => {
+    const { next, changed } = migratePathRecord(configsRef.current, oldPath, newPath)
+    if (!changed) return
+    configsRef.current = next
+    setConfigsByMainRepo(next)
+    void kvSet(REPO_RUN_CONFIGS_KV_KEY, serializeRepoRunConfigMap(next), false).catch(() => {})
+  }, [])
+
+  const removeRepoConfig = useCallback((repoPath: string) => {
+    const { next, changed } = removePathRecord(configsRef.current, repoPath)
+    if (!changed) return
+    configsRef.current = next
+    setConfigsByMainRepo(next)
+    void kvSet(REPO_RUN_CONFIGS_KV_KEY, serializeRepoRunConfigMap(next), false).catch(() => {})
+  }, [])
 
   const inspectWorktree = useCallback(
     async (
@@ -457,6 +477,8 @@ export function useRunManager() {
     inspectWorktree,
     refreshDevices,
     saveRepoPref,
+    migrateRepoPath,
+    removeRepoConfig,
     startWorktreeRun,
     stopSession,
     clearSessionLogs,

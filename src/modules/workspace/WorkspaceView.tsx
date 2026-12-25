@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Archive, Download, FolderPlus } from 'lucide-react'
+import { Archive, Copy, Download, FolderPlus, FolderSearch, RefreshCw, Trash2 } from 'lucide-react'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
-import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Kbd, Tooltip } from '@/components/ui'
+import { Button, CapsuleBadge, ConfirmDialog, EmptyState, Eyebrow, Kbd, Tooltip } from '@/components/ui'
+import type { RepoUnavailableReason } from '@/modules/overview/overview-helpers'
 import { useI18n } from '@/lib/i18n'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import { cn } from '@/lib/utils'
@@ -54,6 +55,16 @@ export interface WorkspaceViewProps {
   activeRepo: RepoRecord | null
   effectiveRepoPath: string | null
   mainRepoPath: string | null
+  activeRepoUnavailable?: {
+    reason: RepoUnavailableReason
+    errorMessage?: string | null
+  } | null
+  relocatingRepo?: boolean
+  retryingRepo?: boolean
+  removingRepo?: boolean
+  onRelocateActiveRepo?: () => void
+  onRetryActiveRepo?: () => void
+  onRemoveActiveRepo?: () => void
   activeView: WorkspaceViewId
   gitEnv: GitEnvironment | null
   checkingGit: boolean
@@ -233,6 +244,13 @@ export function WorkspaceView({
   activeRepo,
   effectiveRepoPath,
   mainRepoPath,
+  activeRepoUnavailable = null,
+  relocatingRepo = false,
+  retryingRepo = false,
+  removingRepo = false,
+  onRelocateActiveRepo,
+  onRetryActiveRepo,
+  onRemoveActiveRepo,
   activeView,
   gitEnv,
   checkingGit,
@@ -469,6 +487,97 @@ export function WorkspaceView({
             }
           />
           <div className="flex justify-center">{gitStatusBadge}</div>
+        </div>
+      </div>
+    )
+  }
+
+  if (activeRepoUnavailable) {
+    const isNotGit = activeRepoUnavailable.reason === 'not-git'
+    const busy = relocatingRepo || retryingRepo || removingRepo
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+        <div className="w-full max-w-[540px]">
+          <EmptyState
+            eyebrow={isNotGit ? 'NOT A GIT REPOSITORY' : 'REPOSITORY NOT FOUND'}
+            title={t(
+              isNotGit ? 'repoMissing.titleNotGit' : 'repoMissing.titleMissing',
+              { name: activeRepo.name },
+            )}
+            description={
+              <span className="flex flex-col items-center gap-3">
+                <span>
+                  {t(isNotGit ? 'repoMissing.descNotGit' : 'repoMissing.descMissing')}
+                </span>
+                <span className="flex w-full items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] px-3 py-2 text-left">
+                  <span className="type-code min-w-0 flex-1 [overflow-wrap:anywhere] text-[var(--text-secondary)]">
+                    {activeRepo.path}
+                  </span>
+                  <Tooltip content={t('topbar.copyPath')} side="top">
+                    <button
+                      type="button"
+                      aria-label={t('topbar.copyPath')}
+                      onClick={() => onCopyPath(activeRepo.path)}
+                      className="focus-ring inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <Copy className="h-3.5 w-3.5" strokeWidth={1.65} />
+                    </button>
+                  </Tooltip>
+                </span>
+                {activeRepoUnavailable.errorMessage && (
+                  <span
+                    role="alert"
+                    className="block w-full space-y-1 rounded-[var(--radius-control)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5 text-left"
+                  >
+                    <Eyebrow className="text-[var(--danger)]">ERROR</Eyebrow>
+                    <span className="type-compact block [overflow-wrap:anywhere] text-[var(--text-primary)]">
+                      {activeRepoUnavailable.errorMessage}
+                    </span>
+                  </span>
+                )}
+              </span>
+            }
+            action={
+              <>
+                {onRelocateActiveRepo && (
+                  <Button
+                    variant="primary"
+                    size="md"
+                    isLoading={relocatingRepo}
+                    disabled={busy && !relocatingRepo}
+                    leftIcon={<FolderSearch className="h-4 w-4" strokeWidth={1.65} />}
+                    onClick={onRelocateActiveRepo}
+                  >
+                    {t('repoMissing.relocateAction')}
+                  </Button>
+                )}
+                {onRetryActiveRepo && (
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    isLoading={retryingRepo}
+                    disabled={busy && !retryingRepo}
+                    leftIcon={<RefreshCw className="h-4 w-4" strokeWidth={1.65} />}
+                    onClick={onRetryActiveRepo}
+                  >
+                    {t('repoMissing.retryAction')}
+                  </Button>
+                )}
+                {onRemoveActiveRepo && (
+                  <Button
+                    variant="destructive"
+                    size="md"
+                    isLoading={removingRepo}
+                    disabled={busy && !removingRepo}
+                    leftIcon={<Trash2 className="h-4 w-4" strokeWidth={1.65} />}
+                    onClick={onRemoveActiveRepo}
+                  >
+                    {t('repoMissing.removeAction')}
+                  </Button>
+                )}
+              </>
+            }
+          />
         </div>
       </div>
     )

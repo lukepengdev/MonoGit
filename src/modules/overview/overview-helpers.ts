@@ -1,4 +1,4 @@
-import type { RepoRecord, RepoStatus, RepoStatusSummary } from '@/lib/tauri'
+import type { RepoErrorKind, RepoRecord, RepoStatus, RepoStatusSummary } from '@/lib/tauri'
 
 export type OverviewFilter = 'all' | 'dirty' | 'ahead' | 'behind'
 
@@ -153,8 +153,30 @@ export function areRepoSummariesEqual(
     a.changeCount === b.changeCount &&
     a.lastCommitAt === b.lastCommitAt &&
     a.hasRemote === b.hasRemote &&
-    a.error === b.error
+    a.error === b.error &&
+    (a.errorKind ?? null) === (b.errorKind ?? null)
   )
+}
+
+export type RepoUnavailableReason = 'missing' | 'not-git'
+
+export function getRepoUnavailableReason(
+  summary: RepoStatusSummary | undefined,
+): RepoUnavailableReason | null {
+  if (!summary?.error) return null
+  if (summary.errorKind === 'missing' || summary.errorKind === 'not-git') {
+    return summary.errorKind
+  }
+  return null
+}
+
+export function getRepoUnavailableLabelKey(
+  input: Pick<RepoStatusSummary, 'errorKind'> | RepoErrorKind | null | undefined,
+): 'overview.missing' | 'overview.notGit' | 'overview.unavailable' {
+  const kind = typeof input === 'string' ? input : input?.errorKind
+  if (kind === 'missing') return 'overview.missing'
+  if (kind === 'not-git') return 'overview.notGit'
+  return 'overview.unavailable'
 }
 
 /** 统计变更文件数：同一路径同时有暂存与未暂存改动时只计一次（与后端摘要口径一致）。 */

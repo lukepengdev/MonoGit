@@ -506,6 +506,101 @@ impl Database {
         Ok(())
     }
 
+    /// 就地更新已有仓库书签的本地路径、名称与分支标签，保留原 ID、分组、置顶状态与排序位置。
+    pub fn repo_relocate(
+        &self,
+        id: &str,
+        path: &str,
+        name: &str,
+        head_label: &str,
+    ) -> Result<RepoRecord, DbError> {
+        let trimmed_path = path.trim();
+        if trimmed_path.is_empty() {
+            return Err(DbError::InvalidInput(
+                pick(self.locale(), "仓库路径不能为空", "Repository path cannot be empty")
+                    .to_string(),
+            ));
+        }
+
+        let trimmed_name = name.trim();
+        let effective_name = if trimmed_name.is_empty() {
+            trimmed_path
+        } else {
+            trimmed_name
+        };
+        let effective_head = head_label.trim();
+
+        let conn = self.lock_conn()?;
+        let current: Option<RepoRecord> = conn
+            .query_row(
+                "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
+                 FROM repositories
+                 WHERE id = ?1",
+                params![id],
+                map_repo_row,
+            )
+            .optional()?;
+
+        let current = current.ok_or_else(|| {
+            DbError::InvalidInput(
+                pick(self.locale(), "目标仓库不存在", "Repository does not exist").to_string(),
+            )
+        })?;
+
+        let conflict_name: Option<String> = conn
+            .query_row(
+                "SELECT name FROM repositories WHERE path = ?1 AND id != ?2",
+                params![trimmed_path, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(other_name) = conflict_name {
+            let msg = match self.locale() {
+                AppLocale::ZhCn => format!(
+                    "该目录已在仓库列表中（{other_name}），请直接打开已有仓库或移除当前书签"
+                ),
+                AppLocale::En => format!(
+                    "This folder is already in your repository list ({other_name}). Open it directly or remove this bookmark instead."
+                ),
+            };
+            return Err(DbError::InvalidInput(msg));
+        }
+
+        let now = now_unix_millis();
+        let next_opened = if now <= current.last_opened_at {
+            current.last_opened_at + 1
+        } else {
+            now
+        };
+
+        conn.execute(
+            "UPDATE repositories
+             SET path = ?1,
+                 name = ?2,
+                 head_label = ?3,
+                 last_opened_at = ?4
+             WHERE id = ?5",
+            params![
+                trimmed_path,
+                effective_name,
+                effective_head,
+                next_opened,
+                id
+            ],
+        )?;
+
+        let updated = conn.query_row(
+            "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
+             FROM repositories
+             WHERE id = ?1",
+            params![id],
+            map_repo_row,
+        )?;
+
+        Ok(updated)
+    }
+
     pub fn repo_find_id_by_path(&self, path: &str) -> Result<Option<String>, DbError> {
         let trimmed = path.trim();
         if trimmed.is_empty() {
@@ -1381,5 +1476,50 @@ mod tests {
 
         let app_d = all_repos.iter().find(|r| r.path == "/repos/app-d").unwrap();
         assert_eq!(app_d.group_id, None);
+    }
+
+    #[test]
+    fn repo_relocate_preserves_metadata_handles_same_path_and_rejects_duplicate() {
+        let db = Database::open_in_memory().unwrap();
+        let group = db.repo_group_create("Core").unwrap();
+        let first = db
+            .repo_upsert_in_group("/repos/old-alpha", "old-alpha", "main", Some(&group.id))
+            .unwrap();
+        let pinned_first = db.repo_set_pinned(&first.id, true).unwrap();
+        let second = db
+            .repo_upsert("/repos/beta", "beta", "develop")
+            .unwrap();
+
+        // Relocate to a brand-new folder preserves id, group_id, sort_order, pinned_at, created_at
+        let relocated = db
+            .repo_relocate(&pinned_first.id, "/repos/new-alpha", "new-alpha", "feat/relocate")
+            .unwrap();
+        assert_eq!(relocated.id, pinned_first.id);
+        assert_eq!(relocated.path, "/repos/new-alpha");
+        assert_eq!(relocated.name, "new-alpha");
+        assert_eq!(relocated.head_label.as_deref(), Some("feat/relocate"));
+        assert_eq!(relocated.group_id, pinned_first.group_id);
+        assert_eq!(relocated.sort_order, pinned_first.sort_order);
+        assert_eq!(relocated.pinned_at, pinned_first.pinned_at);
+        assert_eq!(relocated.created_at, pinned_first.created_at);
+        assert!(relocated.last_opened_at > pinned_first.last_opened_at);
+
+        // Relocating to the exact same path succeeds (e.g., folder restored in place)
+        let restored = db
+            .repo_relocate(&relocated.id, "/repos/new-alpha", "new-alpha", "main")
+            .unwrap();
+        assert_eq!(restored.id, relocated.id);
+        assert_eq!(restored.head_label.as_deref(), Some("main"));
+
+        // Relocating to another bookmark's path returns a clear conflict error
+        let dup_err = db
+            .repo_relocate(&relocated.id, &second.path, "beta", "develop")
+            .unwrap_err();
+        assert!(dup_err.to_localized_string(AppLocale::ZhCn).contains("beta"));
+
+        // Nonexistent bookmark id returns an error
+        assert!(db
+            .repo_relocate("nonexistent-id", "/repos/gamma", "gamma", "main")
+            .is_err());
     }
 }

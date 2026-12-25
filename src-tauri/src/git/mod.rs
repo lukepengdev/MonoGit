@@ -90,8 +90,8 @@ use stash::{
     StashPushMode,
 };
 use status::{
-    collect_worktree_metadata, count_changed_paths, merge_status_numstat, parse_last_commit_line,
-    parse_porcelain_v2_z, RepoStatus, RepoStatusSummary,
+    collect_worktree_metadata, count_changed_paths, encode_repo_error, merge_status_numstat,
+    parse_last_commit_line, parse_porcelain_v2_z, RepoErrorKind, RepoStatus, RepoStatusSummary,
 };
 use tag::{parse_tags_output, validate_tag_name, TagInfo};
 use worktree::{count_porcelain_v1_z_changes, parse_worktree_list_porcelain_z, WorktreeInfo};
@@ -145,6 +145,25 @@ impl HunkAction {
             _ => None,
         }
     }
+}
+
+/// 沿给定路径的父级链向上寻找最近的现存目录，用作「变更文件夹」选择器的默认起始目录。
+/// 若一路向上直至根目录都不存在其他可用目录，则返回 None 交由系统选择默认目录。
+pub fn suggest_existing_ancestor_dir(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+            break;
+        }
+        if ancestor.is_dir() {
+            return Some(ancestor.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 pub struct GitService {
@@ -248,7 +267,7 @@ impl GitService {
     }
 
     pub async fn status(&self, repo_path: &Path) -> Result<RepoStatus, String> {
-        self.ensure_repo_dir(repo_path)?;
+        self.ensure_repo_root(repo_path)?;
         let bytes = self
             .run_git_raw(
                 Some(repo_path),
@@ -256,7 +275,15 @@ impl GitService {
                 None,
                 GIT_IO_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|err| {
+                let (kind, msg) = self.classify_repo_git_error(repo_path, err);
+                if matches!(kind, RepoErrorKind::Missing | RepoErrorKind::NotGit) {
+                    encode_repo_error(kind, &msg)
+                } else {
+                    msg
+                }
+            })?;
 
         let mut status = parse_porcelain_v2_z(&bytes);
         if status.is_detached && status.branch.is_empty() {
@@ -404,8 +431,8 @@ impl GitService {
     async fn status_summary(&self, raw_path: &str) -> RepoStatusSummary {
         let trimmed = raw_path.trim();
         let repo_path = Path::new(trimmed);
-        if let Err(err) = self.ensure_repo_dir(repo_path) {
-            return RepoStatusSummary::failed(trimmed, err);
+        if let Err((kind, err)) = self.check_repo_root(repo_path) {
+            return RepoStatusSummary::failed_with_kind(trimmed, err, kind);
         }
 
         let (status_res, log_res, remote_res) = tokio::join!(
@@ -424,7 +451,10 @@ impl GitService {
 
         let status_bytes = match status_res {
             Ok(bytes) => bytes,
-            Err(err) => return RepoStatusSummary::failed(trimmed, err),
+            Err(err) => {
+                let (kind, msg) = self.classify_repo_git_error(repo_path, err);
+                return RepoStatusSummary::failed_with_kind(trimmed, msg, kind);
+            }
         };
         let status = parse_porcelain_v2_z(&status_bytes);
 
@@ -458,6 +488,7 @@ impl GitService {
             last_commit_at,
             has_remote,
             error: None,
+            error_kind: None,
         }
     }
 
@@ -1870,7 +1901,7 @@ impl GitService {
         limit: u32,
         current_only: bool,
     ) -> Result<CommitLogPage, String> {
-        self.ensure_repo_dir(repo_path)?;
+        self.ensure_repo_root(repo_path)?;
         let clamped_limit = limit.clamp(1, 200);
         let fetch_limit = clamped_limit + 1;
         let skip_arg = format!("--skip={skip}");
@@ -1925,7 +1956,11 @@ impl GitService {
                         next_skip: skip,
                     });
                 }
-                return Err(err);
+                let (kind, msg) = self.classify_repo_git_error(repo_path, err);
+                if matches!(kind, RepoErrorKind::Missing | RepoErrorKind::NotGit) {
+                    return Err(encode_repo_error(kind, &msg));
+                }
+                return Err(msg);
             }
         };
 
@@ -6017,15 +6052,74 @@ impl GitService {
         }
     }
 
+    pub(super) fn check_repo_root(&self, repo_path: &Path) -> Result<(), (RepoErrorKind, String)> {
+        let locale = self.locale.current();
+        if !repo_path.exists() || !repo_path.is_dir() {
+            return Err((
+                RepoErrorKind::Missing,
+                pick(
+                    locale,
+                    "仓库目录不存在或不可访问",
+                    "Repository directory does not exist or is inaccessible",
+                )
+                .to_string(),
+            ));
+        }
+        if std::fs::symlink_metadata(repo_path.join(".git")).is_err() {
+            return Err((
+                RepoErrorKind::NotGit,
+                pick(
+                    locale,
+                    "该目录已不再是有效的 Git 仓库",
+                    "This directory is no longer a valid Git repository",
+                )
+                .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_repo_root(&self, repo_path: &Path) -> Result<(), String> {
+        self.check_repo_root(repo_path)
+            .map_err(|(kind, msg)| encode_repo_error(kind, &msg))
+    }
+
+    fn classify_repo_git_error(&self, repo_path: &Path, err: String) -> (RepoErrorKind, String) {
+        let locale = self.locale.current();
+        if !repo_path.exists() || !repo_path.is_dir() {
+            return (
+                RepoErrorKind::Missing,
+                pick(
+                    locale,
+                    "仓库目录不存在或不可访问",
+                    "Repository directory does not exist or is inaccessible",
+                )
+                .to_string(),
+            );
+        }
+        if err.to_ascii_lowercase().contains("not a git repository") {
+            return (
+                RepoErrorKind::NotGit,
+                pick(
+                    locale,
+                    "该目录已不再是有效的 Git 仓库",
+                    "This directory is no longer a valid Git repository",
+                )
+                .to_string(),
+            );
+        }
+        (RepoErrorKind::Other, err)
+    }
+
     pub(super) fn ensure_repo_dir(&self, repo_path: &Path) -> Result<(), String> {
         let locale = self.locale.current();
         if !repo_path.exists() || !repo_path.is_dir() {
-            return Err(pick(
+            let msg = pick(
                 locale,
                 "仓库目录不存在或不可访问",
                 "Repository directory does not exist or is inaccessible",
-            )
-            .to_string());
+            );
+            return Err(encode_repo_error(RepoErrorKind::Missing, msg));
         }
         Ok(())
     }
@@ -11754,5 +11848,60 @@ export function build(items: Item[]) {
             .await
             .unwrap();
         assert!(!res.hash.is_empty());
+    }
+
+    #[tokio::test]
+    async fn status_and_summary_classify_missing_and_not_git_repos() {
+        let missing_holder = tempfile::tempdir().unwrap();
+        let missing_path = missing_holder.path().join("moved-or-deleted");
+        let plain_dir = tempfile::tempdir().unwrap();
+
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::ZhCn)));
+
+        let summaries = git
+            .status_summaries(&[
+                missing_path.to_string_lossy().into_owned(),
+                plain_dir.path().to_string_lossy().into_owned(),
+            ])
+            .await;
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].error_kind, Some(RepoErrorKind::Missing));
+        assert!(summaries[0].error.is_some());
+        assert_eq!(summaries[1].error_kind, Some(RepoErrorKind::NotGit));
+        assert!(summaries[1].error.is_some());
+
+        let missing_err = git.status(&missing_path).await.unwrap_err();
+        assert!(missing_err.starts_with("[[MONOGIT_REPO_ERR:missing]]"));
+
+        let not_git_err = git.status(plain_dir.path()).await.unwrap_err();
+        assert!(not_git_err.starts_with("[[MONOGIT_REPO_ERR:not-git]]"));
+
+        let log_not_git_err = git.log_page(plain_dir.path(), 0, 20, false).await.unwrap_err();
+        assert!(log_not_git_err.starts_with("[[MONOGIT_REPO_ERR:not-git]]"));
+
+        // Broken .git file pointing to nonexistent gitdir still classifies as NotGit
+        std::fs::write(
+            plain_dir.path().join(".git"),
+            "gitdir: /nonexistent/path/to/gitdir\n",
+        )
+        .unwrap();
+        let broken_summary = git
+            .status_summaries(&[plain_dir.path().to_string_lossy().into_owned()])
+            .await;
+        assert_eq!(broken_summary[0].error_kind, Some(RepoErrorKind::NotGit));
+        let broken_status_err = git.status(plain_dir.path()).await.unwrap_err();
+        assert!(broken_status_err.starts_with("[[MONOGIT_REPO_ERR:not-git]]"));
+    }
+
+    #[test]
+    fn suggest_existing_ancestor_dir_walks_up_to_nearest_existing_parent() {
+        let base = tempfile::tempdir().unwrap();
+        let nested_missing = base.path().join("deleted-parent").join("missing-repo");
+        let suggested =
+            suggest_existing_ancestor_dir(&nested_missing.to_string_lossy()).unwrap();
+        assert_eq!(Path::new(&suggested), base.path());
+
+        assert_eq!(suggest_existing_ancestor_dir("   "), None);
+        assert_eq!(suggest_existing_ancestor_dir("/definitely-not-here-xyz"), None);
     }
 }

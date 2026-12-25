@@ -103,6 +103,8 @@ pub fn run() {
             commands::repo_scan_sourcetree,
             commands::repo_import_batch,
             commands::repo_remove,
+            commands::repo_relocate,
+            commands::repo_suggest_relocate_dir,
             commands::repo_set_pinned,
             commands::repo_group_list,
             commands::repo_group_create,

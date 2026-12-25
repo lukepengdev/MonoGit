@@ -74,6 +74,7 @@ import {
   openExternalUrl,
   parseCommitInvokeError,
   parseRemoteInvokeError,
+  parseRepoInvokeError,
   repoAdd,
   repoApplyHunk,
   repoBranches,
@@ -123,6 +124,7 @@ import {
   repoRemoteProbe,
   repoRemoteRemove,
   repoRemotes,
+  repoRelocate,
   repoRemove,
   repoRenameBranch,
   repoReorder,
@@ -142,6 +144,7 @@ import {
   repoStashPush,
   repoStashRestoreFile,
   repoStatus,
+  repoSuggestRelocateDir,
   repoTags,
   repoUndoLastCommit,
   repoUnstage,
@@ -215,12 +218,24 @@ import { OverviewView } from '@/modules/overview/OverviewView'
 import {
   OVERVIEW_VIEW_MODE_KV_KEY,
   countChangedPaths,
+  getRepoUnavailableLabelKey,
+  getRepoUnavailableReason,
   mergeLiveStatus,
   parseOverviewViewMode,
   readInitialOverviewViewMode,
   writeLocalOverviewViewMode,
   type OverviewViewMode,
+  type RepoUnavailableReason,
 } from '@/modules/overview/overview-helpers'
+import {
+  RepoMissingDialog,
+  type RepoMissingDialogState,
+} from '@/modules/overview/RepoMissingDialog'
+import {
+  migrateCommitDraftsPath,
+  migratePathRecord,
+  removePathRecord,
+} from '@/modules/overview/repo-relocate-helpers'
 import { useRepoSummaries } from '@/modules/overview/useRepoSummaries'
 import { CloneRepoDialog } from '@/modules/remote/CloneRepoDialog'
 import {
@@ -467,6 +482,18 @@ function MonoGitWorkspace() {
   const [importDialogOpen, setImportDialogOpen] = useState(false)
   const [pendingRemoveRepo, setPendingRemoveRepo] = useState<RepoRecord | null>(null)
   const [removingRepo, setRemovingRepo] = useState(false)
+  const [activeRepoUnavailable, setActiveRepoUnavailable] = useState<{
+    repoId: string
+    path: string
+    reason: RepoUnavailableReason
+    errorMessage?: string | null
+  } | null>(null)
+  const activeRepoUnavailableRef = useRef(activeRepoUnavailable)
+  activeRepoUnavailableRef.current = activeRepoUnavailable
+  const [missingRepoDialog, setMissingRepoDialog] = useState<RepoMissingDialogState | null>(null)
+  const [relocatingRepo, setRelocatingRepo] = useState(false)
+  const [retryingRepo, setRetryingRepo] = useState(false)
+  const [repoReloadSeq, setRepoReloadSeq] = useState(0)
   const [pendingDeleteGroup, setPendingDeleteGroup] = useState<RepoGroupRecord | null>(null)
   const [deletingGroup, setDeletingGroup] = useState(false)
   const [activeWorktreePath, setActiveWorktreePath] = useState<string | null>(null)
@@ -716,10 +743,23 @@ function MonoGitWorkspace() {
     () => repos.find((item) => item.id === activeRepoId) ?? null,
     [repos, activeRepoId],
   )
+  const activeRepoRef = useRef<RepoRecord | null>(activeRepo)
+  activeRepoRef.current = activeRepo
   const activeRepoBasePath = activeRepo?.path ?? null
+  const activeRepoBasePathRef = useRef<string | null>(activeRepoBasePath)
+  activeRepoBasePathRef.current = activeRepoBasePath
+  const activeWorktreePathRef = useRef<string | null>(activeWorktreePath)
+  activeWorktreePathRef.current = activeWorktreePath
   const effectiveRepoPath = activeWorktreePath ?? activeRepoBasePath
   const effectiveRepoPathRef = useRef<string | null>(effectiveRepoPath)
   effectiveRepoPathRef.current = effectiveRepoPath
+  const isActiveRepoUnavailable = Boolean(
+    activeRepo &&
+      activeRepoUnavailable &&
+      activeRepoUnavailable.repoId === activeRepo.id &&
+      activeRepoUnavailable.path === activeRepo.path &&
+      effectiveRepoPath === activeRepo.path,
+  )
   const commitsRef = useRef<CommitSummary[]>(commits)
   commitsRef.current = commits
 
@@ -758,6 +798,7 @@ function MonoGitWorkspace() {
     refresh: refreshSummaries,
     patchFromStatus: patchSummaryFromStatus,
     patchHasRemote: patchSummaryHasRemote,
+    patchError: patchSummaryError,
   } = useRepoSummaries({
     allPaths: allRepoPaths,
     trackedPaths: trackedRepoPaths,
@@ -1028,6 +1069,9 @@ function MonoGitWorkspace() {
         const nextStatus = await repoStatus(repoPath)
         if (statusReqSeq.current !== seq) return null
 
+        setActiveRepoUnavailable((prev) =>
+          prev && prev.path === repoPath ? null : prev,
+        )
         setStatus(nextStatus)
         if (nextStatus.branch) {
           setRepos((prev) =>
@@ -1055,6 +1099,42 @@ function MonoGitWorkspace() {
         return nextStatus
       } catch (err) {
         if (statusReqSeq.current === seq) {
+          const parsedRepoErr = parseRepoInvokeError(err)
+          if (parsedRepoErr.kind === 'missing' || parsedRepoErr.kind === 'not-git') {
+            const currentActiveRepo = activeRepoRef.current
+            const currentBasePath = activeRepoBasePathRef.current
+            const currentWorktreePath = activeWorktreePathRef.current
+            if (
+              currentWorktreePath &&
+              repoPath === currentWorktreePath &&
+              currentBasePath &&
+              repoPath !== currentBasePath
+            ) {
+              setActiveWorktreePath(null)
+              toast({
+                title: t('repoMissing.worktreeFallbackToast'),
+                variant: 'warning',
+                duration: 3200,
+              })
+              return null
+            }
+            if (currentActiveRepo && currentActiveRepo.path === repoPath) {
+              setStatus(null)
+              setSelectedFile(null)
+              setActiveDiff(null)
+              patchSummaryError(repoPath, parsedRepoErr.kind, parsedRepoErr.message)
+              setActiveRepoUnavailable((prev) => ({
+                repoId: currentActiveRepo.id,
+                path: repoPath,
+                reason: parsedRepoErr.kind as RepoUnavailableReason,
+                errorMessage:
+                  prev && prev.repoId === currentActiveRepo.id && prev.path === repoPath
+                    ? prev.errorMessage
+                    : null,
+              }))
+              return null
+            }
+          }
           toast({
             title: t('workspace.toast.operationFailed'),
             description: formatInvokeError(err),
@@ -1068,7 +1148,7 @@ function MonoGitWorkspace() {
         }
       }
     },
-    [loadDiffFor, patchSummaryFromStatus, t, toast],
+    [loadDiffFor, patchSummaryError, patchSummaryFromStatus, t, toast],
   )
 
   const clearChangesReviewState = useCallback(() => {
@@ -1495,6 +1575,17 @@ function MonoGitWorkspace() {
         }
       } catch (err) {
         if (historyReqSeq.current === seq) {
+          const parsedRepoErr = parseRepoInvokeError(err)
+          if (parsedRepoErr.kind === 'missing' || parsedRepoErr.kind === 'not-git') {
+            commitsCountRef.current = 0
+            setCommits([])
+            setHistoryHasMore(false)
+            setHistoryNextSkip(0)
+            setSelectedCommit(null)
+            selectedCommitRef.current = null
+            setCommitFiles([])
+            return null
+          }
           toast({
             title: t('workspace.toast.operationFailed'),
             description: formatInvokeError(err),
@@ -1661,6 +1752,7 @@ function MonoGitWorkspace() {
     )
   }, [
     effectiveRepoPath,
+    repoReloadSeq,
     loadActiveRepoGitConfig,
     loadBranches,
     loadRemotes,
@@ -1671,9 +1763,51 @@ function MonoGitWorkspace() {
     refreshRepoStatus,
   ])
 
+  // 当窗口重新聚焦或总览批量刷新检测到当前标签仓库目录失效/恢复时，自动同步工作区状态
+  const activeRepoSummary = activeRepo ? summaries[activeRepo.path] : undefined
+  useEffect(() => {
+    if (!activeRepo || effectiveRepoPath !== activeRepo.path) {
+      setActiveRepoUnavailable(null)
+      return
+    }
+    const reason = getRepoUnavailableReason(activeRepoSummary)
+    if (reason) {
+      setStatus(null)
+      setSelectedFile(null)
+      setActiveDiff(null)
+      setHistoryReview(null)
+      clearChangesReviewState()
+      setStashReview(null)
+      setFileHistoryView(null)
+      setCompareSession(null)
+      setReflogOpen(false)
+      setActiveRepoUnavailable((prev) =>
+        prev &&
+        prev.repoId === activeRepo.id &&
+        prev.path === activeRepo.path &&
+        prev.reason === reason
+          ? prev
+          : {
+              repoId: activeRepo.id,
+              path: activeRepo.path,
+              reason,
+              errorMessage: null,
+            },
+      )
+      return
+    }
+    if (activeRepoSummary && !activeRepoSummary.error) {
+      const prev = activeRepoUnavailableRef.current
+      if (prev && prev.repoId === activeRepo.id && prev.path === activeRepo.path) {
+        setActiveRepoUnavailable(null)
+        setRepoReloadSeq((seq) => seq + 1)
+      }
+    }
+  }, [activeRepo, activeRepoSummary, clearChangesReviewState, effectiveRepoPath])
+
   // Tauri 桌面端对当前激活的工作树启用防抖文件监听；浏览器预览保留焦点刷新兜底
   useEffect(() => {
-    if (!effectiveRepoPath) {
+    if (!effectiveRepoPath || isActiveRepoUnavailable) {
       if (isTauriRuntime()) {
         void repoWatchStop()
       }
@@ -1737,6 +1871,7 @@ function MonoGitWorkspace() {
     }
   }, [
     effectiveRepoPath,
+    isActiveRepoUnavailable,
     loadActiveRepoGitConfig,
     loadBranches,
     loadRemotes,
@@ -4625,44 +4760,209 @@ function MonoGitWorkspace() {
     [groups, repos, t, toast],
   )
 
+  const removeRepoBookmark = useCallback(
+    async (target: RepoRecord): Promise<void> => {
+      if (removingRepo) return
+      setRemovingRepo(true)
+      try {
+        await repoRemove(target.id)
+        setPendingRemoveRepo((prev) => (prev?.id === target.id ? null : prev))
+        setMissingRepoDialog((prev) => (prev?.repo.id === target.id ? null : prev))
+        setActiveRepoUnavailable((prev) => (prev?.repoId === target.id ? null : prev))
+        setRepos((prev) => prev.filter((item) => item.id !== target.id))
+        setPushRemotesByRepo((prev) => {
+          const { next, changed } = removePathRecord(prev, target.path)
+          if (!changed) return prev
+          void kvSet(PUSH_REMOTES_KV_KEY, serializePushRemotesMap(next), true).catch(() => {})
+          return next
+        })
+        setPullStrategyByRepo((prev) => {
+          const { next, changed } = removePathRecord(prev, target.path)
+          if (!changed) return prev
+          void kvSet(PULL_STRATEGY_KV_KEY, serializePullStrategyMap(next), true).catch(() => {})
+          return next
+        })
+        clearCommitDraftFor(target.path)
+        runManager.removeRepoConfig(target.path)
+        setTabs((prev) => closeRepoTab(prev, target.id))
+        toast({
+          title: t('workspace.toast.repoRemoved', { name: target.name }),
+          variant: 'neutral',
+          duration: 2200,
+        })
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setRemovingRepo(false)
+      }
+    },
+    [clearCommitDraftFor, removingRepo, runManager, t, toast],
+  )
+
   const handleConfirmRemoveRepo = useCallback(async () => {
     const target = pendingRemoveRepo
-    if (!target || removingRepo) return
-    setRemovingRepo(true)
-    try {
-      await repoRemove(target.id)
-      setPendingRemoveRepo(null)
-      setRepos((prev) => prev.filter((item) => item.id !== target.id))
-      setPushRemotesByRepo((prev) => {
-        if (!(target.path in prev)) return prev
-        const next = { ...prev }
-        delete next[target.path]
-        void kvSet(PUSH_REMOTES_KV_KEY, serializePushRemotesMap(next), true).catch(() => {})
-        return next
-      })
-      setPullStrategyByRepo((prev) => {
-        if (!(target.path in prev)) return prev
-        const next = { ...prev }
-        delete next[target.path]
-        void kvSet(PULL_STRATEGY_KV_KEY, serializePullStrategyMap(next), true).catch(() => {})
-        return next
-      })
-      setTabs((prev) => closeRepoTab(prev, target.id))
-      toast({
-        title: t('workspace.toast.repoRemoved', { name: target.name }),
-        variant: 'neutral',
-        duration: 2200,
-      })
-    } catch (err) {
-      toast({
-        title: t('error.actionFailed'),
-        description: formatInvokeError(err),
-        variant: 'danger',
-      })
-    } finally {
-      setRemovingRepo(false)
-    }
-  }, [pendingRemoveRepo, removingRepo, t, toast])
+    if (!target) return
+    await removeRepoBookmark(target)
+  }, [pendingRemoveRepo, removeRepoBookmark])
+
+  const handleRelocateRepo = useCallback(
+    async (
+      target: RepoRecord,
+      options?: { openAfterResolve?: boolean; source?: 'dialog' | 'workspace' | 'menu' },
+    ) => {
+      if (relocatingRepo) return
+      if (!isTauriRuntime()) {
+        toast({
+          title: t('workspace.toast.browserDialogHint'),
+          variant: 'info',
+        })
+        return
+      }
+      const source = options?.source ?? 'menu'
+      setRelocatingRepo(true)
+      try {
+        const suggestedDir = await repoSuggestRelocateDir(target.path).catch(() => null)
+        const selected = await openDirectoryDialog(
+          t('repoMissing.chooseFolderTitle', { name: target.name }),
+          suggestedDir,
+        )
+        if (!selected) return
+
+        const updated = await repoRelocate(target.id, selected)
+        const oldPath = target.path
+        const newPath = updated.path
+
+        if (oldPath !== newPath) {
+          setPushRemotesByRepo((prev) => {
+            const { next, changed } = migratePathRecord(prev, oldPath, newPath)
+            if (!changed) return prev
+            void kvSet(PUSH_REMOTES_KV_KEY, serializePushRemotesMap(next), true).catch(() => {})
+            return next
+          })
+          setPullStrategyByRepo((prev) => {
+            const { next, changed } = migratePathRecord(prev, oldPath, newPath)
+            if (!changed) return prev
+            void kvSet(PULL_STRATEGY_KV_KEY, serializePullStrategyMap(next), true).catch(() => {})
+            return next
+          })
+          const migratedDrafts = migrateCommitDraftsPath(
+            commitDraftsRef.current,
+            oldPath,
+            newPath,
+          )
+          if (migratedDrafts.changed) {
+            commitDraftsRef.current = migratedDrafts.next
+            setCommitDrafts(migratedDrafts.next)
+            writeLocalCommitDrafts(migratedDrafts.next)
+            saveDraftsToKv(migratedDrafts.next)
+          }
+          runManager.migrateRepoPath(oldPath, newPath)
+        }
+
+        setRepos((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
+        setMissingRepoDialog((prev) => (prev?.repo.id === updated.id ? null : prev))
+        setActiveRepoUnavailable((prev) => (prev?.repoId === updated.id ? null : prev))
+        if (activeRepoRef.current?.id === updated.id) {
+          setActiveWorktreePath(null)
+          if (oldPath === newPath) {
+            setRepoReloadSeq((seq) => seq + 1)
+          }
+        }
+        void refreshSummaries([newPath])
+        if (options?.openAfterResolve) {
+          setTabs((prev) => openRepoTab(prev, updated.id))
+        }
+        toast({
+          title: t('repoMissing.relocatedToast', { name: updated.name }),
+          variant: 'success',
+          duration: 2600,
+        })
+      } catch (err) {
+        const msg = formatInvokeError(err)
+        if (source === 'dialog') {
+          setMissingRepoDialog((prev) =>
+            prev && prev.repo.id === target.id ? { ...prev, errorMessage: msg } : prev,
+          )
+        } else if (source === 'workspace') {
+          setActiveRepoUnavailable((prev) =>
+            prev && prev.repoId === target.id ? { ...prev, errorMessage: msg } : prev,
+          )
+        } else {
+          toast({
+            title: t('workspace.toast.repoAddFailed'),
+            description: msg,
+            variant: 'danger',
+          })
+        }
+      } finally {
+        setRelocatingRepo(false)
+      }
+    },
+    [refreshSummaries, relocatingRepo, runManager, saveDraftsToKv, t, toast],
+  )
+
+  const handleRetryMissingRepo = useCallback(
+    async (
+      target: RepoRecord,
+      options?: { openAfterResolve?: boolean; source?: 'dialog' | 'workspace' | 'menu' },
+    ) => {
+      if (retryingRepo) return
+      const source = options?.source ?? 'menu'
+      setRetryingRepo(true)
+      try {
+        const list = await refreshSummaries([target.path])
+        const nextSummary = list.find((item) => item.path === target.path)
+        if (nextSummary && !nextSummary.error) {
+          setMissingRepoDialog((prev) => (prev?.repo.id === target.id ? null : prev))
+          setActiveRepoUnavailable((prev) => (prev?.repoId === target.id ? null : prev))
+          if (activeRepoRef.current?.id === target.id) {
+            setRepoReloadSeq((seq) => seq + 1)
+          }
+          if (options?.openAfterResolve) {
+            setTabs((prev) => openRepoTab(prev, target.id))
+          }
+          toast({
+            title: t('repoMissing.reconnectedToast', { name: target.name }),
+            variant: 'success',
+            duration: 2400,
+          })
+          return
+        }
+
+        const nextReason = getRepoUnavailableReason(nextSummary) ?? 'missing'
+        const msg =
+          nextReason === 'not-git'
+            ? t('repoMissing.stillNotGitError')
+            : t('repoMissing.stillMissingError')
+        if (source === 'dialog') {
+          setMissingRepoDialog((prev) =>
+            prev && prev.repo.id === target.id
+              ? { ...prev, reason: nextReason, errorMessage: msg }
+              : prev,
+          )
+        } else if (source === 'workspace') {
+          setActiveRepoUnavailable((prev) =>
+            prev && prev.repoId === target.id
+              ? { ...prev, reason: nextReason, errorMessage: msg }
+              : prev,
+          )
+        } else {
+          toast({
+            title: msg,
+            variant: 'warning',
+            duration: 2800,
+          })
+        }
+      } finally {
+        setRetryingRepo(false)
+      }
+    },
+    [refreshSummaries, retryingRepo, t, toast],
+  )
 
   const copyWithFeedback = async (text: string, key: MessageKey, params?: TranslationParams) => {
     try {
@@ -4972,6 +5272,24 @@ function MonoGitWorkspace() {
     )
     return merged ? { ...summaries, [activeRepo.path]: merged } : summaries
   }, [activeRepo, effectiveRepoPath, remotes.length, remotesLoadedPath, status, summaries])
+
+  const handleSelectRepoEntry = useCallback(
+    (id: string) => {
+      const target = repos.find((item) => item.id === id)
+      const reason = target ? getRepoUnavailableReason(liveSummaries[target.path]) : null
+      if (target && reason) {
+        setMissingRepoDialog({
+          repo: target,
+          reason,
+          openAfterResolve: true,
+          errorMessage: null,
+        })
+        return
+      }
+      setTabs((prev) => openRepoTab(prev, id))
+    },
+    [liveSummaries, repos],
+  )
 
   const activeRepoChangeCount = useMemo(() => {
     if (!activeRepo) return 0
@@ -6108,11 +6426,20 @@ function MonoGitWorkspace() {
       } else if (shortcuts.matches('refresh', event) && showOverview) {
         event.preventDefault()
         void refreshSummaries(allRepoPaths, { isFull: true })
-      } else if (shortcuts.matches('runActiveWorktree', event) && effectiveRepoPath && !showOverview) {
+      } else if (
+        shortcuts.matches('runActiveWorktree', event) &&
+        effectiveRepoPath &&
+        !showOverview &&
+        !isActiveRepoUnavailable
+      ) {
         event.preventDefault()
         handleTopBarPrimaryRun()
       } else if (shortcuts.matches('refresh', event) && effectiveRepoPath) {
         event.preventDefault()
+        if (isActiveRepoUnavailable && activeRepo) {
+          void handleRetryMissingRepo(activeRepo, { source: 'workspace' })
+          return
+        }
         void loadBranches(effectiveRepoPath)
         void loadTags(effectiveRepoPath)
         void loadRemotes(effectiveRepoPath)
@@ -6147,9 +6474,12 @@ function MonoGitWorkspace() {
     handleNewTab,
     handleOpenCloneDialog,
     handleOpenRepo,
+    handleRetryMissingRepo,
     handleToggleSidebarCollapsed,
     handleTopBarPrimaryRun,
     historyReview,
+    isActiveRepoUnavailable,
+    activeRepo,
     loadBranches,
     loadRemotes,
     loadStashes,
@@ -6360,60 +6690,68 @@ function MonoGitWorkspace() {
   )
 
   const branchSlot = activeRepo ? (
-    <div className="no-drag flex min-w-0 shrink items-center gap-1.5">
-      {showWorktreePopover && effectiveRepoPath && (
-        <WorktreePopover
-          worktrees={worktrees}
-          activeWorktreePath={effectiveRepoPath}
-          loading={loadingWorktrees}
-          onOpenPopover={() => void loadWorktrees(effectiveRepoPath)}
-          onSelectWorktree={(wtPath) => handleSwitchWorktree(wtPath)}
-          onManageWorktrees={() => setActiveView('worktrees')}
-        />
-      )}
+    isActiveRepoUnavailable && activeRepoUnavailable ? (
+      <div className="no-drag flex min-w-0 shrink items-center gap-1.5">
+        <CapsuleBadge variant="danger" dot>
+          {t(getRepoUnavailableLabelKey(activeRepoUnavailable.reason))}
+        </CapsuleBadge>
+      </div>
+    ) : (
+      <div className="no-drag flex min-w-0 shrink items-center gap-1.5">
+        {showWorktreePopover && effectiveRepoPath && (
+          <WorktreePopover
+            worktrees={worktrees}
+            activeWorktreePath={effectiveRepoPath}
+            loading={loadingWorktrees}
+            onOpenPopover={() => void loadWorktrees(effectiveRepoPath)}
+            onSelectWorktree={(wtPath) => handleSwitchWorktree(wtPath)}
+            onManageWorktrees={() => setActiveView('worktrees')}
+          />
+        )}
 
-      {branchLabel && effectiveRepoPath && (
-        <BranchPopover
-          branchLabel={branchLabel}
-          isDetached={status?.isDetached}
-          activeWorktreePath={effectiveRepoPath}
-          branches={branches}
-          loading={loadingBranches}
-          mutating={mutating}
-          onOpenPopover={() => void loadBranches(effectiveRepoPath)}
-          onRequestSwitchBranch={handleRequestSwitchBranch}
-          onCreateBranch={(name) => handleCreateBranch(name)}
-          onRequestCreateBranch={(req) => setCreateBranchRequest(req ?? {})}
-          onRequestCheckoutRemote={(branch) =>
-            setCreateBranchRequest({ trackingRemoteBranch: branch.name })
-          }
-          onOpenBranchMenu={openBranchContextMenu}
-        />
-      )}
+        {branchLabel && effectiveRepoPath && (
+          <BranchPopover
+            branchLabel={branchLabel}
+            isDetached={status?.isDetached}
+            activeWorktreePath={effectiveRepoPath}
+            branches={branches}
+            loading={loadingBranches}
+            mutating={mutating}
+            onOpenPopover={() => void loadBranches(effectiveRepoPath)}
+            onRequestSwitchBranch={handleRequestSwitchBranch}
+            onCreateBranch={(name) => handleCreateBranch(name)}
+            onRequestCreateBranch={(req) => setCreateBranchRequest(req ?? {})}
+            onRequestCheckoutRemote={(branch) =>
+              setCreateBranchRequest({ trackingRemoteBranch: branch.name })
+            }
+            onOpenBranchMenu={openBranchContextMenu}
+          />
+        )}
 
-      {inProgressOp && (
-        <button
-          type="button"
-          onClick={() => setActiveView('changes')}
-          className="focus-ring shrink-0 cursor-pointer rounded-[var(--radius-pill)]"
-        >
-          <CapsuleBadge variant="warning" dot>
-            {inProgressOp.kind === 'rebase'
-              ? (() => {
-                  const step = formatRebaseStepBadge(inProgressOp.rebaseProgress)
-                  return step
-                    ? `${t('workspace.rebase.badge')} · ${step}`
-                    : t('workspace.rebase.badge')
-                })()
-              : inProgressOp.kind === 'cherry-pick'
-                ? t('workspace.cherryPick.badge')
-                : inProgressOp.kind === 'revert'
-                  ? t('workspace.revert.badge')
-                  : t('workspace.merge.mergingBadge')}
-          </CapsuleBadge>
-        </button>
-      )}
-    </div>
+        {inProgressOp && (
+          <button
+            type="button"
+            onClick={() => setActiveView('changes')}
+            className="focus-ring shrink-0 cursor-pointer rounded-[var(--radius-pill)]"
+          >
+            <CapsuleBadge variant="warning" dot>
+              {inProgressOp.kind === 'rebase'
+                ? (() => {
+                    const step = formatRebaseStepBadge(inProgressOp.rebaseProgress)
+                    return step
+                      ? `${t('workspace.rebase.badge')} · ${step}`
+                      : t('workspace.rebase.badge')
+                  })()
+                : inProgressOp.kind === 'cherry-pick'
+                  ? t('workspace.cherryPick.badge')
+                  : inProgressOp.kind === 'revert'
+                    ? t('workspace.revert.badge')
+                    : t('workspace.merge.mergingBadge')}
+            </CapsuleBadge>
+          </button>
+        )}
+      </div>
+    )
   ) : undefined
 
   const topBarGroupClass =
@@ -6422,7 +6760,7 @@ function MonoGitWorkspace() {
     'focus-ring focus-visible:ring-inset focus-visible:ring-offset-0 inline-flex h-full shrink-0 items-center justify-center gap-1.5 px-2 type-compact-medium text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer lg:px-2.5'
 
   const headerActions =
-    activeRepo && syncContext ? (
+    activeRepo && syncContext && !isActiveRepoUnavailable ? (
       <>
         <div className={topBarGroupClass}>
           <Tooltip content={buildSyncTooltip('fetch', syncContext, t)} side="bottom" className="h-full">
@@ -6820,8 +7158,10 @@ function MonoGitWorkspace() {
       }
     }
 
+    const repoReady = Boolean(effectiveRepoPath) && !isActiveRepoUnavailable
+
     const canUndoHead =
-      Boolean(effectiveRepoPath) &&
+      repoReady &&
       !hasInProgressOp &&
       !status?.isDetached &&
       Boolean(status?.headCommit) &&
@@ -6833,7 +7173,7 @@ function MonoGitWorkspace() {
         title: t('commandPalette.action.viewChanges'),
         keywords: ['changes', 'workspace', 'diff', '变更'],
         shortcut: shortcuts.format('viewChanges') ?? undefined,
-        disabled: !effectiveRepoPath,
+        disabled: !repoReady,
         onExecute: () => switchRepoView('changes'),
       },
       {
@@ -6841,7 +7181,7 @@ function MonoGitWorkspace() {
         title: t('commandPalette.action.viewHistory'),
         keywords: ['history', 'commits', 'log', '历史'],
         shortcut: shortcuts.format('viewHistory') ?? undefined,
-        disabled: !effectiveRepoPath,
+        disabled: !repoReady,
         onExecute: () => switchRepoView('history'),
       },
       {
@@ -6849,7 +7189,7 @@ function MonoGitWorkspace() {
         title: t('commandPalette.action.viewWorktrees'),
         keywords: ['worktree', 'worktrees', 'agent', '工作树'],
         shortcut: shortcuts.format('viewWorktrees') ?? undefined,
-        disabled: !effectiveRepoPath,
+        disabled: !repoReady,
         onExecute: () => switchRepoView('worktrees'),
       },
       {
@@ -6871,14 +7211,14 @@ function MonoGitWorkspace() {
         id: 'open-reflog',
         title: t('commandPalette.action.openReflog'),
         keywords: ['reflog', 'recover', 'orphan', 'reset', '恢复中心'],
-        disabled: !effectiveRepoPath,
+        disabled: !repoReady,
         onExecute: handleOpenReflog,
       },
       {
         id: 'open-repo-config',
         title: t('commandPalette.action.openRepoConfig'),
         keywords: ['git', 'config', 'identity', 'email', 'gpg', 'signing', '仓库', '配置'],
-        disabled: !effectiveRepoPath,
+        disabled: !repoReady,
         onExecute: () => handleOpenRepoGitConfigFor(),
       },
       {
@@ -6891,21 +7231,21 @@ function MonoGitWorkspace() {
         id: 'git-fetch',
         title: t('commandPalette.action.fetch'),
         keywords: ['fetch', 'remote', 'sync', '获取'],
-        disabled: !effectiveRepoPath || syncingAction !== null,
+        disabled: !repoReady || syncingAction !== null,
         onExecute: () => setPendingSyncAction('fetch'),
       },
       {
         id: 'git-pull',
         title: t('commandPalette.action.pull'),
         keywords: ['pull', 'remote', 'sync', '拉取'],
-        disabled: !effectiveRepoPath || syncingAction !== null,
+        disabled: !repoReady || syncingAction !== null,
         onExecute: () => setPendingSyncAction('pull'),
       },
       {
         id: 'git-push',
         title: t('commandPalette.action.push'),
         keywords: ['push', 'remote', 'sync', '推送'],
-        disabled: !effectiveRepoPath || syncingAction !== null,
+        disabled: !repoReady || syncingAction !== null,
         onExecute: () => {
           if (effectiveRepoPath) {
             void loadBranches(effectiveRepoPath, true)
@@ -6918,7 +7258,7 @@ function MonoGitWorkspace() {
         id: 'git-merge',
         title: t('commandPalette.action.merge'),
         keywords: ['merge', 'branch', '合并'],
-        disabled: !effectiveRepoPath || mutating || hasInProgressOp || Boolean(status?.isDetached),
+        disabled: !repoReady || mutating || hasInProgressOp || Boolean(status?.isDetached),
         onExecute: () => openMergeDialog(null),
       },
       {
@@ -6926,7 +7266,7 @@ function MonoGitWorkspace() {
         title: t('commandPalette.action.rebase'),
         keywords: ['rebase', 'onto', '变基'],
         disabled:
-          !effectiveRepoPath ||
+          !repoReady ||
           mutating ||
           hasInProgressOp ||
           Boolean(status?.isDetached) ||
@@ -6946,21 +7286,21 @@ function MonoGitWorkspace() {
         title: t('commandPalette.action.stash'),
         keywords: ['stash', 'save', '储藏'],
         shortcut: shortcuts.format('stashChanges') ?? undefined,
-        disabled: !effectiveRepoPath || activeRepoChangeCount === 0,
+        disabled: !repoReady || activeRepoChangeCount === 0,
         onExecute: () => setCreateStashRequest({}),
       },
       {
         id: 'create-branch',
         title: t('commandPalette.action.createBranch'),
         keywords: ['branch', 'create', 'new', '分支'],
-        disabled: !effectiveRepoPath,
+        disabled: !repoReady,
         onExecute: () => setCreateBranchRequest({}),
       },
       {
         id: 'create-tag',
         title: t('commandPalette.action.createTag'),
         keywords: ['tag', 'release', '标签'],
-        disabled: !effectiveRepoPath,
+        disabled: !repoReady,
         onExecute: () => setCreateTagRequest({}),
       },
       {
@@ -6974,21 +7314,21 @@ function MonoGitWorkspace() {
         id: 'copy-all-diff',
         title: t('commandPalette.action.copyAllDiff'),
         keywords: ['patch', 'diff', 'copy', '补丁', '复制'],
-        disabled: !effectiveRepoPath || activeRepoChangeCount === 0,
+        disabled: !repoReady || activeRepoChangeCount === 0,
         onExecute: handleCopyAllDiff,
       },
       {
         id: 'export-patch',
         title: t('commandPalette.action.exportPatch'),
         keywords: ['patch', 'export', 'diff', '导出'],
-        disabled: !effectiveRepoPath || activeRepoChangeCount === 0,
+        disabled: !repoReady || activeRepoChangeCount === 0,
         onExecute: handleExportWorkspacePatch,
       },
       {
         id: 'apply-patch',
         title: t('commandPalette.action.applyPatch'),
         keywords: ['patch', 'apply', 'import', '应用'],
-        disabled: !effectiveRepoPath || mutating,
+        disabled: !repoReady || mutating,
         onExecute: () => setApplyPatchOpen(true),
       },
       {
@@ -7022,7 +7362,7 @@ function MonoGitWorkspace() {
         title: t('commandPalette.action.runWorktree'),
         keywords: ['run', 'build', 'xcode', 'android', 'harmony', 'dev', '运行', '构建', '真机'],
         shortcut: shortcuts.format('runActiveWorktree') ?? undefined,
-        disabled: !effectiveRepoPath,
+        disabled: !repoReady,
         onExecute: handleTopBarPrimaryRun,
       },
       {
@@ -7037,7 +7377,7 @@ function MonoGitWorkspace() {
         id: 'open-native-ide',
         title: t('commandPalette.action.openNativeIde'),
         keywords: ['xcode', 'android studio', 'deveco', 'ide', '原生'],
-        disabled: !effectiveRepoPath || !activeRunInspection?.nativeIde?.available,
+        disabled: !repoReady || !activeRunInspection?.nativeIde?.available,
         onExecute: () => {
           if (effectiveRepoPath) {
             void handleOpenNativeIde(effectiveRepoPath)
@@ -7048,21 +7388,21 @@ function MonoGitWorkspace() {
         id: 'open-terminal',
         title: t('commandPalette.action.openTerminal'),
         keywords: ['terminal', 'shell', 'iterm', '终端'],
-        disabled: !effectiveRepoPath,
+        disabled: !repoReady,
         onExecute: () => effectiveRepoPath && void handleOpenInTerminal(effectiveRepoPath),
       },
       {
         id: 'open-editor',
         title: t('commandPalette.action.openEditor'),
         keywords: ['editor', 'vscode', 'cursor', 'zed', 'winc', '编辑器'],
-        disabled: !effectiveRepoPath,
+        disabled: !repoReady,
         onExecute: () => effectiveRepoPath && void handleOpenInEditor(effectiveRepoPath),
       },
       {
         id: 'reveal-finder',
         title: t('commandPalette.action.revealFinder'),
         keywords: ['finder', 'reveal', 'folder', '访达'],
-        disabled: !effectiveRepoPath,
+        disabled: !repoReady,
         onExecute: () => effectiveRepoPath && void handleRevealPath(effectiveRepoPath),
       },
       {
@@ -7091,6 +7431,10 @@ function MonoGitWorkspace() {
         onExecute: () => {
           if (showOverview) {
             void refreshSummaries(allRepoPaths, { isFull: true })
+            return
+          }
+          if (isActiveRepoUnavailable && activeRepo) {
+            void handleRetryMissingRepo(activeRepo, { source: 'workspace' })
             return
           }
           if (!effectiveRepoPath) return
@@ -7138,10 +7482,12 @@ function MonoGitWorkspace() {
     handleOpenRepo,
     handleOpenRepoGitConfigFor,
     handleRevealPath,
+    handleRetryMissingRepo,
     handleShowOverview,
     handleToggleSidebarCollapsed,
     handleTopBarPrimaryRun,
     hasInProgressOp,
+    isActiveRepoUnavailable,
     loadActiveRepoGitConfig,
     loadBranches,
     loadRemotes,
@@ -7180,6 +7526,8 @@ function MonoGitWorkspace() {
           onNewTab: handleNewTab,
           onOpenSettings: () => setSettingsOpen(true),
           onOpenRepoGitConfig: (repo) => handleOpenRepoGitConfigFor(repo),
+          onRelocateRepo: (repo) => void handleRelocateRepo(repo, { source: 'menu' }),
+          onRemoveRepo: setPendingRemoveRepo,
           onRevealRepoPath: (path) => void handleRevealPath(path),
           onCopyRepoPath: (path) => void handleCopyPath(path),
         }}
@@ -7195,13 +7543,15 @@ function MonoGitWorkspace() {
             hydrated={tabsHydrated}
             viewMode={overviewViewMode}
             onViewModeChange={handleOverviewViewModeChange}
-            onOpenRepo={handleOpenRepoTab}
+            onOpenRepo={handleSelectRepoEntry}
             onAddRepo={(groupId) => void handleOpenRepo(groupId, { openTab: false })}
             onCloneRepo={handleOpenCloneDialog}
             onInitRepo={handleOpenInitDialog}
             onImportRepos={() => setImportDialogOpen(true)}
             onConfigureRemotes={(repo) => void handleConfigureOverviewRemotes(repo)}
             onOpenRepoGitConfig={(repo) => handleOpenRepoGitConfigFor(repo)}
+            onRelocateRepo={(repo) => void handleRelocateRepo(repo, { source: 'menu' })}
+            onRecheckRepo={(repo) => void handleRetryMissingRepo(repo, { source: 'menu' })}
             onRemoveRepo={setPendingRemoveRepo}
             onTogglePinRepo={(repo) => void handleTogglePinRepo(repo)}
             onCopyRepoPath={(path) => void handleCopyPath(path)}
@@ -7218,23 +7568,23 @@ function MonoGitWorkspace() {
           />
         }
         sidebar={{
-          hasActiveRepo: activeRepo !== null,
+          hasActiveRepo: activeRepo !== null && !isActiveRepoUnavailable,
           activeView,
-          changeCount: activeRepoChangeCount,
-          worktreeCount: activeRepo ? worktrees.length : 0,
-          branches: activeRepo ? branches : [],
-          stashes: activeRepo ? stashes : [],
-          hasLocalChanges: activeRepoChangeCount > 0,
+          changeCount: isActiveRepoUnavailable ? 0 : activeRepoChangeCount,
+          worktreeCount: activeRepo && !isActiveRepoUnavailable ? worktrees.length : 0,
+          branches: activeRepo && !isActiveRepoUnavailable ? branches : [],
+          stashes: activeRepo && !isActiveRepoUnavailable ? stashes : [],
+          hasLocalChanges: !isActiveRepoUnavailable && activeRepoChangeCount > 0,
           activeStashKey: activeReviewStashKey,
-          tags: activeRepo ? tags : [],
-          remotes: activeRepo ? remotes : [],
+          tags: activeRepo && !isActiveRepoUnavailable ? tags : [],
+          remotes: activeRepo && !isActiveRepoUnavailable ? remotes : [],
           isDetached: Boolean(status?.isDetached),
           activeWorktreePath: effectiveRepoPath,
           focusedBranchKey: activeView === 'history' ? focusedBranchKey : null,
           collapsed: sidebarCollapsed,
           onToggleCollapse: handleToggleSidebarCollapsed,
           repoName: activeRepo?.name ?? null,
-          branchLabel,
+          branchLabel: isActiveRepoUnavailable ? null : branchLabel,
           loadingBranches,
           mutating,
           onOpenBranchPopover: () => effectiveRepoPath && void loadBranches(effectiveRepoPath),
@@ -7260,8 +7610,8 @@ function MonoGitWorkspace() {
           repoGitConfig: activeRepo ? activeRepoGitConfig : null,
           onOpenRepoGitConfig: () => handleOpenRepoGitConfigFor(),
         }}
-        pageTitle={pageTitle}
-        branchLabel={branchLabel}
+        pageTitle={isActiveRepoUnavailable && activeRepo ? activeRepo.name : pageTitle}
+        branchLabel={isActiveRepoUnavailable ? null : branchLabel}
         branchSlot={branchSlot}
         headerActions={headerActions}
         dedicatedView={
@@ -7541,6 +7891,30 @@ function MonoGitWorkspace() {
           activeRepo={activeRepo}
           effectiveRepoPath={effectiveRepoPath}
           mainRepoPath={mainWorktreePath}
+          activeRepoUnavailable={
+            isActiveRepoUnavailable && activeRepoUnavailable
+              ? {
+                  reason: activeRepoUnavailable.reason,
+                  errorMessage: activeRepoUnavailable.errorMessage,
+                }
+              : null
+          }
+          relocatingRepo={relocatingRepo}
+          retryingRepo={retryingRepo}
+          removingRepo={removingRepo}
+          onRelocateActiveRepo={
+            activeRepo
+              ? () => void handleRelocateRepo(activeRepo, { source: 'workspace' })
+              : undefined
+          }
+          onRetryActiveRepo={
+            activeRepo
+              ? () => void handleRetryMissingRepo(activeRepo, { source: 'workspace' })
+              : undefined
+          }
+          onRemoveActiveRepo={
+            activeRepo ? () => void removeRepoBookmark(activeRepo) : undefined
+          }
           activeView={activeView}
           gitEnv={gitEnv}
           checkingGit={checkingGit}
@@ -8065,9 +8439,9 @@ function MonoGitWorkspace() {
         summaries={liveSummaries}
         recentRepoIds={recentRepoIds}
         activeRepoId={tabs.activeId}
-        branches={activeRepo ? branches : []}
+        branches={activeRepo && !isActiveRepoUnavailable ? branches : []}
         actions={commandPaletteActions}
-        onSelectRepo={handleOpenRepoTab}
+        onSelectRepo={handleSelectRepoEntry}
         onSelectBranch={handleCommandPaletteSelectBranch}
         onAddRepo={() => void handleOpenRepo()}
         onCloneRepo={() => handleOpenCloneDialog(null)}
@@ -8218,7 +8592,9 @@ function MonoGitWorkspace() {
         pushRemotesByRepo={pushRemotesByRepo}
         onClose={() => setBatchPushScope(null)}
         onOpenRepo={handleOpenRepoTab}
-        onRefreshScope={(paths) => refreshSummaries(paths)}
+        onRefreshScope={async (paths) => {
+          await refreshSummaries(paths)
+        }}
         onPushRepo={handlePushRepoForBatch}
         onAfterBatchPush={handleAfterBatchPush}
       />
@@ -8258,6 +8634,28 @@ function MonoGitWorkspace() {
         destructive
         isLoading={removingQuickRemote}
         onConfirm={() => void handleConfirmQuickRemoveRemote()}
+      />
+
+      <RepoMissingDialog
+        state={missingRepoDialog}
+        relocating={relocatingRepo}
+        retrying={retryingRepo}
+        removing={removingRepo}
+        onClose={() => setMissingRepoDialog(null)}
+        onRelocate={(repo) =>
+          handleRelocateRepo(repo, {
+            openAfterResolve: missingRepoDialog?.openAfterResolve ?? true,
+            source: 'dialog',
+          })
+        }
+        onRetry={(repo) =>
+          handleRetryMissingRepo(repo, {
+            openAfterResolve: missingRepoDialog?.openAfterResolve ?? true,
+            source: 'dialog',
+          })
+        }
+        onRemove={removeRepoBookmark}
+        onCopyPath={(path) => void handleCopyPath(path)}
       />
 
       <ConfirmDialog

@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { repoStatusSummary, type RepoStatus, type RepoStatusSummary } from '@/lib/tauri'
+import {
+  repoStatusSummary,
+  type RepoErrorKind,
+  type RepoStatus,
+  type RepoStatusSummary,
+} from '@/lib/tauri'
 import {
   areRepoSummariesEqual,
   mergeLiveStatus,
@@ -69,9 +74,12 @@ export function useRepoSummaries({
   }, [summaries])
 
   const refresh = useCallback(
-    async (paths: readonly string[], options?: RefreshSummariesOptions) => {
+    async (
+      paths: readonly string[],
+      options?: RefreshSummariesOptions,
+    ): Promise<RepoStatusSummary[]> => {
       const unique = Array.from(new Set(paths.filter(Boolean)))
-      if (unique.length === 0) return
+      if (unique.length === 0) return []
 
       const scan = Symbol()
       for (const path of unique) {
@@ -84,6 +92,7 @@ export function useRepoSummaries({
         lastFullRefreshRef.current = now
       }
 
+      const fetched: RepoStatusSummary[] = []
       for (let i = 0; i < unique.length; i += MAX_STATUS_SUMMARY_PATHS) {
         const batch = unique
           .slice(i, i + MAX_STATUS_SUMMARY_PATHS)
@@ -91,6 +100,7 @@ export function useRepoSummaries({
         if (batch.length === 0) continue
         try {
           const list = await repoStatusSummary(batch)
+          fetched.push(...list)
           setSummaries((prev) => {
             let next: Record<string, RepoStatusSummary> | null = null
             for (const item of list) {
@@ -109,6 +119,7 @@ export function useRepoSummaries({
           // 保留这批仓库的上一次结果，继续读取后续批次。
         }
       }
+      return fetched
     },
     [],
   )
@@ -144,6 +155,33 @@ export function useRepoSummaries({
       }
     })
   }, [])
+
+  const patchError = useCallback(
+    (path: string, errorKind: RepoErrorKind, error: string) => {
+      if (!path) return
+      pending.current.delete(path)
+      const failedSummary: RepoStatusSummary = {
+        path,
+        branch: null,
+        isDetached: false,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        changeCount: 0,
+        lastCommitAt: null,
+        hasRemote: false,
+        error,
+        errorKind,
+      }
+      setSummaries((prev) => {
+        if (areRepoSummariesEqual(prev[path], failedSummary)) {
+          return prev
+        }
+        return { ...prev, [path]: failedSummary }
+      })
+    },
+    [],
+  )
 
   // 按排序后去重集合比较，避免仅拖拽重排或分组移动触发全量重扫；真正调用时仍保持原始顺序
   const allSetKey = useMemo(() => pathSetKey(allPaths), [allPaths])
@@ -220,5 +258,5 @@ export function useRepoSummaries({
     }
   }, [refresh])
 
-  return { summaries, refresh, patchFromStatus, patchHasRemote }
+  return { summaries, refresh, patchFromStatus, patchHasRemote, patchError }
 }

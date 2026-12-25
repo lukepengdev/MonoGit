@@ -20,6 +20,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  FolderSearch,
   Folders,
   GitBranch,
   Grid3X3,
@@ -31,6 +32,7 @@ import {
   Plus,
   Search,
   Terminal,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react'
@@ -63,6 +65,8 @@ import {
   OVERVIEW_FILTERS,
   OVERVIEW_VIEW_MODES,
   countOverviewFilters,
+  getRepoUnavailableLabelKey,
+  getRepoUnavailableReason,
   matchOverviewQuery,
   matchesOverviewFilter,
   type OverviewFilter,
@@ -92,6 +96,8 @@ export interface OverviewViewProps {
   onImportRepos?: () => void
   onConfigureRemotes: (repo: RepoRecord) => void
   onOpenRepoGitConfig?: (repo: RepoRecord) => void
+  onRelocateRepo?: (repo: RepoRecord) => void
+  onRecheckRepo?: (repo: RepoRecord) => void
   onRemoveRepo: (repo: RepoRecord) => void
   onTogglePinRepo: (repo: RepoRecord) => void
   onCopyRepoPath: (path: string) => void
@@ -181,6 +187,8 @@ export function OverviewView({
   onImportRepos,
   onConfigureRemotes,
   onOpenRepoGitConfig,
+  onRelocateRepo,
+  onRecheckRepo,
   onRemoveRepo,
   onTogglePinRepo,
   onCopyRepoPath,
@@ -533,8 +541,15 @@ export function OverviewView({
     if (!summary) return null
     if (summary.error) {
       return (
-        <span title={summary.error} className="text-[var(--danger)]">
-          {t('overview.unavailable')}
+        <span
+          title={summary.error}
+          className="inline-flex items-center gap-1.5 text-[var(--danger)]"
+        >
+          <span
+            aria-hidden="true"
+            className="h-1.5 w-1.5 shrink-0 rounded-[var(--radius-pill)] bg-[var(--danger)]"
+          />
+          <span>{t(getRepoUnavailableLabelKey(summary))}</span>
         </span>
       )
     }
@@ -785,10 +800,17 @@ export function OverviewView({
             )}
           </span>
 
-          <span className="type-meta flex w-[76px] shrink-0 items-center justify-end">
+          <span className="type-meta flex w-[92px] shrink-0 items-center justify-end">
             {summary?.error ? (
-              <span title={summary.error} className="text-[var(--danger)]">
-                {t('overview.unavailable')}
+              <span
+                title={summary.error}
+                className="inline-flex items-center gap-1.5 truncate text-[var(--danger)]"
+              >
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 shrink-0 rounded-[var(--radius-pill)] bg-[var(--danger)]"
+                />
+                <span className="truncate">{t(getRepoUnavailableLabelKey(summary))}</span>
               </span>
             ) : summary ? (
               summary.changeCount > 0 ? (
@@ -844,55 +866,90 @@ export function OverviewView({
           data-no-drag-item="true"
           className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
         >
-          {onOpenRepoInEditor && (
-            <Tooltip
-              content={t('externalTools.openInEditor', { editor: preferredEditor.name })}
-              side="top"
-            >
-              <button
-                type="button"
-                aria-label={t('externalTools.openInEditor', { editor: preferredEditor.name })}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  onOpenRepoInEditor(repo.path)
-                }}
-                className={rowActionBtn}
-              >
-                <Code2 className="h-3.5 w-3.5" strokeWidth={1.65} />
-              </button>
-            </Tooltip>
+          {getRepoUnavailableReason(summary) !== null ? (
+            <>
+              {onRelocateRepo && (
+                <Tooltip content={t('shell.sidebar.relocateRepo')} side="top">
+                  <button
+                    type="button"
+                    aria-label={t('shell.sidebar.relocateRepo')}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      onRelocateRepo(repo)
+                    }}
+                    className={rowActionBtn}
+                  >
+                    <FolderSearch className="h-3.5 w-3.5" strokeWidth={1.65} />
+                  </button>
+                </Tooltip>
+              )}
+              <Tooltip content={t('repoMissing.removeAction')} side="top">
+                <button
+                  type="button"
+                  aria-label={t('repoMissing.removeAction')}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    onRemoveRepo(repo)
+                  }}
+                  className="focus-ring inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+                >
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+                </button>
+              </Tooltip>
+            </>
+          ) : (
+            <>
+              {onOpenRepoInEditor && (
+                <Tooltip
+                  content={t('externalTools.openInEditor', { editor: preferredEditor.name })}
+                  side="top"
+                >
+                  <button
+                    type="button"
+                    aria-label={t('externalTools.openInEditor', { editor: preferredEditor.name })}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      onOpenRepoInEditor(repo.path)
+                    }}
+                    className={rowActionBtn}
+                  >
+                    <Code2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+                  </button>
+                </Tooltip>
+              )}
+              {onOpenRepoInTerminal && (
+                <Tooltip
+                  content={t('externalTools.openInTerminal', { terminal: preferredTerminal.name })}
+                  side="top"
+                >
+                  <button
+                    type="button"
+                    aria-label={t('externalTools.openInTerminal', { terminal: preferredTerminal.name })}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      onOpenRepoInTerminal(repo.path)
+                    }}
+                    className={rowActionBtn}
+                  >
+                    <Terminal className="h-3.5 w-3.5" strokeWidth={1.65} />
+                  </button>
+                </Tooltip>
+              )}
+              <Tooltip content={t('topbar.revealInFinder')} side="top">
+                <button
+                  type="button"
+                  aria-label={t('topbar.revealInFinder')}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    onRevealRepoPath(repo.path)
+                  }}
+                  className={rowActionBtn}
+                >
+                  <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
+                </button>
+              </Tooltip>
+            </>
           )}
-          {onOpenRepoInTerminal && (
-            <Tooltip
-              content={t('externalTools.openInTerminal', { terminal: preferredTerminal.name })}
-              side="top"
-            >
-              <button
-                type="button"
-                aria-label={t('externalTools.openInTerminal', { terminal: preferredTerminal.name })}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  onOpenRepoInTerminal(repo.path)
-                }}
-                className={rowActionBtn}
-              >
-                <Terminal className="h-3.5 w-3.5" strokeWidth={1.65} />
-              </button>
-            </Tooltip>
-          )}
-          <Tooltip content={t('topbar.revealInFinder')} side="top">
-            <button
-              type="button"
-              aria-label={t('topbar.revealInFinder')}
-              onClick={(event) => {
-                event.stopPropagation()
-                onRevealRepoPath(repo.path)
-              }}
-              className={rowActionBtn}
-            >
-              <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </button>
-          </Tooltip>
           <Tooltip content={t('shell.sidebar.repoMenuAria', { name: repo.name })} side="top">
             <button
               type="button"
@@ -1487,11 +1544,14 @@ export function OverviewView({
         menu={contextMenu}
         groups={groups}
         repos={repos}
+        summaries={summaries}
         onClose={closeContextMenu}
         onAddRepo={onAddRepo}
         onCloneRepo={onCloneRepo}
         onConfigureRemotes={onConfigureRemotes}
         onOpenRepoGitConfig={onOpenRepoGitConfig}
+        onRelocateRepo={onRelocateRepo}
+        onRecheckRepo={onRecheckRepo}
         onRemoveRepo={onRemoveRepo}
         onTogglePinRepo={onTogglePinRepo}
         onCopyRepoPath={onCopyRepoPath}

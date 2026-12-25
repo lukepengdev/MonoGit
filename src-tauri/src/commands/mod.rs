@@ -195,6 +195,29 @@ pub fn repo_remove(state: State<'_, AppState>, id: String) -> Result<(), String>
 }
 
 #[tauri::command]
+pub async fn repo_relocate(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<RepoRecord, String> {
+    let inspection = state.git.inspect_repo(Path::new(path.trim())).await?;
+    state
+        .db
+        .repo_relocate(
+            &id,
+            &inspection.root_path,
+            &inspection.name,
+            &inspection.head_label,
+        )
+        .map_err(|e| e.to_localized_string(state.locale.current()))
+}
+
+#[tauri::command]
+pub fn repo_suggest_relocate_dir(path: String) -> Option<String> {
+    crate::git::suggest_existing_ancestor_dir(&path)
+}
+
+#[tauri::command]
 pub fn repo_set_pinned(
     state: State<'_, AppState>,
     id: String,

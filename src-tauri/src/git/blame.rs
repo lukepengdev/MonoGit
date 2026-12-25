@@ -347,7 +347,7 @@ impl GitService {
         limit: u32,
     ) -> Result<CommitLogPage, String> {
         let locale = self.locale.current();
-        self.ensure_repo_dir(repo_path)?;
+        self.ensure_repo_root(repo_path)?;
         let clamped_limit = limit.clamp(1, 200);
         let trimmed_query = query.trim();
 
@@ -663,7 +663,7 @@ impl GitService {
         file_path: &str,
     ) -> Result<FileSnapshotResult, String> {
         let locale = self.locale.current();
-        self.ensure_repo_dir(repo_path)?;
+        self.ensure_repo_root(repo_path)?;
         let trimmed_hash = hash.trim();
         if !validate_commit_hash(trimmed_hash) {
             return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
@@ -757,7 +757,7 @@ impl GitService {
         file_path: &str,
     ) -> Result<(), String> {
         let locale = self.locale.current();
-        self.ensure_repo_dir(repo_path)?;
+        self.ensure_repo_root(repo_path)?;
         let trimmed_hash = hash.trim();
         if !validate_commit_hash(trimmed_hash) {
             return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
@@ -823,7 +823,7 @@ impl GitService {
         rev: Option<&str>,
     ) -> Result<FileBlameResult, String> {
         let locale = self.locale.current();
-        self.ensure_repo_dir(repo_path)?;
+        self.ensure_repo_root(repo_path)?;
         let safe_target = self.resolve_safe_repo_subpath(repo_path, file_path)?;
 
         let cleaned_rev = rev.map(str::trim).filter(|s| !s.is_empty());

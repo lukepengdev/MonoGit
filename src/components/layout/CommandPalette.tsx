@@ -26,6 +26,7 @@ import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import type { BranchInfo, RepoGroupRecord, RepoRecord, RepoStatusSummary } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
+import { getRepoUnavailableLabelKey } from '@/modules/overview/overview-helpers'
 import {
   buildCommandPaletteItems,
   parseCommandPaletteInput,
@@ -457,29 +458,44 @@ export function CommandPalette({
                           )}
 
                           <span className="ml-auto flex shrink-0 items-center gap-2.5 pl-2">
-                            {changeCount > 0 && (
-                              <span className="type-meta-mono inline-flex items-center gap-1 text-[var(--text-secondary)]">
+                            {summary?.error ? (
+                              <span
+                                title={summary.error}
+                                className="type-meta inline-flex items-center gap-1.5 text-[var(--danger)]"
+                              >
                                 <span
                                   aria-hidden="true"
-                                  className="h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--warning)]"
+                                  className="h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--danger)]"
                                 />
-                                {changeCount}
+                                {t(getRepoUnavailableLabelKey(summary))}
                               </span>
-                            )}
-                            {ahead > 0 && (
-                              <span className="type-meta-mono text-[var(--text-tertiary)]">
-                                ↑{ahead}
-                              </span>
-                            )}
-                            {behind > 0 && (
-                              <span className="type-meta-mono text-[var(--text-tertiary)]">
-                                ↓{behind}
-                              </span>
-                            )}
-                            {branch && (
-                              <span className="type-meta-mono max-w-[140px] truncate text-[var(--text-tertiary)]">
-                                {branch}
-                              </span>
+                            ) : (
+                              <>
+                                {changeCount > 0 && (
+                                  <span className="type-meta-mono inline-flex items-center gap-1 text-[var(--text-secondary)]">
+                                    <span
+                                      aria-hidden="true"
+                                      className="h-1.5 w-1.5 rounded-[var(--radius-pill)] bg-[var(--warning)]"
+                                    />
+                                    {changeCount}
+                                  </span>
+                                )}
+                                {ahead > 0 && (
+                                  <span className="type-meta-mono text-[var(--text-tertiary)]">
+                                    ↑{ahead}
+                                  </span>
+                                )}
+                                {behind > 0 && (
+                                  <span className="type-meta-mono text-[var(--text-tertiary)]">
+                                    ↓{behind}
+                                  </span>
+                                )}
+                                {branch && (
+                                  <span className="type-meta-mono max-w-[140px] truncate text-[var(--text-tertiary)]">
+                                    {branch}
+                                  </span>
+                                )}
+                              </>
                             )}
                             <span className="inline-flex w-3.5 shrink-0 items-center justify-center">
                               {isCurrent && (

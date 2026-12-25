@@ -739,6 +739,8 @@ export interface RepoChangedEvent {
   kind: string
 }
 
+export type RepoErrorKind = 'missing' | 'not-git' | 'other'
+
 export interface RepoStatusSummary {
   path: string
   branch: string | null
@@ -750,6 +752,7 @@ export interface RepoStatusSummary {
   lastCommitAt: number | null
   hasRemote: boolean
   error: string | null
+  errorKind?: RepoErrorKind | null
 }
 
 export type RemoteErrorKind =
@@ -1169,6 +1172,40 @@ export async function repoRemove(id: string): Promise<void> {
     return
   }
   await invoke<void>('repo_remove', { id })
+}
+
+export async function repoRelocate(id: string, path: string): Promise<RepoRecord> {
+  if (!isTauriRuntime()) {
+    const trimmed = path.trim()
+    const repos = readBrowserRepos()
+    const target = repos.find((item) => item.id === id)
+    if (!target || !trimmed) {
+      throw new Error(t('error.actionFailed'))
+    }
+    const duplicate = repos.find((item) => item.id !== id && item.path === trimmed)
+    if (duplicate) {
+      throw new Error(
+        t('repoMissing.duplicatePathError', { name: duplicate.name }),
+      )
+    }
+    const name = trimmed.split(/[\\/]/).filter(Boolean).pop() || trimmed
+    const updated: RepoRecord = {
+      ...target,
+      path: trimmed,
+      name,
+      lastOpenedAt: Date.now(),
+    }
+    writeBrowserRepos(repos.map((item) => (item.id === id ? updated : item)))
+    return updated
+  }
+  return invoke<RepoRecord>('repo_relocate', { id, path })
+}
+
+export async function repoSuggestRelocateDir(path: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  return invoke<string | null>('repo_suggest_relocate_dir', { path })
 }
 
 export async function repoSetPinned(id: string, pinned: boolean): Promise<RepoRecord> {
@@ -3147,7 +3184,10 @@ export async function onRunEvent(
   })
 }
 
-export async function openDirectoryDialog(title?: string): Promise<string | null> {
+export async function openDirectoryDialog(
+  title?: string,
+  defaultPath?: string | null,
+): Promise<string | null> {
   if (!isTauriRuntime()) {
     return null
   }
@@ -3155,6 +3195,7 @@ export async function openDirectoryDialog(title?: string): Promise<string | null
     directory: true,
     multiple: false,
     title: title ?? t('dialog.chooseRepoTitle'),
+    ...(defaultPath ? { defaultPath } : {}),
   })
   return typeof selected === 'string' ? selected : null
 }
@@ -3246,6 +3287,7 @@ export async function copyText(text: string): Promise<void> {
 }
 
 const ERR_TAG_REGEX = /^\[\[MONOGIT_ERR:([a-z-]+)\]\]([\s\S]*)$/
+const REPO_ERR_TAG_REGEX = /^\[\[MONOGIT_REPO_ERR:([a-z-]+)\]\]([\s\S]*)$/
 const COMMIT_ERR_TAG_REGEX = /^\[\[MONOGIT_COMMIT_ERR:([\s\S]+)\]\]$/
 
 function extractRawInvokeMessage(err: unknown): string | null {
@@ -3280,6 +3322,26 @@ export function parseCommitInvokeError(err: unknown): CommitErrorPayload | null 
   }
 }
 
+/** 解析本地仓库路径/有效性结构化错误（missing / not-git / other） */
+export function parseRepoInvokeError(err: unknown): {
+  kind: RepoErrorKind | null
+  message: string
+} {
+  const raw = extractRawInvokeMessage(err)
+  if (!raw) {
+    return { kind: null, message: t('error.actionFailed') }
+  }
+  const match = raw.match(REPO_ERR_TAG_REGEX)
+  if (match) {
+    const tag = match[1]
+    const kind: RepoErrorKind | null =
+      tag === 'missing' || tag === 'not-git' || tag === 'other' ? tag : null
+    const body = match[2].trim() || t('error.actionFailed')
+    return { kind, message: body }
+  }
+  return { kind: null, message: raw }
+}
+
 /** 解析远端调用错误，剥离结构化错误标签前缀并提取错误类型 */
 export function parseRemoteInvokeError(err: unknown): {
   kind: RemoteErrorKind | null
@@ -3292,6 +3354,10 @@ export function parseRemoteInvokeError(err: unknown): {
   const raw = extractRawInvokeMessage(err)
   if (!raw) {
     return { kind: null, message: t('error.actionFailed') }
+  }
+  const repoMatch = raw.match(REPO_ERR_TAG_REGEX)
+  if (repoMatch) {
+    return { kind: null, message: repoMatch[2].trim() || t('error.actionFailed') }
   }
   const match = raw.match(ERR_TAG_REGEX)
   if (match) {
