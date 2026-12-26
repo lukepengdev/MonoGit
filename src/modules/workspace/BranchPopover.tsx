@@ -21,7 +21,14 @@ import {
   Plus,
   Search,
 } from 'lucide-react'
-import { Button, Kbd, Tooltip, useFloatingPopover, type PopoverSide } from '@/components/ui'
+import {
+  Button,
+  Kbd,
+  Tooltip,
+  subscribeDialogOpen,
+  useFloatingPopover,
+  type PopoverSide,
+} from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import type { BranchInfo } from '@/lib/tauri'
@@ -37,6 +44,26 @@ export interface BranchPopoverRenderTriggerContext {
   onToggle: () => void
 }
 
+export interface ActiveBranchMenuInfo {
+  isRemote: boolean
+  name: string
+  triggerEl: HTMLElement | null
+}
+
+function isInsideGitContextMenu(target: Node | null): boolean {
+  let current: Node | null = target
+  while (current) {
+    if (
+      typeof (current as HTMLElement).getAttribute === 'function' &&
+      (current as HTMLElement).getAttribute('data-git-context-menu') === 'true'
+    ) {
+      return true
+    }
+    current = current.parentNode
+  }
+  return false
+}
+
 export interface BranchPopoverProps {
   branchLabel: string
   isDetached?: boolean
@@ -45,6 +72,7 @@ export interface BranchPopoverProps {
   loading: boolean
   mutating: boolean
   preferredSide?: PopoverSide
+  activeBranchMenu?: ActiveBranchMenuInfo | null
   renderTrigger?: (ctx: BranchPopoverRenderTriggerContext) => ReactNode
   onOpenPopover?: () => void
   onRequestSwitchBranch: (branch: BranchInfo) => void
@@ -56,6 +84,7 @@ export interface BranchPopoverProps {
     clientX: number,
     clientY: number,
     triggerEl: HTMLElement | null,
+    onAction?: () => void,
   ) => void
 }
 
@@ -71,6 +100,7 @@ export function BranchPopover({
   loading,
   mutating,
   preferredSide = 'bottom',
+  activeBranchMenu = null,
   renderTrigger,
   onOpenPopover,
   onRequestSwitchBranch,
@@ -87,6 +117,9 @@ export function BranchPopover({
   const triggerRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const ignoreNextOutsideMouseDownRef = useRef(false)
+  const suppressNextMoreClickElRef = useRef<HTMLElement | null>(null)
+  const cleanupSuppressionRef = useRef<(() => void) | null>(null)
   const panelId = useId()
 
   const handleClose = useCallback((restoreFocus: boolean) => {
@@ -94,6 +127,18 @@ export function BranchPopover({
     if (restoreFocus) {
       triggerRef.current?.focus()
     }
+  }, [])
+
+  const handleCloseFromMenuAction = useCallback(() => {
+    setOpen(false)
+  }, [])
+
+  const shouldIgnoreOutsideMouseDown = useCallback((target: Node) => {
+    if (ignoreNextOutsideMouseDownRef.current) {
+      ignoreNextOutsideMouseDownRef.current = false
+      return true
+    }
+    return isInsideGitContextMenu(target)
   }, [])
 
   const position = useFloatingPopover({
@@ -106,7 +151,128 @@ export function BranchPopover({
     sideOffset: 8,
     preferredWidth: 348,
     estimatedHeight: 380,
+    shouldIgnoreOutsideMouseDown,
   })
+
+  const hasOwnedBranchMenu = Boolean(
+    open &&
+      activeBranchMenu &&
+      (!activeBranchMenu.triggerEl || panelRef.current?.contains(activeBranchMenu.triggerEl)),
+  )
+
+  useEffect(() => {
+    if (!open) {
+      ignoreNextOutsideMouseDownRef.current = false
+      cleanupSuppressionRef.current?.()
+      cleanupSuppressionRef.current = null
+    }
+  }, [open])
+
+  useEffect(() => {
+    return () => {
+      cleanupSuppressionRef.current?.()
+      cleanupSuppressionRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    return subscribeDialogOpen(() => {
+      setOpen(false)
+    })
+  }, [open])
+
+  useEffect(() => {
+    if (!hasOwnedBranchMenu) return
+
+    let outsideResetTimer: number | null = null
+
+    const clearOutsideIgnore = () => {
+      if (outsideResetTimer !== null) {
+        window.clearTimeout(outsideResetTimer)
+        outsideResetTimer = null
+      }
+      ignoreNextOutsideMouseDownRef.current = false
+    }
+
+    const handlePointerDownCapture = (event: PointerEvent) => {
+      const target = event.target as Node | null
+      if (!target || isInsideGitContextMenu(target)) return
+
+      const menuTrigger = activeBranchMenu?.triggerEl
+      if (
+        event.button === 0 &&
+        menuTrigger &&
+        typeof menuTrigger.getAttribute === 'function' &&
+        menuTrigger.getAttribute('data-branch-more-button') === 'true' &&
+        menuTrigger.contains(target)
+      ) {
+        cleanupSuppressionRef.current?.()
+        suppressNextMoreClickElRef.current = menuTrigger
+        let releaseTimer: number | null = null
+        const detachListeners = () => {
+          window.removeEventListener('pointerup', scheduleClear, true)
+          window.removeEventListener('pointercancel', scheduleClear, true)
+          window.removeEventListener('blur', clearNow)
+        }
+        const resetSuppression = () => {
+          if (suppressNextMoreClickElRef.current === menuTrigger) {
+            suppressNextMoreClickElRef.current = null
+          }
+          cleanupSuppressionRef.current = null
+        }
+        const clearNow = () => {
+          detachListeners()
+          if (releaseTimer !== null) {
+            window.clearTimeout(releaseTimer)
+            releaseTimer = null
+          }
+          resetSuppression()
+        }
+        const scheduleClear = () => {
+          detachListeners()
+          if (releaseTimer !== null) {
+            window.clearTimeout(releaseTimer)
+          }
+          releaseTimer = window.setTimeout(() => {
+            releaseTimer = null
+            resetSuppression()
+          }, 0)
+        }
+        cleanupSuppressionRef.current = clearNow
+        window.addEventListener('pointerup', scheduleClear, true)
+        window.addEventListener('pointercancel', scheduleClear, true)
+        window.addEventListener('blur', clearNow)
+        return
+      }
+
+      if (
+        event.button === 0 &&
+        !panelRef.current?.contains(target) &&
+        !triggerRef.current?.contains(target)
+      ) {
+        ignoreNextOutsideMouseDownRef.current = true
+        if (outsideResetTimer !== null) {
+          window.clearTimeout(outsideResetTimer)
+        }
+        outsideResetTimer = window.setTimeout(() => {
+          outsideResetTimer = null
+          ignoreNextOutsideMouseDownRef.current = false
+        }, 0)
+      }
+    }
+
+    window.addEventListener('pointerdown', handlePointerDownCapture, true)
+    window.addEventListener('blur', clearOutsideIgnore)
+
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDownCapture, true)
+      window.removeEventListener('blur', clearOutsideIgnore)
+      if (outsideResetTimer !== null) {
+        window.clearTimeout(outsideResetTimer)
+      }
+    }
+  }, [hasOwnedBranchMenu, activeBranchMenu])
 
   useEffect(() => {
     if (!open) return
@@ -319,6 +485,12 @@ export function BranchPopover({
                       branch.worktreePath !== activeWorktreePath,
                   )
                   const activeCurrent = branch.isCurrent && !isDetached
+                  const isMenuTarget = Boolean(
+                    hasOwnedBranchMenu &&
+                      activeBranchMenu &&
+                      activeBranchMenu.isRemote === branch.isRemote &&
+                      activeBranchMenu.name === branch.name,
+                  )
 
                   return (
                     <li
@@ -332,13 +504,18 @@ export function BranchPopover({
                         onContextMenu={(event) => {
                           event.preventDefault()
                           event.stopPropagation()
-                          setOpen(false)
-                          onOpenBranchMenu(branch, event.clientX, event.clientY, triggerRef.current)
+                          onOpenBranchMenu(
+                            branch,
+                            event.clientX,
+                            event.clientY,
+                            event.currentTarget,
+                            handleCloseFromMenuAction,
+                          )
                         }}
                         className={cn(
                           'focus-ring flex h-8 w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 pr-8 text-left cursor-pointer',
                           'transition-[color,background-color] duration-150',
-                          activeCurrent
+                          activeCurrent || isMenuTarget
                             ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
                             : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                         )}
@@ -399,18 +576,36 @@ export function BranchPopover({
                       <Tooltip
                         content={t('branch.moreActionsAria', { name: branch.name })}
                         side="right"
+                        className="absolute right-1 top-1/2 -translate-y-1/2"
                       >
                         <button
                           type="button"
                           disabled={mutating}
+                          data-branch-more-button="true"
+                          aria-haspopup="menu"
+                          aria-expanded={isMenuTarget}
                           onClick={(event) => {
                             event.stopPropagation()
+                            if (suppressNextMoreClickElRef.current === event.currentTarget) {
+                              cleanupSuppressionRef.current?.()
+                              return
+                            }
                             const rect = event.currentTarget.getBoundingClientRect()
-                            setOpen(false)
-                            onOpenBranchMenu(branch, rect.right + 4, rect.bottom + 4, triggerRef.current)
+                            onOpenBranchMenu(
+                              branch,
+                              rect.right + 4,
+                              rect.bottom + 4,
+                              event.currentTarget,
+                              handleCloseFromMenuAction,
+                            )
                           }}
                           aria-label={t('branch.moreActionsAria', { name: branch.name })}
-                          className="focus-ring absolute right-1 inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] opacity-0 transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus-visible:opacity-100 disabled:opacity-40 cursor-pointer"
+                          className={cn(
+                            'focus-ring inline-flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[opacity,color,background-color] duration-150 hover:bg-[var(--surface)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer',
+                            isMenuTarget
+                              ? 'bg-[var(--surface)] text-[var(--text-primary)] opacity-100'
+                              : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
+                          )}
                         >
                           <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.7} />
                         </button>

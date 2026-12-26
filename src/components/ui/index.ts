@@ -6,6 +6,7 @@ export {
   hasOpenDialog,
   isTopMostDialog,
   registerOpenDialog,
+  subscribeDialogOpen,
   type ConfirmDialogProps,
   type DialogProps,
   type DialogSize,

@@ -5665,11 +5665,13 @@ function MonoGitWorkspace() {
       clientX: number,
       clientY: number,
       triggerEl: HTMLElement | null,
+      onAction?: () => void,
     ) => {
       setGitContextMenu({
         kind: 'branch',
         branch,
         ...menuPlacement(clientX, clientY, triggerEl, 268, 340),
+        onAction,
       })
     },
     [],
@@ -7623,6 +7625,18 @@ function MonoGitWorkspace() {
     activeWorktree && (worktrees.length > 1 || !activeWorktree.isMain),
   )
 
+  const activeBranchMenu = useMemo(
+    () =>
+      gitContextMenu?.kind === 'branch'
+        ? {
+            isRemote: gitContextMenu.branch.isRemote,
+            name: gitContextMenu.branch.name,
+            triggerEl: gitContextMenu.triggerEl,
+          }
+        : null,
+    [gitContextMenu],
+  )
+
   const branchSlot = activeRepo ? (
     isActiveRepoUnavailable && activeRepoUnavailable ? (
       <div className="no-drag flex min-w-0 shrink items-center gap-1.5">
@@ -7651,6 +7665,7 @@ function MonoGitWorkspace() {
             branches={branches}
             loading={loadingBranches}
             mutating={mutating}
+            activeBranchMenu={activeBranchMenu}
             onOpenPopover={() => void loadBranches(effectiveRepoPath)}
             onRequestSwitchBranch={handleRequestSwitchBranch}
             onCreateBranch={(name) => handleCreateBranch(name)}
@@ -8516,6 +8531,7 @@ function MonoGitWorkspace() {
           onRequestCheckoutRemote: (branch) =>
             setCreateBranchRequest({ trackingRemoteBranch: branch.name }),
           onOpenBranchMenu: openBranchContextMenu,
+          activeBranchMenu,
           onInspectStash: handleInspectStash,
           onRequestCreateStash: () => setCreateStashRequest({}),
           onOpenStashMenu: openStashContextMenu,

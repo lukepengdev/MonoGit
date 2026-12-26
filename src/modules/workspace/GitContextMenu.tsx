@@ -80,6 +80,7 @@ export type GitContextMenuState =
       left: number
       top: number
       triggerEl: HTMLElement | null
+      onAction?: () => void
     }
   | {
       kind: 'commit'
@@ -479,7 +480,24 @@ export function GitContextMenu({
         <motion.div
           ref={menuRef}
           role="menu"
+          data-git-context-menu="true"
           aria-label={ariaLabel}
+          onClick={(event) => {
+            if (!menu || menu.kind !== 'branch' || !menu.onAction) return
+            let cur: Node | null = event.target as Node | null
+            while (cur && cur !== event.currentTarget) {
+              if (
+                typeof (cur as HTMLElement).getAttribute === 'function' &&
+                (cur as HTMLElement).getAttribute('role') === 'menuitem'
+              ) {
+                if (!(cur as HTMLButtonElement).disabled) {
+                  menu.onAction()
+                }
+                return
+              }
+              cur = cur.parentNode
+            }
+          }}
           initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
           animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
           exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}

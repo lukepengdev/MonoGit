@@ -9,11 +9,23 @@ import { Button } from './button'
 import { Tooltip } from './tooltip'
 
 const openDialogStack: string[] = []
+const dialogOpenListeners = new Set<() => void>()
+
+/** 订阅任意居中弹窗/抽屉打开事件，用于浮层自动避让收起 */
+export function subscribeDialogOpen(listener: () => void): () => void {
+  dialogOpenListeners.add(listener)
+  return () => {
+    dialogOpenListeners.delete(listener)
+  }
+}
 
 /** 注册当前打开的弹窗 ID 至全局栈，返回清理函数 */
 export function registerOpenDialog(id: string): () => void {
   if (!openDialogStack.includes(id)) {
     openDialogStack.push(id)
+    for (const listener of dialogOpenListeners) {
+      listener()
+    }
   }
   return () => {
     const index = openDialogStack.lastIndexOf(id)

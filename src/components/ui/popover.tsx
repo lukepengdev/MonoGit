@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useRef,
   useState,
   type RefObject,
 } from 'react'
@@ -27,6 +28,7 @@ export interface UseFloatingPopoverOptions {
   preferredWidth?: number
   estimatedHeight?: number
   matchAnchorWidth?: boolean
+  shouldIgnoreOutsideMouseDown?: (target: Node) => boolean
 }
 
 function isSamePosition(
@@ -63,8 +65,11 @@ export function useFloatingPopover({
   preferredWidth,
   estimatedHeight = 260,
   matchAnchorWidth = false,
+  shouldIgnoreOutsideMouseDown,
 }: UseFloatingPopoverOptions): PopoverPositionResult | null {
   const [position, setPosition] = useState<PopoverPositionResult | null>(null)
+  const shouldIgnoreOutsideMouseDownRef = useRef(shouldIgnoreOutsideMouseDown)
+  shouldIgnoreOutsideMouseDownRef.current = shouldIgnoreOutsideMouseDown
 
   const updatePosition = useCallback(() => {
     const triggerEl = triggerRef.current
@@ -145,7 +150,11 @@ export function useFloatingPopover({
     const handleMouseDown = (event: MouseEvent) => {
       const target = event.target as Node | null
       if (!target) return
-      if (triggerRef.current?.contains(target) || panelRef.current?.contains(target)) {
+      if (
+        triggerRef.current?.contains(target) ||
+        panelRef.current?.contains(target) ||
+        shouldIgnoreOutsideMouseDownRef.current?.(target)
+      ) {
         return
       }
       onClose(false)

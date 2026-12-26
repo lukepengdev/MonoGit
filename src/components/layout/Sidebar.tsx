@@ -34,7 +34,10 @@ import { appendShortcutHint, useShortcuts, type ShortcutId } from '@/lib/shortcu
 import type { BranchInfo, RemoteInfo, RepoGitConfig, StashEntry, TagInfo } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { formatCompactRemoteTarget } from '@/modules/remote/remote-helpers'
-import { BranchPopover } from '@/modules/workspace/BranchPopover'
+import {
+  BranchPopover,
+  type ActiveBranchMenuInfo,
+} from '@/modules/workspace/BranchPopover'
 import { partitionBranches } from '@/modules/workspace/branch-helpers'
 import { formatRelativeTime } from '@/modules/workspace/commit-graph'
 import {
@@ -83,7 +86,9 @@ export interface SidebarProps {
     clientX: number,
     clientY: number,
     triggerEl: HTMLElement | null,
+    onAction?: () => void,
   ) => void
+  activeBranchMenu?: ActiveBranchMenuInfo | null
   onInspectStash?: (entry: StashEntry) => void
   onRequestCreateStash?: () => void
   onOpenStashMenu?: (
@@ -581,6 +586,7 @@ function SidebarContent({
   onRequestCreateBranch,
   onRequestCheckoutRemote,
   onOpenBranchMenu,
+  activeBranchMenu = null,
   onInspectStash,
   onRequestCreateStash,
   onOpenStashMenu,
@@ -827,6 +833,7 @@ function SidebarContent({
                   loading={loadingBranches}
                   mutating={mutating}
                   preferredSide="right"
+                  activeBranchMenu={activeBranchMenu}
                   onOpenPopover={onOpenBranchPopover}
                   onRequestSwitchBranch={onRequestSwitchBranch}
                   onCreateBranch={onCreateBranchQuick ?? (async () => false)}
