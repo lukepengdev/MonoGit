@@ -12,6 +12,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
   ArrowDown,
   ArrowUp,
+  BarChart3,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -56,11 +57,23 @@ import {
 } from '@/components/layout/repo-sidebar-core'
 import { useSidebarRepoDnd } from '@/components/layout/useSidebarRepoDnd'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
-import type { RepoGroupRecord, RepoRecord, RepoStatusSummary } from '@/lib/tauri'
+import type {
+  OverviewGlobalInsights,
+  RepoGroupRecord,
+  RepoRecord,
+  RepoStatusSummary,
+} from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { formatRelativeTime } from '@/modules/workspace/commit-graph'
 import { OverviewContextMenu, type OverviewContextMenuState } from './OverviewContextMenu'
+import { OverviewInsightsView } from './OverviewInsightsView'
 import { countBatchPushRepos, type BatchPushScope } from './batch-push-helpers'
+import {
+  DEFAULT_AUTHOR_EMAIL_FILTER_PREF,
+  type AuthorEmailFilterPref,
+  type OverviewInsightsTimeRange,
+  type OverviewSubview,
+} from './overview-insights-helpers'
 import {
   OVERVIEW_FILTERS,
   OVERVIEW_VIEW_MODES,
@@ -90,6 +103,19 @@ export interface OverviewViewProps {
   dropHoverGroupId?: string | null
   viewMode?: OverviewViewMode
   onViewModeChange?: (mode: OverviewViewMode) => void
+  subview?: OverviewSubview
+  onSubviewChange?: (subview: OverviewSubview) => void
+  globalInsights?: {
+    data: OverviewGlobalInsights | null
+    loading: boolean
+    error: string | null
+    timeRange: OverviewInsightsTimeRange
+    onTimeRangeChange: (next: OverviewInsightsTimeRange) => void
+    authorFilter: AuthorEmailFilterPref
+    onAuthorFilterChange: (next: AuthorEmailFilterPref) => void
+    onRefresh: () => void
+    onOpenRepoInsights?: (repoId: string) => void
+  }
   onOpenRepo: (id: string) => void
   onAddRepo: (groupId?: string | null) => void
   onCloneRepo: (groupId?: string | null) => void
@@ -182,6 +208,9 @@ export function OverviewView({
   dropHoverGroupId = null,
   viewMode: controlledViewMode,
   onViewModeChange,
+  subview: controlledSubview,
+  onSubviewChange,
+  globalInsights,
   onOpenRepo,
   onAddRepo,
   onCloneRepo,
@@ -214,12 +243,25 @@ export function OverviewView({
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<OverviewFilter>('all')
   const [localViewMode, setLocalViewMode] = useState<OverviewViewMode>('large')
+  const [localSubview, setLocalSubview] = useState<OverviewSubview>('repos')
   const activeViewMode = controlledViewMode ?? localViewMode
+  const activeSubview = controlledSubview ?? localSubview
   const handleViewModeChange = (next: OverviewViewMode) => {
     if (onViewModeChange) {
       onViewModeChange(next)
     } else {
       setLocalViewMode(next)
+    }
+  }
+  const handleSubviewChange = (next: OverviewSubview) => {
+    if (next === 'insights') {
+      setContextMenu(null)
+      setAddMenuOpen(false)
+    }
+    if (onSubviewChange) {
+      onSubviewChange(next)
+    } else {
+      setLocalSubview(next)
     }
   }
   const { detected, editorPref, terminalPref } = useExternalTools()
@@ -300,11 +342,11 @@ export function OverviewView({
   }, [filter, query, repos, summaries])
 
   useEffect(() => {
-    if (focusSearchToken <= 0) return
+    if (focusSearchToken <= 0 || activeSubview !== 'repos') return
     const input = searchRef.current
     input?.focus()
     input?.select()
-  }, [focusSearchToken])
+  }, [activeSubview, focusSearchToken])
 
   // 仓库或分组数据刷新后同步右键菜单目标，目标被删除时关闭菜单
   useEffect(() => {
@@ -1034,10 +1076,73 @@ export function OverviewView({
     return <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg)]" />
   }
 
+  const subviewSwitcher = (
+    <div
+      role="group"
+      aria-label={t('overview.subviewAria')}
+      className="inline-flex h-9 items-center gap-0.5 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-[3px]"
+    >
+      {(
+        [
+          {
+            key: 'repos' as const,
+            label: t('overview.subview.repos'),
+            icon: Folders,
+          },
+          {
+            key: 'insights' as const,
+            label: t('overview.subview.insights'),
+            icon: BarChart3,
+          },
+        ] as const
+      ).map(({ key, label, icon: Icon }) => {
+        const active = activeSubview === key
+        return (
+          <button
+            key={key}
+            type="button"
+            data-overview-subview={key}
+            aria-pressed={active}
+            onClick={() => handleSubviewChange(key)}
+            className={cn(
+              'focus-ring inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 cursor-pointer',
+              'transition-[color,background-color,border-color] duration-150',
+              active
+                ? 'type-compact-medium border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                : 'type-compact border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+            )}
+          >
+            <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+            <span>{label}</span>
+          </button>
+        )
+      })}
+    </div>
+  )
+
+  if (activeSubview === 'insights') {
+    return (
+      <OverviewInsightsView
+        repos={repos}
+        data={globalInsights?.data ?? null}
+        loading={globalInsights?.loading ?? false}
+        error={globalInsights?.error ?? null}
+        timeRange={globalInsights?.timeRange ?? '52w'}
+        onTimeRangeChange={globalInsights?.onTimeRangeChange ?? (() => {})}
+        authorFilter={globalInsights?.authorFilter ?? DEFAULT_AUTHOR_EMAIL_FILTER_PREF}
+        onAuthorFilterChange={globalInsights?.onAuthorFilterChange ?? (() => {})}
+        onRefresh={globalInsights?.onRefresh ?? (() => {})}
+        onOpenRepoInsights={globalInsights?.onOpenRepoInsights}
+        leadingToolbarSlot={subviewSwitcher}
+      />
+    )
+  }
+
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg)]">
-      {/* 工具栏：搜索 + 状态筛选 + 视图切换 + 批量操作 */}
+      {/* 工具栏：子视图切换 + 搜索 + 状态筛选 + 视图切换 + 批量操作 */}
       <div className="flex shrink-0 flex-wrap items-center gap-2.5 px-6 pb-4 pt-5">
+        {subviewSwitcher}
         <label className="flex h-9 w-full items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3 text-[var(--text-tertiary)] transition-[border-color] duration-150 focus-within:border-[var(--border-hover)] sm:w-[220px] lg:w-[260px]">
           <Search aria-hidden="true" className="h-4 w-4 shrink-0" strokeWidth={1.65} />
           <input

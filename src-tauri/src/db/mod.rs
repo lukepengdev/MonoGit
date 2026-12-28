@@ -83,6 +83,19 @@ CREATE INDEX idx_repo_groups_order ON repo_groups(sort_order ASC, created_at ASC
 CREATE INDEX idx_repositories_group_order ON repositories(group_id, sort_order ASC);
 "#;
 
+const MIGRATION_003_REPO_STATS_CACHE: &str = r#"
+CREATE TABLE repo_stats_cache (
+    cache_key TEXT PRIMARY KEY NOT NULL,
+    repo_path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_repo_stats_cache_repo ON repo_stats_cache(repo_path, kind);
+"#;
+
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "001_initial_schema", MIGRATION_001_INITIAL),
     (
@@ -90,6 +103,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "002_repo_groups_and_order",
         MIGRATION_002_REPO_GROUPS_AND_ORDER,
     ),
+    (3, "003_repo_stats_cache", MIGRATION_003_REPO_STATS_CACHE),
 ];
 
 #[derive(Debug)]
@@ -501,8 +515,23 @@ impl Database {
     }
 
     pub fn repo_remove(&self, id: &str) -> Result<(), DbError> {
-        let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM repositories WHERE id = ?1", params![id])?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let removed_path: Option<String> = tx
+            .query_row(
+                "SELECT path FROM repositories WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.execute("DELETE FROM repositories WHERE id = ?1", params![id])?;
+        if let Some(path) = removed_path {
+            tx.execute(
+                "DELETE FROM repo_stats_cache WHERE repo_path = ?1",
+                params![path],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -589,6 +618,13 @@ impl Database {
                 id
             ],
         )?;
+
+        if current.path != trimmed_path {
+            conn.execute(
+                "DELETE FROM repo_stats_cache WHERE repo_path = ?1",
+                params![current.path],
+            )?;
+        }
 
         let updated = conn.query_row(
             "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
@@ -1018,6 +1054,65 @@ impl Database {
             skipped_existing_count,
         })
     }
+
+    pub fn stats_cache_get(
+        &self,
+        cache_key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<String>, DbError> {
+        let conn = self.lock_conn()?;
+        let payload = conn
+            .query_row(
+                "SELECT payload_json FROM repo_stats_cache WHERE cache_key = ?1 AND fingerprint = ?2",
+                params![cache_key, fingerprint],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload)
+    }
+
+    pub fn stats_cache_set(
+        &self,
+        cache_key: &str,
+        repo_path: &str,
+        kind: &str,
+        fingerprint: &str,
+        payload_json: &str,
+    ) -> Result<(), DbError> {
+        if cache_key.trim().is_empty() || repo_path.trim().is_empty() || kind.trim().is_empty() {
+            return Err(DbError::InvalidInput(
+                pick(
+                    self.locale(),
+                    "统计缓存键或仓库路径不能为空",
+                    "Stats cache key or repository path cannot be empty",
+                )
+                .to_string(),
+            ));
+        }
+        let conn = self.lock_conn()?;
+        let now = now_unix_millis();
+        conn.execute(
+            "INSERT INTO repo_stats_cache (cache_key, repo_path, kind, fingerprint, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                 repo_path = excluded.repo_path,
+                 kind = excluded.kind,
+                 fingerprint = excluded.fingerprint,
+                 payload_json = excluded.payload_json,
+                 updated_at = excluded.updated_at",
+            params![cache_key, repo_path, kind, fingerprint, payload_json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn stats_cache_delete_repo(&self, repo_path: &str) -> Result<(), DbError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM repo_stats_cache WHERE repo_path = ?1",
+            params![repo_path],
+        )?;
+        Ok(())
+    }
 }
 
 fn ensure_group_exists(conn: &Connection, locale: AppLocale, id: &str) -> Result<(), DbError> {
@@ -1140,7 +1235,13 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
 
-        for expected in ["schema_migrations", "app_kv", "repositories", "repo_groups"] {
+        for expected in [
+            "schema_migrations",
+            "app_kv",
+            "repositories",
+            "repo_groups",
+            "repo_stats_cache",
+        ] {
             assert!(
                 tables.contains(&expected.to_string()),
                 "missing table {expected}, got {tables:?}"
@@ -1160,6 +1261,7 @@ mod tests {
             "idx_repositories_order",
             "idx_repo_groups_order",
             "idx_repositories_group_order",
+            "idx_repo_stats_cache_repo",
         ] {
             assert!(
                 indexes.contains(&expected_idx.to_string()),
@@ -1172,7 +1274,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(applied_version, 2);
+        assert_eq!(applied_version, 3);
     }
 
     #[test]
@@ -1521,5 +1623,57 @@ mod tests {
         assert!(db
             .repo_relocate("nonexistent-id", "/repos/gamma", "gamma", "main")
             .is_err());
+    }
+
+    #[test]
+    fn stats_cache_hits_invalidates_overwrites_and_cleans_up_on_repo_remove() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("cache.sqlite");
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            let repo_a = db.repo_upsert("/repos/alpha", "alpha", "main").unwrap();
+            let repo_b = db.repo_upsert("/repos/beta", "beta", "main").unwrap();
+
+            db.stats_cache_set("code:alpha", &repo_a.path, "code_stats", "fp1", "{\"sloc\":10}")
+                .unwrap();
+            db.stats_cache_set("heat:alpha", &repo_a.path, "activity_heatmap", "fp1", "{\"totalCommits\":1}")
+                .unwrap();
+            db.stats_cache_set("code:beta", &repo_b.path, "code_stats", "fp2", "{\"sloc\":20}")
+                .unwrap();
+
+            // 指纹匹配命中，指纹变化未命中
+            assert_eq!(
+                db.stats_cache_get("code:alpha", "fp1").unwrap().as_deref(),
+                Some("{\"sloc\":10}")
+            );
+            assert_eq!(db.stats_cache_get("code:alpha", "fp-stale").unwrap(), None);
+
+            // 同 cache_key UPSERT 覆盖旧指纹与负载
+            db.stats_cache_set("code:alpha", &repo_a.path, "code_stats", "fp1-next", "{\"sloc\":15}")
+                .unwrap();
+            assert_eq!(db.stats_cache_get("code:alpha", "fp1").unwrap(), None);
+            assert_eq!(
+                db.stats_cache_get("code:alpha", "fp1-next").unwrap().as_deref(),
+                Some("{\"sloc\":15}")
+            );
+
+            // 删除 alpha 书签时连带清理 alpha 的全部缓存，不影响 beta
+            db.repo_remove(&repo_a.id).unwrap();
+            assert_eq!(db.stats_cache_get("code:alpha", "fp1-next").unwrap(), None);
+            assert_eq!(db.stats_cache_get("heat:alpha", "fp1").unwrap(), None);
+            assert_eq!(
+                db.stats_cache_get("code:beta", "fp2").unwrap().as_deref(),
+                Some("{\"sloc\":20}")
+            );
+
+            // 显式清理 beta 缓存
+            db.stats_cache_delete_repo(&repo_b.path).unwrap();
+            assert_eq!(db.stats_cache_get("code:beta", "fp2").unwrap(), None);
+        }
+
+        // 重开数据库确认迁移幂等
+        let reopened = Database::open(&db_path).unwrap();
+        assert_eq!(reopened.repo_list().unwrap().len(), 1);
     }
 }

@@ -3,20 +3,27 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::db::now_unix_millis;
-use super::log::{decode_git_path, parse_date_ymd};
+use crate::db::{now_unix_millis, Database};
+use crate::i18n::pick;
+use super::log::{decode_git_path, parse_date_ymd, validate_date_ymd};
 use super::{is_unborn_or_missing_head_error, GitService, GIT_IO_TIMEOUT, GIT_PROBE_TIMEOUT};
 
 const MAX_STATS_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 8192;
 const LARGEST_FILES_LIMIT: usize = 30;
 const MAX_HEATMAP_DAYS: u32 = 3650;
+const OVERVIEW_CONCURRENCY_LIMIT: usize = 4;
+const CACHE_KIND_CODE_STATS: &str = "code_stats";
+const CACHE_KIND_ACTIVITY_HEATMAP: &str = "activity_heatmap";
+const CACHE_KIND_OVERVIEW_COMMITS: &str = "overview_commits";
 
 const LOCK_FILES: &[&str] = &[
     "package-lock.json",
@@ -57,14 +64,14 @@ const BINARY_EXTENSIONS: &[&str] = &[
     "nib", "car", "assets", "sketch", "fig", "ai", "eps",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LanguageCategory {
     Code,
     ConfigDocs,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanguageStat {
     pub key: String,
@@ -77,7 +84,7 @@ pub struct LanguageStat {
     pub total_lines: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LargestFileStat {
     pub path: String,
@@ -90,7 +97,7 @@ pub struct LargestFileStat {
     pub total_lines: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoCodeStats {
     pub head_short_hash: Option<String>,
@@ -106,7 +113,7 @@ pub struct RepoCodeStats {
     pub recent_30d_deleted: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeatmapDayBucket {
     pub date: String,
@@ -115,7 +122,7 @@ pub struct HeatmapDayBucket {
     pub deletions: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoActivityHeatmap {
     pub head_short_hash: Option<String>,
@@ -129,6 +136,68 @@ pub struct RepoActivityHeatmap {
     pub days: Vec<HeatmapDayBucket>,
     pub hourly_counts: Vec<u32>,
     pub detected_emails: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalAuthorEmailStat {
+    pub email: String,
+    pub commits: u32,
+    pub is_configured: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoOverviewStatRow {
+    pub repo_path: String,
+    pub primary_language_key: Option<String>,
+    pub primary_language_name: Option<String>,
+    pub secondary_language_name: Option<String>,
+    pub sloc: u64,
+    pub total_files: u32,
+    #[serde(rename = "recent30dAdded")]
+    pub recent_30d_added: u64,
+    #[serde(rename = "recent30dDeleted")]
+    pub recent_30d_deleted: u64,
+    #[serde(rename = "recent30dNet")]
+    pub recent_30d_net: i64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverviewGlobalInsights {
+    pub scanned_at: i64,
+    pub elapsed_ms: u64,
+    pub cache_hits: u32,
+    pub repo_count: u32,
+    pub total_commits: u32,
+    pub current_streak_days: u32,
+    pub longest_streak_days: u32,
+    pub today_commits: u32,
+    pub total_sloc: u64,
+    pub total_files: u32,
+    #[serde(rename = "recent30dAdded")]
+    pub recent_30d_added: u64,
+    #[serde(rename = "recent30dDeleted")]
+    pub recent_30d_deleted: u64,
+    pub days: Vec<HeatmapDayBucket>,
+    pub hourly_counts: Vec<u32>,
+    pub author_emails: Vec<GlobalAuthorEmailStat>,
+    pub repos: Vec<RepoOverviewStatRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalDayCommitItem {
+    pub repo_path: String,
+    pub hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub author_email: String,
+    pub time_hm: String,
+    pub additions: u64,
+    pub deletions: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1073,12 +1142,7 @@ fn parse_heatmap_log(
         let Some(ref date_key) = active_date else {
             continue;
         };
-        let mut cols = trimmed.splitn(3, '\t');
-        let (Some(add_s), Some(del_s), Some(_path_s)) = (cols.next(), cols.next(), cols.next())
-        else {
-            continue;
-        };
-        let (Ok(add), Ok(del)) = (add_s.trim().parse::<u64>(), del_s.trim().parse::<u64>()) else {
+        let Some((add, del)) = parse_numstat_line_counts(trimmed) else {
             continue;
         };
         if let Some(bucket) = days.get_mut(date_key) {
@@ -1092,6 +1156,16 @@ fn parse_heatmap_log(
         days,
         hourly_counts,
     }
+}
+
+fn parse_numstat_line_counts(line: &str) -> Option<(u64, u64)> {
+    let mut cols = line.splitn(3, '\t');
+    let (Some(add_s), Some(del_s), Some(_path_s)) = (cols.next(), cols.next(), cols.next()) else {
+        return None;
+    };
+    let add = add_s.trim().parse::<u64>().ok()?;
+    let del = del_s.trim().parse::<u64>().ok()?;
+    Some((add, del))
 }
 
 fn extract_emails_from_config_z(bytes: &[u8], seen_lower: &mut HashSet<String>, out: &mut Vec<String>) {
@@ -1258,7 +1332,304 @@ fn collect_code_stats_sync(repo_path: &Path, paths: Vec<String>) -> (u32, Vec<La
     (excluded_count, languages, all_files)
 }
 
+/// 确定性 128 位指纹哈希（跨进程稳定，用于 SQLite 缓存指纹比对）。
+fn deterministic_fingerprint_hex(parts: &[&[u8]]) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0xaf63bd4c8601b7df;
+    for part in parts {
+        for &b in *part {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_mul(0x9e3779b97f4a7c15) ^ (b as u64).wrapping_add(1);
+        }
+        h1 ^= 0xff;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x9e3779b97f4a7c15) ^ 0xff;
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+/// 解析 `git status --porcelain=v1 -z` 并采集工作区脏文件的 `(len, mtime)` 摘要。
+fn collect_porcelain_dirty_fingerprint(repo_path: &Path, status_bytes: &[u8]) -> String {
+    if status_bytes.is_empty() {
+        return "clean".to_string();
+    }
+    let parts: Vec<&[u8]> = status_bytes.split(|&b| b == 0).collect();
+    let mut entries: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < parts.len() {
+        let raw = parts[i];
+        i += 1;
+        if raw.len() < 4 {
+            continue;
+        }
+        let status_xy = String::from_utf8_lossy(&raw[..2]);
+        let rel_path = String::from_utf8_lossy(&raw[3..]);
+        let meta_sig = match std::fs::symlink_metadata(repo_path.join(rel_path.as_ref())) {
+            Ok(meta) => {
+                let len = meta.len();
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                format!("{len}:{mtime}")
+            }
+            Err(_) => "missing".to_string(),
+        };
+        entries.push(format!("{status_xy}:{rel_path}:{meta_sig}"));
+
+        if (matches!(raw[0], b'R' | b'C') || matches!(raw[1], b'R' | b'C')) && i < parts.len() {
+            i += 1;
+        }
+    }
+    entries.sort_unstable();
+    let joined = entries.join("\n");
+    deterministic_fingerprint_hex(&[joined.as_bytes()])
+}
+
+fn parse_iso8601_date_hm(iso: &str) -> Option<(String, u8, String)> {
+    let trimmed = iso.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 16 || !bytes[..16].is_ascii() {
+        return None;
+    }
+    let date_part = &trimmed[..10];
+    parse_date_ymd(date_part)?;
+    if (bytes[10] != b'T' && bytes[10] != b't') || bytes[13] != b':' {
+        return None;
+    }
+    if !bytes[11].is_ascii_digit()
+        || !bytes[12].is_ascii_digit()
+        || !bytes[14].is_ascii_digit()
+        || !bytes[15].is_ascii_digit()
+    {
+        return None;
+    }
+    let hour: u8 = trimmed[11..13].parse().ok()?;
+    let minute: u8 = trimmed[14..16].parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some((date_part.to_string(), hour, trimmed[11..16].to_string()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedOverviewCommit {
+    hash: String,
+    date_ymd: String,
+    hour: u8,
+    author_email: String,
+    additions: u64,
+    deletions: u64,
+}
+
+fn parse_overview_commits_log(raw: &str, year_filter: Option<u32>) -> Vec<CachedOverviewCommit> {
+    let year_prefix = year_filter.map(|y| format!("{y:04}-"));
+    let mut commits: Vec<CachedOverviewCommit> = Vec::new();
+    let mut seen_hashes: HashSet<String> = HashSet::new();
+    let mut active_idx: Option<usize> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(rest) = trimmed.strip_prefix("---COMMIT\x1f") {
+            active_idx = None;
+            let mut parts = rest.splitn(3, '\x1f');
+            let (Some(hash), Some(iso), Some(email)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let hash = hash.trim();
+            if hash.is_empty() || !seen_hashes.insert(hash.to_string()) {
+                continue;
+            }
+            let Some((date_ymd, hour, _)) = parse_iso8601_date_hm(iso) else {
+                continue;
+            };
+            if let Some(ref prefix) = year_prefix {
+                if !date_ymd.starts_with(prefix) {
+                    continue;
+                }
+            }
+            commits.push(CachedOverviewCommit {
+                hash: hash.to_string(),
+                date_ymd,
+                hour,
+                author_email: email.trim().to_string(),
+                additions: 0,
+                deletions: 0,
+            });
+            active_idx = Some(commits.len() - 1);
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(idx) = active_idx else {
+            continue;
+        };
+        let Some((add, del)) = parse_numstat_line_counts(trimmed) else {
+            continue;
+        };
+        commits[idx].additions = commits[idx].additions.saturating_add(add);
+        commits[idx].deletions = commits[idx].deletions.saturating_add(del);
+    }
+
+    commits
+}
+
+#[derive(Debug, Clone)]
+struct ParsedDayCommit {
+    repo_path: String,
+    hash: String,
+    short_hash: String,
+    subject: String,
+    author_email: String,
+    time_hm: String,
+    authored_ts: i64,
+    additions: u64,
+    deletions: u64,
+}
+
+fn parse_day_commits_log(repo_path: &str, raw: &str, target_date: &str) -> Vec<ParsedDayCommit> {
+    let mut commits: Vec<ParsedDayCommit> = Vec::new();
+    let mut seen_hashes: HashSet<String> = HashSet::new();
+    let mut active_idx: Option<usize> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(rest) = trimmed.strip_prefix("---COMMIT\x1f") {
+            active_idx = None;
+            let mut parts = rest.splitn(6, '\x1f');
+            let (
+                Some(hash),
+                Some(short_hash),
+                Some(iso),
+                Some(email),
+                Some(ts_raw),
+                Some(subject),
+            ) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            )
+            else {
+                continue;
+            };
+            let hash = hash.trim();
+            if hash.is_empty() || !seen_hashes.insert(hash.to_string()) {
+                continue;
+            }
+            let Some((date_ymd, _, time_hm)) = parse_iso8601_date_hm(iso) else {
+                continue;
+            };
+            if date_ymd != target_date {
+                continue;
+            }
+            let authored_ts = ts_raw.trim().parse::<i64>().unwrap_or(0);
+            commits.push(ParsedDayCommit {
+                repo_path: repo_path.to_string(),
+                hash: hash.to_string(),
+                short_hash: short_hash.trim().to_string(),
+                subject: subject.trim().to_string(),
+                author_email: email.trim().to_string(),
+                time_hm,
+                authored_ts,
+                additions: 0,
+                deletions: 0,
+            });
+            active_idx = Some(commits.len() - 1);
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(idx) = active_idx else {
+            continue;
+        };
+        let Some((add, del)) = parse_numstat_line_counts(trimmed) else {
+            continue;
+        };
+        commits[idx].additions = commits[idx].additions.saturating_add(add);
+        commits[idx].deletions = commits[idx].deletions.saturating_add(del);
+    }
+
+    commits
+}
+
+struct OverviewCommitsQuery<'a> {
+    days_window: u32,
+    year: Option<u32>,
+    with_merges: bool,
+    today_ymd: &'a str,
+    force_refresh: bool,
+}
+
+fn build_repo_overview_row(repo_path: &str, stats: &RepoCodeStats) -> RepoOverviewStatRow {
+    let code_langs: Vec<&LanguageStat> = stats
+        .languages
+        .iter()
+        .filter(|l| l.category == LanguageCategory::Code)
+        .collect();
+    let active_langs: Vec<&LanguageStat> = if code_langs.is_empty() {
+        stats.languages.iter().collect()
+    } else {
+        code_langs
+    };
+    let primary = active_langs.first().copied();
+    let secondary = active_langs.get(1).copied();
+    let sloc: u64 = active_langs.iter().map(|l| l.sloc).sum();
+    let total_files: u32 = active_langs.iter().map(|l| l.files).sum();
+    let recent_30d_net =
+        (stats.recent_30d_added as i64).saturating_sub(stats.recent_30d_deleted as i64);
+
+    RepoOverviewStatRow {
+        repo_path: repo_path.to_string(),
+        primary_language_key: primary.map(|l| l.key.clone()),
+        primary_language_name: primary.map(|l| l.name.clone()),
+        secondary_language_name: secondary.map(|l| l.name.clone()),
+        sloc,
+        total_files,
+        recent_30d_added: stats.recent_30d_added,
+        recent_30d_deleted: stats.recent_30d_deleted,
+        recent_30d_net,
+        error: None,
+    }
+}
+
+fn normalize_email_filter(author_emails: Option<&[String]>) -> Option<HashSet<String>> {
+    author_emails.map(|list| {
+        list.iter()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect()
+    })
+}
+
 impl GitService {
+    async fn resolve_head_full_oid(&self, repo_path: &Path) -> String {
+        match self
+            .run_git_raw_no_locks(Some(repo_path), &["rev-parse", "HEAD"], GIT_PROBE_TIMEOUT)
+            .await
+        {
+            Ok(bytes) => {
+                let trimmed = String::from_utf8_lossy(&bytes).trim().to_string();
+                if trimmed.is_empty() {
+                    "unborn".to_string()
+                } else {
+                    trimmed
+                }
+            }
+            Err(_) => "unborn".to_string(),
+        }
+    }
+
     async fn resolve_head_short_hash(&self, repo_path: &Path) -> Option<String> {
         let bytes = self
             .run_git_raw_no_locks(
@@ -1272,23 +1643,112 @@ impl GitService {
         (!trimmed.is_empty()).then_some(trimmed)
     }
 
-    /// 扫描当前工作区代码体量统计（语言分布、SLOC/注释/空行、Top 30 大文件与近 30 天增删行）。
+    async fn collect_repo_config_emails(&self, repo_path: &Path) -> Vec<String> {
+        let (local_res, effective_res) = tokio::join!(
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["config", "--local", "--list", "-z"],
+                GIT_PROBE_TIMEOUT,
+            ),
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["config", "--list", "-z"],
+                GIT_PROBE_TIMEOUT,
+            ),
+        );
+        let mut seen = HashSet::new();
+        let mut emails = Vec::new();
+        for bytes in [local_res, effective_res].into_iter().flatten() {
+            extract_emails_from_config_z(&bytes, &mut seen, &mut emails);
+        }
+        emails
+    }
+
+    async fn collect_global_config_emails(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut emails = Vec::new();
+        if let Ok(bytes) = self
+            .run_git_raw_no_locks(
+                None,
+                &["config", "--global", "--list", "-z"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+        {
+            extract_emails_from_config_z(&bytes, &mut seen, &mut emails);
+        }
+        emails
+    }
+
+    /// 扫描当前工作区代码体量统计（无缓存版本，主要供内部及无 DB 单测调用）。
     pub async fn repo_code_stats(
         &self,
         repo_path: &Path,
         include_untracked: Option<bool>,
-        _force_refresh: Option<bool>,
+        force_refresh: Option<bool>,
+    ) -> Result<RepoCodeStats, String> {
+        self.repo_code_stats_with_cache(repo_path, include_untracked, force_refresh, None)
+            .await
+    }
+
+    /// 扫描当前工作区代码体量统计（接入 SQLite 轻量指纹缓存：干净仓秒命中，脏文件变更自动失效）。
+    pub async fn repo_code_stats_with_cache(
+        &self,
+        repo_path: &Path,
+        include_untracked: Option<bool>,
+        force_refresh: Option<bool>,
+        db: Option<&Database>,
     ) -> Result<RepoCodeStats, String> {
         self.ensure_repo_root(repo_path)?;
         let started = Instant::now();
         let scanned_at = now_unix_millis();
         let with_untracked = include_untracked.unwrap_or(true);
+        let force = force_refresh.unwrap_or(false);
+        let repo_key = repo_path.to_string_lossy().into_owned();
+        let cache_key = format!("code_stats:{repo_key}:untracked={with_untracked}");
 
-        let tracked_fut = self.run_git_raw_no_locks(
-            Some(repo_path),
-            &["ls-files", "-z"],
-            GIT_IO_TIMEOUT,
-        );
+        let status_args: &[&str] = if with_untracked {
+            &["status", "--porcelain=v1", "-z", "-uall"]
+        } else {
+            &["status", "--porcelain=v1", "-z", "-uno"]
+        };
+
+        let fingerprint = if db.is_some() {
+            let (head_oid, status_res, today_ymd) = tokio::join!(
+                self.resolve_head_full_oid(repo_path),
+                self.run_git_raw_no_locks(Some(repo_path), status_args, GIT_IO_TIMEOUT),
+                resolve_local_today_ymd(),
+            );
+            let status_bytes = status_res.unwrap_or_default();
+            let repo_owned = repo_path.to_path_buf();
+            let dirty_sig = tokio::task::spawn_blocking(move || {
+                collect_porcelain_dirty_fingerprint(&repo_owned, &status_bytes)
+            })
+            .await
+            .unwrap_or_else(|_| "err".to_string());
+            Some(deterministic_fingerprint_hex(&[
+                head_oid.as_bytes(),
+                today_ymd.as_bytes(),
+                dirty_sig.as_bytes(),
+            ]))
+        } else {
+            None
+        };
+
+        if !force {
+            if let (Some(database), Some(fp)) = (db, fingerprint.as_deref()) {
+                if let Ok(Some(payload_json)) = database.stats_cache_get(&cache_key, fp) {
+                    if let Ok(mut cached) = serde_json::from_str::<RepoCodeStats>(&payload_json) {
+                        cached.from_cache = true;
+                        cached.elapsed_ms = started.elapsed().as_millis() as u64;
+                        return Ok(cached);
+                    }
+                }
+            }
+        }
+
+        let tracked_fut =
+            self.run_git_raw_no_locks(Some(repo_path), &["ls-files", "-z"], GIT_IO_TIMEOUT);
         let untracked_fut = async {
             if with_untracked {
                 self.run_git_raw_no_locks(
@@ -1347,7 +1807,7 @@ impl GitService {
                 .await
                 .map_err(|err| format!("Failed to scan repository code stats: {err}"))?;
 
-        Ok(RepoCodeStats {
+        let result = RepoCodeStats {
             head_short_hash,
             scanned_at,
             from_cache: false,
@@ -1357,61 +1817,98 @@ impl GitService {
             largest_files,
             recent_30d_added,
             recent_30d_deleted,
-        })
+        };
+
+        if let (Some(database), Some(fp)) = (db, fingerprint.as_deref()) {
+            if let Ok(payload_json) = serde_json::to_string(&result) {
+                let _ = database.stats_cache_set(
+                    &cache_key,
+                    &repo_key,
+                    CACHE_KIND_CODE_STATS,
+                    fp,
+                    &payload_json,
+                );
+            }
+        }
+
+        Ok(result)
     }
 
-    /// 扫描单仓库提交活跃热力图（按 commit hash 去重、支持作者邮箱过滤、Streak 与 24h 分布）。
+    /// 扫描单仓库提交活跃热力图（无缓存版本）。
     pub async fn repo_activity_heatmap(
         &self,
         repo_path: &Path,
         days: Option<u32>,
         include_merges: Option<bool>,
         author_emails: Option<Vec<String>>,
-        _force_refresh: Option<bool>,
+        force_refresh: Option<bool>,
+    ) -> Result<RepoActivityHeatmap, String> {
+        self.repo_activity_heatmap_with_cache(
+            repo_path,
+            days,
+            include_merges,
+            author_emails,
+            force_refresh,
+            None,
+        )
+        .await
+    }
+
+    /// 扫描单仓库提交活跃热力图（接入 SQLite 指纹缓存）。
+    pub async fn repo_activity_heatmap_with_cache(
+        &self,
+        repo_path: &Path,
+        days: Option<u32>,
+        include_merges: Option<bool>,
+        author_emails: Option<Vec<String>>,
+        force_refresh: Option<bool>,
+        db: Option<&Database>,
     ) -> Result<RepoActivityHeatmap, String> {
         self.ensure_repo_root(repo_path)?;
         let started = Instant::now();
         let scanned_at = now_unix_millis();
 
         let days_window = days.unwrap_or(365).clamp(1, MAX_HEATMAP_DAYS);
-        let since_arg = format!("--since={days_window} days ago");
         let with_merges = include_merges.unwrap_or(true);
+        let force = force_refresh.unwrap_or(false);
 
-        let mut log_args = vec!["log", since_arg.as_str()];
-        if !with_merges {
-            log_args.push("--no-merges");
-        }
-        log_args.push("--format=---COMMIT%x1f%H%x1f%aI%x1f%ae");
-        log_args.push("--numstat");
+        let mut normalized_filter: Vec<String> = author_emails
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        normalized_filter.sort_unstable();
+        normalized_filter.dedup();
+        let email_key = if normalized_filter.is_empty() {
+            "*".to_string()
+        } else {
+            normalized_filter.join(",")
+        };
+        let repo_key = repo_path.to_string_lossy().into_owned();
+        let cache_key =
+            format!("heatmap:{repo_key}:days={days_window}:merges={with_merges}:emails={email_key}");
 
-        let log_fut = self.run_git_raw_no_locks(Some(repo_path), &log_args, GIT_IO_TIMEOUT);
-        let local_cfg_fut = self.run_git_raw_no_locks(
-            Some(repo_path),
-            &["config", "--local", "--list", "-z"],
-            GIT_PROBE_TIMEOUT,
+        let (head_oid, local_cfg_res, global_cfg_res, effective_cfg_res, today_ymd) = tokio::join!(
+            self.resolve_head_full_oid(repo_path),
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["config", "--local", "--list", "-z"],
+                GIT_PROBE_TIMEOUT,
+            ),
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["config", "--global", "--list", "-z"],
+                GIT_PROBE_TIMEOUT,
+            ),
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["config", "--list", "-z"],
+                GIT_PROBE_TIMEOUT,
+            ),
+            resolve_local_today_ymd(),
         );
-        let global_cfg_fut = self.run_git_raw_no_locks(
-            Some(repo_path),
-            &["config", "--global", "--list", "-z"],
-            GIT_PROBE_TIMEOUT,
-        );
-        let effective_cfg_fut = self.run_git_raw_no_locks(
-            Some(repo_path),
-            &["config", "--list", "-z"],
-            GIT_PROBE_TIMEOUT,
-        );
-        let head_fut = self.resolve_head_short_hash(repo_path);
-        let today_fut = resolve_local_today_ymd();
-
-        let (log_res, local_cfg_res, global_cfg_res, effective_cfg_res, head_short_hash, today_ymd) =
-            tokio::join!(
-                log_fut,
-                local_cfg_fut,
-                global_cfg_fut,
-                effective_cfg_fut,
-                head_fut,
-                today_fut,
-            );
 
         let mut seen_emails = HashSet::new();
         let mut detected_emails = Vec::new();
@@ -1422,49 +1919,614 @@ impl GitService {
             extract_emails_from_config_z(&bytes, &mut seen_emails, &mut detected_emails);
         }
 
-        let log_bytes = match log_res {
-            Ok(bytes) => bytes,
-            Err(err) if is_unborn_or_missing_head_error(&err) => {
-                return Ok(RepoActivityHeatmap {
+        let detected_joined = detected_emails.join(",");
+        let fingerprint = deterministic_fingerprint_hex(&[
+            head_oid.as_bytes(),
+            today_ymd.as_bytes(),
+            detected_joined.as_bytes(),
+        ]);
+
+        if !force {
+            if let Some(database) = db {
+                if let Ok(Some(payload_json)) = database.stats_cache_get(&cache_key, &fingerprint) {
+                    if let Ok(mut cached) =
+                        serde_json::from_str::<RepoActivityHeatmap>(&payload_json)
+                    {
+                        cached.from_cache = true;
+                        cached.elapsed_ms = started.elapsed().as_millis() as u64;
+                        return Ok(cached);
+                    }
+                }
+            }
+        }
+
+        let since_arg = format!("--since={days_window} days ago");
+        let mut log_args = vec!["log", since_arg.as_str()];
+        if !with_merges {
+            log_args.push("--no-merges");
+        }
+        log_args.push("--format=---COMMIT%x1f%H%x1f%aI%x1f%ae");
+        log_args.push("--numstat");
+
+        let (log_res, head_short_hash) = tokio::join!(
+            self.run_git_raw_no_locks(Some(repo_path), &log_args, GIT_IO_TIMEOUT),
+            self.resolve_head_short_hash(repo_path),
+        );
+
+        let result = match log_res {
+            Ok(log_bytes) => {
+                let parsed = parse_heatmap_log(
+                    &String::from_utf8_lossy(&log_bytes),
+                    author_emails.as_deref(),
+                );
+                let day_list: Vec<HeatmapDayBucket> = parsed.days.into_values().collect();
+                let active_date_keys: Vec<String> =
+                    day_list.iter().map(|b| b.date.clone()).collect();
+                let (current_streak_days, longest_streak_days) =
+                    compute_streaks(&active_date_keys, &today_ymd);
+                let active_days = day_list.len() as u32;
+
+                RepoActivityHeatmap {
                     head_short_hash,
                     scanned_at,
                     from_cache: false,
                     elapsed_ms: started.elapsed().as_millis() as u64,
-                    total_commits: 0,
-                    current_streak_days: 0,
-                    longest_streak_days: 0,
-                    active_days: 0,
-                    days: Vec::new(),
-                    hourly_counts: vec![0u32; 24],
+                    total_commits: parsed.total_commits,
+                    current_streak_days,
+                    longest_streak_days,
+                    active_days,
+                    days: day_list,
+                    hourly_counts: parsed.hourly_counts,
                     detected_emails,
-                });
+                }
             }
+            Err(err) if is_unborn_or_missing_head_error(&err) => RepoActivityHeatmap {
+                head_short_hash,
+                scanned_at,
+                from_cache: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                total_commits: 0,
+                current_streak_days: 0,
+                longest_streak_days: 0,
+                active_days: 0,
+                days: Vec::new(),
+                hourly_counts: vec![0u32; 24],
+                detected_emails,
+            },
             Err(err) => return Err(err),
         };
 
-        let parsed = parse_heatmap_log(
-            &String::from_utf8_lossy(&log_bytes),
-            author_emails.as_deref(),
+        if let Some(database) = db {
+            if let Ok(payload_json) = serde_json::to_string(&result) {
+                let _ = database.stats_cache_set(
+                    &cache_key,
+                    &repo_key,
+                    CACHE_KIND_ACTIVITY_HEATMAP,
+                    &fingerprint,
+                    &payload_json,
+                );
+            }
+        }
+
+        Ok(result)
+    }
+
+    async fn load_overview_repo_commits(
+        &self,
+        repo_path: &Path,
+        query: &OverviewCommitsQuery<'_>,
+        db: Option<&Database>,
+    ) -> Result<(Vec<CachedOverviewCommit>, bool), String> {
+        let head_oid = self.resolve_head_full_oid(repo_path).await;
+        let window_key = match query.year {
+            Some(y) => format!("y{y:04}"),
+            None => format!("d{}", query.days_window),
+        };
+        let repo_key = repo_path.to_string_lossy().into_owned();
+        let cache_key = format!(
+            "overview_commits:{repo_key}:{window_key}:merges={}",
+            query.with_merges
         );
-        let day_list: Vec<HeatmapDayBucket> = parsed.days.into_values().collect();
+        let fingerprint =
+            deterministic_fingerprint_hex(&[head_oid.as_bytes(), query.today_ymd.as_bytes()]);
+
+        if !query.force_refresh {
+            if let Some(database) = db {
+                if let Ok(Some(payload_json)) = database.stats_cache_get(&cache_key, &fingerprint) {
+                    if let Ok(cached) =
+                        serde_json::from_str::<Vec<CachedOverviewCommit>>(&payload_json)
+                    {
+                        return Ok((cached, true));
+                    }
+                }
+            }
+        }
+
+        let mut args: Vec<String> = vec!["log".to_string()];
+        if let Some(y) = query.year {
+            args.push(format!("--after={y:04}-01-01 00:00:00"));
+            args.push(format!("--before={y:04}-12-31 23:59:59"));
+        } else {
+            args.push(format!("--since={} days ago", query.days_window));
+        }
+        if !query.with_merges {
+            args.push("--no-merges".to_string());
+        }
+        args.push("--format=---COMMIT%x1f%H%x1f%aI%x1f%ae".to_string());
+        args.push("--numstat".to_string());
+
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let commits = match self
+            .run_git_raw_no_locks(Some(repo_path), &refs, GIT_IO_TIMEOUT)
+            .await
+        {
+            Ok(bytes) => parse_overview_commits_log(&String::from_utf8_lossy(&bytes), query.year),
+            Err(err) if is_unborn_or_missing_head_error(&err) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+
+        if let Some(database) = db {
+            if let Ok(payload_json) = serde_json::to_string(&commits) {
+                let _ = database.stats_cache_set(
+                    &cache_key,
+                    &repo_key,
+                    CACHE_KIND_OVERVIEW_COMMITS,
+                    &fingerprint,
+                    &payload_json,
+                );
+            }
+        }
+
+        Ok((commits, false))
+    }
+
+    /// 跨仓库全局统计驾驶舱（并发限流 4、SHA 全局去重、邮箱自动采集与过滤、复用 SQLite 指纹缓存）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn overview_global_insights_with_cache(
+        &self,
+        repo_paths: &[String],
+        days: Option<u32>,
+        year: Option<u32>,
+        author_emails: Option<Vec<String>>,
+        include_all_authors: Option<bool>,
+        include_merges: Option<bool>,
+        force_refresh: Option<bool>,
+        db: Option<&Database>,
+    ) -> Result<OverviewGlobalInsights, String> {
+        let locale = self.locale.current();
+        if let Some(y) = year {
+            if !(1900..=9999).contains(&y) {
+                return Err(pick(
+                    locale,
+                    "统计年份超出有效范围（1900–9999）",
+                    "Statistics year out of valid range (1900-9999)",
+                )
+                .to_string());
+            }
+        }
+
+        let started = Instant::now();
+        let scanned_at = now_unix_millis();
+        let days_window = days.unwrap_or(365).clamp(1, MAX_HEATMAP_DAYS);
+        let with_merges = include_merges.unwrap_or(true);
+        let force = force_refresh.unwrap_or(false);
+
+        let mut seen_repos = HashSet::new();
+        let mut unique_paths: Vec<String> = Vec::new();
+        for raw in repo_paths {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen_repos.insert(trimmed.to_string()) {
+                unique_paths.push(trimmed.to_string());
+            }
+        }
+
+        let (global_emails, today_ymd) = tokio::join!(
+            self.collect_global_config_emails(),
+            resolve_local_today_ymd(),
+        );
+
+        struct PerRepoResult {
+            idx: usize,
+            row: RepoOverviewStatRow,
+            commits: Vec<CachedOverviewCommit>,
+            local_emails: Vec<String>,
+            cache_hit: bool,
+        }
+
+        let semaphore = Semaphore::new(OVERVIEW_CONCURRENCY_LIMIT);
+        let next_idx = AtomicUsize::new(0);
+        let worker = || async {
+            let mut results: Vec<PerRepoResult> = Vec::new();
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(repo_str) = unique_paths.get(idx) else {
+                    break;
+                };
+                let Ok(_permit) = semaphore.acquire().await else {
+                    break;
+                };
+                let repo_path = Path::new(repo_str);
+                if let Err(err) = self.ensure_repo_root(repo_path) {
+                    results.push(PerRepoResult {
+                        idx,
+                        row: RepoOverviewStatRow {
+                            repo_path: repo_str.clone(),
+                            primary_language_key: None,
+                            primary_language_name: None,
+                            secondary_language_name: None,
+                            sloc: 0,
+                            total_files: 0,
+                            recent_30d_added: 0,
+                            recent_30d_deleted: 0,
+                            recent_30d_net: 0,
+                            error: Some(err),
+                        },
+                        commits: Vec::new(),
+                        local_emails: Vec::new(),
+                        cache_hit: false,
+                    });
+                    continue;
+                }
+
+                let commits_query = OverviewCommitsQuery {
+                    days_window,
+                    year,
+                    with_merges,
+                    today_ymd: &today_ymd,
+                    force_refresh: force,
+                };
+                let (code_res, commits_res, local_emails) = tokio::join!(
+                    self.repo_code_stats_with_cache(repo_path, Some(true), Some(force), db),
+                    self.load_overview_repo_commits(repo_path, &commits_query, db),
+                    self.collect_repo_config_emails(repo_path),
+                );
+
+                match (code_res, commits_res) {
+                    (Ok(code_stats), Ok((commits, commits_cached))) => {
+                        let row = build_repo_overview_row(repo_str, &code_stats);
+                        results.push(PerRepoResult {
+                            idx,
+                            row,
+                            commits,
+                            local_emails,
+                            cache_hit: code_stats.from_cache && commits_cached,
+                        });
+                    }
+                    (Err(err), _) | (_, Err(err)) => {
+                        results.push(PerRepoResult {
+                            idx,
+                            row: RepoOverviewStatRow {
+                                repo_path: repo_str.clone(),
+                                primary_language_key: None,
+                                primary_language_name: None,
+                                secondary_language_name: None,
+                                sloc: 0,
+                                total_files: 0,
+                                recent_30d_added: 0,
+                                recent_30d_deleted: 0,
+                                recent_30d_net: 0,
+                                error: Some(err),
+                            },
+                            commits: Vec::new(),
+                            local_emails,
+                            cache_hit: false,
+                        });
+                    }
+                }
+            }
+            results
+        };
+
+        let (w0, w1, w2, w3) = tokio::join!(worker(), worker(), worker(), worker());
+        let mut combined: Vec<PerRepoResult> = Vec::with_capacity(unique_paths.len());
+        combined.extend(w0);
+        combined.extend(w1);
+        combined.extend(w2);
+        combined.extend(w3);
+        combined.sort_by_key(|item| item.idx);
+
+        let mut configured_lower: HashSet<String> = HashSet::new();
+        let mut email_display: HashMap<String, String> = HashMap::new();
+        for email in &global_emails {
+            let norm = email.to_ascii_lowercase();
+            if configured_lower.insert(norm.clone()) {
+                email_display.entry(norm).or_insert_with(|| email.clone());
+            }
+        }
+
+        let mut seen_hashes: HashSet<String> = HashSet::new();
+        let mut deduped_commits: Vec<CachedOverviewCommit> = Vec::new();
+        let mut email_commit_counts: HashMap<String, u32> = HashMap::new();
+
+        let mut repos: Vec<RepoOverviewStatRow> = Vec::with_capacity(combined.len());
+        let mut cache_hits: u32 = 0;
+
+        for item in combined {
+            if item.cache_hit {
+                cache_hits = cache_hits.saturating_add(1);
+            }
+            for email in item.local_emails {
+                let norm = email.to_ascii_lowercase();
+                configured_lower.insert(norm.clone());
+                email_display.entry(norm).or_insert(email);
+            }
+            for commit in item.commits {
+                if seen_hashes.insert(commit.hash.clone()) {
+                    let norm = commit.author_email.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        *email_commit_counts.entry(norm.clone()).or_insert(0) += 1;
+                        email_display
+                            .entry(norm)
+                            .or_insert_with(|| commit.author_email.trim().to_string());
+                    }
+                    deduped_commits.push(commit);
+                }
+            }
+            repos.push(item.row);
+        }
+
+        let mut all_known_emails: HashSet<String> = configured_lower.clone();
+        all_known_emails.extend(email_commit_counts.keys().cloned());
+        let mut author_email_stats: Vec<GlobalAuthorEmailStat> = all_known_emails
+            .into_iter()
+            .map(|norm| GlobalAuthorEmailStat {
+                email: email_display.get(&norm).cloned().unwrap_or_else(|| norm.clone()),
+                commits: email_commit_counts.get(&norm).copied().unwrap_or(0),
+                is_configured: configured_lower.contains(&norm),
+            })
+            .collect();
+        author_email_stats.sort_by(|a, b| {
+            b.is_configured
+                .cmp(&a.is_configured)
+                .then_with(|| b.commits.cmp(&a.commits))
+                .then_with(|| a.email.cmp(&b.email))
+        });
+
+        let active_email_filter: Option<HashSet<String>> = if include_all_authors.unwrap_or(false) {
+            None
+        } else if let Some(requested) = author_emails.as_deref() {
+            normalize_email_filter(Some(requested))
+        } else {
+            Some(configured_lower)
+        };
+
+        let mut total_commits: u32 = 0;
+        let mut days_map: BTreeMap<String, HeatmapDayBucket> = BTreeMap::new();
+        let mut hourly_counts = vec![0u32; 24];
+
+        for commit in deduped_commits {
+            if let Some(ref allowed) = active_email_filter {
+                let norm = commit.author_email.trim().to_ascii_lowercase();
+                if !allowed.contains(&norm) {
+                    continue;
+                }
+            }
+            total_commits = total_commits.saturating_add(1);
+            if let Some(slot) = hourly_counts.get_mut(commit.hour as usize) {
+                *slot = slot.saturating_add(1);
+            }
+            let bucket = days_map
+                .entry(commit.date_ymd.clone())
+                .or_insert_with(|| HeatmapDayBucket {
+                    date: commit.date_ymd.clone(),
+                    commits: 0,
+                    additions: 0,
+                    deletions: 0,
+                });
+            bucket.commits = bucket.commits.saturating_add(1);
+            bucket.additions = bucket.additions.saturating_add(commit.additions);
+            bucket.deletions = bucket.deletions.saturating_add(commit.deletions);
+        }
+
+        let today_commits = days_map.get(&today_ymd).map(|d| d.commits).unwrap_or(0);
+        let day_list: Vec<HeatmapDayBucket> = days_map.into_values().collect();
         let active_date_keys: Vec<String> = day_list.iter().map(|b| b.date.clone()).collect();
         let (current_streak_days, longest_streak_days) =
             compute_streaks(&active_date_keys, &today_ymd);
-        let active_days = day_list.len() as u32;
 
-        Ok(RepoActivityHeatmap {
-            head_short_hash,
+        let repo_count = repos.iter().filter(|r| r.error.is_none()).count() as u32;
+        let total_sloc: u64 = repos
+            .iter()
+            .filter(|r| r.error.is_none())
+            .map(|r| r.sloc)
+            .sum();
+        let total_files: u32 = repos
+            .iter()
+            .filter(|r| r.error.is_none())
+            .map(|r| r.total_files)
+            .sum();
+        let recent_30d_added: u64 = repos
+            .iter()
+            .filter(|r| r.error.is_none())
+            .map(|r| r.recent_30d_added)
+            .sum();
+        let recent_30d_deleted: u64 = repos
+            .iter()
+            .filter(|r| r.error.is_none())
+            .map(|r| r.recent_30d_deleted)
+            .sum();
+
+        Ok(OverviewGlobalInsights {
             scanned_at,
-            from_cache: false,
             elapsed_ms: started.elapsed().as_millis() as u64,
-            total_commits: parsed.total_commits,
+            cache_hits,
+            repo_count,
+            total_commits,
             current_streak_days,
             longest_streak_days,
-            active_days,
+            today_commits,
+            total_sloc,
+            total_files,
+            recent_30d_added,
+            recent_30d_deleted,
             days: day_list,
-            hourly_counts: parsed.hourly_counts,
-            detected_emails,
+            hourly_counts,
+            author_emails: author_email_stats,
+            repos,
         })
+    }
+
+    /// 并行拉取多个仓库在指定日期 `YYYY-MM-DD` 的提交明细，全局按 commit SHA 去重并按时间降序返回。
+    pub async fn overview_day_commits(
+        &self,
+        repo_paths: &[String],
+        date_ymd: &str,
+        author_emails: Option<Vec<String>>,
+        include_all_authors: Option<bool>,
+        include_merges: Option<bool>,
+    ) -> Result<Vec<GlobalDayCommitItem>, String> {
+        let locale = self.locale.current();
+        let valid_date = validate_date_ymd(date_ymd).ok_or_else(|| {
+            pick(
+                locale,
+                "非法的日期筛选格式，应为 YYYY-MM-DD",
+                "Invalid date filter format; expected YYYY-MM-DD",
+            )
+            .to_string()
+        })?;
+
+        let all_authors = include_all_authors.unwrap_or(false);
+        let explicit_filter = if all_authors {
+            None
+        } else {
+            normalize_email_filter(author_emails.as_deref())
+        };
+        if let Some(ref set) = explicit_filter {
+            if set.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+
+        let mut seen_repos = HashSet::new();
+        let mut unique_paths: Vec<String> = Vec::new();
+        for raw in repo_paths {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen_repos.insert(trimmed.to_string()) {
+                unique_paths.push(trimmed.to_string());
+            }
+        }
+        if unique_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let need_configured_emails = !all_authors && explicit_filter.is_none();
+        let global_emails = if need_configured_emails {
+            self.collect_global_config_emails().await
+        } else {
+            Vec::new()
+        };
+
+        let with_merges = include_merges.unwrap_or(true);
+        let after_arg = format!("--after={valid_date} 00:00:00");
+        let before_arg = format!("--before={valid_date} 23:59:59");
+        let semaphore = Semaphore::new(OVERVIEW_CONCURRENCY_LIMIT);
+        let next_idx = AtomicUsize::new(0);
+
+        struct PerRepoDayResult {
+            commits: Vec<ParsedDayCommit>,
+            local_emails: Vec<String>,
+        }
+
+        let worker = || async {
+            let mut results: Vec<PerRepoDayResult> = Vec::new();
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(repo_str) = unique_paths.get(idx) else {
+                    break;
+                };
+                let Ok(_permit) = semaphore.acquire().await else {
+                    break;
+                };
+                let repo_path = Path::new(repo_str);
+                if self.ensure_repo_root(repo_path).is_err() {
+                    continue;
+                }
+
+                let mut args = vec!["log", after_arg.as_str(), before_arg.as_str()];
+                if !with_merges {
+                    args.push("--no-merges");
+                }
+                args.push("--format=---COMMIT%x1f%H%x1f%h%x1f%aI%x1f%ae%x1f%at%x1f%s");
+                args.push("--numstat");
+
+                let (log_res, local_emails) = tokio::join!(
+                    self.run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT),
+                    async {
+                        if need_configured_emails {
+                            self.collect_repo_config_emails(repo_path).await
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                );
+
+                if let Ok(bytes) = log_res {
+                    let commits = parse_day_commits_log(
+                        repo_str,
+                        &String::from_utf8_lossy(&bytes),
+                        valid_date,
+                    );
+                    results.push(PerRepoDayResult {
+                        commits,
+                        local_emails,
+                    });
+                }
+            }
+            results
+        };
+
+        let (w0, w1, w2, w3) = tokio::join!(worker(), worker(), worker(), worker());
+        let mut configured_lower: HashSet<String> = global_emails
+            .into_iter()
+            .map(|e| e.to_ascii_lowercase())
+            .collect();
+        let mut all_commits: Vec<ParsedDayCommit> = Vec::new();
+
+        for part in w0.into_iter().chain(w1).chain(w2).chain(w3) {
+            for email in part.local_emails {
+                configured_lower.insert(email.to_ascii_lowercase());
+            }
+            all_commits.extend(part.commits);
+        }
+
+        let active_filter: Option<HashSet<String>> = if all_authors {
+            None
+        } else if let Some(set) = explicit_filter {
+            Some(set)
+        } else {
+            Some(configured_lower)
+        };
+
+        all_commits.sort_by(|a, b| {
+            b.authored_ts
+                .cmp(&a.authored_ts)
+                .then_with(|| a.hash.cmp(&b.hash))
+        });
+
+        let mut seen_hashes = HashSet::new();
+        let mut out = Vec::new();
+        for commit in all_commits {
+            if let Some(ref allowed) = active_filter {
+                if !allowed.contains(&commit.author_email.trim().to_ascii_lowercase()) {
+                    continue;
+                }
+            }
+            if !seen_hashes.insert(commit.hash.clone()) {
+                continue;
+            }
+            out.push(GlobalDayCommitItem {
+                repo_path: commit.repo_path,
+                hash: commit.hash,
+                short_hash: commit.short_hash,
+                subject: commit.subject,
+                author_email: commit.author_email,
+                time_hm: commit.time_hm,
+                additions: commit.additions,
+                deletions: commit.deletions,
+            });
+        }
+
+        Ok(out)
     }
 }
 
@@ -1856,5 +2918,302 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(filtered_heatmap.total_commits, 1);
+    }
+
+    #[tokio::test]
+    async fn cached_code_stats_and_heatmap_hit_invalidate_on_dirty_and_respect_force_refresh() {
+        let dir = init_temp_repo();
+        let db = Database::open_in_memory().unwrap();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+
+        std::fs::write(dir.path().join("lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        commit_as(dir.path(), "feat: init", "Alice", "test@monogit.local", None);
+
+        // 首次冷扫描
+        let first = git
+            .repo_code_stats_with_cache(dir.path(), Some(true), Some(false), Some(&db))
+            .await
+            .unwrap();
+        assert!(!first.from_cache);
+        assert_eq!(first.languages[0].sloc, 1);
+
+        // 干净仓库再次调用应秒命中缓存
+        let second = git
+            .repo_code_stats_with_cache(dir.path(), Some(true), Some(false), Some(&db))
+            .await
+            .unwrap();
+        assert!(second.from_cache);
+        assert_eq!(second.languages[0].sloc, 1);
+
+        // force_refresh=true 强制重算
+        let forced = git
+            .repo_code_stats_with_cache(dir.path(), Some(true), Some(true), Some(&db))
+            .await
+            .unwrap();
+        assert!(!forced.from_cache);
+
+        // 修改工作区文件但不提交，指纹必须失效并反映新行数
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "pub fn a() -> i32 { 1 }\npub fn b() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let dirty = git
+            .repo_code_stats_with_cache(dir.path(), Some(true), Some(false), Some(&db))
+            .await
+            .unwrap();
+        assert!(!dirty.from_cache);
+        assert_eq!(dirty.languages[0].sloc, 2);
+
+        // 再次查询命中脏状态缓存
+        let dirty_cached = git
+            .repo_code_stats_with_cache(dir.path(), Some(true), Some(false), Some(&db))
+            .await
+            .unwrap();
+        assert!(dirty_cached.from_cache);
+        assert_eq!(dirty_cached.languages[0].sloc, 2);
+
+        // 单仓热力图缓存命中与新提交后失效
+        let heat1 = git
+            .repo_activity_heatmap_with_cache(dir.path(), Some(30), Some(true), None, None, Some(&db))
+            .await
+            .unwrap();
+        assert!(!heat1.from_cache);
+        assert_eq!(heat1.total_commits, 1);
+
+        let heat2 = git
+            .repo_activity_heatmap_with_cache(dir.path(), Some(30), Some(true), None, None, Some(&db))
+            .await
+            .unwrap();
+        assert!(heat2.from_cache);
+
+        commit_as(dir.path(), "feat: second", "Alice", "test@monogit.local", None);
+        let heat3 = git
+            .repo_activity_heatmap_with_cache(dir.path(), Some(30), Some(true), None, None, Some(&db))
+            .await
+            .unwrap();
+        assert!(!heat3.from_cache);
+        assert_eq!(heat3.total_commits, 2);
+    }
+
+    #[tokio::test]
+    async fn overview_global_insights_deduplicates_sha_across_worktrees_filters_emails_and_tolerates_missing_repos() {
+        let root_tmp = tempdir().unwrap();
+        let repo_a = root_tmp.path().join("repo-a");
+        let worktree_a = root_tmp.path().join("repo-a-wt");
+        let repo_b = root_tmp.path().join("repo-b");
+        let missing_repo = root_tmp.path().join("does-not-exist");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        for (p, email) in [(&repo_a, "me@monogit.dev"), (&repo_b, "me@monogit.dev")] {
+            assert!(StdCommand::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(p)
+                .status()
+                .unwrap()
+                .success());
+            assert!(StdCommand::new("git")
+                .args(["config", "user.name", "Me"])
+                .current_dir(p)
+                .status()
+                .unwrap()
+                .success());
+            assert!(StdCommand::new("git")
+                .args(["config", "user.email", email])
+                .current_dir(p)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        let today = resolve_local_today_ymd().await;
+        let today_morning = format!("{today}T10:15:00+08:00");
+        let today_evening = format!("{today}T21:40:00+08:00");
+
+        std::fs::write(repo_a.join("app.ts"), "export const a = 1;\nexport const b = 2;\n").unwrap();
+        commit_as(
+            &repo_a,
+            "feat: repo a init",
+            "Me",
+            "me@monogit.dev",
+            Some(&today_morning),
+        );
+        // 挂载 worktree 共享同一历史（用于验证跨 Worktree Commit SHA 全局去重）
+        assert!(StdCommand::new("git")
+            .args([
+                "worktree",
+                "add",
+                worktree_a.to_str().unwrap(),
+                "-b",
+                "feat/wt",
+            ])
+            .current_dir(&repo_a)
+            .status()
+            .unwrap()
+            .success());
+
+        // repo_b 中既有我的提交，也有协作者 Bob 的提交
+        std::fs::write(repo_b.join("lib.rs"), "pub fn run() {}\n").unwrap();
+        commit_as(
+            &repo_b,
+            "feat: repo b mine",
+            "Me",
+            "me@monogit.dev",
+            Some(&today_evening),
+        );
+        std::fs::write(repo_b.join("other.rs"), "pub fn bob() {}\n").unwrap();
+        commit_as(
+            &repo_b,
+            "chore: bob work",
+            "Bob",
+            "bob@collab.dev",
+            Some(&today_evening),
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let paths = vec![
+            repo_a.to_string_lossy().into_owned(),
+            worktree_a.to_string_lossy().into_owned(),
+            repo_b.to_string_lossy().into_owned(),
+            missing_repo.to_string_lossy().into_owned(),
+        ];
+
+        // 1. 默认仅包含已配置邮箱（应自动把 repo_a 与 worktree_a 的同一 SHA 去重为 1，加上 repo_b 的 1 条 = 2）
+        let mine_only = git
+            .overview_global_insights_with_cache(
+                &paths,
+                Some(365),
+                None,
+                None,
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(&db),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mine_only.cache_hits, 0);
+        assert_eq!(mine_only.repo_count, 3);
+        assert_eq!(mine_only.repos.len(), 4);
+        assert!(mine_only.repos[3].error.is_some());
+        assert_eq!(mine_only.total_commits, 2);
+        assert_eq!(mine_only.today_commits, 2);
+        assert_eq!(mine_only.current_streak_days, 1);
+        assert!(mine_only
+            .author_emails
+            .iter()
+            .any(|e| e.email == "me@monogit.dev" && e.is_configured));
+        assert!(mine_only
+            .author_emails
+            .iter()
+            .any(|e| e.email == "bob@collab.dev" && !e.is_configured && e.commits == 1));
+
+        // 验证 camelCase 序列化字段
+        let json_val = serde_json::to_value(&mine_only).unwrap();
+        assert!(json_val.get("recent30dAdded").is_some());
+        assert!(json_val.get("recent30dDeleted").is_some());
+        assert!(json_val["repos"][0].get("recent30dNet").is_some());
+
+        // 2. 第二次请求全部作者（应命中 SQLite 缓存 3 仓，并计入 Bob 的提交，共 3 条）
+        let all_authors = git
+            .overview_global_insights_with_cache(
+                &paths,
+                Some(365),
+                None,
+                None,
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(&db),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all_authors.cache_hits, 3);
+        assert_eq!(all_authors.total_commits, 3);
+
+        // 3. include_all_authors=false 且 author_emails=Some([]) 必须严格返回 0 提交
+        let empty_filter = git
+            .overview_global_insights_with_cache(
+                &paths,
+                Some(365),
+                None,
+                Some(vec![]),
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(&db),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_filter.total_commits, 0);
+        assert!(empty_filter.days.is_empty());
+
+        // 4. overview_day_commits 验证当天明细、SHA 去重、降序排列与非法 date_ymd 拒绝
+        let day_mine = git
+            .overview_day_commits(&paths, &today, None, Some(false), Some(true))
+            .await
+            .unwrap();
+        assert_eq!(day_mine.len(), 2);
+        assert_eq!(day_mine[0].time_hm, "21:40");
+        assert_eq!(day_mine[1].time_hm, "10:15");
+
+        let day_all = git
+            .overview_day_commits(&paths, &today, None, Some(true), Some(true))
+            .await
+            .unwrap();
+        assert_eq!(day_all.len(), 3);
+
+        assert!(git
+            .overview_day_commits(&paths, "2025-02-29", None, Some(true), Some(true))
+            .await
+            .is_err());
+
+        // 5. year 按自然年筛选与非法年份拒绝
+        let current_year: u32 = today[..4].parse().unwrap();
+        let this_year = git
+            .overview_global_insights_with_cache(
+                &paths,
+                None,
+                Some(current_year),
+                None,
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(&db),
+            )
+            .await
+            .unwrap();
+        assert_eq!(this_year.total_commits, 3);
+
+        let past_year = git
+            .overview_global_insights_with_cache(
+                &paths,
+                None,
+                Some(2021),
+                None,
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(&db),
+            )
+            .await
+            .unwrap();
+        assert_eq!(past_year.total_commits, 0);
+
+        assert!(git
+            .overview_global_insights_with_cache(
+                &paths,
+                None,
+                Some(1800),
+                None,
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(&db),
+            )
+            .await
+            .is_err());
     }
 }

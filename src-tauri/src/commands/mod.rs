@@ -43,7 +43,9 @@ use crate::git::remote::{
     DEFAULT_CLONE_DIR_KV_KEY,
 };
 use crate::git::stash::{StashApplyResult, StashEntry, StashFileChange, StashPushMode};
-use crate::git::stats::{RepoActivityHeatmap, RepoCodeStats};
+use crate::git::stats::{
+    GlobalDayCommitItem, OverviewGlobalInsights, RepoActivityHeatmap, RepoCodeStats,
+};
 use crate::git::status::{RepoStatus, RepoStatusSummary};
 use crate::git::tag::TagInfo;
 use crate::git::worktree::{
@@ -747,7 +749,12 @@ pub async fn repo_code_stats(
 ) -> Result<RepoCodeStats, String> {
     state
         .git
-        .repo_code_stats(Path::new(path.trim()), include_untracked, force_refresh)
+        .repo_code_stats_with_cache(
+            Path::new(path.trim()),
+            include_untracked,
+            force_refresh,
+            Some(&state.db),
+        )
         .await
 }
 
@@ -762,12 +769,61 @@ pub async fn repo_activity_heatmap(
 ) -> Result<RepoActivityHeatmap, String> {
     state
         .git
-        .repo_activity_heatmap(
+        .repo_activity_heatmap_with_cache(
             Path::new(path.trim()),
             days,
             include_merges,
             author_emails,
             force_refresh,
+            Some(&state.db),
+        )
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn overview_global_insights(
+    state: State<'_, AppState>,
+    repo_paths: Vec<String>,
+    days: Option<u32>,
+    year: Option<u32>,
+    author_emails: Option<Vec<String>>,
+    include_all_authors: Option<bool>,
+    include_merges: Option<bool>,
+    force_refresh: Option<bool>,
+) -> Result<OverviewGlobalInsights, String> {
+    state
+        .git
+        .overview_global_insights_with_cache(
+            &repo_paths,
+            days,
+            year,
+            author_emails,
+            include_all_authors,
+            include_merges,
+            force_refresh,
+            Some(&state.db),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn overview_day_commits(
+    state: State<'_, AppState>,
+    repo_paths: Vec<String>,
+    date_ymd: String,
+    author_emails: Option<Vec<String>>,
+    include_all_authors: Option<bool>,
+    include_merges: Option<bool>,
+) -> Result<Vec<GlobalDayCommitItem>, String> {
+    state
+        .git
+        .overview_day_commits(
+            &repo_paths,
+            &date_ymd,
+            author_emails,
+            include_all_authors,
+            include_merges,
         )
         .await
 }

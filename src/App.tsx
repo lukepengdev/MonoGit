@@ -75,6 +75,7 @@ import {
   onWebviewDragDrop,
   openDirectoryDialog,
   openExternalUrl,
+  overviewGlobalInsights,
   parseCommitInvokeError,
   parseRemoteInvokeError,
   parseRepoInvokeError,
@@ -189,6 +190,7 @@ import {
   type InProgressOpKind,
   type MergeStrategy,
   type NativeIdeInfo,
+  type OverviewGlobalInsights,
   type PatchApplyResult,
   type ProjectKind,
   type PullStrategy,
@@ -238,6 +240,17 @@ import {
   type BatchPushScope,
 } from '@/modules/overview/batch-push-helpers'
 import { OverviewView } from '@/modules/overview/OverviewView'
+import {
+  readInitialAuthorEmailFilterPref,
+  readInitialOverviewTimeRange,
+  resolveOverviewTimeWindowParams,
+  resolveRequestAuthorEmails,
+  writeAuthorEmailFilterPref,
+  writeOverviewTimeRange,
+  type AuthorEmailFilterPref,
+  type OverviewInsightsTimeRange,
+  type OverviewSubview,
+} from '@/modules/overview/overview-insights-helpers'
 import {
   OVERVIEW_VIEW_MODE_KV_KEY,
   areRepoSummariesEqual,
@@ -569,6 +582,26 @@ function MonoGitWorkspace() {
   const [overviewViewMode, setOverviewViewMode] = useState<OverviewViewMode>(
     readInitialOverviewViewMode,
   )
+  const [overviewSubview, setOverviewSubview] = useState<OverviewSubview>('repos')
+  const overviewSubviewRef = useRef<OverviewSubview>(overviewSubview)
+  overviewSubviewRef.current = overviewSubview
+  const [overviewTimeRange, setOverviewTimeRange] = useState<OverviewInsightsTimeRange>(
+    readInitialOverviewTimeRange,
+  )
+  const [overviewAuthorFilter, setOverviewAuthorFilter] = useState<AuthorEmailFilterPref>(
+    readInitialAuthorEmailFilterPref,
+  )
+  const [overviewInsightsState, setOverviewInsightsState] = useState<{
+    data: OverviewGlobalInsights | null
+    loading: boolean
+    error: string | null
+    querySignature: string | null
+  }>({
+    data: null,
+    loading: false,
+    error: null,
+    querySignature: null,
+  })
   const [gitEnv, setGitEnv] = useState<GitEnvironment | null>(null)
   const [checkingGit, setCheckingGit] = useState(true)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -831,6 +864,8 @@ function MonoGitWorkspace() {
   const commitFilesReqSeq = useRef(0)
   const insightsReqSeq = useRef(0)
   const insightsDirtyRef = useRef(false)
+  const overviewInsightsReqSeq = useRef(0)
+  const overviewInsightsDirtyRef = useRef(false)
 
   const reviewSeedRef = useRef<WorkingTreeSeedDiff | null>(null)
   const activeViewRef = useRef<WorkspaceViewId>(activeView)
@@ -1706,6 +1741,90 @@ function MonoGitWorkspace() {
     [],
   )
 
+  const overviewQuerySignature = useMemo(
+    () =>
+      JSON.stringify({
+        paths: allRepoPaths,
+        timeRange: overviewTimeRange,
+        mode: overviewAuthorFilter.mode,
+        includeAllAuthors: overviewAuthorFilter.includeAllAuthors,
+        emails: overviewAuthorFilter.emails,
+      }),
+    [
+      allRepoPaths,
+      overviewAuthorFilter.emails,
+      overviewAuthorFilter.includeAllAuthors,
+      overviewAuthorFilter.mode,
+      overviewTimeRange,
+    ],
+  )
+
+  const handleOverviewTimeRangeChange = useCallback(
+    (next: OverviewInsightsTimeRange) => {
+      setOverviewTimeRange(next)
+      writeOverviewTimeRange(next)
+    },
+    [],
+  )
+
+  const handleOverviewAuthorFilterChange = useCallback(
+    (next: AuthorEmailFilterPref) => {
+      setOverviewAuthorFilter(next)
+      writeAuthorEmailFilterPref(next)
+    },
+    [],
+  )
+
+  const loadOverviewInsights = useCallback(
+    async (forceRefresh = false) => {
+      const seq = ++overviewInsightsReqSeq.current
+      const sig = overviewQuerySignature
+      if (allRepoPaths.length === 0) {
+        setOverviewInsightsState({
+          data: null,
+          loading: false,
+          error: null,
+          querySignature: sig,
+        })
+        return
+      }
+      setOverviewInsightsState((prev) => ({
+        data: prev.data,
+        loading: true,
+        error: null,
+        querySignature: sig,
+      }))
+      const windowParams = resolveOverviewTimeWindowParams(overviewTimeRange)
+      try {
+        const result = await overviewGlobalInsights(allRepoPaths, {
+          days: windowParams.days,
+          year: windowParams.year,
+          authorEmails: resolveRequestAuthorEmails(overviewAuthorFilter),
+          includeAllAuthors: overviewAuthorFilter.includeAllAuthors,
+          includeMerges: true,
+          forceRefresh,
+        })
+        if (overviewInsightsReqSeq.current !== seq) return
+        overviewInsightsDirtyRef.current = false
+        setOverviewInsightsState({
+          data: result,
+          loading: false,
+          error: null,
+          querySignature: sig,
+        })
+      } catch (err) {
+        if (overviewInsightsReqSeq.current !== seq) return
+        setOverviewInsightsState((prev) => ({
+          data: prev.querySignature === sig ? prev.data : null,
+          loading: false,
+          error: formatInvokeError(err),
+          querySignature: sig,
+        }))
+      }
+    },
+    [allRepoPaths, overviewAuthorFilter, overviewQuerySignature, overviewTimeRange],
+  )
+
   const loadRepoInsights = useCallback(
     async (targetPath: string | null, forceRefresh = false) => {
       const seq = ++insightsReqSeq.current
@@ -2290,6 +2409,14 @@ function MonoGitWorkspace() {
           } else {
             insightsDirtyRef.current = true
           }
+          if (plan.history) {
+            if (showOverviewRef.current && overviewSubviewRef.current === 'insights') {
+              overviewInsightsDirtyRef.current = false
+              void loadOverviewInsights(false)
+            } else {
+              overviewInsightsDirtyRef.current = true
+            }
+          }
         }
         if (plan.reflog && reflogOpenRef.current) {
           setReflogRefreshToken((prev) => prev + 1)
@@ -2352,6 +2479,7 @@ function MonoGitWorkspace() {
     isActiveRepoUnavailable,
     loadActiveRepoGitConfig,
     loadBranches,
+    loadOverviewInsights,
     loadRemotes,
     loadRepoInsights,
     loadStashes,
@@ -2406,6 +2534,47 @@ function MonoGitWorkspace() {
     loadRepoInsights,
   ])
 
+  // 总览台全局「统计」严格按需加载：仅当处于总览且停留在「统计」子视图时请求
+  const overviewInsightsVisible = Boolean(
+    tabsHydrated && showOverview && overviewSubview === 'insights',
+  )
+  useEffect(() => {
+    if (!overviewInsightsVisible) return
+    if (allRepoPaths.length === 0) {
+      overviewInsightsReqSeq.current += 1
+      overviewInsightsDirtyRef.current = false
+      setOverviewInsightsState((prev) =>
+        prev.data === null && !prev.loading && prev.error === null
+          ? prev
+          : {
+              data: null,
+              loading: false,
+              error: null,
+              querySignature: overviewQuerySignature,
+            },
+      )
+      return
+    }
+    const needsLoad =
+      overviewInsightsState.querySignature !== overviewQuerySignature ||
+      (!overviewInsightsState.data &&
+        !overviewInsightsState.loading &&
+        !overviewInsightsState.error)
+    if (needsLoad || overviewInsightsDirtyRef.current) {
+      overviewInsightsDirtyRef.current = false
+      void loadOverviewInsights(false)
+    }
+  }, [
+    allRepoPaths.length,
+    loadOverviewInsights,
+    overviewInsightsState.data,
+    overviewInsightsState.error,
+    overviewInsightsState.loading,
+    overviewInsightsState.querySignature,
+    overviewInsightsVisible,
+    overviewQuerySignature,
+  ])
+
   // 将当前激活仓库与打开的标签路径同步给 Rust 后台 AutoFetch 调度器
   useEffect(() => {
     if (!isTauriRuntime()) return
@@ -2452,6 +2621,12 @@ function MonoGitWorkspace() {
         } else {
           insightsDirtyRef.current = true
         }
+        if (showOverviewRef.current && overviewSubviewRef.current === 'insights') {
+          overviewInsightsDirtyRef.current = false
+          void loadOverviewInsights(false)
+        } else {
+          overviewInsightsDirtyRef.current = true
+        }
         if (reflogOpenRef.current) {
           setReflogRefreshToken((prev) => prev + 1)
         }
@@ -2473,6 +2648,7 @@ function MonoGitWorkspace() {
     }
   }, [
     loadBranches,
+    loadOverviewInsights,
     loadRemotes,
     loadRepoInsights,
     loadTags,
@@ -6108,6 +6284,7 @@ function MonoGitWorkspace() {
   }, [])
 
   const handleNewTab = useCallback(() => {
+    setOverviewSubview('repos')
     setTabs((prev) => activateOverviewTab(prev))
     setFocusSearchToken((prev) => prev + 1)
   }, [])
@@ -6142,6 +6319,25 @@ function MonoGitWorkspace() {
         return
       }
       setTabs((prev) => openRepoTab(prev, id))
+    },
+    [liveSummaries, repos],
+  )
+
+  const handleOpenRepoInsights = useCallback(
+    (repoId: string) => {
+      const target = repos.find((item) => item.id === repoId)
+      const reason = target ? getRepoUnavailableReason(liveSummaries[target.path]) : null
+      setActiveView('insights')
+      if (target && reason) {
+        setMissingRepoDialog({
+          repo: target,
+          reason,
+          openAfterResolve: true,
+          errorMessage: null,
+        })
+        return
+      }
+      setTabs((prev) => openRepoTab(prev, repoId))
     },
     [liveSummaries, repos],
   )
@@ -7373,6 +7569,11 @@ function MonoGitWorkspace() {
 
   const triggerManualRefresh = useCallback(() => {
     if (showOverview) {
+      if (overviewSubviewRef.current === 'insights') {
+        overviewInsightsDirtyRef.current = false
+        void loadOverviewInsights(true)
+        return
+      }
       void refreshSummaries(allRepoPaths, { isFull: true })
       return
     }
@@ -7428,6 +7629,7 @@ function MonoGitWorkspace() {
     isActiveRepoUnavailable,
     loadActiveRepoGitConfig,
     loadBranches,
+    loadOverviewInsights,
     loadRemotes,
     loadRepoInsights,
     loadStashes,
@@ -7566,7 +7768,7 @@ function MonoGitWorkspace() {
         handleOpenCloneDialog(null)
       } else if (shortcuts.matches('refresh', event) && showOverview) {
         event.preventDefault()
-        void refreshSummaries(allRepoPaths, { isFull: true })
+        triggerManualRefresh()
       } else if (
         shortcuts.matches('runActiveWorktree', event) &&
         effectiveRepoPath &&
@@ -8677,6 +8879,19 @@ function MonoGitWorkspace() {
             dropHoverGroupId={dropHoverGroupId}
             viewMode={overviewViewMode}
             onViewModeChange={handleOverviewViewModeChange}
+            subview={overviewSubview}
+            onSubviewChange={setOverviewSubview}
+            globalInsights={{
+              data: overviewInsightsState.data,
+              loading: overviewInsightsState.loading,
+              error: overviewInsightsState.error,
+              timeRange: overviewTimeRange,
+              onTimeRangeChange: handleOverviewTimeRangeChange,
+              authorFilter: overviewAuthorFilter,
+              onAuthorFilterChange: handleOverviewAuthorFilterChange,
+              onRefresh: () => void loadOverviewInsights(true),
+              onOpenRepoInsights: handleOpenRepoInsights,
+            }}
             onOpenRepo={handleSelectRepoEntry}
             onAddRepo={(groupId) => void handleOpenRepo(groupId, { openTab: false })}
             onCloneRepo={handleOpenCloneDialog}

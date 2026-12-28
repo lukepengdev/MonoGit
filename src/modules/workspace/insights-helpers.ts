@@ -581,3 +581,87 @@ export function formatCodeInsightsSummary({
 
   return lines.join('\n')
 }
+
+export interface CodingRhythmSummary {
+  hourly: number[]
+  totalCommits: number
+  maxHourCount: number
+  peakStartHour: number | null
+  peakEndHour: number | null
+  peakWindowCommits: number
+  peakWindowPct: number
+  peakHours: Set<number>
+}
+
+/** 计算 24 小时提交分布与连续 N 小时峰值编码时段及占全天比例。 */
+export function computeCodingRhythmSummary(
+  hourlyCounts: readonly number[],
+  windowSize = 3,
+): CodingRhythmSummary {
+  const safeWindow = Math.max(1, Math.min(24, Math.trunc(windowSize)))
+  const hourly = Array.from({ length: 24 }, (_, hour) => {
+    const raw = hourlyCounts[hour] ?? 0
+    return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0
+  })
+
+  let totalCommits = 0
+  let maxHourCount = 0
+  for (const count of hourly) {
+    totalCommits += count
+    if (count > maxHourCount) {
+      maxHourCount = count
+    }
+  }
+
+  if (totalCommits <= 0) {
+    return {
+      hourly,
+      totalCommits: 0,
+      maxHourCount: 0,
+      peakStartHour: null,
+      peakEndHour: null,
+      peakWindowCommits: 0,
+      peakWindowPct: 0,
+      peakHours: new Set<number>(),
+    }
+  }
+
+  let bestStart = 0
+  let bestSum = -1
+  let bestPeakBar = -1
+  for (let start = 0; start <= 24 - safeWindow; start += 1) {
+    let windowSum = 0
+    let windowPeakBar = 0
+    for (let offset = 0; offset < safeWindow; offset += 1) {
+      const count = hourly[start + offset]
+      windowSum += count
+      if (count > windowPeakBar) {
+        windowPeakBar = count
+      }
+    }
+    if (
+      windowSum > bestSum ||
+      (windowSum === bestSum && windowPeakBar > bestPeakBar)
+    ) {
+      bestSum = windowSum
+      bestPeakBar = windowPeakBar
+      bestStart = start
+    }
+  }
+
+  const peakHours = new Set<number>()
+  for (let offset = 0; offset < safeWindow; offset += 1) {
+    peakHours.add(bestStart + offset)
+  }
+
+  return {
+    hourly,
+    totalCommits,
+    maxHourCount,
+    peakStartHour: bestStart,
+    peakEndHour: bestStart + safeWindow,
+    peakWindowCommits: bestSum,
+    peakWindowPct: Math.round((bestSum / totalCommits) * 100),
+    peakHours,
+  }
+}

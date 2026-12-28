@@ -452,6 +452,55 @@ export interface RepoActivityHeatmap {
   detectedEmails: string[]
 }
 
+export interface OverviewAuthorEmailStat {
+  email: string
+  commits: number
+  isConfigured: boolean
+}
+
+export interface RepoOverviewStatRow {
+  repoPath: string
+  primaryLanguageKey: string | null
+  primaryLanguageName: string | null
+  secondaryLanguageName: string | null
+  sloc: number
+  totalFiles: number
+  recent30dAdded: number
+  recent30dDeleted: number
+  recent30dNet: number
+  error: string | null
+}
+
+export interface OverviewGlobalInsights {
+  scannedAt: number
+  elapsedMs: number
+  cacheHits: number
+  repoCount: number
+  totalCommits: number
+  currentStreakDays: number
+  longestStreakDays: number
+  todayCommits: number
+  totalSloc: number
+  totalFiles: number
+  recent30dAdded: number
+  recent30dDeleted: number
+  days: ActivityHeatmapDay[]
+  hourlyCounts: number[]
+  authorEmails: OverviewAuthorEmailStat[]
+  repos: RepoOverviewStatRow[]
+}
+
+export interface GlobalDayCommitItem {
+  repoPath: string
+  hash: string
+  shortHash: string
+  subject: string
+  authorEmail: string
+  timeHm: string
+  additions: number
+  deletions: number
+}
+
 export type LogSearchMode = 'all' | 'subject' | 'author' | 'path' | 'pickaxe'
 
 export interface FileHistoryEntry {
@@ -1976,6 +2025,73 @@ export async function repoActivityHeatmap(
     includeMerges: options?.includeMerges ?? true,
     authorEmails: options?.authorEmails ?? null,
     forceRefresh: options?.forceRefresh ?? false,
+  })
+}
+
+export interface OverviewGlobalInsightsOptions {
+  days?: number | null
+  year?: number | null
+  authorEmails?: string[] | null
+  includeAllAuthors?: boolean
+  includeMerges?: boolean
+  forceRefresh?: boolean
+}
+
+export async function overviewGlobalInsights(
+  repoPaths: readonly string[],
+  options?: OverviewGlobalInsightsOptions,
+): Promise<OverviewGlobalInsights> {
+  if (!isTauriRuntime()) {
+    return {
+      scannedAt: Date.now(),
+      elapsedMs: 0,
+      cacheHits: 0,
+      repoCount: repoPaths.length,
+      totalCommits: 0,
+      currentStreakDays: 0,
+      longestStreakDays: 0,
+      todayCommits: 0,
+      totalSloc: 0,
+      totalFiles: 0,
+      recent30dAdded: 0,
+      recent30dDeleted: 0,
+      days: [],
+      hourlyCounts: Array.from({ length: 24 }, () => 0),
+      authorEmails: [],
+      repos: [],
+    }
+  }
+  return invoke<OverviewGlobalInsights>('overview_global_insights', {
+    repoPaths: [...repoPaths],
+    days: options?.days ?? null,
+    year: options?.year ?? null,
+    authorEmails: options?.authorEmails ?? null,
+    includeAllAuthors: options?.includeAllAuthors ?? false,
+    includeMerges: options?.includeMerges ?? true,
+    forceRefresh: options?.forceRefresh ?? false,
+  })
+}
+
+export interface OverviewDayCommitsOptions {
+  authorEmails?: string[] | null
+  includeAllAuthors?: boolean
+  includeMerges?: boolean
+}
+
+export async function overviewDayCommits(
+  repoPaths: readonly string[],
+  dateYmd: string,
+  options?: OverviewDayCommitsOptions,
+): Promise<GlobalDayCommitItem[]> {
+  if (!isTauriRuntime()) {
+    return []
+  }
+  return invoke<GlobalDayCommitItem[]>('overview_day_commits', {
+    repoPaths: [...repoPaths],
+    dateYmd,
+    authorEmails: options?.authorEmails ?? null,
+    includeAllAuthors: options?.includeAllAuthors ?? false,
+    includeMerges: options?.includeMerges ?? true,
   })
 }
 

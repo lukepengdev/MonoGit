@@ -5,6 +5,7 @@ import type { ActivityHeatmapDay } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import {
   buildHeatmapGrid,
+  computeCodingRhythmSummary,
   formatInsightsNumber,
   heatmapFillVar,
   type HeatmapLevel,
@@ -12,6 +13,11 @@ import {
 } from './insights-helpers'
 
 const HEATMAP_LEVELS: readonly HeatmapLevel[] = [0, 1, 2, 3, 4]
+const RHYTHM_HOUR_TICKS = [0, 6, 12, 18, 23] as const
+
+function padHour2(hour: number): string {
+  return String(hour).padStart(2, '0')
+}
 
 export interface ActivityHeatmapProps {
   days: readonly ActivityHeatmapDay[]
@@ -20,7 +26,9 @@ export interface ActivityHeatmapProps {
   selectedDate?: string | null
   onSelectDate?: (day: ActivityHeatmapDay) => void
   compact?: boolean
+  totalDays?: number
   referenceEndDate?: string
+  hoverHintText?: string
   showPaletteToggle?: boolean
   showLegend?: boolean
   headerMeta?: ReactNode
@@ -39,7 +47,9 @@ export function ActivityHeatmap({
   selectedDate = null,
   onSelectDate,
   compact = false,
+  totalDays,
   referenceEndDate,
+  hoverHintText,
   showPaletteToggle = true,
   showLegend = true,
   headerMeta,
@@ -52,10 +62,11 @@ export function ActivityHeatmap({
   const grid = useMemo(
     () =>
       buildHeatmapGrid(days, {
+        totalDays,
         referenceEndDate,
         locale,
       }),
-    [days, locale, referenceEndDate],
+    [days, locale, referenceEndDate, totalDays],
   )
 
   const cellMap = useMemo(() => {
@@ -93,9 +104,10 @@ export function ActivityHeatmap({
           deletions: formatInsightsNumber(hoveredDay.deletions),
         })
       : t('insights.heatmap.dayEmptyReadout', { date: hoveredDay.date })
-    : t('insights.heatmap.hoverHint')
+    : (hoverHintText ?? t('insights.heatmap.hoverHint'))
 
-  const minInteractiveWidth = Math.max(520, Math.round(svgWidth * 0.72))
+  const minInteractiveWidth = Math.round(svgWidth * 0.72)
+  const maxInteractiveWidth = Math.round(svgWidth * 1.75)
 
   return (
     <div className={cn('min-w-0 space-y-2.5', className)}>
@@ -165,7 +177,17 @@ export function ActivityHeatmap({
       )}
 
       <div className="overflow-x-auto pb-1">
-        <div style={{ minWidth: compact ? undefined : `${minInteractiveWidth}px` }}>
+        <div
+          data-heatmap-canvas="true"
+          style={
+            compact
+              ? undefined
+              : {
+                  minWidth: `${minInteractiveWidth}px`,
+                  maxWidth: `${maxInteractiveWidth}px`,
+                }
+          }
+        >
           <svg
             viewBox={`0 0 ${svgWidth} ${svgHeight}`}
             className="block h-auto w-full select-none"
@@ -285,6 +307,159 @@ export function ActivityHeatmap({
           {readoutText}
         </div>
       )}
+    </div>
+  )
+}
+
+export interface CodingRhythmChartProps {
+  hourlyCounts: readonly number[]
+  windowSize?: number
+  className?: string
+}
+
+/**
+ * 原生 SVG 24 小时编码节律柱状图：
+ * - 连续峰值时段使用 --chart-1 高亮，其余活跃时段使用 --text-quaternary；
+ * - 支持柱条悬停/聚焦实时读数与减弱动态模式，无重型第三方图表依赖。
+ */
+export function CodingRhythmChart({
+  hourlyCounts,
+  windowSize = 3,
+  className,
+}: CodingRhythmChartProps) {
+  const { t } = useI18n()
+  const reducedMotion = useReducedMotion()
+  const [hoveredHour, setHoveredHour] = useState<number | null>(null)
+
+  const summary = useMemo(
+    () => computeCodingRhythmSummary(hourlyCounts, windowSize),
+    [hourlyCounts, windowSize],
+  )
+
+  const colStep = 24
+  const barWidth = 14
+  const sidePad = 6
+  const topPad = 6
+  const plotHeight = 64
+  const axisLabelY = topPad + plotHeight + 16
+  const svgWidth = sidePad * 2 + 23 * colStep + barWidth
+  const svgHeight = axisLabelY + 4
+
+  const hoveredCount = hoveredHour !== null ? (summary.hourly[hoveredHour] ?? 0) : null
+  const readoutText =
+    hoveredHour !== null && hoveredCount !== null
+      ? t('overview.insights.rhythm.hourReadout', {
+          hour: padHour2(hoveredHour),
+          nextHour: padHour2(hoveredHour + 1),
+          commits: formatInsightsNumber(hoveredCount),
+        })
+      : summary.peakStartHour !== null && summary.peakEndHour !== null
+        ? t('overview.insights.rhythm.peakSummary', {
+            start: padHour2(summary.peakStartHour),
+            end: padHour2(summary.peakEndHour),
+            pct: String(summary.peakWindowPct),
+          })
+        : t('overview.insights.rhythm.noCommits')
+
+  return (
+    <div className={cn('min-w-0 space-y-2', className)}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="type-meta font-medium text-[var(--text-secondary)]">
+          {t('overview.insights.rhythm.title')}
+        </span>
+        <span
+          aria-live="polite"
+          className="type-meta-mono text-[var(--text-tertiary)]"
+        >
+          {readoutText}
+        </span>
+      </div>
+
+      <div className="overflow-x-auto pb-0.5">
+        <svg
+          viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+          className="block h-24 w-full min-w-[440px] select-none"
+          role="img"
+          aria-label={t('overview.insights.rhythm.ariaLabel')}
+        >
+          {summary.hourly.map((count, hour) => {
+            const x = sidePad + hour * colStep
+            const activeRatio =
+              summary.maxHourCount > 0 && count > 0
+                ? count / summary.maxHourCount
+                : 0
+            const barHeight =
+              count > 0
+                ? Math.max(5, Math.round(activeRatio * plotHeight))
+                : 2
+            const y = topPad + plotHeight - barHeight
+            const isPeak = count > 0 && summary.peakHours.has(hour)
+            const isHovered = hoveredHour === hour
+            const fill =
+              count <= 0
+                ? 'var(--border-subtle)'
+                : isPeak
+                  ? 'var(--chart-1)'
+                  : 'var(--text-quaternary)'
+            const ariaLabel = t('overview.insights.rhythm.hourReadout', {
+              hour: padHour2(hour),
+              nextHour: padHour2(hour + 1),
+              commits: formatInsightsNumber(count),
+            })
+
+            return (
+              <rect
+                key={hour}
+                data-hour={hour}
+                data-peak={isPeak ? 'true' : 'false'}
+                x={x}
+                y={y}
+                width={barWidth}
+                height={barHeight}
+                rx={4}
+                fill={fill}
+                fillOpacity={
+                  hoveredHour !== null && !isHovered && count > 0 ? 0.48 : 1
+                }
+                stroke={isHovered ? 'var(--text-primary)' : 'transparent'}
+                strokeWidth={isHovered ? 1.25 : 0}
+                tabIndex={0}
+                role="graphics-symbol"
+                aria-label={ariaLabel}
+                onMouseEnter={() => setHoveredHour(hour)}
+                onMouseLeave={() =>
+                  setHoveredHour((prev) => (prev === hour ? null : prev))
+                }
+                onFocus={() => setHoveredHour(hour)}
+                onBlur={() =>
+                  setHoveredHour((prev) => (prev === hour ? null : prev))
+                }
+                className={cn(
+                  'cursor-default outline-none focus-visible:stroke-[var(--focus-ring)] focus-visible:stroke-[1.75]',
+                  !reducedMotion && 'transition-[opacity,stroke] duration-150',
+                )}
+              />
+            )
+          })}
+
+          {RHYTHM_HOUR_TICKS.map((hour) => {
+            const x = sidePad + hour * colStep + barWidth / 2
+            return (
+              <text
+                key={hour}
+                x={x}
+                y={axisLabelY}
+                textAnchor="middle"
+                fontSize={12}
+                fill="var(--text-tertiary)"
+                fontFamily="var(--font-mono)"
+              >
+                {padHour2(hour)}
+              </text>
+            )
+          })}
+        </svg>
+      </div>
     </div>
   )
 }
