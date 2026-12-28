@@ -3,6 +3,9 @@ node_modules/
 dist/
 /release/
 *.key
+*.p8
+*.p12
+*.certSigningRequest
 src-tauri/target/
 src-tauri/gen/schemas/
 

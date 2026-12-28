@@ -207,7 +207,7 @@ export function EnvironmentSection({
 
           <SettingRow label={t('settings.env.versionLabel')}>
             <span className="type-meta-mono tabular-nums text-[var(--text-secondary)]">
-              v{envInfo?.version ?? '0.5.0'}
+              v{envInfo?.version ?? '0.5.1'}
             </span>
           </SettingRow>
 

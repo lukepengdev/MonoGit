@@ -2,12 +2,25 @@
 
 本地开发和自行打包仍可用 `npm run tauri:build`，无需发布私钥。该构建通过 GitHub Releases 检查版本并下载 DMG，需手动替换应用。
 
+## 配置签名和自动公证
+
+在 macOS 14 或更高版本上安装 Xcode，在登录钥匙串中安装带私钥的 [Developer ID Application 证书](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/)。可用 `security find-identity -v -p codesigning` 查看完整签名名称。
+
+运行发布命令前，通过本机环境或 CI 的受保护变量提供以下配置。证书私钥、API 密钥文件和口令均不得提交至仓库或作为发布附件上传。
+
+| 环境变量 | 内容 |
+| --- | --- |
+| `APPLE_SIGNING_IDENTITY` | 包含团队 ID 的完整 Developer ID Application 签名名称 |
+| `APPLE_API_KEY`、`APPLE_API_ISSUER` | 同一团队的 App Store Connect API 密钥 ID 和 Issuer ID |
+| `APPLE_API_KEY_PATH` | 该团队密钥的 `.p8` 文件绝对路径 |
+| `TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | 应用内更新的私钥路径和口令，须与[发布配置](../src-tauri/tauri.release.conf.json)中的公钥匹配 |
+
 ## 制作正式包
 
 1. 同步 `package.json`、锁文件、`src-tauri/Cargo.toml` 和 `src-tauri/tauri.conf.json` 的版本，递增 `bundle.macOS.bundleVersion`。在 `CHANGELOG.md` 顶部以 `## 版本号 (日期)` 编写本版说明。
 2. 在 macOS 上安装两种架构的 Rust 标准库。使用 rustup 时执行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。运行 `npm ci` 和 `npm run verify`。
-3. 通过环境变量 `TAURI_SIGNING_PRIVATE_KEY` 提供发布私钥文件路径，通过 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 提供口令。运行 `npm run release:mac`。使用与 [发布配置](../src-tauri/tauri.release.conf.json) 公钥配对的原密钥，私钥与口令应分开备份，不得提交或上传。
-4. 在 `release/<版本号>-<构建号>/` 中运行 `shasum -a 256 -c SHA256SUMS`，挂载 DMG 核对应用与更新包的版本、构建号和架构。当前使用本机临时签名，发布页需注明未通过 Apple 公证。应用内更新另行使用 [Tauri 签名](https://v2.tauri.app/plugin/updater/)。
+3. 运行 `npm run release:mac`。[Tauri](https://v2.tauri.app/distribute/sign/macos/) 签名并公证应用，脚本验证应用票据和分发状态后，单独提交 DMG 公证。DMG 附加票据并验证成功后才会生成校验文件和正式输出目录。
+4. 在 `release/<版本号>-<构建号>/` 中运行 `shasum -a 256 -c SHA256SUMS`，挂载 DMG 核对应用与更新包的版本、构建号和架构。上传此目录中的 DMG，构建缓存中的 DMG 尚未附加公证票据。
 
 ## GitHub Releases
 

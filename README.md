@@ -8,7 +8,7 @@
 
 支持 **macOS 14 及以上** 的 Apple 芯片与 Intel Mac，需已安装 Git。打开 DMG，将 MonoGit 拖到“应用程序”文件夹，从那里启动。
 
-0.5.0 尚未通过 Apple 公证，首次打开可能被 macOS 拦截。可在下载目录运行 `shasum -a 256 MonoGit_universal.dmg`，与同一版本的 `SHA256SUMS` 核对。确认来源可信且校验一致后，参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。
+从 0.5.1 起，应用和 DMG 安装包均使用 Developer ID 签名并通过 Apple 公证。可在下载目录运行 `shasum -a 256 MonoGit_universal.dmg`，与同一版本的 `SHA256SUMS` 核对。有关首次打开时的系统提示，请参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。
 
 正式版默认在启动时检查更新。发现新版本后，点击顶部的更新提示即可下载，签名及版本校验通过后可选择重启安装。在设置的“环境”页可关闭自动检查或手动检查。
 
