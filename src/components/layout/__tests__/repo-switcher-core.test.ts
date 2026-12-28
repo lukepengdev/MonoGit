@@ -21,6 +21,8 @@ function repo(
     pinnedAt: opts.pinnedAt ?? null,
     lastOpenedAt: opts.lastOpenedAt ?? 0,
     createdAt: opts.createdAt ?? 0,
+    platformAuto: opts.platformAuto ?? null,
+    platformOverride: opts.platformOverride ?? null,
   }
 }
 
@@ -120,5 +122,18 @@ describe('repo-switcher-core', () => {
     expect(items[0].section).toBeNull()
     expect(items[0].groupLabel).toBe('iThingsGroup')
     expect(items[0].matchIndices).toEqual([0, 7, 8, 9])
+  })
+
+  it('matches repos by platform keywords in quick switcher', () => {
+    const harmony = repo('h', 'iThings', {
+      platformAuto: { primary: 'harmony', subPlatforms: [], framework: 'ArkTS · DevEco' },
+    })
+    const ios = repo('i', 'Perio', {
+      platformAuto: { primary: 'ios', subPlatforms: [], framework: 'Xcode · iOS' },
+    })
+
+    const hit = fuzzyScoreRepo('鸿蒙', harmony)
+    expect(hit).toEqual({ score: expect.any(Number), indices: [] })
+    expect(fuzzyScoreRepo('鸿蒙', ios)).toBeNull()
   })
 })

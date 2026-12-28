@@ -1,3 +1,4 @@
+import { getPlatformSearchText } from '@/lib/repo-platform'
 import type { RepoErrorKind, RepoRecord, RepoStatus, RepoStatusSummary } from '@/lib/tauri'
 
 export type OverviewFilter = 'all' | 'dirty' | 'ahead' | 'behind'
@@ -224,7 +225,7 @@ export function matchesOverviewFilter(
 
 /**
  * 名称按子序列模糊匹配（大小写不敏感），返回命中的字符下标用于高亮；
- * 名称未命中时退回路径子串匹配，返回空数组表示命中但无需高亮。
+ * 名称未命中时退回路径与平台/框架关键字子串匹配，返回空数组表示命中但无需高亮。
  */
 export function matchOverviewQuery(repo: RepoRecord, query: string): number[] | null {
   const q = query.trim().toLowerCase()
@@ -239,7 +240,8 @@ export function matchOverviewQuery(repo: RepoRecord, query: string): number[] | 
     }
   }
   if (cursor === q.length) return indices
-  return repo.path.toLowerCase().includes(q) ? [] : null
+  if (repo.path.toLowerCase().includes(q)) return []
+  return getPlatformSearchText(repo).includes(q) ? [] : null
 }
 
 export function countOverviewFilters(

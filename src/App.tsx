@@ -128,6 +128,7 @@ import {
   repoPushBranches,
   repoPushTag,
   repoPushTags,
+  repoDetectPlatforms,
   repoInteractiveRebase,
   repoRebase,
   repoRebaseAbort,
@@ -145,6 +146,7 @@ import {
   repoRevert,
   repoRevertAbort,
   repoSetPinned,
+  repoSetPlatform,
   repoStage,
   repoStashApply,
   repoStashBranch,
@@ -203,6 +205,7 @@ import {
   type RepoBloatRadar,
   type RepoCodeStats,
   type RepoGroupRecord,
+  type RepoPlatformKind,
   type RepoRecord,
   type RepoStatus,
   type ResetMode,
@@ -218,6 +221,13 @@ import {
   type WorktreeInfo,
 } from '@/lib/tauri'
 import { ThemeProvider, useTheme } from '@/lib/theme'
+import {
+  PLATFORM_LABEL_KEYS,
+  SHOW_PLATFORM_ICONS_KV_KEY,
+  parseShowPlatformIcons,
+  readInitialShowPlatformIcons,
+  writeLocalShowPlatformIcons,
+} from '@/lib/repo-platform'
 import { ShortcutsProvider, appendShortcutHint, isRecordingShortcut, useShortcuts } from '@/lib/shortcuts'
 import { RunConfigPopover } from '@/modules/runner/RunConfigPopover'
 import { RunLogDrawer } from '@/modules/runner/RunLogDrawer'
@@ -270,6 +280,7 @@ import {
   RepoMissingDialog,
   type RepoMissingDialogState,
 } from '@/modules/overview/RepoMissingDialog'
+import { RepoPlatformDialog } from '@/modules/overview/RepoPlatformDialog'
 import {
   migrateCommitDraftsPath,
   migratePathRecord,
@@ -609,6 +620,12 @@ function MonoGitWorkspace() {
   const [overviewViewMode, setOverviewViewMode] = useState<OverviewViewMode>(
     readInitialOverviewViewMode,
   )
+  const [showPlatformIcons, setShowPlatformIcons] = useState<boolean>(
+    readInitialShowPlatformIcons,
+  )
+  const [platformDialogRepoId, setPlatformDialogRepoId] = useState<string | null>(null)
+  const [savingPlatform, setSavingPlatform] = useState(false)
+  const [redetectingPlatform, setRedetectingPlatform] = useState(false)
   const [overviewSubview, setOverviewSubview] = useState<OverviewSubview>('repos')
   const overviewSubviewRef = useRef<OverviewSubview>(overviewSubview)
   overviewSubviewRef.current = overviewSubview
@@ -1147,6 +1164,7 @@ function MonoGitWorkspace() {
         storedWordWrap,
         storedSidebarCollapsed,
         storedOverviewViewMode,
+        storedShowPlatformIcons,
       ] = await Promise.all([
         repoGroupList(),
         repoList(),
@@ -1159,10 +1177,21 @@ function MonoGitWorkspace() {
         kvGet(DIFF_WORD_WRAP_KV_KEY).catch(() => null),
         kvGet(SIDEBAR_COLLAPSED_KV_KEY).catch(() => null),
         kvGet(OVERVIEW_VIEW_MODE_KV_KEY).catch(() => null),
+        kvGet(SHOW_PLATFORM_ICONS_KV_KEY).catch(() => null),
       ])
       if (!active) return
       setGroups(groupItems)
       setRepos(list)
+      const missingPlatformIds = list.filter((item) => !item.platformAuto).map((item) => item.id)
+      if (missingPlatformIds.length > 0) {
+        void repoDetectPlatforms(missingPlatformIds, false)
+          .then((detected) => {
+            if (!active || detected.length === 0) return
+            const byId = new Map(detected.map((item) => [item.id, item]))
+            setRepos((prev) => prev.map((item) => byId.get(item.id) ?? item))
+          })
+          .catch(() => {})
+      }
       setPushRemotesByRepo(parsePushRemotesMap(storedPushRemotes?.value))
       setPullStrategyByRepo(parsePullStrategyMap(storedPullStrategies?.value))
       const mergedDrafts = mergeCommitDraftMaps(
@@ -1198,6 +1227,11 @@ function MonoGitWorkspace() {
         const nextOverviewMode = parseOverviewViewMode(storedOverviewViewMode.value)
         setOverviewViewMode(nextOverviewMode)
         writeLocalOverviewViewMode(nextOverviewMode)
+      }
+      if (storedShowPlatformIcons?.value !== undefined) {
+        const nextShowPlatformIcons = parseShowPlatformIcons(storedShowPlatformIcons.value)
+        setShowPlatformIcons(nextShowPlatformIcons)
+        writeLocalShowPlatformIcons(nextShowPlatformIcons)
       }
       setRecentRepoIds((prev) => {
         const known = new Set(list.map((item) => item.id))
@@ -3283,6 +3317,12 @@ function MonoGitWorkspace() {
     setOverviewViewMode(next)
     writeLocalOverviewViewMode(next)
     void kvSet(OVERVIEW_VIEW_MODE_KV_KEY, next, true).catch(() => {})
+  }, [])
+
+  const handleShowPlatformIconsChange = useCallback((enabled: boolean) => {
+    setShowPlatformIcons(enabled)
+    writeLocalShowPlatformIcons(enabled)
+    void kvSet(SHOW_PLATFORM_ICONS_KV_KEY, enabled ? '1' : '0', true).catch(() => {})
   }, [])
 
   const handleOpenInEditor = useCallback(
@@ -5662,6 +5702,69 @@ function MonoGitWorkspace() {
           description: formatInvokeError(err),
           variant: 'danger',
         })
+      }
+    },
+    [t, toast],
+  )
+
+  const platformDialogRepo = useMemo(
+    () => (platformDialogRepoId ? (repos.find((item) => item.id === platformDialogRepoId) ?? null) : null),
+    [platformDialogRepoId, repos],
+  )
+
+  const handleSelectRepoPlatform = useCallback(
+    async (repo: RepoRecord, overrideKind: RepoPlatformKind | null) => {
+      setSavingPlatform(true)
+      try {
+        const updated = await repoSetPlatform(repo.id, overrideKind)
+        setRepos((prev) => prev.map((item) => (item.id === updated.id ? updated : item)))
+        setPlatformDialogRepoId(null)
+        toast({
+          title:
+            overrideKind === null
+              ? t('platform.resetAutoToast', { name: repo.name })
+              : t('platform.updatedToast', {
+                  name: repo.name,
+                  platform: t(PLATFORM_LABEL_KEYS[overrideKind]),
+                }),
+          variant: 'neutral',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setSavingPlatform(false)
+      }
+    },
+    [t, toast],
+  )
+
+  const handleRedetectRepoPlatform = useCallback(
+    async (repo: RepoRecord) => {
+      setRedetectingPlatform(true)
+      try {
+        const detected = await repoDetectPlatforms([repo.id], true)
+        if (detected.length > 0) {
+          const byId = new Map(detected.map((item) => [item.id, item]))
+          setRepos((prev) => prev.map((item) => byId.get(item.id) ?? item))
+        }
+        toast({
+          title: t('platform.redetectToast', { name: repo.name }),
+          variant: 'neutral',
+          duration: 2000,
+        })
+      } catch (err) {
+        toast({
+          title: t('error.actionFailed'),
+          description: formatInvokeError(err),
+          variant: 'danger',
+        })
+      } finally {
+        setRedetectingPlatform(false)
       }
     },
     [t, toast],
@@ -8781,6 +8884,7 @@ function MonoGitWorkspace() {
           activeRepoTabId: tabs.activeId,
           summaries: liveSummaries,
           settingsOpen,
+          showPlatformIcons,
           onSelectOverview: handleShowOverview,
           onSelectRepo: handleOpenRepoTab,
           onCloseRepo: (id) => setTabs((prev) => closeRepoTab(prev, id)),
@@ -8795,6 +8899,7 @@ function MonoGitWorkspace() {
                   onClick: () => appUpdater.setDialogOpen(true),
                 }
               : null,
+          onConfigurePlatform: (repo) => setPlatformDialogRepoId(repo.id),
           onOpenRepoGitConfig: (repo) => handleOpenRepoGitConfigFor(repo),
           onRelocateRepo: (repo) => void handleRelocateRepo(repo, { source: 'menu' }),
           onRemoveRepo: setPendingRemoveRepo,
@@ -8808,6 +8913,7 @@ function MonoGitWorkspace() {
             repos={repos}
             summaries={liveSummaries}
             openRepoIds={tabs.openIds}
+            showPlatformIcons={showPlatformIcons}
             focusSearchToken={focusSearchToken}
             fetchingAll={fetchingAll}
             hydrated={tabsHydrated}
@@ -8842,6 +8948,7 @@ function MonoGitWorkspace() {
             onRevealRepoPath={(path) => void handleRevealPath(path)}
             onOpenRepoInEditor={(path) => void handleOpenInEditor(path)}
             onOpenRepoInTerminal={(path) => void handleOpenInTerminal(path)}
+            onConfigurePlatform={(repo) => setPlatformDialogRepoId(repo.id)}
             onCreateGroup={handleCreateGroup}
             onRenameGroup={handleRenameGroup}
             onToggleGroupCollapse={(id, collapsed) => void handleToggleGroupCollapse(id, collapsed)}
@@ -9767,10 +9874,20 @@ function MonoGitWorkspace() {
         activeRepoId={tabs.activeId}
         branches={activeRepo && !isActiveRepoUnavailable ? branches : []}
         actions={commandPaletteActions}
+        showPlatformIcons={showPlatformIcons}
         onSelectRepo={handleSelectRepoEntry}
         onSelectBranch={handleCommandPaletteSelectBranch}
         onAddRepo={() => void handleOpenRepo()}
         onCloneRepo={() => handleOpenCloneDialog(null)}
+      />
+
+      <RepoPlatformDialog
+        repo={platformDialogRepo}
+        saving={savingPlatform}
+        redetecting={redetectingPlatform}
+        onClose={() => setPlatformDialogRepoId(null)}
+        onSelect={(repo, overrideKind) => void handleSelectRepoPlatform(repo, overrideKind)}
+        onRedetect={(repo) => void handleRedetectRepoPlatform(repo)}
       />
 
       <SettingsDialog
@@ -9788,6 +9905,8 @@ function MonoGitWorkspace() {
             void loadActiveRepoGitConfig(effectiveRepoPath)
           }
         }}
+        showPlatformIcons={showPlatformIcons}
+        onShowPlatformIconsChange={handleShowPlatformIconsChange}
         updater={{
           phase: appUpdater.phase,
           latestVersion: appUpdater.checkResult?.available

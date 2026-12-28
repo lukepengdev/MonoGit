@@ -9,6 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::git::platform::{RepoPlatformInfo, RepoPlatformKind};
 use crate::i18n::{pick, AppLocale, LocaleState};
 
 const SCHEMA_MIGRATIONS_DDL: &str = r#"
@@ -96,6 +97,11 @@ CREATE TABLE repo_stats_cache (
 CREATE INDEX idx_repo_stats_cache_repo ON repo_stats_cache(repo_path, kind);
 "#;
 
+const MIGRATION_004_REPO_PLATFORM: &str = r#"
+ALTER TABLE repositories ADD COLUMN platform_auto_json TEXT;
+ALTER TABLE repositories ADD COLUMN platform_override TEXT;
+"#;
+
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "001_initial_schema", MIGRATION_001_INITIAL),
     (
@@ -104,6 +110,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         MIGRATION_002_REPO_GROUPS_AND_ORDER,
     ),
     (3, "003_repo_stats_cache", MIGRATION_003_REPO_STATS_CACHE),
+    (4, "004_repo_platform", MIGRATION_004_REPO_PLATFORM),
 ];
 
 #[derive(Debug)]
@@ -175,6 +182,10 @@ pub struct RepoRecord {
     pub pinned_at: Option<i64>,
     pub last_opened_at: i64,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_auto: Option<RepoPlatformInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_override: Option<RepoPlatformKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +215,7 @@ pub struct ResolvedBatchImportItem {
     pub head_label: String,
     pub group_id: Option<String>,
     pub group_name: Option<String>,
+    pub platform_auto: Option<RepoPlatformInfo>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -213,7 +225,19 @@ pub struct BatchImportDbResult {
     pub skipped_existing_count: usize,
 }
 
+const REPO_SELECT_COLUMNS: &str =
+    "id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at, platform_auto_json, platform_override";
+
 fn map_repo_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoRecord> {
+    let platform_auto_json: Option<String> = row.get(9)?;
+    let platform_override_raw: Option<String> = row.get(10)?;
+    let platform_auto = platform_auto_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<RepoPlatformInfo>(raw).ok());
+    let platform_override = platform_override_raw
+        .as_deref()
+        .and_then(RepoPlatformKind::parse);
+
     Ok(RepoRecord {
         id: row.get(0)?,
         path: row.get(1)?,
@@ -224,6 +248,8 @@ fn map_repo_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RepoRecord> {
         pinned_at: row.get(6)?,
         last_opened_at: row.get(7)?,
         created_at: row.get(8)?,
+        platform_auto,
+        platform_override,
     })
 }
 
@@ -375,11 +401,12 @@ impl Database {
 
     pub fn repo_list(&self) -> Result<Vec<RepoRecord>, DbError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
+        let sql = format!(
+            "SELECT {REPO_SELECT_COLUMNS}
              FROM repositories
-             ORDER BY (pinned_at IS NOT NULL) DESC, sort_order ASC, pinned_at DESC, last_opened_at DESC, created_at DESC",
-        )?;
+             ORDER BY (pinned_at IS NOT NULL) DESC, sort_order ASC, pinned_at DESC, last_opened_at DESC, created_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_repo_row)?;
 
         let mut items = Vec::new();
@@ -428,14 +455,10 @@ impl Database {
         }
 
         let now = now_unix_millis();
+        let select_by_path_sql =
+            format!("SELECT {REPO_SELECT_COLUMNS} FROM repositories WHERE path = ?1");
         let existing: Option<RepoRecord> = conn
-            .query_row(
-                "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
-                 FROM repositories
-                 WHERE path = ?1",
-                params![trimmed_path],
-                map_repo_row,
-            )
+            .query_row(&select_by_path_sql, params![trimmed_path], map_repo_row)
             .optional()?;
 
         if let Some(prev) = existing {
@@ -503,13 +526,7 @@ impl Database {
             )?;
         }
 
-        let record = conn.query_row(
-            "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
-             FROM repositories
-             WHERE path = ?1",
-            params![trimmed_path],
-            map_repo_row,
-        )?;
+        let record = conn.query_row(&select_by_path_sql, params![trimmed_path], map_repo_row)?;
 
         Ok(record)
     }
@@ -560,14 +577,10 @@ impl Database {
         let effective_head = head_label.trim();
 
         let conn = self.lock_conn()?;
+        let select_by_id_sql =
+            format!("SELECT {REPO_SELECT_COLUMNS} FROM repositories WHERE id = ?1");
         let current: Option<RepoRecord> = conn
-            .query_row(
-                "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
-                 FROM repositories
-                 WHERE id = ?1",
-                params![id],
-                map_repo_row,
-            )
+            .query_row(&select_by_id_sql, params![id], map_repo_row)
             .optional()?;
 
         let current = current.ok_or_else(|| {
@@ -626,13 +639,7 @@ impl Database {
             )?;
         }
 
-        let updated = conn.query_row(
-            "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
-             FROM repositories
-             WHERE id = ?1",
-            params![id],
-            map_repo_row,
-        )?;
+        let updated = conn.query_row(&select_by_id_sql, params![id], map_repo_row)?;
 
         Ok(updated)
     }
@@ -668,14 +675,10 @@ impl Database {
 
     pub fn repo_set_pinned(&self, id: &str, pinned: bool) -> Result<RepoRecord, DbError> {
         let conn = self.lock_conn()?;
+        let select_by_id_sql =
+            format!("SELECT {REPO_SELECT_COLUMNS} FROM repositories WHERE id = ?1");
         let existing: Option<RepoRecord> = conn
-            .query_row(
-                "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
-                 FROM repositories
-                 WHERE id = ?1",
-                params![id],
-                map_repo_row,
-            )
+            .query_row(&select_by_id_sql, params![id], map_repo_row)
             .optional()?;
 
         let current = existing.ok_or_else(|| {
@@ -705,15 +708,95 @@ impl Database {
             params![next_pinned_at, next_sort_order, id],
         )?;
 
-        let updated = conn.query_row(
-            "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
-             FROM repositories
-             WHERE id = ?1",
-            params![id],
-            map_repo_row,
-        )?;
+        let updated = conn.query_row(&select_by_id_sql, params![id], map_repo_row)?;
 
         Ok(updated)
+    }
+
+    pub fn repo_set_platform_override(
+        &self,
+        id: &str,
+        platform_override: Option<RepoPlatformKind>,
+    ) -> Result<RepoRecord, DbError> {
+        let conn = self.lock_conn()?;
+        let select_by_id_sql =
+            format!("SELECT {REPO_SELECT_COLUMNS} FROM repositories WHERE id = ?1");
+        let existing: Option<RepoRecord> = conn
+            .query_row(&select_by_id_sql, params![id], map_repo_row)
+            .optional()?;
+
+        if existing.is_none() {
+            return Err(DbError::InvalidInput(
+                pick(self.locale(), "目标仓库不存在", "Repository does not exist").to_string(),
+            ));
+        }
+
+        let override_str = platform_override.map(RepoPlatformKind::as_str);
+        conn.execute(
+            "UPDATE repositories SET platform_override = ?1 WHERE id = ?2",
+            params![override_str, id],
+        )?;
+
+        let updated = conn.query_row(&select_by_id_sql, params![id], map_repo_row)?;
+        Ok(updated)
+    }
+
+    pub fn repo_update_platform_auto(
+        &self,
+        id: &str,
+        platform_auto: &RepoPlatformInfo,
+    ) -> Result<Option<RepoRecord>, DbError> {
+        let json = serde_json::to_string(platform_auto).map_err(|err| {
+            DbError::InvalidInput(format!("Failed to serialize platform info: {err}"))
+        })?;
+        let conn = self.lock_conn()?;
+        let affected = conn.execute(
+            "UPDATE repositories SET platform_auto_json = ?1 WHERE id = ?2",
+            params![json, id],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        let select_by_id_sql =
+            format!("SELECT {REPO_SELECT_COLUMNS} FROM repositories WHERE id = ?1");
+        conn.query_row(&select_by_id_sql, params![id], map_repo_row)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn repo_update_platform_auto_batch(
+        &self,
+        updates: &[(String, RepoPlatformInfo)],
+    ) -> Result<Vec<RepoRecord>, DbError> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let select_by_id_sql =
+            format!("SELECT {REPO_SELECT_COLUMNS} FROM repositories WHERE id = ?1");
+        let mut updated_records = Vec::with_capacity(updates.len());
+
+        for (id, info) in updates {
+            let json = serde_json::to_string(info).map_err(|err| {
+                DbError::InvalidInput(format!("Failed to serialize platform info: {err}"))
+            })?;
+            let affected = tx.execute(
+                "UPDATE repositories SET platform_auto_json = ?1 WHERE id = ?2",
+                params![json, id],
+            )?;
+            if affected > 0 {
+                if let Some(rec) = tx
+                    .query_row(&select_by_id_sql, params![id], map_repo_row)
+                    .optional()?
+                {
+                    updated_records.push(rec);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(updated_records)
     }
 
     pub fn repo_group_list(&self) -> Result<Vec<RepoGroupRecord>, DbError> {
@@ -1021,10 +1104,14 @@ impl Database {
             let effective_head = item.head_label.trim();
             let sort_order = next_group_append_order(&tx, target_group_id.as_deref())?;
             let new_repo_id = Uuid::new_v4().to_string();
+            let platform_auto_json = item
+                .platform_auto
+                .as_ref()
+                .and_then(|info| serde_json::to_string(info).ok());
 
             tx.execute(
-                "INSERT INTO repositories (id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)",
+                "INSERT INTO repositories (id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at, platform_auto_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7, ?8)",
                 params![
                     new_repo_id,
                     trimmed_path,
@@ -1032,17 +1119,14 @@ impl Database {
                     effective_head,
                     target_group_id,
                     sort_order,
-                    now
+                    now,
+                    platform_auto_json
                 ],
             )?;
 
-            let inserted = tx.query_row(
-                "SELECT id, path, name, head_label, group_id, sort_order, pinned_at, last_opened_at, created_at
-                 FROM repositories
-                 WHERE id = ?1",
-                params![new_repo_id],
-                map_repo_row,
-            )?;
+            let select_by_id_sql =
+                format!("SELECT {REPO_SELECT_COLUMNS} FROM repositories WHERE id = ?1");
+            let inserted = tx.query_row(&select_by_id_sql, params![new_repo_id], map_repo_row)?;
             existing_paths.insert(trimmed_path.to_string());
             imported_repos.push(inserted);
         }
@@ -1274,7 +1358,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(applied_version, 3);
+        assert_eq!(applied_version, 4);
     }
 
     #[test]
@@ -1510,6 +1594,7 @@ mod tests {
                     head_label: "other".to_string(),
                     group_id: None,
                     group_name: Some("Other".to_string()),
+                    platform_auto: None,
                 },
                 // Case-insensitive match to existing "Work" group
                 ResolvedBatchImportItem {
@@ -1518,6 +1603,11 @@ mod tests {
                     head_label: "main".to_string(),
                     group_id: None,
                     group_name: Some("work".to_string()),
+                    platform_auto: Some(RepoPlatformInfo {
+                        primary: RepoPlatformKind::Ios,
+                        sub_platforms: vec![],
+                        framework: Some("Xcode · iOS".to_string()),
+                    }),
                 },
                 // Creates new group "Client / iOS" once and reuses it for app-c
                 ResolvedBatchImportItem {
@@ -1526,6 +1616,7 @@ mod tests {
                     head_label: "develop".to_string(),
                     group_id: None,
                     group_name: Some("Client / iOS".to_string()),
+                    platform_auto: None,
                 },
                 ResolvedBatchImportItem {
                     root_path: "/repos/app-c".to_string(),
@@ -1533,6 +1624,7 @@ mod tests {
                     head_label: "main".to_string(),
                     group_id: None,
                     group_name: Some("client / ios".to_string()),
+                    platform_auto: None,
                 },
                 // Duplicate inside same batch skipped
                 ResolvedBatchImportItem {
@@ -1541,6 +1633,7 @@ mod tests {
                     head_label: "main".to_string(),
                     group_id: None,
                     group_name: None,
+                    platform_auto: None,
                 },
                 // Ungrouped
                 ResolvedBatchImportItem {
@@ -1549,6 +1642,7 @@ mod tests {
                     head_label: "main".to_string(),
                     group_id: None,
                     group_name: None,
+                    platform_auto: None,
                 },
             ])
             .unwrap();
@@ -1675,5 +1769,57 @@ mod tests {
         // 重开数据库确认迁移幂等
         let reopened = Database::open(&db_path).unwrap();
         assert_eq!(reopened.repo_list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn repo_platform_override_persists_across_auto_updates() {
+        let db = Database::open_in_memory().unwrap();
+        let repo = db.repo_upsert("/repos/fitbuddy", "FitBuddy", "main").unwrap();
+        assert!(repo.platform_auto.is_none());
+        assert!(repo.platform_override.is_none());
+
+        let auto_info = RepoPlatformInfo {
+            primary: RepoPlatformKind::CrossPlatform,
+            sub_platforms: vec![RepoPlatformKind::Ios, RepoPlatformKind::Android],
+            framework: Some("Flutter".to_string()),
+        };
+        let with_auto = db
+            .repo_update_platform_auto(&repo.id, &auto_info)
+            .unwrap()
+            .unwrap();
+        assert_eq!(with_auto.platform_auto.as_ref(), Some(&auto_info));
+        assert_eq!(with_auto.platform_override, None);
+
+        // User manually overrides to HarmonyOS
+        let overridden = db
+            .repo_set_platform_override(&repo.id, Some(RepoPlatformKind::Harmony))
+            .unwrap();
+        assert_eq!(overridden.platform_override, Some(RepoPlatformKind::Harmony));
+        assert_eq!(overridden.platform_auto.as_ref(), Some(&auto_info));
+
+        // Subsequent auto re-detection updates platform_auto_json without clearing override
+        let next_auto = RepoPlatformInfo {
+            primary: RepoPlatformKind::Ios,
+            sub_platforms: vec![],
+            framework: Some("Xcode · iOS".to_string()),
+        };
+        let batch_updated = db
+            .repo_update_platform_auto_batch(&[(repo.id.clone(), next_auto.clone())])
+            .unwrap();
+        assert_eq!(batch_updated.len(), 1);
+        assert_eq!(batch_updated[0].platform_auto.as_ref(), Some(&next_auto));
+        assert_eq!(
+            batch_updated[0].platform_override,
+            Some(RepoPlatformKind::Harmony)
+        );
+
+        // Clearing override falls back to auto
+        let cleared = db.repo_set_platform_override(&repo.id, None).unwrap();
+        assert_eq!(cleared.platform_override, None);
+        assert_eq!(cleared.platform_auto.as_ref(), Some(&next_auto));
+
+        assert!(db
+            .repo_set_platform_override("missing-id", Some(RepoPlatformKind::Web))
+            .is_err());
     }
 }

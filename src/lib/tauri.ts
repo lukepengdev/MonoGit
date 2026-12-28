@@ -29,6 +29,28 @@ export interface GitEnvironment {
   message: string
 }
 
+export type RepoPlatformKind =
+  | 'ios'
+  | 'macos'
+  | 'android'
+  | 'harmony'
+  | 'desktop'
+  | 'web'
+  | 'cross-platform'
+  | 'miniprogram'
+  | 'backend'
+  | 'sdk'
+  | 'cli'
+  | 'docs'
+  | 'monorepo'
+  | 'generic'
+
+export interface RepoPlatformInfo {
+  primary: RepoPlatformKind
+  subPlatforms: RepoPlatformKind[]
+  framework: string | null
+}
+
 export interface RepoRecord {
   id: string
   path: string
@@ -39,6 +61,8 @@ export interface RepoRecord {
   pinnedAt: number | null
   lastOpenedAt: number
   createdAt: number
+  platformAuto?: RepoPlatformInfo | null
+  platformOverride?: RepoPlatformKind | null
 }
 
 export interface RepoGroupRecord {
@@ -1444,6 +1468,39 @@ export async function repoSetPinned(id: string, pinned: boolean): Promise<RepoRe
     return updated
   }
   return invoke<RepoRecord>('repo_set_pinned', { id, pinned })
+}
+
+export async function repoSetPlatform(
+  id: string,
+  platform: RepoPlatformKind | null,
+): Promise<RepoRecord> {
+  if (!isTauriRuntime()) {
+    const repos = readBrowserRepos()
+    const target = repos.find((item) => item.id === id)
+    if (!target) {
+      throw new Error(t('error.actionFailed'))
+    }
+    const updated: RepoRecord = {
+      ...target,
+      platformOverride: platform,
+    }
+    writeBrowserRepos(repos.map((item) => (item.id === id ? updated : item)))
+    return updated
+  }
+  return invoke<RepoRecord>('repo_set_platform', { id, platform })
+}
+
+export async function repoDetectPlatforms(
+  ids?: readonly string[],
+  force?: boolean,
+): Promise<RepoRecord[]> {
+  if (!isTauriRuntime()) {
+    return []
+  }
+  return invoke<RepoRecord[]>('repo_detect_platforms', {
+    ids: ids ? [...ids] : null,
+    force: force ?? false,
+  })
 }
 
 export async function repoGroupList(): Promise<RepoGroupRecord[]> {

@@ -191,6 +191,8 @@ pub fn run() {
             commands::repo_relocate,
             commands::repo_suggest_relocate_dir,
             commands::repo_set_pinned,
+            commands::repo_set_platform,
+            commands::repo_detect_platforms,
             commands::repo_group_list,
             commands::repo_group_create,
             commands::repo_group_rename,

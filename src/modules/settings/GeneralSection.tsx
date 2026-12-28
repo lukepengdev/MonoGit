@@ -27,6 +27,8 @@ import { CODE_FONT_SIZES, UI_FONT_SIZES, useTheme, type ThemeMode } from '@/lib/
 
 export interface GeneralSectionProps {
   macDesktop: boolean
+  showPlatformIcons?: boolean
+  onShowPlatformIconsChange?: (enabled: boolean) => void
   closeToTray: boolean
   hideDockWhenClosed: boolean
   onCloseToTrayChange: (enabled: boolean) => void
@@ -48,6 +50,8 @@ export interface GeneralSectionProps {
  */
 export function GeneralSection({
   macDesktop,
+  showPlatformIcons = true,
+  onShowPlatformIconsChange,
   closeToTray,
   hideDockWhenClosed,
   onCloseToTrayChange,
@@ -218,6 +222,21 @@ export function GeneralSection({
               className="w-full sm:w-44"
             />
           </SettingRow>
+          {onShowPlatformIconsChange && (
+            <>
+              <CardDivider inset />
+              <SettingRow
+                label={t('settings.appearance.platformIconsLabel')}
+                description={t('settings.appearance.platformIconsDesc')}
+              >
+                <Switch
+                  checked={showPlatformIcons}
+                  onCheckedChange={onShowPlatformIconsChange}
+                  aria-label={t('settings.appearance.platformIconsLabel')}
+                />
+              </SettingRow>
+            </>
+          )}
         </SettingCard>
       </div>
 

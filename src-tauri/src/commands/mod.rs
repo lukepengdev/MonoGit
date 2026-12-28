@@ -6,7 +6,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::cli::{self, CliInstallResult, CliToolStatus};
 use crate::db::{
-    KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord, ResolvedBatchImportItem,
+    Database, KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord, ResolvedBatchImportItem,
 };
 use crate::external_tools::{self, DetectedExternalTools, NativeIdeInfo};
 use crate::git::blame::{FileBlameResult, FileHistoryPage, FileSnapshotResult};
@@ -36,6 +36,7 @@ use crate::git::init_ignore::{
 };
 use crate::git::log::{CommitFileChange, CommitLogPage, CommitSummary, LogSearchMode};
 use crate::git::patch::{PatchApplyResult, PatchExportResult, PatchPreviewResult};
+use crate::git::platform::{detect_repo_platform, RepoPlatformInfo, RepoPlatformKind};
 use crate::git::reflog::ReflogPage;
 use crate::git::remote::{
     ClonePathCheck, CloneProgressPayload, CloneRepoRequest, CloneStartResult, RemoteAuthInput,
@@ -183,14 +184,27 @@ pub fn repo_list(state: State<'_, AppState>) -> Result<Vec<RepoRecord>, String> 
         .map_err(|e| e.to_localized_string(state.locale.current()))
 }
 
+async fn enrich_repo_with_detected_platform(db: &Database, record: RepoRecord) -> RepoRecord {
+    let detect_path = record.path.clone();
+    match tokio::task::spawn_blocking(move || detect_repo_platform(Path::new(&detect_path))).await {
+        Ok(detected) => db
+            .repo_update_platform_auto(&record.id, &detected)
+            .ok()
+            .flatten()
+            .unwrap_or(record),
+        Err(_) => record,
+    }
+}
+
 #[tauri::command]
 pub async fn repo_add(
     state: State<'_, AppState>,
     path: String,
     group_id: Option<String>,
 ) -> Result<RepoRecord, String> {
+    let locale = state.locale.current();
     let inspection = state.git.inspect_repo(Path::new(path.trim())).await?;
-    state
+    let record = state
         .db
         .repo_upsert_in_group(
             &inspection.root_path,
@@ -198,7 +212,9 @@ pub async fn repo_add(
             &inspection.head_label,
             group_id.as_deref(),
         )
-        .map_err(|e| e.to_localized_string(state.locale.current()))
+        .map_err(|e| e.to_localized_string(locale))?;
+
+    Ok(enrich_repo_with_detected_platform(&state.db, record).await)
 }
 
 #[tauri::command]
@@ -215,8 +231,9 @@ pub async fn repo_relocate(
     id: String,
     path: String,
 ) -> Result<RepoRecord, String> {
+    let locale = state.locale.current();
     let inspection = state.git.inspect_repo(Path::new(path.trim())).await?;
-    state
+    let record = state
         .db
         .repo_relocate(
             &id,
@@ -224,7 +241,112 @@ pub async fn repo_relocate(
             &inspection.name,
             &inspection.head_label,
         )
-        .map_err(|e| e.to_localized_string(state.locale.current()))
+        .map_err(|e| e.to_localized_string(locale))?;
+
+    Ok(enrich_repo_with_detected_platform(&state.db, record).await)
+}
+
+#[tauri::command]
+pub async fn repo_set_platform(
+    state: State<'_, AppState>,
+    id: String,
+    platform: Option<String>,
+) -> Result<RepoRecord, String> {
+    let locale = state.locale.current();
+    let parsed = match platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        Some(raw) => Some(RepoPlatformKind::parse(raw).ok_or_else(|| {
+            pick(
+                locale,
+                "不支持的项目平台类型",
+                "Unsupported project platform kind",
+            )
+            .to_string()
+        })?),
+        None => None,
+    };
+
+    let updated = state
+        .db
+        .repo_set_platform_override(&id, parsed)
+        .map_err(|e| e.to_localized_string(locale))?;
+
+    if parsed.is_none() && updated.platform_auto.is_none() && Path::new(&updated.path).is_dir() {
+        return Ok(enrich_repo_with_detected_platform(&state.db, updated).await);
+    }
+
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn repo_detect_platforms(
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+    force: Option<bool>,
+) -> Result<Vec<RepoRecord>, String> {
+    let locale = state.locale.current();
+    let force_detect = force.unwrap_or(false);
+    let id_filter: Option<std::collections::HashSet<String>> =
+        ids.map(|list| list.into_iter().collect());
+
+    let repos = state
+        .db
+        .repo_list()
+        .map_err(|e| e.to_localized_string(locale))?;
+
+    let candidates: Vec<(String, String)> = repos
+        .into_iter()
+        .filter(|repo| {
+            if let Some(ref allowed) = id_filter {
+                if !allowed.contains(&repo.id) {
+                    return false;
+                }
+            }
+            (force_detect || repo.platform_auto.is_none()) && Path::new(&repo.path).is_dir()
+        })
+        .take(MAX_STATUS_SUMMARY_PATHS)
+        .map(|repo| (repo.id, repo.path))
+        .collect();
+
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut handles = Vec::with_capacity(candidates.len());
+    for (id, path) in candidates {
+        let permit = semaphore.clone().acquire_owned().await.map_err(|_| {
+            pick(
+                locale,
+                "平台识别并发队列异常",
+                "Platform detection concurrency queue closed",
+            )
+            .to_string()
+        })?;
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let detected =
+                tokio::task::spawn_blocking(move || detect_repo_platform(Path::new(&path)))
+                    .await
+                    .ok()?;
+            Some((id, detected))
+        }));
+    }
+
+    let mut updates: Vec<(String, RepoPlatformInfo)> = Vec::new();
+    for handle in handles {
+        if let Ok(Some(item)) = handle.await {
+            updates.push(item);
+        }
+    }
+
+    state
+        .db
+        .repo_update_platform_auto_batch(&updates)
+        .map_err(|e| e.to_localized_string(locale))
 }
 
 #[tauri::command]
@@ -1926,6 +2048,22 @@ pub fn repo_clone_start(
 
                     match upsert_res {
                         Ok(record) => {
+                            let detect_path = record.path.clone();
+                            let final_record = match tokio::task::spawn_blocking(move || {
+                                detect_repo_platform(Path::new(&detect_path))
+                            })
+                            .await
+                            {
+                                Ok(detected) => {
+                                    let st = app_handle.state::<AppState>();
+                                    st.db
+                                        .repo_update_platform_auto(&record.id, &detected)
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or(record)
+                                }
+                                Err(_) => record,
+                            };
                             let msg = pick(
                                 locale.current(),
                                 "克隆完成",
@@ -1941,7 +2079,7 @@ pub fn repo_clone_start(
                                     percent: Some(100),
                                     message: msg,
                                     error_kind: None,
-                                    repo: Some(record),
+                                    repo: Some(final_record),
                                 },
                             );
                         }
@@ -2054,7 +2192,7 @@ pub async fn repo_init(
         )
         .await?;
 
-    state
+    let record = state
         .db
         .repo_upsert_in_group(
             &inspection.root_path,
@@ -2062,7 +2200,9 @@ pub async fn repo_init(
             &inspection.head_label,
             group_id.as_deref(),
         )
-        .map_err(|e| e.to_localized_string(state.locale.current()))
+        .map_err(|e| e.to_localized_string(state.locale.current()))?;
+
+    Ok(enrich_repo_with_detected_platform(&state.db, record).await)
 }
 
 #[tauri::command]
@@ -2390,12 +2530,19 @@ pub async fn repo_import_batch(
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                         .unwrap_or(inspection.name);
+                    let detect_path = inspection.root_path.clone();
+                    let platform_auto = tokio::task::spawn_blocking(move || {
+                        detect_repo_platform(Path::new(&detect_path))
+                    })
+                    .await
+                    .ok();
                     Ok(ResolvedBatchImportItem {
                         root_path: inspection.root_path,
                         name: custom_name,
                         head_label: inspection.head_label,
                         group_id: item.group_id,
                         group_name: item.group_name,
+                        platform_auto,
                     })
                 }
                 Err(reason) => Err(BatchImportFailure {

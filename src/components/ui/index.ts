@@ -14,6 +14,12 @@ export {
 export { EmptyState, type EmptyStateProps, type EmptyStateVariant } from './empty-state'
 export { Kbd, type KbdProps } from './kbd'
 export {
+  MonoGitAppIcon,
+  PlatformIcon,
+  type MonoGitAppIconProps,
+  type PlatformIconProps,
+} from './PlatformIcon'
+export {
   useFloatingPopover,
   type PopoverAlign,
   type PopoverPositionResult,

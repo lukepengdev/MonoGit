@@ -1233,6 +1233,8 @@ mod tests {
             pinned_at: None,
             last_opened_at: 0,
             created_at: 0,
+            platform_auto: None,
+            platform_override: None,
         };
 
         let inputs = vec![

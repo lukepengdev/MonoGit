@@ -21,9 +21,10 @@ import {
   Search,
   X,
 } from 'lucide-react'
-import { CapsuleBadge, Kbd, isTopMostDialog, registerOpenDialog } from '@/components/ui'
+import { CapsuleBadge, Kbd, PlatformIcon, isTopMostDialog, registerOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
+import { resolveEffectivePlatform } from '@/lib/repo-platform'
 import type { BranchInfo, RepoGroupRecord, RepoRecord, RepoStatusSummary } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { getRepoUnavailableLabelKey } from '@/modules/overview/overview-helpers'
@@ -51,6 +52,7 @@ export interface CommandPaletteProps {
   activeRepoId: string | null
   branches: readonly BranchInfo[]
   actions: readonly CommandPaletteAction[]
+  showPlatformIcons?: boolean
   onSelectRepo: (id: string) => void
   onSelectBranch: (branch: BranchInfo) => void
   onAddRepo: () => void
@@ -95,6 +97,7 @@ export function CommandPalette({
   activeRepoId,
   branches,
   actions,
+  showPlatformIcons = true,
   onSelectRepo,
   onSelectBranch,
   onAddRepo,
@@ -436,11 +439,19 @@ export function CommandPalette({
                               : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
                           )}
                         >
-                          <FolderGit2
-                            aria-hidden="true"
-                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                            strokeWidth={1.65}
-                          />
+                          {showPlatformIcons ? (
+                            <PlatformIcon
+                              kind={resolveEffectivePlatform(repo).primary}
+                              size={14}
+                              className="text-[var(--text-tertiary)]"
+                            />
+                          ) : (
+                            <FolderGit2
+                              aria-hidden="true"
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                              strokeWidth={1.65}
+                            />
+                          )}
                           <span
                             className={cn(
                               'type-compact min-w-0 [overflow-wrap:anywhere]',

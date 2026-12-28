@@ -131,11 +131,28 @@ describe('overview-helpers', () => {
     expect(countOverviewFilters(repos, map)).toEqual({ all: 3, dirty: 1, ahead: 1, behind: 1 })
   })
 
-  it('matches names by subsequence and falls back to path substring', () => {
+  it('matches names by subsequence and falls back to path or platform keywords', () => {
     expect(matchOverviewQuery(repo('1', 'iThingsAndroid'), 'iand')).toEqual([0, 7, 8, 9])
     expect(matchOverviewQuery(repo('1', 'MonoGit', '/Users/me/Documents/MonoGit'), 'documents')).toEqual([])
     expect(matchOverviewQuery(repo('1', 'MonoGit'), 'xyz')).toBeNull()
     expect(matchOverviewQuery(repo('1', 'MonoGit'), '  ')).toEqual([])
+
+    const flutterRepo: RepoRecord = {
+      ...repo('2', 'FitBuddy'),
+      platformAuto: {
+        primary: 'cross-platform',
+        subPlatforms: ['ios', 'android', 'harmony'],
+        framework: 'Flutter',
+      },
+    }
+    expect(matchOverviewQuery(flutterRepo, 'flutter')).toEqual([])
+    expect(matchOverviewQuery(flutterRepo, '鸿蒙')).toEqual([])
+    expect(
+      matchOverviewQuery({ ...flutterRepo, platformOverride: 'backend' }, '后端'),
+    ).toEqual([])
+    expect(
+      matchOverviewQuery({ ...flutterRepo, platformOverride: 'backend' }, 'flutter'),
+    ).toBeNull()
   })
 
   it('defaults overview view mode to large and accepts compact/list', () => {

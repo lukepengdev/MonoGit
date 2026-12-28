@@ -105,6 +105,8 @@ export interface SettingsDialogProps {
   activeRepoConfig?: RepoGitConfig | null
   onOpenActiveRepoConfig?: () => void
   onGlobalGitConfigSaved?: (config: RepoGitConfig) => void
+  showPlatformIcons?: boolean
+  onShowPlatformIconsChange?: (enabled: boolean) => void
   updater?: {
     phase: 'idle' | 'checking' | 'available' | 'downloading' | 'ready' | 'up-to-date' | 'error'
     latestVersion: string | null
@@ -199,6 +201,8 @@ export function SettingsDialog({
   activeRepoConfig = null,
   onOpenActiveRepoConfig,
   onGlobalGitConfigSaved,
+  showPlatformIcons = true,
+  onShowPlatformIconsChange,
   updater,
 }: SettingsDialogProps) {
   const { t } = useI18n()
@@ -662,6 +666,14 @@ export function SettingsDialog({
         keywords: ['font', 'size', 'code', 'zoom', '字体', '字号', '代码', '缩放'],
       },
       {
+        id: 'platform-icons',
+        section: 'general',
+        sectionLabel: t('settings.cat.general.label'),
+        title: t('settings.appearance.platformIconsLabel'),
+        description: t('settings.appearance.platformIconsDesc'),
+        keywords: ['platform', 'icon', 'ios', 'android', 'harmony', '平台', '图标'],
+      },
+      {
         id: 'language',
         section: 'general',
         sectionLabel: t('settings.cat.general.label'),
@@ -922,6 +934,8 @@ export function SettingsDialog({
       return (
         <GeneralSection
           macDesktop={macDesktop}
+          showPlatformIcons={showPlatformIcons}
+          onShowPlatformIconsChange={onShowPlatformIconsChange}
           closeToTray={closeToTray}
           hideDockWhenClosed={hideDockWhenClosed}
           onCloseToTrayChange={handleCloseToTrayChange}

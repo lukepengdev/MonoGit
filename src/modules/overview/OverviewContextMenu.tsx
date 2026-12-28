@@ -29,6 +29,7 @@ import {
   stepMoveRepo,
   type SidebarReorderCommit,
 } from '@/components/layout/repo-sidebar-core'
+import { PlatformIcon } from '@/components/ui'
 import { handleMenuRovingKeyDown } from '@/components/ui/use-menu-keyboard-nav'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import {
@@ -38,6 +39,7 @@ import {
 } from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
+import { PLATFORM_LABEL_KEYS, resolveEffectivePlatform } from '@/lib/repo-platform'
 import type { RepoGroupRecord, RepoRecord, RepoStatusSummary } from '@/lib/tauri'
 import { getRepoUnavailableReason } from './overview-helpers'
 
@@ -75,6 +77,7 @@ export interface OverviewContextMenuProps {
   onRevealRepoPath: (path: string) => void
   onOpenRepoInEditor?: (path: string) => void
   onOpenRepoInTerminal?: (path: string) => void
+  onConfigurePlatform?: (repo: RepoRecord) => void
   onCreateGroup: (name: string) => Promise<RepoGroupRecord | null>
   onToggleGroupCollapse: (id: string, collapsed: boolean) => void
   onRequestDeleteGroup: (group: RepoGroupRecord) => void
@@ -117,6 +120,7 @@ export function OverviewContextMenu({
   onRevealRepoPath,
   onOpenRepoInEditor,
   onOpenRepoInTerminal,
+  onConfigurePlatform,
   onCreateGroup,
   onToggleGroupCollapse,
   onRequestDeleteGroup,
@@ -344,6 +348,32 @@ export function OverviewContextMenu({
             <span className="truncate">{t('repoConfig.openAction')}</span>
           </button>
         )}
+        {onConfigurePlatform && (() => {
+          const effective = resolveEffectivePlatform(target)
+          return (
+            <button
+              type="button"
+              role="menuitem"
+              className={`${ITEM_CLASS} justify-between`}
+              onClick={() => {
+                onClose(false)
+                onConfigurePlatform(target)
+              }}
+            >
+              <span className="inline-flex min-w-0 items-center gap-2">
+                <PlatformIcon
+                  kind={effective.primary}
+                  size={14}
+                  className="text-[var(--text-tertiary)]"
+                />
+                <span className="truncate">{t('platform.menuAction')}</span>
+              </span>
+              <span className="type-meta shrink-0 text-[var(--text-tertiary)]">
+                {t(PLATFORM_LABEL_KEYS[effective.primary])}
+              </span>
+            </button>
+          )
+        })()}
 
         <Divider />
 

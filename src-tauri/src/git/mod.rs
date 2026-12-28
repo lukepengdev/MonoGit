@@ -11,6 +11,7 @@ pub mod import;
 pub mod init_ignore;
 pub mod log;
 pub mod patch;
+pub mod platform;
 pub mod rebase;
 pub mod reflog;
 pub mod remote;

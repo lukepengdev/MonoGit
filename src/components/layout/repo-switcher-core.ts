@@ -1,3 +1,4 @@
+import { getPlatformSearchText } from '@/lib/repo-platform'
 import type { RepoGroupRecord, RepoRecord } from '@/lib/tauri'
 import { buildSidebarRepoTree } from './repo-sidebar-core'
 
@@ -40,9 +41,12 @@ export function recordRecentRepo(
 
 /**
  * 仓库模糊匹配评分：
- * 优先对仓库名做连续/首字/驼峰边界加权子序列匹配；名称未命中时退回路径子串匹配。
+ * 优先对仓库名做连续/首字/驼峰边界加权子序列匹配；名称未命中时退回路径与平台关键字子串匹配。
  */
-export function fuzzyScoreRepo(query: string, repo: Pick<RepoRecord, 'name' | 'path'>): RepoFuzzyMatch | null {
+export function fuzzyScoreRepo(
+  query: string,
+  repo: Pick<RepoRecord, 'name' | 'path' | 'platformAuto' | 'platformOverride'>,
+): RepoFuzzyMatch | null {
   const q = query.trim()
   if (!q) return { score: 0, indices: [] }
 
@@ -69,6 +73,10 @@ export function fuzzyScoreRepo(query: string, repo: Pick<RepoRecord, 'name' | 'p
 
   if (repo.path.toLowerCase().includes(ql)) {
     return { score: -100 - repo.path.length * 0.01, indices: [] }
+  }
+
+  if (getPlatformSearchText(repo).includes(ql)) {
+    return { score: -120 - name.length * 0.01, indices: [] }
   }
 
   return null

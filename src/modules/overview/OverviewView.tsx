@@ -38,7 +38,7 @@ import {
   Upload,
   X,
 } from 'lucide-react'
-import { Button, EmptyState, Kbd, Tooltip, useFloatingPopover } from '@/components/ui'
+import { Button, EmptyState, Kbd, PlatformIcon, Tooltip, useFloatingPopover } from '@/components/ui'
 import { handleMenuRovingKeyDown } from '@/components/ui/use-menu-keyboard-nav'
 import {
   resolvePreferredEditor,
@@ -47,6 +47,7 @@ import {
 } from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
+import { PLATFORM_LABEL_KEYS, resolveEffectivePlatform } from '@/lib/repo-platform'
 import { useShortcuts } from '@/lib/shortcuts'
 import {
   applyGroupDrop,
@@ -89,7 +90,7 @@ import {
 } from './overview-helpers'
 
 const MENU_ESTIMATED_WIDTH = 224
-const REPO_MENU_BASE_HEIGHT = 292
+const REPO_MENU_BASE_HEIGHT = 324
 const GROUP_MENU_ESTIMATED_HEIGHT = 252
 
 export interface OverviewViewProps {
@@ -97,6 +98,7 @@ export interface OverviewViewProps {
   repos: readonly RepoRecord[]
   summaries: Readonly<Record<string, RepoStatusSummary>>
   openRepoIds: readonly string[]
+  showPlatformIcons?: boolean
   /** 每次递增时聚焦搜索框（⌘T / 标签栏 + 按钮） */
   focusSearchToken: number
   fetchingAll: boolean
@@ -133,6 +135,7 @@ export interface OverviewViewProps {
   onRevealRepoPath: (path: string) => void
   onOpenRepoInEditor?: (path: string) => void
   onOpenRepoInTerminal?: (path: string) => void
+  onConfigurePlatform?: (repo: RepoRecord) => void
   onCreateGroup: (name: string) => Promise<RepoGroupRecord | null>
   onRenameGroup: (id: string, name: string) => Promise<boolean>
   onToggleGroupCollapse: (id: string, collapsed: boolean) => void
@@ -204,6 +207,7 @@ export function OverviewView({
   repos,
   summaries,
   openRepoIds,
+  showPlatformIcons = true,
   focusSearchToken,
   fetchingAll,
   hydrated = true,
@@ -228,6 +232,7 @@ export function OverviewView({
   onRevealRepoPath,
   onOpenRepoInEditor,
   onOpenRepoInTerminal,
+  onConfigurePlatform,
   onCreateGroup,
   onRenameGroup,
   onToggleGroupCollapse,
@@ -660,9 +665,31 @@ export function OverviewView({
     },
   })
 
+  const formatPlatformTooltip = (repo: RepoRecord) => {
+    const effective = resolveEffectivePlatform(repo)
+    const primaryLabel = t(PLATFORM_LABEL_KEYS[effective.primary])
+    const sourceLabel = t(effective.isManual ? 'platform.manualSource' : 'platform.autoSource')
+    const labelPart =
+      !effective.isManual && effective.framework
+        ? `${primaryLabel} · ${effective.framework}`
+        : primaryLabel
+    const base =
+      locale === 'zh-CN'
+        ? `${labelPart}（${sourceLabel}）`
+        : `${labelPart} (${sourceLabel})`
+    if (!effective.isManual && effective.subPlatforms.length > 0) {
+      const subList = effective.subPlatforms
+        .map((sub) => t(PLATFORM_LABEL_KEYS[sub]))
+        .join(' / ')
+      return `${base} · ${t('platform.subPlatforms', { list: subList })}`
+    }
+    return base
+  }
+
   const renderCard = (repo: RepoRecord, compact: boolean) => {
     const summary = summaries[repo.path]
     const isOpen = openSet.has(repo.id)
+    const effectivePlatform = showPlatformIcons ? resolveEffectivePlatform(repo) : null
     const isDraggingThis = activeDrag?.kind === 'repo' && activeDrag.id === repo.id
     const dropPos =
       activeDropTarget?.type === 'repo' && activeDropTarget.repoId === repo.id
@@ -691,6 +718,17 @@ export function OverviewView({
             <>
               <span className="flex w-full items-center justify-between gap-2">
                 <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                  {effectivePlatform && (
+                    <Tooltip content={formatPlatformTooltip(repo)} side="top">
+                      <span className="inline-flex shrink-0 items-center">
+                        <PlatformIcon
+                          kind={effectivePlatform.primary}
+                          size={14}
+                          className="text-[var(--text-tertiary)]"
+                        />
+                      </span>
+                    </Tooltip>
+                  )}
                   <span className="type-compact-medium min-w-0 truncate text-[var(--text-primary)]">
                     <HighlightedName name={repo.name} indices={matches.get(repo.id) ?? []} />
                   </span>
@@ -727,6 +765,17 @@ export function OverviewView({
           ) : (
             <>
               <span className="flex w-full items-start gap-2">
+                {effectivePlatform && (
+                  <Tooltip content={formatPlatformTooltip(repo)} side="top">
+                    <span className="mt-[3px] inline-flex shrink-0 items-center">
+                      <PlatformIcon
+                        kind={effectivePlatform.primary}
+                        size={15}
+                        className="text-[var(--text-tertiary)]"
+                      />
+                    </span>
+                  </Tooltip>
+                )}
                 <span className="type-body-medium min-w-0 flex-1 text-[var(--text-primary)] [overflow-wrap:anywhere]">
                   <HighlightedName name={repo.name} indices={matches.get(repo.id) ?? []} />
                 </span>
@@ -763,6 +812,7 @@ export function OverviewView({
   const renderListRow = (repo: RepoRecord) => {
     const summary = summaries[repo.path]
     const isOpen = openSet.has(repo.id)
+    const effectivePlatform = showPlatformIcons ? resolveEffectivePlatform(repo) : null
     const isDraggingThis = activeDrag?.kind === 'repo' && activeDrag.id === repo.id
     const dropPos =
       activeDropTarget?.type === 'repo' && activeDropTarget.repoId === repo.id
@@ -789,6 +839,17 @@ export function OverviewView({
           className="focus-ring flex min-h-[40px] min-w-0 flex-1 cursor-pointer items-center gap-4 text-left"
         >
           <span className="flex w-[180px] shrink-0 items-center gap-2 sm:w-[216px]">
+            {effectivePlatform && (
+              <Tooltip content={formatPlatformTooltip(repo)} side="top">
+                <span className="inline-flex shrink-0 items-center">
+                  <PlatformIcon
+                    kind={effectivePlatform.primary}
+                    size={14}
+                    className="text-[var(--text-tertiary)]"
+                  />
+                </span>
+              </Tooltip>
+            )}
             <span className="type-compact-medium truncate text-[var(--text-primary)]">
               <HighlightedName name={repo.name} indices={matches.get(repo.id) ?? []} />
             </span>
@@ -1640,6 +1701,7 @@ export function OverviewView({
         onRevealRepoPath={onRevealRepoPath}
         onOpenRepoInEditor={onOpenRepoInEditor}
         onOpenRepoInTerminal={onOpenRepoInTerminal}
+        onConfigurePlatform={onConfigurePlatform}
         onCreateGroup={onCreateGroup}
         onToggleGroupCollapse={onToggleGroupCollapse}
         onRequestDeleteGroup={onRequestDeleteGroup}

@@ -25,17 +25,17 @@ import {
   FolderGit2,
   FolderOpen,
   FolderSearch,
-  LayoutGrid,
   Plus,
   Settings,
   SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react'
-import { Tooltip, useFloatingPopover } from '@/components/ui'
+import { MonoGitAppIcon, PlatformIcon, Tooltip, useFloatingPopover } from '@/components/ui'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
+import { PLATFORM_LABEL_KEYS, resolveEffectivePlatform } from '@/lib/repo-platform'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import { isTauriRuntime, type RepoRecord, type RepoStatusSummary } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
@@ -63,7 +63,7 @@ const DRAG_THRESHOLD_PX = 5
 const SETTLE_FALLBACK_TIMEOUT_MS = 600
 const POINTER_HISTORY_LIMIT = 12
 const TAB_MENU_WIDTH = 208
-const TAB_MENU_HEIGHT = 204
+const TAB_MENU_HEIGHT = 236
 
 export interface RepoTabStripProps {
   repos: readonly RepoRecord[]
@@ -72,6 +72,7 @@ export interface RepoTabStripProps {
   activeRepoTabId: string | null
   summaries: Readonly<Record<string, RepoStatusSummary>>
   settingsOpen: boolean
+  showPlatformIcons?: boolean
   onSelectOverview: () => void
   onSelectRepo: (id: string) => void
   onCloseRepo: (id: string) => void
@@ -83,6 +84,7 @@ export interface RepoTabStripProps {
     version: string
     onClick: () => void
   } | null
+  onConfigurePlatform?: (repo: RepoRecord) => void
   onOpenRepoGitConfig?: (repo: RepoRecord) => void
   onRelocateRepo?: (repo: RepoRecord) => void
   onRemoveRepo?: (repo: RepoRecord) => void
@@ -146,6 +148,7 @@ export function RepoTabStrip({
   activeRepoTabId,
   summaries,
   settingsOpen,
+  showPlatformIcons = true,
   onSelectOverview,
   onSelectRepo,
   onCloseRepo,
@@ -154,6 +157,7 @@ export function RepoTabStrip({
   onNewTab,
   onOpenSettings,
   updateBadge = null,
+  onConfigurePlatform,
   onOpenRepoGitConfig,
   onRelocateRepo,
   onRemoveRepo,
@@ -196,12 +200,13 @@ export function RepoTabStrip({
     setWidths((prev) => (sameWidths(prev, next) ? prev : next))
   }, [])
 
-  const measureKey = tabs
-    .map(
+  const measureKey = [
+    showPlatformIcons ? '1' : '0',
+    ...tabs.map(
       (repo) =>
-        `${repo.id}:${repo.name}:${summaries[repo.path]?.changeCount ?? 0}:${Boolean(summaries[repo.path]?.error)}`,
-    )
-    .join('|')
+        `${repo.id}:${repo.name}:${resolveEffectivePlatform(repo).primary}:${summaries[repo.path]?.changeCount ?? 0}:${Boolean(summaries[repo.path]?.error)}`,
+    ),
+  ].join('|')
 
   useLayoutEffect(() => {
     measure()
@@ -778,12 +783,20 @@ export function RepoTabStrip({
     items[next]?.focus()
   }
 
-  const renderTabBody = (repo: RepoRecord) => {
+  const renderTabBody = (repo: RepoRecord, active: boolean) => {
     const summary = summaries[repo.path]
     const hasError = Boolean(summary?.error)
     const count = summary?.changeCount ?? 0
+    const platform = resolveEffectivePlatform(repo).primary
     return (
       <>
+        {showPlatformIcons && (
+          <PlatformIcon
+            kind={platform}
+            size={13}
+            className={active ? 'text-[var(--text-primary)]' : 'text-[var(--text-tertiary)]'}
+          />
+        )}
         <span data-label={repo.name} className="mono-tab-label whitespace-nowrap">
           {repo.name}
         </span>
@@ -892,6 +905,33 @@ export function RepoTabStrip({
                     <span className="truncate">{t('shell.sidebar.relocateRepo')}</span>
                   </button>
                 )}
+                {onConfigurePlatform && (() => {
+                  const effective = resolveEffectivePlatform(tabMenu.repo)
+                  return (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={`${MENU_ITEM_CLASS} justify-between`}
+                      onClick={() => {
+                        const target = tabMenu.repo
+                        setTabMenu(null)
+                        onConfigurePlatform(target)
+                      }}
+                    >
+                      <span className="inline-flex min-w-0 items-center gap-2">
+                        <PlatformIcon
+                          kind={effective.primary}
+                          size={14}
+                          className="text-[var(--text-tertiary)]"
+                        />
+                        <span className="truncate">{t('platform.menuAction')}</span>
+                      </span>
+                      <span className="type-meta shrink-0 text-[var(--text-tertiary)]">
+                        {t(PLATFORM_LABEL_KEYS[effective.primary])}
+                      </span>
+                    </button>
+                  )
+                })()}
                 {onOpenRepoGitConfig && (
                   <button
                     type="button"
@@ -1007,11 +1047,19 @@ export function RepoTabStrip({
                 }}
                 className="type-compact focus-ring flex min-h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[var(--text-primary)] transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]"
               >
-                <FolderGit2
-                  aria-hidden="true"
-                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                  strokeWidth={1.65}
-                />
+                {showPlatformIcons ? (
+                  <PlatformIcon
+                    kind={resolveEffectivePlatform(repo).primary}
+                    size={14}
+                    className="text-[var(--text-tertiary)]"
+                  />
+                ) : (
+                  <FolderGit2
+                    aria-hidden="true"
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                    strokeWidth={1.65}
+                  />
+                )}
                 <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{repo.name}</span>
                 {summary?.error ? (
                   <span className="type-meta ml-auto inline-flex shrink-0 items-center gap-1.5 pl-2 text-[var(--danger)]">
@@ -1077,7 +1125,7 @@ export function RepoTabStrip({
             overviewActive ? 'type-compact-medium' : 'type-compact',
           )}
         >
-          <LayoutGrid aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+          <MonoGitAppIcon size={14} />
           <span data-label={t('tabs.overview')} className="mono-tab-label whitespace-nowrap">
             {t('tabs.overview')}
           </span>
@@ -1203,7 +1251,7 @@ export function RepoTabStrip({
                 }}
                 className={tabButtonClass(active, isLifted)}
               >
-                {renderTabBody(repo)}
+                {renderTabBody(repo, active)}
               </button>
               <button
                 type="button"
@@ -1320,7 +1368,7 @@ export function RepoTabStrip({
           const active = repo.id === activeRepoTabId
           return (
             <div key={repo.id} className={tabShellClass(active)}>
-              <span className={tabButtonClass(active)}>{renderTabBody(repo)}</span>
+              <span className={tabButtonClass(active)}>{renderTabBody(repo, active)}</span>
             </div>
           )
         })}
