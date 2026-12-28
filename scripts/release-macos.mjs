@@ -32,7 +32,8 @@ const plist = key => execFileSync('plutil', [
 assert.equal(plist('CFBundleShortVersionString'), version)
 assert.equal(plist('CFBundleVersion'), build)
 assert.equal(plist('CFBundleIdentifier'), config.identifier)
-execFileSync('lipo', [`${app}/Contents/MacOS/monogit`, '-verify_arch', 'arm64', 'x86_64'])
+const archs = execFileSync('lipo', ['-archs', `${app}/Contents/MacOS/monogit`], { encoding: 'utf8' })
+assert.deepEqual(archs.trim().split(/\s+/).sort(), ['arm64', 'x86_64'])
 execFileSync('codesign', ['--verify', '--strict', app])
 const dmg = `${bundle}/dmg/MonoGit_${version}_universal.dmg`
 execFileSync('hdiutil', ['verify', dmg])
