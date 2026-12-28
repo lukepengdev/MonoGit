@@ -2,7 +2,69 @@
 
 面向 AI 编程时代的极简黑白桌面 Git 客户端，基于 **Tauri 2 + Rust + SQLite + React 18 + TypeScript + Vite 6 + Tailwind CSS 4 + Framer Motion** 构建，遵循 **Mono 2.0（Web 与桌面端）** 设计规范。
 
-**[下载 macOS 通用版](https://github.com/lukepengdev/MonoGit/releases/latest/download/MonoGit_universal.dmg)** · [版本说明与校验文件](https://github.com/lukepengdev/MonoGit/releases/latest) · [反馈问题](https://github.com/lukepengdev/MonoGit/issues)
+**[下载 macOS 通用版](https://github.com/lukepengdev/MonoGit/releases/latest/download/MonoGit_universal.dmg)** · [版本说明与校验文件](https://github.com/lukepengdev/MonoGit/releases/latest) · [演示视频 (MP4)](docs/media/monogit-demo.mp4) · [反馈问题](https://github.com/lukepengdev/MonoGit/issues)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-changes-diff-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/hero-changes-diff-light.png" />
+  <img alt="MonoGit 工作区变更与分栏 Diff 审阅视图" src="docs/media/hero-changes-diff-light.png" />
+</picture>
+
+## 界面预览
+
+![MonoGit 实机功能演示](docs/media/monogit-demo.gif)
+
+> 完整 1080p 演示视频：[docs/media/monogit-demo.mp4](docs/media/monogit-demo.mp4)（涵盖多仓库总览、分栏 Diff 审阅、提交历史图谱、多 Agent Worktree 协同、代码统计与命令面板浅/深色实时切换；以下截图支持随 GitHub 外观自动切换浅色 / 深色）。
+
+### 多仓库总览与平台识别
+
+按「置顶 / 分组」纳管本地仓库，自动识别 iOS、macOS、Android、HarmonyOS、Desktop、Web、Backend、SDK、CLI 等 14 类交付平台单色图标，并聚合变更数与领先/落后状态。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/overview-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/overview-light.png" />
+  <img alt="MonoGit 多仓库总览台与 14 类平台单色图标" src="docs/media/overview-light.png" />
+</picture>
+
+### 多泳道提交图谱与检查器
+
+1.5px 低饱和五色泳道分支图配合右侧提交检查器与 5 模式全仓库检索，支持 `J`/`K` 快速浏览与一键进入全幅审阅。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/history-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/history-light.png" />
+  <img alt="MonoGit 多泳道提交图谱与右侧提交检查器" src="docs/media/history-light.png" />
+</picture>
+
+### 多 Agent Worktree 协同
+
+自动识别主工作树与 Codex、Claude Code、Antigravity、Cursor 等外部 Agent 工作树，支持无冲突切换、运行项目与合并回主分支后一键清理。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/worktrees-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/worktrees-light.png" />
+  <img alt="MonoGit 多 Agent Worktree 协同视图" src="docs/media/worktrees-light.png" />
+</picture>
+
+### 代码统计与 AI 膨胀雷达
+
+呈现代码体量概览、五色语言占比、52 周提交热力图、12 周净规模曲线，以及超大文件 / 高频震荡 / 沉睡大文件三维度膨胀雷达。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/insights-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/insights-light.png" />
+  <img alt="MonoGit 代码统计与 AI 膨胀雷达视图" src="docs/media/insights-light.png" />
+</picture>
+
+### 块级冲突裁决画布
+
+面对合并冲突自动切换块级裁决画布，支持内联 / 分栏对比、逐块选择 Ours / Theirs / Both 与外部编辑器保存回流复检。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/conflict-resolver-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/conflict-resolver-light.png" />
+  <img alt="MonoGit 块级冲突裁决画布" src="docs/media/conflict-resolver-light.png" />
+</picture>
 
 ## 安装与更新
 
@@ -22,7 +84,7 @@
 
 ## 核心能力
 
-- **多仓库标签、总览台与批量纳管**：顶部自适应仓库标签栏支持物理拖拽排序、溢出菜单与窗口快捷切换；`⌘P` 快速切换仓库，`⌘K` 打开统一命令面板（支持 `>` 操作、`@` 分支、`#` 仓库前缀过滤）；总览台支持「大卡片 / 紧凑卡片 / 高密度列表」三档视图、分组与置顶排序、状态筛选、批量「全部获取」与「批量推送」；支持从 SourceTree 书签与本地目录批量扫描导入、全局拖放文件夹自动归类、终端 `monogit .` 单实例唤起以及失效仓库目录重新定位恢复。
+- **多仓库标签、总览台与批量纳管**：顶部自适应仓库标签栏支持物理拖拽排序、溢出菜单与窗口快捷切换；自动识别 14 类项目平台并展示单色矢量图标（支持手动覆写与关键字检索）；`⌘P` 快速切换仓库，`⌘K` 打开统一命令面板（支持 `>` 操作、`@` 分支、`#` 仓库前缀过滤）；总览台支持「大卡片 / 紧凑卡片 / 高密度列表」三档视图、分组与置顶排序、状态筛选、批量「全部获取」与「批量推送」；支持从 SourceTree 书签与本地目录批量扫描导入、全局拖放文件夹自动归类、终端 `monogit .` 单实例唤起以及失效仓库目录重新定位恢复。
 - **高信噪比变更审阅与精细操作**：支持 Unified / Split 虚拟化 Diff、18 种语言按需子集离线语法高亮、词级差异高亮、页内查找（`⌘F`）、上下文按需展开、`-w` 忽略空白、软换行与 `chmod`/EOL 标识；支持变更搜索/筛选/压缩目录树/`⌘⇧` 多选与分仓库草稿持久化，提供文件 / Hunk / 单行（含 Shift 连选）级暂存/取消暂存、安全批量丢弃（核对文件清单、可选保留未跟踪文件或改为储藏）与工作区全幅专职审阅；内置图片对比画布（并排 / 滑动 / 叠加、棋盘与固定浅深底色、SVG 源码切换）与图片画廊，支持 `.patch` 补丁预检导入（含 `--3way`/`--reverse`）与导出。
 - **块级冲突裁决与外部工具联动**：内联/双栏块级冲突裁决画布支持两路与 diff3 冲突标记，提供逐块 Ours / Theirs / Both / 自定义编辑与批量裁决；自动探测 Cursor、VS Code、Zed、Antigravity、Winc、Xcode、Sublime Text、Android Studio、DevEco Studio（含系统默认与自定义命令模板）及 iTerm2、Terminal.app、Warp、Ghostty 终端，支持定位行号打开并在保存后借实时文件监听自动回流复检。
 - **分支、历史图谱、区间对比与恢复中心**：提供多泳道 Commit Graph、5 模式全仓库历史检索（综合 / 提交说明 / 作者 / 路径 / 代码变更 `-S`，支持时间范围、按日期定位、隐藏合并与仅当前分支过滤）、单文件历史（`--follow` 追踪重命名、快照查看与恢复）与逐行 Blame 穿透追溯；支持分支/工作树/双提交区间对比全幅审阅（`...` / `..`）；覆盖分支与标签完整管理、主动选节点合并与预检、变基与交互式变基（`Pick / Reword / Squash / Fixup / Drop`）、提交补救（Amend / Undo / Reset / Revert / Cherry-pick）、Reflog 恢复中心（标出可抢救孤立提交）、GPG/SSH 签名徽章与精细储藏/全幅储藏审阅。
