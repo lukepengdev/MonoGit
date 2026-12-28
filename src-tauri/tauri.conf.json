@@ -32,7 +32,7 @@
     "active": true,
     "targets": ["app", "dmg"],
     "category": "DeveloperTool",
-    "copyright": "Copyright © 2026 DeveloperDawn",
+    "copyright": "Copyright © 2026 Luke Peng",
     "shortDescription": "MonoGit — 面向 AI 时代的极简黑白 Git 桌面客户端",
     "longDescription": "MonoGit 是一款轻量、低内存、原生中英双语的极简黑白桌面 Git 客户端，聚焦代码变更审阅与分支掌控。",
     "icon": [
