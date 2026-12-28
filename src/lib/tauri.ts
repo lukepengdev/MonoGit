@@ -501,6 +501,46 @@ export interface GlobalDayCommitItem {
   deletions: number
 }
 
+export interface RepoChurnFileStat {
+  path: string
+  languageKey: string
+  languageName: string
+  commits: number
+  additions: number
+  deletions: number
+  lastModifiedAt: number
+}
+
+export interface RepoStaleFileStat {
+  path: string
+  languageKey: string
+  languageName: string
+  sloc: number
+  totalLines: number
+  lastModifiedAt: number
+  staleDays: number
+}
+
+export interface RepoGrowthWeekPoint {
+  weekLabel: string
+  weekEndDate: string
+  estimatedSloc: number
+  delta: number
+  commits: number
+}
+
+export interface RepoBloatRadar {
+  headShortHash: string | null
+  scannedAt: number
+  fromCache: boolean
+  elapsedMs: number
+  churnDays: number
+  staleDays: number
+  churnFiles: RepoChurnFileStat[]
+  staleFiles: RepoStaleFileStat[]
+  growthWeeks: RepoGrowthWeekPoint[]
+}
+
 export type LogSearchMode = 'all' | 'subject' | 'author' | 'path' | 'pickaxe'
 
 export interface FileHistoryEntry {
@@ -2092,6 +2132,41 @@ export async function overviewDayCommits(
     authorEmails: options?.authorEmails ?? null,
     includeAllAuthors: options?.includeAllAuthors ?? false,
     includeMerges: options?.includeMerges ?? true,
+  })
+}
+
+export interface RepoBloatRadarOptions {
+  churnDays?: number
+  staleDays?: number
+  staleMinSloc?: number
+  growthWeeks?: number
+  forceRefresh?: boolean
+}
+
+export async function repoBloatRadar(
+  path: string,
+  options?: RepoBloatRadarOptions,
+): Promise<RepoBloatRadar> {
+  if (!isTauriRuntime()) {
+    return {
+      headShortHash: null,
+      scannedAt: Date.now(),
+      fromCache: false,
+      elapsedMs: 0,
+      churnDays: options?.churnDays ?? 90,
+      staleDays: options?.staleDays ?? 90,
+      churnFiles: [],
+      staleFiles: [],
+      growthWeeks: [],
+    }
+  }
+  return invoke<RepoBloatRadar>('repo_bloat_radar', {
+    path,
+    churnDays: options?.churnDays ?? 90,
+    staleDays: options?.staleDays ?? 90,
+    staleMinSloc: options?.staleMinSloc ?? 200,
+    growthWeeks: options?.growthWeeks ?? 12,
+    forceRefresh: options?.forceRefresh ?? false,
   })
 }
 

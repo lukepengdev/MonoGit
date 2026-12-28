@@ -1,7 +1,10 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import { useReducedMotion } from 'framer-motion'
 import { useI18n } from '@/lib/i18n'
-import type { ActivityHeatmapDay } from '@/lib/tauri'
+import type {
+  ActivityHeatmapDay,
+  RepoGrowthWeekPoint,
+} from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import {
   buildHeatmapGrid,
@@ -459,6 +462,257 @@ export function CodingRhythmChart({
             )
           })}
         </svg>
+      </div>
+    </div>
+  )
+}
+
+function formatAxisSloc(value: number, span: number): string {
+  const safe = Math.max(0, value)
+  if (safe < 1000) {
+    return String(Math.round(safe))
+  }
+  const k = safe / 1000
+  if (span < 5000) {
+    return `${k.toFixed(1).replace(/\.0$/, '')}k`
+  }
+  return `${Math.round(k)}k`
+}
+
+function formatPointDeltaSloc(delta: number): string {
+  const abs = Math.abs(delta)
+  if (abs === 0) return '0'
+  const sign = delta > 0 ? '+' : '−'
+  if (abs < 1000) {
+    return `${sign}${formatInsightsNumber(abs)}`
+  }
+  return `${sign}${(abs / 1000).toFixed(1).replace(/\.0$/, '')}k`
+}
+
+export interface LocGrowthChartProps {
+  weeks: readonly RepoGrowthWeekPoint[]
+  className?: string
+}
+
+/**
+ * 原生 SVG 12 周净代码规模趋势折线图：
+ * - --chart-1 折线 + --chart-1-soft 渐变面积填充 + 虚线 --border-subtle 参考网格；
+ * - 突出显示净增峰值周节点，支持悬停/聚焦节点实时读数与减弱动态响应；
+ * - 不足 2 周历史时展示克制空态。
+ */
+export function LocGrowthChart({ weeks, className }: LocGrowthChartProps) {
+  const { t } = useI18n()
+  const reducedMotion = useReducedMotion()
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null)
+
+  const chartModel = useMemo(() => {
+    if (weeks.length < 2) return null
+
+    const w = 560
+    const h = 186
+    const padL = 48
+    const padR = 16
+    const padT = 16
+    const padB = 30
+    const plotW = w - padL - padR
+    const plotH = h - padT - padB
+
+    const slocs = weeks.map((item) => Math.max(0, item.estimatedSloc))
+    const rawMin = Math.min(...slocs)
+    const rawMax = Math.max(...slocs)
+    const rawSpan = rawMax - rawMin
+
+    const minY =
+      rawSpan === 0
+        ? Math.max(0, rawMin - Math.max(50, Math.round(rawMin * 0.1)))
+        : Math.max(0, Math.floor(rawMin - rawSpan * 0.15))
+    const maxY =
+      rawSpan === 0
+        ? rawMax + Math.max(50, Math.round(rawMax * 0.1))
+        : Math.ceil(rawMax + rawSpan * 0.15)
+    const spanY = Math.max(1, maxY - minY)
+
+    const points = weeks.map((item, idx) => {
+      const x = padL + (idx / (weeks.length - 1)) * plotW
+      const ratio = (Math.max(0, item.estimatedSloc) - minY) / spanY
+      const y = padT + (1 - ratio) * plotH
+      return { ...item, idx, x, y }
+    })
+
+    let peakIdx: number | null = null
+    let peakDelta = 0
+    points.forEach((pt, idx) => {
+      if (pt.delta > peakDelta) {
+        peakDelta = pt.delta
+        peakIdx = idx
+      }
+    })
+
+    const linePath = points
+      .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`)
+      .join(' ')
+    const baselineY = (padT + plotH).toFixed(1)
+    const areaPath = `${linePath} L ${points[points.length - 1].x.toFixed(1)} ${baselineY} L ${points[0].x.toFixed(1)} ${baselineY} Z`
+
+    const yTicks = [0.15, 0.5, 0.85].map((pct) => {
+      const value = minY + spanY * pct
+      const y = padT + (1 - pct) * plotH
+      return {
+        value,
+        y,
+        label: formatAxisSloc(value, spanY),
+      }
+    })
+
+    return {
+      w,
+      h,
+      padL,
+      padR,
+      points,
+      peakIdx,
+      linePath,
+      areaPath,
+      yTicks,
+      spanY,
+    }
+  }, [weeks])
+
+  if (!chartModel) {
+    return (
+      <div
+        className={cn(
+          'flex min-h-[186px] flex-col items-center justify-center rounded-[var(--radius-sm)] border border-dashed border-[var(--border-subtle)] px-4 py-6 text-center',
+          className,
+        )}
+      >
+        <p className="type-compact-medium text-[var(--text-secondary)]">
+          {t('insights.growth.emptyTitle')}
+        </p>
+        <p className="type-meta mt-1 text-[var(--text-tertiary)]">
+          {t('insights.growth.emptyDesc')}
+        </p>
+      </div>
+    )
+  }
+
+  const hoveredPoint =
+    hoveredIdx !== null ? (chartModel.points[hoveredIdx] ?? null) : null
+  const readoutText = hoveredPoint
+    ? t('insights.growth.pointReadout', {
+        week: hoveredPoint.weekLabel,
+        date: hoveredPoint.weekEndDate,
+        sloc: formatInsightsNumber(hoveredPoint.estimatedSloc),
+        delta: formatPointDeltaSloc(hoveredPoint.delta),
+        commits: formatInsightsNumber(hoveredPoint.commits),
+      })
+    : t('insights.growth.hoverHint')
+
+  return (
+    <div className={cn('min-w-0 space-y-2', className)}>
+      <div className="overflow-x-auto pb-0.5">
+        <svg
+          viewBox={`0 0 ${chartModel.w} ${chartModel.h}`}
+          className="block h-auto w-full min-w-[420px] select-none"
+          role="img"
+          aria-label={t('insights.growth.ariaLabel')}
+        >
+          {chartModel.yTicks.map((tick, idx) => (
+            <g key={idx}>
+              <line
+                x1={chartModel.padL}
+                y1={tick.y}
+                x2={chartModel.w - chartModel.padR}
+                y2={tick.y}
+                stroke="var(--border-subtle)"
+                strokeDasharray="3 3"
+              />
+              <text
+                x={chartModel.padL - 8}
+                y={tick.y + 4}
+                textAnchor="end"
+                fontSize={12}
+                fill="var(--text-tertiary)"
+                fontFamily="var(--font-mono)"
+              >
+                {tick.label}
+              </text>
+            </g>
+          ))}
+
+          <path d={chartModel.areaPath} fill="var(--chart-1-soft)" />
+          <path
+            d={chartModel.linePath}
+            fill="none"
+            stroke="var(--chart-1)"
+            strokeWidth={2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+
+          {chartModel.points.map((pt) => {
+            const showTick =
+              pt.idx % 2 === 0 || pt.idx === chartModel.points.length - 1
+            const isPeak = chartModel.peakIdx === pt.idx
+            const isHovered = hoveredIdx === pt.idx
+            const pointLabel = t('insights.growth.pointReadout', {
+              week: pt.weekLabel,
+              date: pt.weekEndDate,
+              sloc: formatInsightsNumber(pt.estimatedSloc),
+              delta: formatPointDeltaSloc(pt.delta),
+              commits: formatInsightsNumber(pt.commits),
+            })
+
+            return (
+              <g key={pt.weekLabel}>
+                {showTick && (
+                  <text
+                    x={pt.x}
+                    y={chartModel.h - 6}
+                    textAnchor="middle"
+                    fontSize={12}
+                    fill="var(--text-tertiary)"
+                    fontFamily="var(--font-mono)"
+                  >
+                    {pt.weekLabel}
+                  </text>
+                )}
+                <circle
+                  data-week={pt.weekLabel}
+                  data-peak={isPeak ? 'true' : 'false'}
+                  cx={pt.x}
+                  cy={pt.y}
+                  r={isHovered ? 5.2 : isPeak ? 4.5 : 3.2}
+                  fill={isPeak ? 'var(--warning)' : 'var(--surface)'}
+                  stroke={isPeak ? 'var(--warning)' : 'var(--chart-1)'}
+                  strokeWidth={isHovered ? 2.5 : 2}
+                  tabIndex={0}
+                  role="graphics-symbol"
+                  aria-label={pointLabel}
+                  onMouseEnter={() => setHoveredIdx(pt.idx)}
+                  onMouseLeave={() =>
+                    setHoveredIdx((prev) => (prev === pt.idx ? null : prev))
+                  }
+                  onFocus={() => setHoveredIdx(pt.idx)}
+                  onBlur={() =>
+                    setHoveredIdx((prev) => (prev === pt.idx ? null : prev))
+                  }
+                  className={cn(
+                    'cursor-pointer outline-none focus-visible:stroke-[var(--focus-ring)] focus-visible:stroke-[2.5]',
+                    !reducedMotion && 'transition-[r,stroke-width] duration-150',
+                  )}
+                />
+              </g>
+            )
+          })}
+        </svg>
+      </div>
+
+      <div
+        aria-live="polite"
+        className="type-meta-mono truncate text-[var(--text-tertiary)]"
+      >
+        {readoutText}
       </div>
     </div>
   )

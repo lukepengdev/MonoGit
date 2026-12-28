@@ -221,6 +221,7 @@ pub fn run() {
             commands::repo_activity_heatmap,
             commands::overview_global_insights,
             commands::overview_day_commits,
+            commands::repo_bloat_radar,
             commands::repo_file_history,
             commands::repo_file_at_commit,
             commands::repo_restore_file_from_commit,

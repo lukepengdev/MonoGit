@@ -24,6 +24,10 @@ const OVERVIEW_CONCURRENCY_LIMIT: usize = 4;
 const CACHE_KIND_CODE_STATS: &str = "code_stats";
 const CACHE_KIND_ACTIVITY_HEATMAP: &str = "activity_heatmap";
 const CACHE_KIND_OVERVIEW_COMMITS: &str = "overview_commits";
+const CACHE_KIND_BLOAT_RADAR: &str = "bloat_radar";
+const BLOAT_RADAR_TOP_LIMIT: usize = 15;
+const STALE_CANDIDATES_LIMIT: usize = 60;
+const MAX_GROWTH_WEEKS: u32 = 104;
 
 const LOCK_FILES: &[&str] = &[
     "package-lock.json",
@@ -198,6 +202,81 @@ pub struct GlobalDayCommitItem {
     pub time_hm: String,
     pub additions: u64,
     pub deletions: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChurnFileStat {
+    pub path: String,
+    pub language_key: String,
+    pub language_name: String,
+    pub commits: u32,
+    pub additions: u64,
+    pub deletions: u64,
+    pub last_modified_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleFileStat {
+    pub path: String,
+    pub language_key: String,
+    pub language_name: String,
+    pub sloc: u64,
+    pub total_lines: u64,
+    pub last_modified_at: i64,
+    pub stale_days: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocGrowthWeekPoint {
+    pub week_label: String,
+    pub week_end_date: String,
+    pub estimated_sloc: u64,
+    pub delta: i64,
+    pub commits: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoBloatRadar {
+    pub head_short_hash: Option<String>,
+    pub scanned_at: i64,
+    pub from_cache: bool,
+    pub elapsed_ms: u64,
+    pub churn_days: u32,
+    pub stale_days: u32,
+    pub churn_files: Vec<ChurnFileStat>,
+    pub stale_files: Vec<StaleFileStat>,
+    pub growth_weeks: Vec<LocGrowthWeekPoint>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BloatRadarOptions {
+    pub churn_days: u32,
+    pub stale_days: u32,
+    pub stale_min_sloc: u32,
+    pub growth_weeks: u32,
+    pub force_refresh: bool,
+}
+
+impl BloatRadarOptions {
+    pub fn from_raw(
+        churn_days: Option<u32>,
+        stale_days: Option<u32>,
+        stale_min_sloc: Option<u32>,
+        growth_weeks: Option<u32>,
+        force_refresh: Option<bool>,
+    ) -> Self {
+        Self {
+            churn_days: churn_days.unwrap_or(90).clamp(1, MAX_HEATMAP_DAYS),
+            stale_days: stale_days.unwrap_or(90).clamp(1, MAX_HEATMAP_DAYS),
+            stale_min_sloc: stale_min_sloc.unwrap_or(200),
+            growth_weeks: growth_weeks.unwrap_or(12).clamp(1, MAX_GROWTH_WEEKS),
+            force_refresh: force_refresh.unwrap_or(false),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -897,33 +976,47 @@ fn classify_line(
     }
 }
 
-/// 解析类似 `src/{old.rs => new.rs}` 或 `old.rs => new.rs` 的 numstat 重命名路径并判断是否涉及锁文件。
-fn numstat_path_is_lockfile(raw_path: &str) -> bool {
-    let decoded = decode_git_path(raw_path.trim());
-    if let Some(file_name) = Path::new(&decoded).file_name().and_then(|n| n.to_str()) {
-        if is_lockfile_name(file_name) {
-            return true;
-        }
+fn join_rename_segments(prefix: &str, middle: &str, suffix: &str) -> String {
+    let mut joined = String::with_capacity(prefix.len() + middle.len() + suffix.len());
+    joined.push_str(prefix);
+    joined.push_str(middle);
+    joined.push_str(suffix);
+    while joined.contains("//") {
+        joined = joined.replace("//", "/");
     }
+    joined.trim_start_matches('/').to_string()
+}
 
+/// 解析 Git `--numstat` 路径（兼容 `{old => new}`、`old => new` 及引号转义），返回 `(old_path, new_path)`。
+fn resolve_numstat_old_new_paths(raw_path: &str) -> (Option<String>, String) {
+    let decoded = decode_git_path(raw_path.trim());
     if let (Some(open), Some(close)) = (decoded.find('{'), decoded.rfind('}')) {
         if open < close {
             let inside = &decoded[open + 1..close];
             if let Some((old_mid, new_mid)) = inside.split_once(" => ") {
                 let prefix = &decoded[..open];
                 let suffix = &decoded[close + 1..];
-                let old_full = format!("{prefix}{old_mid}{suffix}");
-                let new_full = format!("{prefix}{new_mid}{suffix}");
-                return is_lockfile_in_path(&old_full) || is_lockfile_in_path(&new_full);
+                let old_full = join_rename_segments(prefix, old_mid, suffix);
+                let new_full = join_rename_segments(prefix, new_mid, suffix);
+                return (Some(old_full), new_full);
             }
         }
     }
 
     if let Some((old_path, new_path)) = decoded.split_once(" => ") {
-        return is_lockfile_in_path(old_path.trim()) || is_lockfile_in_path(new_path.trim());
+        return (
+            Some(old_path.trim().to_string()),
+            new_path.trim().to_string(),
+        );
     }
 
-    false
+    (None, decoded)
+}
+
+/// 解析类似 `src/{old.rs => new.rs}` 或 `old.rs => new.rs` 的 numstat 重命名路径并判断是否涉及锁文件。
+fn numstat_path_is_lockfile(raw_path: &str) -> bool {
+    let (old_opt, new_path) = resolve_numstat_old_new_paths(raw_path);
+    is_lockfile_in_path(&new_path) || old_opt.as_deref().is_some_and(is_lockfile_in_path)
 }
 
 fn is_lockfile_in_path(path: &str) -> bool {
@@ -2528,6 +2621,532 @@ impl GitService {
 
         Ok(out)
     }
+
+    /// 单仓库 AI 膨胀雷达与 12 周净规模历史曲线（接入 SQLite 指纹缓存）。
+    pub async fn repo_bloat_radar_with_cache(
+        &self,
+        repo_path: &Path,
+        opts: BloatRadarOptions,
+        db: Option<&Database>,
+    ) -> Result<RepoBloatRadar, String> {
+        self.ensure_repo_root(repo_path)?;
+        let started = Instant::now();
+        let scanned_at = now_unix_millis();
+
+        let (head_oid, head_short_hash, status_res, today_ymd) = tokio::join!(
+            self.resolve_head_full_oid(repo_path),
+            self.resolve_head_short_hash(repo_path),
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["status", "--porcelain=v1", "-z", "-uno"],
+                GIT_IO_TIMEOUT,
+            ),
+            resolve_local_today_ymd(),
+        );
+
+        if head_oid == "unborn" {
+            return Ok(RepoBloatRadar {
+                head_short_hash: None,
+                scanned_at,
+                from_cache: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                churn_days: opts.churn_days,
+                stale_days: opts.stale_days,
+                churn_files: Vec::new(),
+                stale_files: Vec::new(),
+                growth_weeks: Vec::new(),
+            });
+        }
+
+        let repo_key = repo_path.to_string_lossy().into_owned();
+        let cache_key = format!(
+            "bloat_radar:{repo_key}:c={}:s={}:m={}:g={}",
+            opts.churn_days, opts.stale_days, opts.stale_min_sloc, opts.growth_weeks
+        );
+        let fingerprint = if db.is_some() {
+            let status_bytes = status_res.unwrap_or_default();
+            let repo_owned = repo_path.to_path_buf();
+            let dirty_sig = tokio::task::spawn_blocking(move || {
+                collect_porcelain_dirty_fingerprint(&repo_owned, &status_bytes)
+            })
+            .await
+            .unwrap_or_else(|_| "err".to_string());
+            let param_sig = format!(
+                "{}:{}:{}:{}",
+                opts.churn_days, opts.stale_days, opts.stale_min_sloc, opts.growth_weeks
+            );
+            Some(deterministic_fingerprint_hex(&[
+                head_oid.as_bytes(),
+                today_ymd.as_bytes(),
+                param_sig.as_bytes(),
+                dirty_sig.as_bytes(),
+            ]))
+        } else {
+            None
+        };
+
+        if !opts.force_refresh {
+            if let (Some(database), Some(fp)) = (db, fingerprint.as_deref()) {
+                if let Ok(Some(payload_json)) = database.stats_cache_get(&cache_key, fp) {
+                    if let Ok(mut cached) = serde_json::from_str::<RepoBloatRadar>(&payload_json) {
+                        cached.from_cache = true;
+                        cached.elapsed_ms = started.elapsed().as_millis() as u64;
+                        return Ok(cached);
+                    }
+                }
+            }
+        }
+
+        let churn_since = format!("--since={} days ago", opts.churn_days);
+        let stale_since = format!("--since={} days ago", opts.stale_days);
+        let growth_lookback_days = opts.growth_weeks.saturating_mul(7).saturating_add(7);
+        let growth_since = format!("--since={growth_lookback_days} days ago");
+
+        let churn_args = [
+            "log",
+            churn_since.as_str(),
+            "--no-merges",
+            "--numstat",
+            "--format=---COMMIT%x1f%ct",
+        ];
+        let stale_args = [
+            "log",
+            stale_since.as_str(),
+            "--no-merges",
+            "--name-only",
+            "--format=",
+        ];
+        let growth_args = [
+            "log",
+            growth_since.as_str(),
+            "--no-merges",
+            "--numstat",
+            "--format=---COMMIT%x1f%ct",
+        ];
+
+        let (ls_files_res, churn_log_res, recent_names_res, growth_log_res) = tokio::join!(
+            self.run_git_raw_no_locks(Some(repo_path), &["ls-files", "-z"], GIT_IO_TIMEOUT),
+            self.run_git_raw_no_locks(Some(repo_path), &churn_args, GIT_IO_TIMEOUT),
+            self.run_git_raw_no_locks(Some(repo_path), &stale_args, GIT_IO_TIMEOUT),
+            self.run_git_raw_no_locks(Some(repo_path), &growth_args, GIT_IO_TIMEOUT),
+        );
+
+        let tracked_bytes = ls_files_res?;
+        let mut seen_tracked = HashSet::new();
+        let mut tracked_paths = Vec::new();
+        for raw in tracked_bytes.split(|&b| b == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            let rel = String::from_utf8_lossy(raw).into_owned();
+            if self.validate_repo_relative_path(&rel).is_ok() && seen_tracked.insert(rel.clone()) {
+                tracked_paths.push(rel);
+            }
+        }
+
+        let repo_owned = repo_path.to_path_buf();
+        let tracked_snapshot = tokio::task::spawn_blocking(move || {
+            collect_tracked_code_snapshot_sync(&repo_owned, tracked_paths, opts.stale_min_sloc)
+        })
+        .await
+        .map_err(|err| format!("Failed to scan tracked source files: {err}"))?;
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        let churn_files = match churn_log_res {
+            Ok(bytes) => parse_churn_files_log(
+                &String::from_utf8_lossy(&bytes),
+                &tracked_snapshot.existing_code_langs,
+            ),
+            Err(err) if is_unborn_or_missing_head_error(&err) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+
+        let growth_weeks = match growth_log_res {
+            Ok(bytes) => compute_loc_growth_weeks(
+                &String::from_utf8_lossy(&bytes),
+                tracked_snapshot.total_code_sloc,
+                opts.growth_weeks,
+                now_secs,
+                &today_ymd,
+            ),
+            Err(err) if is_unborn_or_missing_head_error(&err) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+
+        let recent_touched: HashSet<String> = match recent_names_res {
+            Ok(bytes) => String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(|l| decode_git_path(l.trim()))
+                .filter(|l| !l.is_empty())
+                .collect(),
+            Err(err) if is_unborn_or_missing_head_error(&err) => HashSet::new(),
+            Err(err) => return Err(err),
+        };
+
+        let remaining_candidates: Vec<TrackedCodeCandidate> = tracked_snapshot
+            .stale_candidates
+            .into_iter()
+            .filter(|c| !recent_touched.contains(&c.path))
+            .collect();
+
+        let stale_files = self
+            .resolve_stale_files(repo_path, &remaining_candidates, opts.stale_days, now_secs)
+            .await;
+
+        let result = RepoBloatRadar {
+            head_short_hash,
+            scanned_at,
+            from_cache: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            churn_days: opts.churn_days,
+            stale_days: opts.stale_days,
+            churn_files,
+            stale_files,
+            growth_weeks,
+        };
+
+        if let (Some(database), Some(fp)) = (db, fingerprint.as_deref()) {
+            if let Ok(payload_json) = serde_json::to_string(&result) {
+                let _ = database.stats_cache_set(
+                    &cache_key,
+                    &repo_key,
+                    CACHE_KIND_BLOAT_RADAR,
+                    fp,
+                    &payload_json,
+                );
+            }
+        }
+
+        Ok(result)
+    }
+
+    async fn resolve_stale_files(
+        &self,
+        repo_path: &Path,
+        candidates: &[TrackedCodeCandidate],
+        min_stale_days: u32,
+        now_secs: i64,
+    ) -> Vec<StaleFileStat> {
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let semaphore = Semaphore::new(OVERVIEW_CONCURRENCY_LIMIT);
+        let next_idx = AtomicUsize::new(0);
+
+        let worker = || async {
+            let mut found: Vec<StaleFileStat> = Vec::new();
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some(cand) = candidates.get(idx) else {
+                    break;
+                };
+                let Ok(_permit) = semaphore.acquire().await else {
+                    break;
+                };
+                let Ok(bytes) = self
+                    .run_git_raw_no_locks(
+                        Some(repo_path),
+                        &[
+                            "--literal-pathspecs",
+                            "log",
+                            "-1",
+                            "--format=%ct",
+                            "--",
+                            cand.path.as_str(),
+                        ],
+                        GIT_PROBE_TIMEOUT,
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(last_modified_at) = String::from_utf8_lossy(&bytes).trim().parse::<i64>()
+                else {
+                    continue;
+                };
+                let age_secs = now_secs.saturating_sub(last_modified_at).max(0);
+                let stale_days = (age_secs / 86_400) as u32;
+                if stale_days >= min_stale_days {
+                    found.push(StaleFileStat {
+                        path: cand.path.clone(),
+                        language_key: cand.language_key.to_string(),
+                        language_name: cand.language_name.to_string(),
+                        sloc: cand.sloc,
+                        total_lines: cand.total_lines,
+                        last_modified_at,
+                        stale_days,
+                    });
+                }
+            }
+            found
+        };
+
+        let (w0, w1, w2, w3) = tokio::join!(worker(), worker(), worker(), worker());
+        let mut stale_files: Vec<StaleFileStat> = w0
+            .into_iter()
+            .chain(w1)
+            .chain(w2)
+            .chain(w3)
+            .collect();
+        stale_files.sort_by(|a, b| {
+            b.sloc
+                .cmp(&a.sloc)
+                .then_with(|| b.stale_days.cmp(&a.stale_days))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        stale_files.truncate(BLOAT_RADAR_TOP_LIMIT);
+        stale_files
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrackedCodeCandidate {
+    path: String,
+    language_key: &'static str,
+    language_name: &'static str,
+    sloc: u64,
+    total_lines: u64,
+}
+
+#[derive(Debug, Default)]
+struct TrackedCodeSnapshot {
+    total_code_sloc: u64,
+    existing_code_langs: HashMap<String, (&'static str, &'static str)>,
+    stale_candidates: Vec<TrackedCodeCandidate>,
+}
+
+fn collect_tracked_code_snapshot_sync(
+    repo_path: &Path,
+    tracked_paths: Vec<String>,
+    stale_min_sloc: u32,
+) -> TrackedCodeSnapshot {
+    let mut snapshot = TrackedCodeSnapshot::default();
+    let min_sloc = u64::from(stale_min_sloc);
+
+    for rel_path in tracked_paths {
+        if is_excluded_by_name(&rel_path) {
+            continue;
+        }
+        let Some(spec) = detect_language(&rel_path) else {
+            continue;
+        };
+        if spec.category != LanguageCategory::Code {
+            continue;
+        }
+        let full_path = repo_path.join(&rel_path);
+        let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STATS_FILE_BYTES {
+            continue;
+        }
+        let Ok(FileScanOutcome::Counted(counts)) = scan_file_lines(&full_path, spec.syntax) else {
+            continue;
+        };
+
+        snapshot.total_code_sloc = snapshot.total_code_sloc.saturating_add(counts.sloc);
+        snapshot
+            .existing_code_langs
+            .insert(rel_path.clone(), (spec.key, spec.name));
+
+        if counts.sloc >= min_sloc {
+            snapshot.stale_candidates.push(TrackedCodeCandidate {
+                path: rel_path,
+                language_key: spec.key,
+                language_name: spec.name,
+                sloc: counts.sloc,
+                total_lines: counts.total(),
+            });
+        }
+    }
+
+    snapshot.stale_candidates.sort_by(|a, b| {
+        b.sloc
+            .cmp(&a.sloc)
+            .then_with(|| b.total_lines.cmp(&a.total_lines))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    snapshot.stale_candidates.truncate(STALE_CANDIDATES_LIMIT);
+    snapshot
+}
+
+fn parse_numstat_line_with_path(line: &str) -> Option<(u64, u64, String)> {
+    let mut cols = line.splitn(3, '\t');
+    let (Some(add_s), Some(del_s), Some(path_s)) = (cols.next(), cols.next(), cols.next()) else {
+        return None;
+    };
+    let add = add_s.trim().parse::<u64>().ok()?;
+    let del = del_s.trim().parse::<u64>().ok()?;
+    let (_, new_path) = resolve_numstat_old_new_paths(path_s);
+    Some((add, del, new_path))
+}
+
+fn parse_churn_files_log(
+    raw: &str,
+    existing_code_langs: &HashMap<String, (&'static str, &'static str)>,
+) -> Vec<ChurnFileStat> {
+    struct ChurnAcc {
+        language_key: &'static str,
+        language_name: &'static str,
+        commits: u32,
+        additions: u64,
+        deletions: u64,
+        last_modified_at: i64,
+    }
+
+    let mut map: HashMap<String, ChurnAcc> = HashMap::new();
+    let mut current_ts: Option<i64> = None;
+    let mut seen_in_commit: HashSet<String> = HashSet::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(ts_raw) = trimmed.strip_prefix("---COMMIT\x1f") {
+            current_ts = ts_raw.trim().parse::<i64>().ok();
+            seen_in_commit.clear();
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(ts) = current_ts else {
+            continue;
+        };
+        let Some((add, del, path)) = parse_numstat_line_with_path(trimmed) else {
+            continue;
+        };
+        let Some(&(language_key, language_name)) = existing_code_langs.get(&path) else {
+            continue;
+        };
+
+        let entry = map.entry(path.clone()).or_insert_with(|| ChurnAcc {
+            language_key,
+            language_name,
+            commits: 0,
+            additions: 0,
+            deletions: 0,
+            last_modified_at: ts,
+        });
+        if seen_in_commit.insert(path) {
+            entry.commits = entry.commits.saturating_add(1);
+        }
+        entry.additions = entry.additions.saturating_add(add);
+        entry.deletions = entry.deletions.saturating_add(del);
+        entry.last_modified_at = entry.last_modified_at.max(ts);
+    }
+
+    let mut items: Vec<ChurnFileStat> = map
+        .into_iter()
+        .map(|(path, acc)| ChurnFileStat {
+            path,
+            language_key: acc.language_key.to_string(),
+            language_name: acc.language_name.to_string(),
+            commits: acc.commits,
+            additions: acc.additions,
+            deletions: acc.deletions,
+            last_modified_at: acc.last_modified_at,
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        b.commits
+            .cmp(&a.commits)
+            .then_with(|| (b.additions + b.deletions).cmp(&(a.additions + a.deletions)))
+            .then_with(|| b.last_modified_at.cmp(&a.last_modified_at))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    items.truncate(BLOAT_RADAR_TOP_LIMIT);
+    items
+}
+
+fn is_source_code_path_for_growth(path: &str) -> bool {
+    !path.is_empty()
+        && !is_excluded_by_name(path)
+        && detect_language(path).is_some_and(|spec| spec.category == LanguageCategory::Code)
+}
+
+fn compute_loc_growth_weeks(
+    raw: &str,
+    current_code_sloc: u64,
+    growth_weeks: u32,
+    now_secs: i64,
+    today_ymd: &str,
+) -> Vec<LocGrowthWeekPoint> {
+    let week_count = growth_weeks.clamp(1, MAX_GROWTH_WEEKS) as usize;
+    let today_epoch_day = ymd_to_epoch_days(today_ymd).unwrap_or_else(|| now_secs.div_euclid(86_400));
+
+    let mut week_added = vec![0u64; week_count];
+    let mut week_deleted = vec![0u64; week_count];
+    let mut week_commits = vec![0u32; week_count];
+
+    let mut active_week_idx: Option<usize> = None;
+    let mut commit_counted_in_week = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(ts_raw) = trimmed.strip_prefix("---COMMIT\x1f") {
+            active_week_idx = None;
+            commit_counted_in_week = false;
+            let Ok(ts) = ts_raw.trim().parse::<i64>() else {
+                continue;
+            };
+            let age_secs = now_secs.saturating_sub(ts).max(0);
+            let weeks_ago = (age_secs / (7 * 86_400)) as usize;
+            if weeks_ago < week_count {
+                active_week_idx = Some(week_count - 1 - weeks_ago);
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(idx) = active_week_idx else {
+            continue;
+        };
+        let Some((add, del, path)) = parse_numstat_line_with_path(trimmed) else {
+            continue;
+        };
+        if !is_source_code_path_for_growth(&path) {
+            continue;
+        }
+        if !commit_counted_in_week {
+            week_commits[idx] = week_commits[idx].saturating_add(1);
+            commit_counted_in_week = true;
+        }
+        week_added[idx] = week_added[idx].saturating_add(add);
+        week_deleted[idx] = week_deleted[idx].saturating_add(del);
+    }
+
+    let mut deltas = vec![0i64; week_count];
+    let mut estimated_slocs = vec![0u64; week_count];
+    let mut running_sloc = current_code_sloc as i64;
+
+    for idx in (0..week_count).rev() {
+        let delta = (week_added[idx] as i64).saturating_sub(week_deleted[idx] as i64);
+        deltas[idx] = delta;
+        estimated_slocs[idx] = running_sloc.max(0) as u64;
+        running_sloc = running_sloc.saturating_sub(delta);
+    }
+
+    (0..week_count)
+        .map(|idx| {
+            let weeks_ago = (week_count - 1 - idx) as i64;
+            let week_end_day = today_epoch_day - weeks_ago * 7;
+            let (year, month, day) = civil_from_days(week_end_day);
+            let doy = week_end_day - days_from_civil(year, 1, 1) + 1;
+            let week_num = ((doy - 1) / 7) + 1;
+            LocGrowthWeekPoint {
+                week_label: format!("W{week_num:02}"),
+                week_end_date: format!("{year:04}-{month:02}-{day:02}"),
+                estimated_sloc: estimated_slocs[idx],
+                delta: deltas[idx],
+                commits: week_commits[idx],
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -3215,5 +3834,148 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[test]
+    fn resolves_numstat_rename_paths_and_computes_growth_weeks_backward() {
+        assert_eq!(
+            resolve_numstat_old_new_paths("src/{old.rs => new.rs}"),
+            (Some("src/old.rs".to_string()), "src/new.rs".to_string())
+        );
+        assert_eq!(
+            resolve_numstat_old_new_paths("{ => sub}/app.ts"),
+            (Some("app.ts".to_string()), "sub/app.ts".to_string())
+        );
+        assert_eq!(
+            resolve_numstat_old_new_paths("pkg/{sub => }/mod.rs"),
+            (Some("pkg/sub/mod.rs".to_string()), "pkg/mod.rs".to_string())
+        );
+
+        let now_secs = days_from_civil(2026, 12, 28) * 86_400 + 3600;
+        let last_week_ts = now_secs - 8 * 86_400;
+        let this_week_ts = now_secs - 2 * 86_400;
+        let raw_log = format!(
+            "---COMMIT\x1f{this_week_ts}\n\n50\t10\tsrc/main.rs\n999\t0\tCargo.lock\n---COMMIT\x1f{last_week_ts}\n\n30\t5\tsrc/lib.ts\n10\t200\tsrc/deleted.rs\n"
+        );
+        // 当前 total_code_sloc = 200，本周净增 +40，上周净增 30+10 - (5+200) = -165
+        let weeks = compute_loc_growth_weeks(&raw_log, 200, 12, now_secs, "2026-12-28");
+        assert_eq!(weeks.len(), 12);
+        assert_eq!(weeks[0].week_end_date, "2026-10-12");
+        assert_eq!(weeks[0].week_label, "W41");
+        assert_eq!(weeks[11].week_end_date, "2026-12-28");
+        assert_eq!(weeks[11].week_label, "W52");
+        assert_eq!(weeks[11].estimated_sloc, 200);
+        assert_eq!(weeks[11].delta, 40);
+        assert_eq!(weeks[11].commits, 1);
+        assert_eq!(weeks[10].estimated_sloc, 160);
+        assert_eq!(weeks[10].delta, -165);
+        assert_eq!(weeks[10].commits, 1);
+        // 更早之前推算为 160 - (-165) = 325
+        assert_eq!(weeks[9].estimated_sloc, 325);
+    }
+
+    #[tokio::test]
+    async fn repo_bloat_radar_handles_unborn_churn_stale_growth_and_sqlite_cache() {
+        let dir = init_temp_repo();
+        let db = Database::open_in_memory().unwrap();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+
+        // 1. 空仓 unborn HEAD 安全降级
+        let unborn = git
+            .repo_bloat_radar_with_cache(
+                dir.path(),
+                BloatRadarOptions::from_raw(None, None, None, None, None),
+                Some(&db),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unborn.head_short_hash, None);
+        assert!(!unborn.from_cache);
+        assert!(unborn.churn_files.is_empty());
+        assert!(unborn.stale_files.is_empty());
+        assert!(unborn.growth_weeks.is_empty());
+
+        // 2. 构造沉睡大文件（120 天前，>= 10 行）与近期高频震荡文件（今天 2 次提交）
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let legacy_code: String = (0..12)
+            .map(|i| format!("pub fn legacy_{i}() -> usize {{ {i} }}\n"))
+            .collect();
+        std::fs::write(dir.path().join("src/legacy.rs"), &legacy_code).unwrap();
+        let old_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            - 120 * 86_400;
+        let old_date = format!("@{old_ts} +0000");
+        commit_as(
+            dir.path(),
+            "feat: legacy module",
+            "Alice",
+            "test@monogit.local",
+            Some(&old_date),
+        );
+
+        std::fs::write(dir.path().join("src/hot.ts"), "export const v = 1;\n").unwrap();
+        std::fs::write(dir.path().join("Cargo.lock"), "lock = 1\n").unwrap();
+        commit_as(dir.path(), "feat: hot 1", "Alice", "test@monogit.local", None);
+
+        std::fs::write(
+            dir.path().join("src/hot.ts"),
+            "export const v = 2;\nexport const w = 3;\n",
+        )
+        .unwrap();
+        commit_as(dir.path(), "fix: hot 2", "Alice", "test@monogit.local", None);
+
+        let radar = git
+            .repo_bloat_radar_with_cache(
+                dir.path(),
+                BloatRadarOptions::from_raw(Some(90), Some(90), Some(10), Some(12), Some(false)),
+                Some(&db),
+            )
+            .await
+            .unwrap();
+        assert!(!radar.from_cache);
+        assert!(radar.head_short_hash.is_some());
+        assert_eq!(radar.growth_weeks.len(), 12);
+
+        // hot.ts 应在 churnFiles 首位（2 commits），且不包含 Cargo.lock
+        assert_eq!(radar.churn_files.len(), 1);
+        assert_eq!(radar.churn_files[0].path, "src/hot.ts");
+        assert_eq!(radar.churn_files[0].commits, 2);
+        assert_eq!(radar.churn_files[0].additions, 3);
+        assert_eq!(radar.churn_files[0].deletions, 1);
+
+        // legacy.rs 应在 staleFiles 中（12 SLOC >= 10，静默 >= 90 天）
+        assert_eq!(radar.stale_files.len(), 1);
+        assert_eq!(radar.stale_files[0].path, "src/legacy.rs");
+        assert_eq!(radar.stale_files[0].sloc, 12);
+        assert!(radar.stale_files[0].stale_days >= 119);
+
+        // 校验 camelCase JSON 字段
+        let json_val = serde_json::to_value(&radar).unwrap();
+        assert!(json_val["churnFiles"][0].get("lastModifiedAt").is_some());
+        assert!(json_val["staleFiles"][0].get("staleDays").is_some());
+        assert!(json_val["growthWeeks"][0].get("estimatedSloc").is_some());
+
+        // 3. 第二次相同参数调用应命中 SQLite 缓存，force_refresh=true 强制重算
+        let cached = git
+            .repo_bloat_radar_with_cache(
+                dir.path(),
+                BloatRadarOptions::from_raw(Some(90), Some(90), Some(10), Some(12), Some(false)),
+                Some(&db),
+            )
+            .await
+            .unwrap();
+        assert!(cached.from_cache);
+
+        let forced = git
+            .repo_bloat_radar_with_cache(
+                dir.path(),
+                BloatRadarOptions::from_raw(Some(90), Some(90), Some(10), Some(12), Some(true)),
+                Some(&db),
+            )
+            .await
+            .unwrap();
+        assert!(!forced.from_cache);
     }
 }

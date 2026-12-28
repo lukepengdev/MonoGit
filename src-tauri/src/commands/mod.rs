@@ -44,7 +44,8 @@ use crate::git::remote::{
 };
 use crate::git::stash::{StashApplyResult, StashEntry, StashFileChange, StashPushMode};
 use crate::git::stats::{
-    GlobalDayCommitItem, OverviewGlobalInsights, RepoActivityHeatmap, RepoCodeStats,
+    BloatRadarOptions, GlobalDayCommitItem, OverviewGlobalInsights, RepoActivityHeatmap,
+    RepoBloatRadar, RepoCodeStats,
 };
 use crate::git::status::{RepoStatus, RepoStatusSummary};
 use crate::git::tag::TagInfo;
@@ -825,6 +826,29 @@ pub async fn overview_day_commits(
             include_all_authors,
             include_merges,
         )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_bloat_radar(
+    state: State<'_, AppState>,
+    path: String,
+    churn_days: Option<u32>,
+    stale_days: Option<u32>,
+    stale_min_sloc: Option<u32>,
+    growth_weeks: Option<u32>,
+    force_refresh: Option<bool>,
+) -> Result<RepoBloatRadar, String> {
+    let opts = BloatRadarOptions::from_raw(
+        churn_days,
+        stale_days,
+        stale_min_sloc,
+        growth_weeks,
+        force_refresh,
+    );
+    state
+        .git
+        .repo_bloat_radar_with_cache(Path::new(path.trim()), opts, Some(&state.db))
         .await
 }
 

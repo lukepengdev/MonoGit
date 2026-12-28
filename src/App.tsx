@@ -92,6 +92,7 @@ import {
   repoClassifyPaths,
   repoCodeStats,
   repoActivityHeatmap,
+  repoBloatRadar,
   repoCommit,
   repoCommitAmend,
   repoCommitDetail,
@@ -199,6 +200,7 @@ import {
   type RemoteInfo,
   type RemoteProbeResult,
   type RepoActivityHeatmap,
+  type RepoBloatRadar,
   type RepoCodeStats,
   type RepoGroupRecord,
   type RepoRecord,
@@ -798,16 +800,20 @@ function MonoGitWorkspace() {
     repoPath: string | null
     codeStats: RepoCodeStats | null
     heatmap: RepoActivityHeatmap | null
+    radar: RepoBloatRadar | null
     loading: boolean
     codeStatsError: string | null
     heatmapError: string | null
+    radarError: string | null
   }>({
     repoPath: null,
     codeStats: null,
     heatmap: null,
+    radar: null,
     loading: false,
     codeStatsError: null,
     heatmapError: null,
+    radarError: null,
   })
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false)
@@ -1833,9 +1839,11 @@ function MonoGitWorkspace() {
           repoPath: null,
           codeStats: null,
           heatmap: null,
+          radar: null,
           loading: false,
           codeStatsError: null,
           heatmapError: null,
+          radarError: null,
         })
         return
       }
@@ -1843,13 +1851,16 @@ function MonoGitWorkspace() {
         repoPath: targetPath,
         codeStats: prev.repoPath === targetPath ? prev.codeStats : null,
         heatmap: prev.repoPath === targetPath ? prev.heatmap : null,
+        radar: prev.repoPath === targetPath ? prev.radar : null,
         loading: true,
         codeStatsError: null,
         heatmapError: null,
+        radarError: null,
       }))
-      const [statsRes, heatmapRes] = await Promise.allSettled([
+      const [statsRes, heatmapRes, radarRes] = await Promise.allSettled([
         repoCodeStats(targetPath, { includeUntracked: true, forceRefresh }),
         repoActivityHeatmap(targetPath, { days: 365, includeMerges: true, forceRefresh }),
+        repoBloatRadar(targetPath, { forceRefresh }),
       ])
       if (insightsReqSeq.current !== seq) return
       insightsDirtyRef.current = false
@@ -1867,11 +1878,19 @@ function MonoGitWorkspace() {
             : prev.repoPath === targetPath
               ? prev.heatmap
               : null,
+        radar:
+          radarRes.status === 'fulfilled'
+            ? radarRes.value
+            : prev.repoPath === targetPath
+              ? prev.radar
+              : null,
         loading: false,
         codeStatsError:
           statsRes.status === 'rejected' ? formatInvokeError(statsRes.reason) : null,
         heatmapError:
           heatmapRes.status === 'rejected' ? formatInvokeError(heatmapRes.reason) : null,
+        radarError:
+          radarRes.status === 'rejected' ? formatInvokeError(radarRes.reason) : null,
       }))
     },
     [],
@@ -2174,9 +2193,11 @@ function MonoGitWorkspace() {
       repoPath: effectiveRepoPath,
       codeStats: null,
       heatmap: null,
+      radar: null,
       loading: false,
       codeStatsError: null,
       heatmapError: null,
+      radarError: null,
     })
 
     setCreateStashRequest(null)
@@ -2298,9 +2319,11 @@ function MonoGitWorkspace() {
         repoPath: null,
         codeStats: null,
         heatmap: null,
+        radar: null,
         loading: false,
         codeStatsError: null,
         heatmapError: null,
+        radarError: null,
       })
       setActiveRepoUnavailable((prev) =>
         prev &&
@@ -2515,9 +2538,11 @@ function MonoGitWorkspace() {
       insightsState.repoPath !== effectiveRepoPath ||
       (insightsState.codeStats === null &&
         insightsState.heatmap === null &&
+        insightsState.radar === null &&
         !insightsState.loading &&
         !insightsState.codeStatsError &&
-        !insightsState.heatmapError)
+        !insightsState.heatmapError &&
+        !insightsState.radarError)
     if (needsInitialLoad || insightsDirtyRef.current) {
       insightsDirtyRef.current = false
       void loadRepoInsights(effectiveRepoPath, false)
@@ -2529,6 +2554,8 @@ function MonoGitWorkspace() {
     insightsState.heatmap,
     insightsState.heatmapError,
     insightsState.loading,
+    insightsState.radar,
+    insightsState.radarError,
     insightsState.repoPath,
     insightsVisible,
     loadRepoInsights,
@@ -9450,6 +9477,9 @@ function MonoGitWorkspace() {
           insightsHeatmap={
             insightsState.repoPath === effectiveRepoPath ? insightsState.heatmap : null
           }
+          insightsRadar={
+            insightsState.repoPath === effectiveRepoPath ? insightsState.radar : null
+          }
           loadingInsights={
             insightsState.repoPath === effectiveRepoPath ? insightsState.loading : false
           }
@@ -9458,6 +9488,9 @@ function MonoGitWorkspace() {
           }
           insightsHeatmapError={
             insightsState.repoPath === effectiveRepoPath ? insightsState.heatmapError : null
+          }
+          insightsRadarError={
+            insightsState.repoPath === effectiveRepoPath ? insightsState.radarError : null
           }
           onRefreshInsights={() =>
             effectiveRepoPath && void loadRepoInsights(effectiveRepoPath, true)

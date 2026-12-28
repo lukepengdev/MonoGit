@@ -4,8 +4,54 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ToastProvider } from '@/components/ui'
 import { I18nProvider } from '@/lib/i18n'
 import { ShortcutsProvider } from '@/lib/shortcuts'
-import type { RepoActivityHeatmap, RepoCodeStats } from '@/lib/tauri'
+import type { RepoActivityHeatmap, RepoBloatRadar, RepoCodeStats } from '@/lib/tauri'
 import { InsightsView, type InsightsViewProps } from '../InsightsView'
+
+const copyTextMock = vi.fn(async (_text: string) => {})
+
+vi.mock('@/lib/tauri', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/tauri')>()
+  return {
+    ...actual,
+    copyText: (text: string) => copyTextMock(text),
+  }
+})
+
+vi.mock('framer-motion', async () => {
+  const React = await import('react')
+  const cache = new Map<string, React.ForwardRefExoticComponent<Record<string, unknown>>>()
+  const motion = new Proxy(
+    {},
+    {
+      get(_target, prop: string) {
+        let comp = cache.get(prop)
+        if (!comp) {
+          comp = React.forwardRef((props: Record<string, unknown>, ref) => {
+            const {
+              initial: _initial,
+              animate: _animate,
+              exit: _exit,
+              transition: _transition,
+              layout: _layout,
+              layoutId: _layoutId,
+              whileHover: _whileHover,
+              whileTap: _whileTap,
+              ...rest
+            } = props
+            return React.createElement(prop, { ...rest, ref })
+          })
+          cache.set(prop, comp)
+        }
+        return comp
+      },
+    },
+  )
+  return {
+    AnimatePresence: ({ children }: { children?: React.ReactNode }) => children ?? null,
+    motion,
+    useReducedMotion: () => true,
+  }
+})
 
 interface MinimalDomHandle {
   teardown: () => void
@@ -186,13 +232,25 @@ function installMinimalDom(): MinimalDomHandle {
       return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 }
     }
 
-    querySelectorAll(tag: string): MockElement[] {
-      const upper = tag.toUpperCase()
+    querySelectorAll(selector: string): MockElement[] {
+      const upper = selector.toUpperCase()
+      const attrMatch = selector.match(/^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]$/)
       const matches: MockElement[] = []
       const visit = (node: MockNode) => {
         for (const child of node.childNodes) {
           if (child instanceof MockElement) {
-            if (child.tagName === upper || child.tagName.toLowerCase() === tag.toLowerCase()) {
+            if (attrMatch) {
+              const [, attrName, attrVal] = attrMatch
+              if (
+                child.hasAttribute(attrName) &&
+                (attrVal === undefined || child.getAttribute(attrName) === attrVal)
+              ) {
+                matches.push(child)
+              }
+            } else if (
+              child.tagName === upper ||
+              child.tagName.toLowerCase() === selector.toLowerCase()
+            ) {
               matches.push(child)
             }
             visit(child)
@@ -201,6 +259,10 @@ function installMinimalDom(): MinimalDomHandle {
       }
       visit(this)
       return matches
+    }
+
+    querySelector(selector: string): MockElement | null {
+      return this.querySelectorAll(selector)[0] ?? null
     }
   }
 
@@ -418,6 +480,42 @@ const SAMPLE_HEATMAP: RepoActivityHeatmap = {
   detectedEmails: ['dev@monogit.app'],
 }
 
+const SAMPLE_RADAR: RepoBloatRadar = {
+  headShortHash: '804cd5b',
+  scannedAt: 1766900000000,
+  fromCache: false,
+  elapsedMs: 28,
+  churnDays: 90,
+  staleDays: 90,
+  churnFiles: [
+    {
+      path: 'src/modules/workspace/WorkspaceView.tsx',
+      languageKey: 'ts',
+      languageName: 'TypeScript',
+      commits: 18,
+      additions: 920,
+      deletions: 410,
+      lastModifiedAt: 1766890000,
+    },
+  ],
+  staleFiles: [
+    {
+      path: 'src/legacy/StaleHelper.ts',
+      languageKey: 'ts',
+      languageName: 'TypeScript',
+      sloc: 480,
+      totalLines: 540,
+      lastModifiedAt: 1750000000,
+      staleDays: 195,
+    },
+  ],
+  growthWeeks: [
+    { weekLabel: 'W49', weekEndDate: '2026-12-06', estimatedSloc: 118000, delta: 2400, commits: 15 },
+    { weekLabel: 'W50', weekEndDate: '2026-12-13', estimatedSloc: 126500, delta: 8500, commits: 28 },
+    { weekLabel: 'W51', weekEndDate: '2026-12-20', estimatedSloc: 131320, delta: 4820, commits: 19 },
+  ],
+}
+
 describe('InsightsView interactions and states', () => {
   let dom: MinimalDomHandle
   let container: HTMLElement
@@ -425,6 +523,7 @@ describe('InsightsView interactions and states', () => {
 
   beforeEach(() => {
     dom = installMinimalDom()
+    copyTextMock.mockReset()
     container = document.createElement('div')
     document.body.appendChild(container)
     root = createRoot(container)
@@ -453,6 +552,7 @@ describe('InsightsView interactions and states', () => {
                 branchLabel="main"
                 codeStats={SAMPLE_STATS}
                 heatmap={SAMPLE_HEATMAP}
+                radar={SAMPLE_RADAR}
                 loading={false}
                 onRefresh={vi.fn()}
                 onJumpToHistoryByDate={vi.fn()}
@@ -530,12 +630,13 @@ describe('InsightsView interactions and states', () => {
 
   it('renders loading, empty, and error states with retry callback', () => {
     const onRefresh = vi.fn()
-    renderView({ codeStats: null, heatmap: null, loading: true })
+    renderView({ codeStats: null, heatmap: null, radar: null, loading: true })
     expect(container.textContent).toContain('正在扫描仓库代码体量与提交热力图')
 
     renderView({
       codeStats: null,
       heatmap: null,
+      radar: null,
       loading: false,
       codeStatsError: 'scan failed',
       onRefresh,
@@ -553,8 +654,78 @@ describe('InsightsView interactions and states', () => {
     renderView({
       codeStats: { ...SAMPLE_STATS, languages: [], largestFiles: [] },
       heatmap: { ...SAMPLE_HEATMAP, totalCommits: 0, activeDays: 0, days: [] },
+      radar: null,
       loading: false,
     })
     expect(container.textContent).toContain('暂无可统计的代码或提交')
+  })
+
+  it('renders 12-week LOC growth chart, switches bloat radar dimensions, supports blame jump, and copies AI slimming report', async () => {
+    const onOpenFileHistory = vi.fn()
+    renderView({ onOpenFileHistory })
+
+    // 12 周净规模趋势曲线及峰值周高亮节点
+    expect(container.textContent).toContain('12 周净规模趋势')
+    const peakNode = (
+      container.querySelectorAll('circle') as unknown as HTMLElement[]
+    ).find((c) => c.getAttribute('data-week') === 'W50')
+    expect(peakNode?.getAttribute('data-peak')).toBe('true')
+
+    // 行尾追溯 Blame 快捷按钮
+    const blameBtn = (
+      container.querySelectorAll('button') as unknown as HTMLButtonElement[]
+    ).find((b) => b.textContent?.includes('追溯 Blame'))
+    expect(blameBtn).toBeDefined()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(blameBtn!).onClick?.()
+    })
+    expect(onOpenFileHistory).toHaveBeenCalledWith('src-tauri/src/git/mod.rs', 'blame')
+
+    // 切换至「高频震荡 (90 天)」与「沉睡大文件 (>200 行)」
+    const churnTab = (
+      container.querySelectorAll('button') as unknown as HTMLButtonElement[]
+    ).find((b) => b.getAttribute('data-radar-tab') === 'churn')
+    expect(churnTab).toBeDefined()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(churnTab!).onClick?.()
+    })
+    expect(container.textContent).toContain('src/modules/workspace/WorkspaceView.tsx')
+    expect(container.textContent).toContain('18 次')
+
+    const staleTab = (
+      container.querySelectorAll('button') as unknown as HTMLButtonElement[]
+    ).find((b) => b.getAttribute('data-radar-tab') === 'stale')
+    expect(staleTab).toBeDefined()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(staleTab!).onClick?.()
+    })
+    expect(container.textContent).toContain('src/legacy/StaleHelper.ts')
+    expect(container.textContent).toContain('195 天')
+
+    // 打开 AI 瘦身诊断弹窗并一键复制 Markdown
+    const copyLinkBtn = (
+      container.querySelectorAll('button') as unknown as HTMLButtonElement[]
+    ).find((b) => b.getAttribute('data-radar-copy-ai') === 'true')
+    expect(copyLinkBtn).toBeDefined()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(copyLinkBtn!).onClick?.()
+    })
+
+    const dialog = document.body.querySelector('[role="dialog"]')
+    expect(dialog).not.toBeNull()
+    expect(dialog?.textContent).toContain('MonoGit 瘦身诊断摘要')
+    expect(dialog?.textContent).toContain('src/modules/workspace/WorkspaceView.tsx')
+    expect(dialog?.textContent).toContain('src/legacy/StaleHelper.ts')
+
+    const copyMdBtn = (
+      document.body.querySelectorAll('button') as unknown as HTMLButtonElement[]
+    ).find((b) => b.textContent?.includes('复制 Markdown 给 AI'))
+    expect(copyMdBtn).toBeDefined()
+    await act(async () => {
+      getReactProps<{ onClick?: () => void }>(copyMdBtn!).onClick?.()
+      await Promise.resolve()
+    })
+    expect(copyTextMock).toHaveBeenCalledTimes(1)
+    expect(copyTextMock.mock.calls[0]?.[0]).toContain('# MonoGit 代码瘦身与重构诊断报告')
   })
 })

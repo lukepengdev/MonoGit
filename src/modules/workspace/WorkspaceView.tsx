@@ -19,6 +19,7 @@ import type {
   NativeIdeInfo,
   RemoteInfo,
   RepoActivityHeatmap,
+  RepoBloatRadar,
   RepoCodeStats,
   RepoRecord,
   RepoStatus,
@@ -268,9 +269,11 @@ export interface WorkspaceViewProps {
   onOpenInNativeIde?: (path: string) => void
   insightsCodeStats?: RepoCodeStats | null
   insightsHeatmap?: RepoActivityHeatmap | null
+  insightsRadar?: RepoBloatRadar | null
   loadingInsights?: boolean
   insightsCodeStatsError?: string | null
   insightsHeatmapError?: string | null
+  insightsRadarError?: string | null
   onRefreshInsights?: () => void
   onJumpToHistoryByDate?: (dateYmd: string) => void
 }
@@ -428,9 +431,11 @@ export function WorkspaceView({
   onOpenInNativeIde,
   insightsCodeStats = null,
   insightsHeatmap = null,
+  insightsRadar = null,
   loadingInsights = false,
   insightsCodeStatsError = null,
   insightsHeatmapError = null,
+  insightsRadarError = null,
   onRefreshInsights,
   onJumpToHistoryByDate,
 }: WorkspaceViewProps) {
@@ -779,9 +784,11 @@ export function WorkspaceView({
           branchLabel={currentBranchLabel}
           codeStats={insightsCodeStats}
           heatmap={insightsHeatmap}
+          radar={insightsRadar}
           loading={loadingInsights}
           codeStatsError={insightsCodeStatsError}
           heatmapError={insightsHeatmapError}
+          radarError={insightsRadarError}
           onRefresh={() => onRefreshInsights?.()}
           onJumpToHistoryByDate={onJumpToHistoryByDate}
           onOpenFileHistory={onOpenFileHistory}
