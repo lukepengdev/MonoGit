@@ -47,12 +47,13 @@ export function useAppUpdater(): AppUpdaterController {
   const [progress, setProgress] = useState<UpdateDownloadProgress | null>(null)
   const [installResult, setInstallResult] = useState<UpdateInstallResult | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [autoCheck, setAutoCheck] = useState(true)
+  const [autoCheck, setAutoCheck] = useState<boolean | null>(null)
   const [ignoredVersion, setIgnoredVersion] = useState<string | null>(null)
 
   const phaseRef = useRef(phase)
   phaseRef.current = phase
   const startupCheckedRef = useRef(false)
+  const silentCheckRef = useRef(false)
 
   const checkNow = useCallback(async (silent = false) => {
     if (phaseRef.current === 'downloading' || phaseRef.current === 'checking') {
@@ -61,6 +62,8 @@ export function useAppUpdater(): AppUpdaterController {
     if (!silent) {
       setErrorMessage(null)
     }
+    silentCheckRef.current = silent
+    phaseRef.current = 'checking'
     setPhase('checking')
     try {
       const res = await appCheckUpdate()
@@ -70,10 +73,10 @@ export function useAppUpdater(): AppUpdaterController {
       if (res.available) {
         setPhase('available')
       } else {
-        setPhase(silent ? 'idle' : 'up-to-date')
+        setPhase(silentCheckRef.current ? 'idle' : 'up-to-date')
       }
     } catch (err) {
-      if (silent) {
+      if (silentCheckRef.current) {
         setPhase('idle')
       } else {
         setErrorMessage(formatInvokeError(err))
@@ -83,6 +86,7 @@ export function useAppUpdater(): AppUpdaterController {
   }, [])
 
   const openUpdater = useCallback(() => {
+    silentCheckRef.current = false
     setDialogOpen(true)
     const cur = phaseRef.current
     if (cur === 'idle' || cur === 'up-to-date' || cur === 'error') {
@@ -115,11 +119,6 @@ export function useAppUpdater(): AppUpdaterController {
     }
   }, [checkResult?.assetSize])
 
-  const cancelDownload = useCallback(async () => {
-    await appCancelUpdateDownload()
-    setPhase('available')
-  }, [])
-
   const installAndRelaunch = useCallback(async () => {
     try {
       const res = await appInstallAndRelaunch()
@@ -144,20 +143,23 @@ export function useAppUpdater(): AppUpdaterController {
   }, [])
 
   useEffect(() => {
+    if (autoCheck === null || startupCheckedRef.current || !isTauriRuntime()) return
+    startupCheckedRef.current = true
+    if (!autoCheck) return
+    const timer = window.setTimeout(() => {
+      if (phaseRef.current === 'idle') void checkNow(true)
+    }, 3000)
+    return () => window.clearTimeout(timer)
+  }, [autoCheck, checkNow])
+
+  useEffect(() => {
     if (!isTauriRuntime()) return
     let active = true
-    let startupTimer: number | null = null
     let unlistenProgress: (() => void) | null = null
     let unlistenOpen: (() => void) | null = null
 
     void onUpdateProgress((payload) => {
-      if (!active) return
-      setProgress(payload)
-      if (payload.phase === 'ready') {
-        setPhase('ready')
-      } else if (payload.phase === 'cancelled') {
-        setPhase('available')
-      }
+      if (active) setProgress(payload)
     }).then((fn) => {
       if (active) unlistenProgress = fn
       else fn()
@@ -177,25 +179,16 @@ export function useAppUpdater(): AppUpdaterController {
     ]).then(([autoEntry, ignoredEntry]) => {
       if (!active) return
       const shouldAuto = autoEntry ? autoEntry.value.trim().toLowerCase() !== 'false' : true
-      setAutoCheck(shouldAuto)
+      setAutoCheck(current => current ?? shouldAuto)
       setIgnoredVersion(ignoredEntry?.value?.trim() || null)
-      if (shouldAuto && !startupCheckedRef.current) {
-        startupCheckedRef.current = true
-        startupTimer = window.setTimeout(() => {
-          if (active && phaseRef.current === 'idle') {
-            void checkNow(true)
-          }
-        }, 3000)
-      }
     })
 
     return () => {
       active = false
-      if (startupTimer !== null) window.clearTimeout(startupTimer)
       unlistenProgress?.()
       unlistenOpen?.()
     }
-  }, [checkNow, openUpdater])
+  }, [openUpdater])
 
   const showPill = shouldShowUpdatePill(phase, checkResult, ignoredVersion)
 
@@ -207,12 +200,12 @@ export function useAppUpdater(): AppUpdaterController {
     progress,
     installResult,
     errorMessage,
-    autoCheck,
+    autoCheck: autoCheck ?? true,
     showPill,
     openUpdater,
     checkNow,
     startDownload,
-    cancelDownload,
+    cancelDownload: appCancelUpdateDownload,
     installAndRelaunch,
     ignoreCurrentVersion,
     setAutoCheckEnabled,

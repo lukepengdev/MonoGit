@@ -42,6 +42,14 @@ fn has_configured_updater(config: &tauri::Config) -> bool {
     let Some(val) = config.plugins.0.get("updater") else {
         return false;
     };
+    // 在 .app 外运行时，更新插件会把可执行文件的父目录当作安装目标。
+    #[cfg(target_os = "macos")]
+    if !std::env::current_exe().is_ok_and(|exe| {
+        exe.parent().is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+            && exe.ancestors().nth(3).and_then(Path::extension) == Some("app".as_ref())
+    }) {
+        return false;
+    }
     let pubkey_ok = val
         .get("pubkey")
         .and_then(|v| v.as_str())

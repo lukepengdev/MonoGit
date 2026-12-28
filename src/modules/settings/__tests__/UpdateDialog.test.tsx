@@ -3,8 +3,9 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n'
 import { ThemeProvider } from '@/lib/theme'
-import type { UpdateCheckResult } from '@/lib/tauri'
+import * as tauri from '@/lib/tauri'
 import { UpdateDialog, type UpdateDialogProps } from '../UpdateDialog'
+import { useAppUpdater, type AppUpdaterController } from '../useAppUpdater'
 
 interface MinimalDomHandle {
   teardown: () => void
@@ -308,7 +309,7 @@ function getReactProps<T = Record<string, (...args: unknown[]) => unknown>>(
   return key ? (Reflect.get(el, key) as T) : null
 }
 
-const SAMPLE_RESULT: UpdateCheckResult = {
+const SAMPLE_RESULT: tauri.UpdateCheckResult = {
   available: true,
   currentVersion: '0.4.2',
   latestVersion: '0.4.3',
@@ -347,6 +348,64 @@ describe('UpdateDialog', () => {
       })
     }
     dom.teardown()
+  })
+
+  describe('useAppUpdater', () => {
+    let updater: AppUpdaterController
+    function Probe() {
+      updater = useAppUpdater()
+      return null
+    }
+
+    beforeEach(async () => {
+      vi.useFakeTimers()
+      Object.assign(window, { setTimeout, clearTimeout })
+      vi.spyOn(tauri, 'isTauriRuntime').mockReturnValue(true)
+      vi.spyOn(tauri, 'kvGet').mockResolvedValue(null)
+      vi.spyOn(tauri, 'kvSet').mockResolvedValue()
+      vi.spyOn(tauri, 'appCheckUpdate').mockResolvedValue(SAMPLE_RESULT)
+      await act(async () => root!.render(<Probe />))
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+    })
+
+    it('cancels the pending startup check when disabled', async () => {
+      await act(() => updater.setAutoCheckEnabled(false))
+      await act(() => vi.advanceTimersByTimeAsync(3000))
+      expect(tauri.appCheckUpdate).not.toHaveBeenCalled()
+    })
+
+    it.each(['up-to-date', 'error'])('shows %s when opened during a startup check', async (phase) => {
+      vi.mocked(tauri.appCheckUpdate).mockImplementation(async () => {
+        await new Promise(resolve => setTimeout(resolve, 100))
+        if (phase === 'error') throw new Error('Offline')
+        return { ...SAMPLE_RESULT, available: false }
+      })
+      await act(() => vi.advanceTimersByTimeAsync(3000))
+      expect(updater.phase).toBe('checking')
+      act(() => updater.openUpdater())
+      await act(() => vi.advanceTimersByTimeAsync(100))
+      expect(tauri.appCheckUpdate).toHaveBeenCalledTimes(1)
+      expect(updater.phase).toBe(phase)
+    })
+
+    it('waits for the download to stop before allowing a retry', async () => {
+      vi.spyOn(tauri, 'appCancelUpdateDownload').mockResolvedValue()
+      vi.spyOn(tauri, 'appDownloadUpdate').mockImplementation(async () => {
+        await new Promise(resolve => setTimeout(resolve, 100))
+        return { phase: 'cancelled', downloadedBytes: 0, totalBytes: null, percent: null }
+      })
+      await act(() => vi.advanceTimersByTimeAsync(3000))
+      expect(updater.showPill).toBe(true)
+      act(() => { void updater.startDownload() })
+      await act(() => updater.cancelDownload())
+      expect(updater.phase).toBe('downloading')
+      await act(() => vi.advanceTimersByTimeAsync(100))
+      expect(updater.phase).toBe('available')
+    })
   })
 
   function renderDialog(overrides: Partial<UpdateDialogProps> = {}) {

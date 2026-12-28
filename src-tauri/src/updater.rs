@@ -1,14 +1,13 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 use crate::i18n::{pick, AppLocale};
 use crate::tray;
@@ -71,7 +70,7 @@ struct UpdateSession {
 pub struct UpdateManager {
     plugin_enabled: bool,
     session: Mutex<UpdateSession>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: watch::Sender<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,7 +266,7 @@ pub fn pick_dmg_asset(assets: &[serde_json::Value]) -> Option<(String, String, O
             1
         };
 
-        if best.as_ref().is_none_or(|b| score > b.0) {
+        if score > 0 && best.as_ref().is_none_or(|b| score > b.0) {
             best = Some((score, name.to_string(), url.to_string(), size));
         }
     }
@@ -302,7 +301,7 @@ impl UpdateManager {
         Self {
             plugin_enabled,
             session: Mutex::new(UpdateSession::default()),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled: watch::Sender::new(false),
         }
     }
 
@@ -315,12 +314,20 @@ impl UpdateManager {
         let cur_clean = current_version.trim().trim_start_matches(['v', 'V']).to_string();
 
         if self.plugin_enabled {
-            let updater = app.updater().map_err(|err| format!("{err}"))?;
+            let updater = app
+                .updater_builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .map_err(|err| err.to_string())?;
             let found = updater.check().await.map_err(|err| format!("{err}"))?;
             let mut guard = self.session.lock().await;
             *guard = UpdateSession::default();
             return match found {
-                Some(upd) => {
+                Some(mut upd) => {
+                    if upd.download_url.scheme() != "https" {
+                        return Err(pick(locale, "更新包地址必须使用 HTTPS", "Update URL must use HTTPS").to_string());
+                    }
+                    upd.timeout = Some(Duration::from_secs(600));
                     let latest = upd.version.trim().trim_start_matches(['v', 'V']).to_string();
                     let body = upd.body.clone().unwrap_or_default();
                     let published_at = upd.date.map(|d| d.to_string());
@@ -463,7 +470,7 @@ impl UpdateManager {
         app: &AppHandle,
         locale: AppLocale,
     ) -> Result<UpdateDownloadProgress, String> {
-        self.cancelled.store(false, AtomicOrdering::Relaxed);
+        self.cancelled.send_replace(false);
 
         let (plugin_upd, download_url, asset_name, asset_size) = {
             let mut guard = self.session.lock().await;
@@ -478,62 +485,52 @@ impl UpdateManager {
         };
 
         if let Some(upd) = plugin_upd {
-            let downloaded = Arc::new(AtomicU64::new(0));
-            let downloaded_chunk = downloaded.clone();
-            let downloaded_finish = downloaded.clone();
+            let mut cancelled = self.cancelled.subscribe();
+            let downloaded = AtomicU64::new(0);
             let mut last_emit = Instant::now();
-            let app_clone = app.clone();
-            let app_finish = app.clone();
-            let cancel_flag = self.cancelled.clone();
-
-            let bytes = upd
-                .download(
-                    move |chunk_len, total_len| {
-                        if cancel_flag.load(AtomicOrdering::Relaxed) {
-                            return;
-                        }
-                        let cur = downloaded_chunk
-                            .fetch_add(chunk_len as u64, AtomicOrdering::Relaxed)
-                            .saturating_add(chunk_len as u64);
-                        if last_emit.elapsed() >= Duration::from_millis(120) {
-                            last_emit = Instant::now();
-                            let _ = app_clone.emit(
-                                UPDATE_PROGRESS_EVENT,
-                                UpdateDownloadProgress {
-                                    downloaded_bytes: cur,
-                                    total_bytes: total_len,
-                                    percent: compute_percent(cur, total_len),
-                                    phase: "downloading".to_string(),
-                                },
-                            );
-                        }
-                    },
-                    move || {
-                        let cur = downloaded_finish.load(AtomicOrdering::Relaxed);
-                        let _ = app_finish.emit(
+            let download = upd.download(
+                |chunk_len, total_len| {
+                    let cur = downloaded.fetch_add(chunk_len as u64, AtomicOrdering::Relaxed)
+                        + chunk_len as u64;
+                    if last_emit.elapsed() >= Duration::from_millis(120) {
+                        last_emit = Instant::now();
+                        let _ = app.emit(
                             UPDATE_PROGRESS_EVENT,
                             UpdateDownloadProgress {
                                 downloaded_bytes: cur,
-                                total_bytes: Some(cur),
-                                percent: Some(100),
-                                phase: "verifying".to_string(),
+                                total_bytes: total_len,
+                                percent: compute_percent(cur, total_len),
+                                phase: "downloading".to_string(),
                             },
                         );
-                    },
-                )
-                .await
-                .map_err(|err| format!("{err}"))?;
-
-            if self.cancelled.load(AtomicOrdering::Relaxed) {
-                let cancelled_evt = UpdateDownloadProgress {
-                    downloaded_bytes: 0,
-                    total_bytes: None,
-                    percent: None,
-                    phase: "cancelled".to_string(),
-                };
-                let _ = app.emit(UPDATE_PROGRESS_EVENT, cancelled_evt.clone());
-                return Ok(cancelled_evt);
-            }
+                    }
+                },
+                || {
+                    let cur = downloaded.load(AtomicOrdering::Relaxed);
+                    let _ = app.emit(
+                        UPDATE_PROGRESS_EVENT,
+                        UpdateDownloadProgress {
+                            downloaded_bytes: cur,
+                            total_bytes: Some(cur),
+                            percent: Some(100),
+                            phase: "verifying".to_string(),
+                        },
+                    );
+                },
+            );
+            let bytes = tokio::select! {
+                _ = cancelled.wait_for(|flag| *flag) => {
+                    let evt = UpdateDownloadProgress {
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        percent: None,
+                        phase: "cancelled".to_string(),
+                    };
+                    let _ = app.emit(UPDATE_PROGRESS_EVENT, evt.clone());
+                    return Ok(evt);
+                }
+                result = download => result.map_err(|err| err.to_string())?,
+            };
 
             let total_len = bytes.len() as u64;
             {
@@ -576,7 +573,7 @@ impl UpdateManager {
 
         let mut child = tokio::process::Command::new("curl")
             .args([
-                "-fSL",
+                "-fsSL",
                 "--proto",
                 "=https",
                 "--connect-timeout",
@@ -610,7 +607,7 @@ impl UpdateManager {
         );
 
         loop {
-            if self.cancelled.load(AtomicOrdering::Relaxed) {
+            if *self.cancelled.borrow() {
                 let _ = child.kill().await;
                 let _ = tokio::fs::remove_file(&part_path).await;
                 let cancelled_evt = UpdateDownloadProgress {
@@ -675,12 +672,12 @@ impl UpdateManager {
             .await
             .map_err(|err| format!("Downloaded installer file is missing: {err}"))?;
         let final_bytes = meta.len();
-        if final_bytes == 0 {
+        if final_bytes == 0 || asset_size.is_some_and(|size| final_bytes != size) {
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err(pick(
                 locale,
-                "下载的安装包为空文件，请前往 GitHub Releases 获取",
-                "Downloaded installer was empty; please download from GitHub Releases",
+                "下载的安装包大小异常，请前往 GitHub Releases 获取",
+                "Installer size mismatch; please download from GitHub Releases",
             )
             .to_string());
         }
@@ -715,7 +712,7 @@ impl UpdateManager {
     }
 
     pub fn cancel_download(&self) {
-        self.cancelled.store(true, AtomicOrdering::Relaxed);
+        self.cancelled.send_replace(true);
     }
 
     pub async fn install_and_relaunch(
@@ -727,16 +724,19 @@ impl UpdateManager {
         tokio::time::sleep(Duration::from_millis(250)).await;
 
         let (plugin_upd, plugin_bytes, dmg_path) = {
-            let guard = self.session.lock().await;
+            let mut guard = self.session.lock().await;
             (
                 guard.plugin_update.clone(),
-                guard.plugin_bytes.clone(),
+                guard.plugin_bytes.take(),
                 guard.downloaded_dmg_path.clone(),
             )
         };
 
         if let (Some(upd), Some(bytes)) = (plugin_upd, plugin_bytes) {
-            upd.install(&bytes).map_err(|err| format!("{err}"))?;
+            tokio::task::spawn_blocking(move || upd.install(bytes))
+                .await
+                .map_err(|err| err.to_string())?
+                .map_err(|err| err.to_string())?;
             app.request_restart();
             return Ok(UpdateInstallResult {
                 mode: "plugin".to_string(),
@@ -794,6 +794,23 @@ mod tests {
         assert!(!is_newer_semver("0.4.2", "0.4.1"));
         assert!(!is_newer_semver("0.4.3", "0.4.3-rc.1"));
         assert!(!is_newer_semver("0.4.2", "invalid"));
+    }
+
+    #[test]
+    fn selects_universal_dmg_but_never_the_wrong_architecture() {
+        let wrong_arch = if cfg!(target_arch = "aarch64") { "x64" } else { "arm64" };
+        let assets = [
+            serde_json::json!({
+                "name": format!("MonoGit_{wrong_arch}.dmg"),
+                "browser_download_url": "https://example.com/wrong.dmg"
+            }),
+            serde_json::json!({
+                "name": "MonoGit_universal.dmg",
+                "browser_download_url": "https://example.com/universal.dmg"
+            }),
+        ];
+        assert!(pick_dmg_asset(&assets[..1]).is_none());
+        assert_eq!(pick_dmg_asset(&assets).unwrap().0, "MonoGit_universal.dmg");
     }
 
     #[test]

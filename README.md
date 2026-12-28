@@ -2,6 +2,16 @@
 
 面向 AI 编程时代的极简黑白桌面 Git 客户端，基于 **Tauri 2 + Rust + SQLite + React 18 + TypeScript + Vite 6 + Tailwind CSS 4 + Framer Motion** 构建，遵循 **Mono 2.0（Web 与桌面端）** 设计规范。
 
+**[下载 macOS 通用版](https://github.com/lukepengdev/MonoGit/releases/latest/download/MonoGit_universal.dmg)** · [版本说明与校验文件](https://github.com/lukepengdev/MonoGit/releases/latest) · [反馈问题](https://github.com/lukepengdev/MonoGit/issues)
+
+## 安装与更新
+
+支持 **macOS 14 及以上** 的 Apple 芯片与 Intel Mac，需已安装 Git。打开 DMG，将 MonoGit 拖到“应用程序”文件夹，从那里启动。
+
+0.5.0 尚未通过 Apple 公证，首次打开可能被 macOS 拦截。可在下载目录运行 `shasum -a 256 MonoGit_universal.dmg`，与同一版本的 `SHA256SUMS` 核对。确认来源可信且校验一致后，参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445)。
+
+正式版默认在启动时检查更新。发现新版本后，点击顶部的更新提示即可下载，签名及版本校验通过后可选择重启安装。在设置的“环境”页可关闭自动检查或手动检查。
+
 ## 设计定位
 
 在 AI 高频修改代码与辅助提交的工作流下，Git 客户端的核心价值正从“填表提交”转向**高信噪比的代码变更审阅与分支掌控**。MonoGit 的目标：
@@ -80,6 +90,7 @@ npm run clean
 
 ## 项目文档
 
+- 正式版打包与更新发布：[docs/RELEASE.md](docs/RELEASE.md)
 - 开发协作与工程约束：[AGENTS.md](AGENTS.md)
 - 产品设计与路线图：[docs/PRODUCT_DESIGN.md](docs/PRODUCT_DESIGN.md)
 - 架构与性能红线：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
