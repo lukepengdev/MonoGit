@@ -84,6 +84,6 @@ npm run clean
 - 产品设计与路线图：[docs/PRODUCT_DESIGN.md](docs/PRODUCT_DESIGN.md)
 - 架构与性能红线：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 更新日志：[CHANGELOG.md](CHANGELOG.md)
-- 开源协议：[LICENSE](LICENSE)
+- 许可协议：[MITNC-1.1（MIT + No Capture，源码可用协议）](LICENSE)
 - Mono 2.0 桌面端规范：[Mono设计风格指南-Web与桌面端](DevelopDocument/开发指南/Mono设计风格指南-Web与桌面端.md)
 - 版本号管理规范：[版本号管理指南](DevelopDocument/开发指南/版本号管理指南.md)

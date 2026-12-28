@@ -4,7 +4,7 @@
 
 ## 项目定位
 
-`MonoGit` 是面向开源的极简黑白桌面 Git 客户端，专为 AI 编程时代的代码审阅与仓库掌控打造，采用 Tauri 2 + Rust + SQLite + React 18 + TypeScript + Vite 6 + Tailwind CSS 4 + Framer Motion：
+`MonoGit` 是采用 MITNC-1.1 源码可用协议的极简黑白桌面 Git 客户端，专为 AI 编程时代的代码审阅与仓库掌控打造，采用 Tauri 2 + Rust + SQLite + React 18 + TypeScript + Vite 6 + Tailwind CSS 4 + Framer Motion：
 
 - 界面默认跟随系统主题（支持跟随系统 / 浅色 / 深色切换及界面/代码字号调节）与系统语言（支持跟随系统 / 简体中文 / English），同步更新 macOS 原生应用菜单与状态栏托盘菜单。
 - 采用单主窗口桌面架构，支持关闭窗口退居后台、顶部状态栏常驻图标（含原生右键菜单，不包含状态栏悬浮小窗）与全应用快捷键自定义。
@@ -55,7 +55,7 @@ UI 设计、重构、组件样式调整与视觉审计前，**必须读取并遵
 | 位置 | 职责 |
 | --- | --- |
 | `index.html`、`vite.config.ts`、`vitest.config.ts`、`tsconfig*.json`、`clean-cache.command` | 前端入口（零 CDN + 首帧主题/语言脚本）、Vite 6（端口 `1421`）、Vitest、TypeScript 严格模式配置与本地构建缓存清理脚本（`npm run clean`） |
-| `LICENSE`、`CHANGELOG.md`、`README.md`、`docs/` | MIT 协议、更新日志、项目说明、产品设计文档（`PRODUCT_DESIGN.md`）与架构文档（`ARCHITECTURE.md`） |
+| `LICENSE`、`CHANGELOG.md`、`README.md`、`docs/` | MITNC-1.1 许可协议、更新日志、项目说明、产品设计文档（`PRODUCT_DESIGN.md`）与架构文档（`ARCHITECTURE.md`） |
 | `DevelopDocument` | 相对软链接至 `../SharedDevelopDocument`，提供共享设计指南与版本号管理规范 |
 | `src/styles/tokens.css`、`src/index.css` | Mono 2.0 桌面端设计令牌（含 Git 例外登记表）与 14 档桌面字阶样式 |
 | `src/components/layout/`、`src/components/ui/` | 标签式壳层（`AppShell`/`RepoTabStrip`/`CommandPalette`/`Sidebar`/`TopBar`/`repo-tabs-core`/`repo-tab-drag-core`/`command-palette-core`/`repo-switcher-core`/`repo-sidebar-core`/`sidebar-prefs`/`useSidebarRepoDnd`）与精简 Mono 2.0 共享组件库 |
