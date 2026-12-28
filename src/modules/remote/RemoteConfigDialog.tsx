@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   CheckCircle2,
@@ -30,11 +30,13 @@ import {
 } from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import {
+  getRemoteUrlValidationErrorKey,
   normalizeRemoteUrlInput,
   suggestDefaultRemoteName,
   validateRemoteNameClient,
   validateRemoteUrlClient,
 } from './remote-helpers'
+import { RemoteProbeErrorHints } from './RemoteProbeErrorHints'
 
 type ViewMode = 'list' | 'add' | 'edit'
 
@@ -97,7 +99,7 @@ export function RemoteConfigDialog({
 
   const existingNames = useMemo(() => remotes.map((r) => r.name), [remotes])
 
-  const enterAddMode = () => {
+  const enterAddMode = useCallback(() => {
     setMode('add')
     setEditingOriginalName(null)
     setNameInput(suggestDefaultRemoteName(remotes))
@@ -107,9 +109,9 @@ export function RemoteConfigDialog({
     setFetchAfterSave(true)
     setFormError(null)
     setFormProbe(null)
-  }
+  }, [remotes])
 
-  const enterEditMode = (remote: RemoteInfo) => {
+  const enterEditMode = useCallback((remote: RemoteInfo) => {
     setMode('edit')
     setEditingOriginalName(remote.name)
     setNameInput(remote.name)
@@ -119,7 +121,7 @@ export function RemoteConfigDialog({
     setFetchAfterSave(false)
     setFormError(null)
     setFormProbe(null)
-  }
+  }, [])
 
   const wasOpenRef = useRef(false)
 
@@ -139,31 +141,19 @@ export function RemoteConfigDialog({
     if (initialMode === 'edit' && initialRemoteName) {
       const target = remotes.find((r) => r.name === initialRemoteName)
       if (target) {
-        setMode('edit')
-        setEditingOriginalName(target.name)
-        setNameInput(target.name)
-        setFetchUrlInput(target.fetchUrl)
-        setShowSeparatePushUrl(Boolean(target.pushUrl))
-        setPushUrlInput(target.pushUrl ?? '')
-        setFetchAfterSave(false)
+        enterEditMode(target)
         return
       }
     }
 
     if (initialMode === 'add') {
-      setMode('add')
-      setEditingOriginalName(null)
-      setNameInput(suggestDefaultRemoteName(remotes))
-      setFetchUrlInput('')
-      setShowSeparatePushUrl(false)
-      setPushUrlInput('')
-      setFetchAfterSave(true)
+      enterAddMode()
       return
     }
 
     setMode('list')
     setEditingOriginalName(null)
-  }, [initialMode, initialRemoteName, open, remotes])
+  }, [enterAddMode, enterEditMode, initialMode, initialRemoteName, open, remotes])
 
   const nameValidation = useMemo(
     () =>
@@ -199,20 +189,16 @@ export function RemoteConfigDialog({
     }
   })()
 
-  const fetchUrlErrorText = (() => {
-    if (!fetchUrlInput.trim() || fetchUrlValidation.valid) return null
-    if (fetchUrlValidation.reason === 'unsafe') return t('remote.validation.urlUnsafe')
-    if (fetchUrlValidation.reason === 'invalid') return t('remote.validation.urlInvalid')
-    return t('remote.validation.urlEmpty')
-  })()
+  const fetchUrlErrorKey = getRemoteUrlValidationErrorKey(
+    fetchUrlValidation,
+    fetchUrlInput,
+  )
+  const fetchUrlErrorText = fetchUrlErrorKey ? t(fetchUrlErrorKey) : null
 
-  const pushUrlErrorText = (() => {
-    if (!showSeparatePushUrl || !pushUrlInput.trim() || pushUrlValidation.valid) {
-      return null
-    }
-    if (pushUrlValidation.reason === 'unsafe') return t('remote.validation.urlUnsafe')
-    return t('remote.validation.urlInvalid')
-  })()
+  const pushUrlErrorKey = showSeparatePushUrl
+    ? getRemoteUrlValidationErrorKey(pushUrlValidation, pushUrlInput)
+    : null
+  const pushUrlErrorText = pushUrlErrorKey ? t(pushUrlErrorKey) : null
 
   const canSaveForm =
     Boolean(repoPath) &&
@@ -345,16 +331,7 @@ export function RemoteConfigDialog({
         <p className="type-meta break-words text-[var(--danger)]">
           {probe.errorMessage ?? t('error.actionFailed')}
         </p>
-        {probe.errorKind === 'host-key-unverified' && (
-          <p className="type-meta text-[var(--text-secondary)]">
-            {t('remote.error.hostKeyHint')}
-          </p>
-        )}
-        {probe.errorKind === 'ssh-key-rejected' && (
-          <p className="type-meta text-[var(--text-secondary)]">
-            {t('remote.error.sshKeyHint')}
-          </p>
-        )}
+        <RemoteProbeErrorHints errorKind={probe.errorKind} />
       </div>
     )
   }

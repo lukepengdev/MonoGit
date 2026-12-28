@@ -15,8 +15,6 @@ export interface AppShellProps {
   pageTitle: string
   branchLabel?: string | null
   branchSlot?: ReactNode
-  ahead?: number
-  behind?: number
   headerActions?: ReactNode
   children: ReactNode
 }
@@ -34,8 +32,6 @@ export function AppShell({
   pageTitle,
   branchLabel,
   branchSlot,
-  ahead,
-  behind,
   headerActions,
   children,
 }: AppShellProps) {
@@ -93,8 +89,6 @@ export function AppShell({
             title={pageTitle}
             branchLabel={branchLabel}
             branchSlot={branchSlot}
-            ahead={ahead}
-            behind={behind}
             actions={headerActions}
             onOpenMobileSidebar={() => setMobileOpen(true)}
           />

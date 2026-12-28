@@ -9,31 +9,14 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::i18n::{pick, AppLocale};
-use crate::runner::{find_android_toolchain, find_deveco_toolchain, ProjectKind, RunDevice};
+use crate::runner::{
+    find_android_toolchain, find_deveco_toolchain, parse_semver_tuple, ProjectKind, RunDevice,
+    TempFileGuard,
+};
 
 const DEVICE_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_CMD_TIMEOUT: Duration = Duration::from_secs(20);
 const SHORT_DEVICE_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
-
-struct TempFileGuard(std::path::PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn parse_os_version_tuple(version: Option<&str>) -> (u64, u64, u64) {
-    let Some(v) = version else {
-        return (0, 0, 0);
-    };
-    let mut parts = v.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
-    (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    )
-}
 
 /// 解析 `xcrun devicectl list devices --json-output`（兼容 Xcode 27+ `properties` 与旧版字段）。
 pub fn parse_devicectl_devices_json(raw_json: &str) -> Vec<RunDevice> {
@@ -461,6 +444,16 @@ pub(crate) async fn discover_harmony_emulators(
     Vec::new()
 }
 
+pub(crate) async fn resolve_fallback_harmony_emulator_name(
+    emulator_path: Option<&Path>,
+) -> Option<String> {
+    let emus = discover_harmony_emulators(emulator_path).await;
+    emus.iter()
+        .find(|e| e.is_running)
+        .or_else(|| if emus.len() == 1 { emus.first() } else { None })
+        .map(|e| e.name.clone())
+}
+
 async fn run_command_stdout(program: &Path, args: &[&str], timeout_dur: Duration) -> Result<String, String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -537,8 +530,10 @@ async fn list_ios_devices() -> Result<Vec<RunDevice>, String> {
         rank(a)
             .cmp(&rank(b))
             .then_with(|| {
-                parse_os_version_tuple(b.os_version.as_deref())
-                    .cmp(&parse_os_version_tuple(a.os_version.as_deref()))
+                b.os_version
+                    .as_deref()
+                    .map_or((0, 0, 0), parse_semver_tuple)
+                    .cmp(&a.os_version.as_deref().map_or((0, 0, 0), parse_semver_tuple))
             })
             .then_with(|| a.display_name.cmp(&b.display_name))
     });
@@ -888,7 +883,7 @@ pub async fn shutdown_emulator_instance(
                 .to_string()
             })?;
 
-            let mut target_name = emulator_name
+            let target_name = match emulator_name
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
@@ -898,16 +893,10 @@ pub async fn shutdown_emulator_instance(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
-                });
-
-            if target_name.is_none() {
-                let emus = discover_harmony_emulators(Some(&emulator)).await;
-                target_name = emus
-                    .iter()
-                    .find(|e| e.is_running)
-                    .or_else(|| if emus.len() == 1 { emus.first() } else { None })
-                    .map(|e| e.name.clone());
-            }
+                }) {
+                Some(name) => Some(name),
+                None => resolve_fallback_harmony_emulator_name(Some(&emulator)).await,
+            };
 
             let Some(name) = target_name else {
                 return Err(pick(

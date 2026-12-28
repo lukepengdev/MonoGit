@@ -2,12 +2,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 
 use crate::git::commit_ops::{HeadCommitInfo, InProgressOperation};
 use crate::git::diff::MAX_DIFF_BYTES;
+use crate::git::log::parse_numstat_z;
+use crate::git::{GitService, GIT_IO_TIMEOUT, GIT_PROBE_TIMEOUT};
+use crate::i18n::pick;
 
 pub const MAX_UNTRACKED_STAT_FILES: usize = 256;
 pub const MAX_UNTRACKED_STAT_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
@@ -418,9 +422,378 @@ pub fn parse_porcelain_v2_z(bytes: &[u8]) -> RepoStatus {
     }
 }
 
+impl GitService {
+    pub async fn status(&self, repo_path: &Path) -> Result<RepoStatus, String> {
+        self.ensure_repo_root(repo_path)?;
+        let bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
+                GIT_IO_TIMEOUT,
+            )
+            .await
+            .map_err(|err| {
+                let (kind, msg) = self.classify_repo_git_error(repo_path, err);
+                if matches!(kind, RepoErrorKind::Missing | RepoErrorKind::NotGit) {
+                    encode_repo_error(kind, &msg)
+                } else {
+                    msg
+                }
+            })?;
+
+        let mut status = parse_porcelain_v2_z(&bytes);
+        if status.is_detached && status.branch.is_empty() {
+            if let Ok(hash) = self
+                .run_git(
+                    Some(repo_path),
+                    &["rev-parse", "--short", "HEAD"],
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await
+            {
+                let trimmed = hash.trim();
+                if !trimmed.is_empty() {
+                    status.branch = trimmed.to_string();
+                }
+            }
+        }
+        if status.branch.is_empty() {
+            status.branch = "HEAD".to_string();
+        }
+
+        let need_staged_stats = !status.staged.is_empty();
+        let need_unstaged_stats = status
+            .unstaged
+            .iter()
+            .any(|f| f.status != "?" && f.status != "U");
+        let worktree_inputs: Vec<(String, bool, bool)> = status
+            .unstaged
+            .iter()
+            .map(|f| (f.path.clone(), f.status != "D", f.status == "?"))
+            .collect();
+        let repo_path_owned = repo_path.to_path_buf();
+
+        let staged_stats_fut = async {
+            if !need_staged_stats {
+                return None;
+            }
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["diff", "--cached", "--no-ext-diff", "--numstat", "-M", "-z"],
+                GIT_IO_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|out| parse_numstat_z(&out))
+        };
+
+        let unstaged_stats_fut = async {
+            if !need_unstaged_stats {
+                return None;
+            }
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["diff", "--no-ext-diff", "--numstat", "-M", "-z"],
+                GIT_IO_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|out| parse_numstat_z(&out))
+        };
+
+        let worktree_meta_fut = async {
+            if worktree_inputs.is_empty() {
+                return Vec::new();
+            }
+            tokio::task::spawn_blocking(move || {
+                collect_worktree_metadata(&repo_path_owned, &worktree_inputs)
+            })
+            .await
+            .unwrap_or_default()
+        };
+
+        let (staged_stats, unstaged_stats, worktree_meta, in_progress_op, head_commit) = tokio::join!(
+            staged_stats_fut,
+            unstaged_stats_fut,
+            worktree_meta_fut,
+            self.read_in_progress_operation(repo_path),
+            self.read_head_commit_info(repo_path, status.is_initial_commit),
+        );
+
+        if let Some(stats) = staged_stats.as_ref() {
+            merge_status_numstat(&mut status.staged, stats);
+        }
+        if let Some(stats) = unstaged_stats.as_ref() {
+            merge_status_numstat(&mut status.unstaged, stats);
+        }
+        for (file, meta) in status.unstaged.iter_mut().zip(worktree_meta) {
+            file.worktree_stamp = meta.stamp;
+            if file.status == "?" {
+                if let Some(lines) = meta.untracked_additions {
+                    file.additions = Some(lines);
+                    file.deletions = Some(0);
+                }
+            }
+        }
+        if let Some(op) = in_progress_op {
+            if op.kind == "merge" {
+                status.is_merging = true;
+                status.merge_head = Some(op.head.clone());
+                status.merge_message = op.message.clone();
+            }
+            status.in_progress_op = Some(op);
+        }
+        status.head_commit = head_commit;
+        Ok(status)
+    }
+
+    /// 批量读取仓库状态摘要：4 路动态并发池按需领取任务避免慢仓队头阻塞，单仓失败不影响其他仓库。
+    pub async fn status_summaries(&self, paths: &[String]) -> Vec<RepoStatusSummary> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let next_idx = AtomicUsize::new(0);
+        let (w0, w1, w2, w3) = tokio::join!(
+            self.status_summary_worker(paths, &next_idx),
+            self.status_summary_worker(paths, &next_idx),
+            self.status_summary_worker(paths, &next_idx),
+            self.status_summary_worker(paths, &next_idx),
+        );
+        let mut indexed = Vec::with_capacity(paths.len());
+        indexed.extend(w0);
+        indexed.extend(w1);
+        indexed.extend(w2);
+        indexed.extend(w3);
+        indexed.sort_by_key(|(idx, _)| *idx);
+        indexed.into_iter().map(|(_, summary)| summary).collect()
+    }
+
+    async fn status_summary_worker(
+        &self,
+        paths: &[String],
+        next_idx: &AtomicUsize,
+    ) -> Vec<(usize, RepoStatusSummary)> {
+        let mut results = Vec::new();
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = paths.get(idx) else {
+                break;
+            };
+            results.push((idx, self.status_summary(path).await));
+        }
+        results
+    }
+
+    async fn status_summary(&self, raw_path: &str) -> RepoStatusSummary {
+        let trimmed = raw_path.trim();
+        let repo_path = Path::new(trimmed);
+        if let Err((kind, err)) = self.check_repo_root(repo_path) {
+            return RepoStatusSummary::failed_with_kind(trimmed, err, kind);
+        }
+
+        let (status_res, log_res, remote_res) = tokio::join!(
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
+                GIT_PROBE_TIMEOUT,
+            ),
+            self.run_git_raw_no_locks(
+                Some(repo_path),
+                &["log", "-1", "--format=%ct%x1f%h"],
+                GIT_PROBE_TIMEOUT,
+            ),
+            self.run_git_raw_no_locks(Some(repo_path), &["remote"], GIT_PROBE_TIMEOUT),
+        );
+
+        let status_bytes = match status_res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let (kind, msg) = self.classify_repo_git_error(repo_path, err);
+                return RepoStatusSummary::failed_with_kind(trimmed, msg, kind);
+            }
+        };
+        let status = parse_porcelain_v2_z(&status_bytes);
+
+        // 空仓库没有提交时 log 会失败，按无提交时间处理
+        let (last_commit_at, short_hash) = match log_res {
+            Ok(bytes) => parse_last_commit_line(&String::from_utf8_lossy(&bytes)),
+            Err(_) => (None, None),
+        };
+        let has_remote = remote_res
+            .map(|bytes| !String::from_utf8_lossy(&bytes).trim().is_empty())
+            .unwrap_or(false);
+
+        let branch = if status.is_detached {
+            short_hash
+        } else if status.branch.is_empty() {
+            None
+        } else {
+            Some(status.branch.clone())
+        };
+
+        let change_count = count_changed_paths(&status);
+
+        RepoStatusSummary {
+            path: trimmed.to_string(),
+            branch,
+            is_detached: status.is_detached,
+            upstream: status.upstream,
+            ahead: status.ahead,
+            behind: status.behind,
+            change_count,
+            last_commit_at,
+            has_remote,
+            error: None,
+            error_kind: None,
+        }
+    }
+
+    pub async fn stage_paths(&self, repo_path: &Path, paths: &[String]) -> Result<(), String> {
+        self.ensure_repo_dir(repo_path)?;
+        let mut args = vec!["--literal-pathspecs", "add", "-A"];
+        if !paths.is_empty() {
+            args.push("--");
+            args.extend(paths.iter().map(String::as_str));
+        }
+        self.run_git_raw(Some(repo_path), &args, None, GIT_IO_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unstage_paths(&self, repo_path: &Path, paths: &[String]) -> Result<(), String> {
+        self.ensure_repo_dir(repo_path)?;
+        let has_head = self
+            .run_git_raw(
+                Some(repo_path),
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                None,
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .is_ok();
+
+        let mut args = if has_head {
+            vec!["--literal-pathspecs", "reset", "-q", "HEAD"]
+        } else {
+            vec!["--literal-pathspecs", "rm", "--cached", "-r", "-f", "--ignore-unmatch"]
+        };
+
+        if paths.is_empty() {
+            if !has_head {
+                args.push(".");
+            }
+        } else {
+            args.push("--");
+            args.extend(paths.iter().map(String::as_str));
+        }
+
+        self.run_git_raw(Some(repo_path), &args, None, GIT_IO_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn discard_paths(
+        &self,
+        repo_path: &Path,
+        tracked_paths: &[String],
+        untracked_paths: &[String],
+    ) -> Result<(), String> {
+        self.ensure_repo_dir(repo_path)?;
+
+        if tracked_paths.is_empty() && untracked_paths.is_empty() {
+            return Ok(());
+        }
+
+        let mut to_clean: Vec<_> = untracked_paths.iter().map(String::as_str).collect();
+        self.check_discard_paths(repo_path, tracked_paths, &mut to_clean, false).await?;
+
+        let mut clean = vec!["--literal-pathspecs", "clean", "-f"];
+        if !tracked_paths.is_empty() {
+            // checkout 可能因索引锁等失败，必须先成功还原，再删除未跟踪文件。
+            let mut args = vec!["--literal-pathspecs", "checkout", "--"];
+            args.extend(tracked_paths.iter().map(String::as_str));
+            self.run_git_raw(Some(repo_path), &args, None, GIT_IO_TIMEOUT)
+                .await?;
+
+            if !to_clean.is_empty() {
+                // checkout 钩子可能重写目录或索引。仅恢复忽略规则时沿用预检的文件名单。
+                let restored_ignore = tracked_paths
+                    .iter()
+                    .any(|path| Path::new(path).ends_with(".gitignore"));
+                self.check_discard_paths(repo_path, &[], &mut to_clean, restored_ignore).await?;
+                if restored_ignore {
+                    clean.push("-x");
+                }
+            }
+        }
+
+        if to_clean.is_empty() {
+            return Ok(());
+        }
+        clean.push("--");
+        clean.extend(to_clean.iter().copied());
+        self.run_git_raw(Some(repo_path), &clean, None, GIT_IO_TIMEOUT).await?;
+        // git clean 跳过已被跟踪或忽略的文件时仍会返回成功。
+        if to_clean.iter().any(|rel| repo_path.join(rel).symlink_metadata().is_ok()) {
+            return Err(pick(
+                self.locale.current(),
+                "部分文件未被删除，请刷新后重试",
+                "Some files were not removed. Refresh and retry.",
+            )
+            .to_string());
+        }
+        Ok(())
+    }
+
+    // -t 区分可还原的索引项 H、未跟踪项 ? 和冲突项 M。已消失的未跟踪项无需清理。
+    async fn check_discard_paths(
+        &self,
+        repo_path: &Path,
+        tracked: &[String],
+        untracked: &mut Vec<&str>,
+        include_ignored: bool,
+    ) -> Result<(), String> {
+        let mut list = vec!["--literal-pathspecs", "ls-files", "-t", "-z", "--cached"];
+        if !untracked.is_empty() {
+            list.push("--others");
+            if !include_ignored {
+                list.push("--exclude-standard");
+            }
+        }
+        list.push("--");
+        for path in tracked.iter().map(String::as_str).chain(untracked.iter().copied()) {
+            self.check_file_restore_target(repo_path, path)?;
+            list.push(path);
+        }
+        let raw = self.run_git_raw_no_locks(Some(repo_path), &list, GIT_IO_TIMEOUT).await?;
+        let files: HashMap<_, _> = raw
+            .split(|&b| b == 0)
+            .filter_map(|entry| entry.get(2..).map(|path| (path, entry[0])))
+            .collect();
+        untracked.retain(|rel| repo_path.join(rel).symlink_metadata().is_ok());
+        if tracked.iter().any(|path| files.get(path.as_bytes()) != Some(&b'H'))
+            || untracked.iter().any(|path| files.get(path.as_bytes()) != Some(&b'?'))
+        {
+            return Err(pick(
+                self.locale.current(),
+                "所选文件的状态已变化，请刷新后重试",
+                "A selected file has changed status. Refresh and retry.",
+            )
+            .to_string());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::git::branch::ConflictResolution;
+    use crate::git::stash::StashPushMode;
+    use crate::git::tests::init_temp_repo;
+    use crate::i18n::{AppLocale, LocaleState};
 
     #[test]
     fn parses_initial_branch_dual_changes_rename_conflict_and_chinese_paths() {
@@ -602,5 +975,464 @@ mod tests {
         assert_eq!(files[1].deletions, None);
         assert_eq!(files[2].additions, None);
         assert_eq!(files[2].deletions, None);
+    }
+
+    #[tokio::test]
+    async fn unborn_head_stage_unstage_diff_and_commit_flow() {
+        let dir = init_temp_repo();
+        let file_rel = "笔记.txt";
+        std::fs::write(dir.path().join(file_rel), "第一行\n第二行\n").unwrap();
+
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        let s1 = git.status(dir.path()).await.unwrap();
+        assert!(s1.is_initial_commit);
+        assert_eq!(s1.staged.len(), 0);
+        assert_eq!(s1.unstaged.len(), 1);
+        assert_eq!(s1.unstaged[0].path, file_rel);
+        assert_eq!(s1.unstaged[0].status, "?");
+
+        let untracked_diff = git.diff_file(dir.path(), file_rel, false, true).await.unwrap();
+        assert!(untracked_diff.is_untracked);
+        assert_eq!(untracked_diff.additions, 2);
+
+        git.stage_paths(dir.path(), &[file_rel.to_string()])
+            .await
+            .unwrap();
+        let s2 = git.status(dir.path()).await.unwrap();
+        assert_eq!(s2.staged.len(), 1);
+        assert_eq!(s2.staged[0].status, "A");
+        assert_eq!(s2.unstaged.len(), 0);
+
+        let staged_diff = git.diff_file(dir.path(), file_rel, true, false).await.unwrap();
+        assert!(staged_diff.staged);
+        assert_eq!(staged_diff.additions, 2);
+
+        git.unstage_paths(dir.path(), &[file_rel.to_string()])
+            .await
+            .unwrap();
+        let s3 = git.status(dir.path()).await.unwrap();
+        assert_eq!(s3.staged.len(), 0);
+        assert_eq!(s3.unstaged.len(), 1);
+        assert_eq!(s3.unstaged[0].status, "?");
+
+        git.stage_paths(dir.path(), &[file_rel.to_string()])
+            .await
+            .unwrap();
+        let commit_res = git
+            .commit(dir.path(), "feat: 初始化中文笔记\n\n支持多行提交说明")
+            .await
+            .unwrap();
+        assert!(!commit_res.hash.is_empty());
+        assert_eq!(commit_res.branch, "main");
+
+        let s4 = git.status(dir.path()).await.unwrap();
+        assert!(!s4.is_initial_commit);
+        assert!(s4.staged.is_empty());
+        assert!(s4.unstaged.is_empty());
+    }
+
+    #[tokio::test]
+    async fn working_file_operations_only_touch_literal_paths() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let selected = "x[1].txt";
+        let other = "x1.txt";
+        let paths = [selected.to_string()];
+        for name in [selected, other] {
+            std::fs::write(root.join(name), "base\n").unwrap();
+        }
+
+        git.stage_paths(root, &paths).await.unwrap();
+        assert_eq!(git.status(root).await.unwrap().staged.len(), 1);
+        git.stage_paths(root, &[]).await.unwrap();
+        git.unstage_paths(root, &paths).await.unwrap();
+        assert_eq!(git.status(root).await.unwrap().staged[0].path, other);
+        git.stage_paths(root, &paths).await.unwrap();
+        git.commit(root, "initial").await.unwrap();
+
+        for name in [selected, other] {
+            std::fs::write(root.join(name), format!("{name}\n")).unwrap();
+        }
+        let diff = git.diff_file(root, selected, false, false).await.unwrap();
+        assert_eq!(diff.additions, 1);
+        let raw = git.get_raw_diff(root, "working-file", Some(selected), None).await.unwrap();
+        assert!(!raw.contains(other));
+        git.stage_paths(root, &[]).await.unwrap();
+        let raw = git.get_raw_diff(root, "staged-file", Some(selected), None).await.unwrap();
+        assert!(!raw.contains(other));
+        git.unstage_paths(root, &paths).await.unwrap();
+        assert_eq!(git.status(root).await.unwrap().staged[0].path, other);
+        git.unstage_paths(root, &[]).await.unwrap();
+        git.discard_paths(root, &paths, &[]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(selected)).unwrap(), "base\n");
+        assert_eq!(std::fs::read_to_string(root.join(other)).unwrap(), "x1.txt\n");
+
+        std::fs::write(root.join(selected), "resolved\n").unwrap();
+        git.resolve_conflict(root, selected, ConflictResolution::MarkResolved).await.unwrap();
+        assert_eq!(git.status(root).await.unwrap().staged.len(), 1);
+        // A delayed resolution request must not remove a file already resolved elsewhere.
+        assert!(git.resolve_conflict(root, selected, ConflictResolution::Theirs).await.is_err());
+        assert_eq!(std::fs::read_to_string(root.join(selected)).unwrap(), "resolved\n");
+        git.stash_push(root, None, false, StashPushMode::All, &paths).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(selected)).unwrap(), "base\n");
+        assert_eq!(std::fs::read_to_string(root.join(other)).unwrap(), "x1.txt\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discard_untracked_links_never_removes_the_target() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join("keep"), "keep").unwrap();
+        std::os::unix::fs::symlink("keep", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("broken")).unwrap();
+        git.discard_paths(root, &[], &["link".into(), "broken".into()])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("keep")).unwrap(), "keep");
+        assert!(!root.join("link").is_symlink());
+        assert!(!root.join("broken").is_symlink());
+    }
+
+    #[tokio::test]
+    async fn discard_rejects_a_selection_replaced_by_a_directory_in_the_index() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::create_dir(root.join("entry")).unwrap();
+        std::fs::write(root.join("entry/child"), "indexed").unwrap();
+        std::fs::write(root.join("other"), "indexed").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::remove_file(root.join("entry/child")).unwrap();
+        std::fs::remove_dir(root.join("entry")).unwrap();
+        std::fs::write(root.join("entry"), "unsaved").unwrap();
+        std::fs::write(root.join("other"), "unsaved").unwrap();
+
+        let selection = ["other".into(), "entry".into()];
+        assert!(git.discard_paths(root, &selection, &[]).await.is_err());
+        for path in selection {
+            assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "unsaved");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn whitespace_only_filename_is_not_an_empty_path() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join(" "), "base\n").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::write(root.join(" "), "edit\n").unwrap();
+        let raw = git.get_raw_diff(root, "working-file", Some(" "), None).await.unwrap();
+        assert!(raw.contains("+edit"));
+        git.discard_paths(root, &[" ".into()], &[]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(" ")).unwrap(), "base\n");
+        assert!(git.discard_paths(root, &[String::new()], &[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn discard_keeps_untracked_files_when_checkout_fails() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join("tracked"), "base").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::write(root.join("tracked"), "edit").unwrap();
+        std::fs::write(root.join("new"), "keep").unwrap();
+        std::fs::write(root.join(".git/index.lock"), "").unwrap();
+
+        let result = git.discard_paths(root, &["tracked".into()], &["new".into()]).await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(root.join("new")).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(root.join("tracked")).unwrap(), "edit");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discard_rechecks_untracked_files_after_checkout_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        for script in ["git add -f -- new", "mv new saved && mkdir new && mv saved new/child"] {
+            let dir = init_temp_repo();
+            let root = dir.path();
+            let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+            std::fs::write(root.join(".gitignore"), "new\n").unwrap();
+            git.stage_paths(root, &[]).await.unwrap();
+            git.commit(root, "base").await.unwrap();
+            std::fs::write(root.join(".gitignore"), "").unwrap();
+            std::fs::write(root.join("new"), "keep").unwrap();
+            std::fs::write(root.join("other"), "keep").unwrap();
+            let hook = root.join(".git/hooks/post-checkout");
+            std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let result = git.discard_paths(root, &[".gitignore".into()], &["new".into(), "other".into()]).await;
+            assert!(result.is_err());
+            let kept = if root.join("new").is_dir() { "new/child" } else { "new" };
+            assert_eq!(std::fs::read_to_string(root.join(kept)).unwrap(), "keep");
+            assert_eq!(std::fs::read_to_string(root.join("other")).unwrap(), "keep");
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_mixed_selection_uses_ignore_rules_before_checkout() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let ignore = root.join(".gitignore");
+        std::fs::write(&ignore, "notes.txt\n").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::write(&ignore, "").unwrap();
+        std::fs::write(root.join("notes.txt"), "discard").unwrap();
+
+        git.discard_paths(root, &[".gitignore".into()], &["notes.txt".into()])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(ignore).unwrap(), "notes.txt\n");
+        assert!(!root.join("notes.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn discard_mixed_selection_rejects_stale_paths_before_any_changes() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join(".gitignore"), "").unwrap();
+        std::fs::write(root.join("tracked"), "keep").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored\n").unwrap();
+        for path in ["ignored", "new"] {
+            std::fs::write(root.join(path), "keep").unwrap();
+        }
+        for stale in ["ignored", "tracked"] {
+            assert!(git
+                .discard_paths(root, &[".gitignore".into()], &["new".into(), stale.into()])
+                .await
+                .is_err());
+            assert_eq!(std::fs::read_to_string(root.join(".gitignore")).unwrap(), "ignored\n");
+            for path in ["ignored", "tracked", "new"] {
+                assert!(root.join(path).is_file());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_untracked_rejects_stale_or_unsafe_selections() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        std::fs::write(root.join("tracked"), "keep").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored\n").unwrap();
+        std::fs::write(root.join("ignored"), "keep").unwrap();
+        std::fs::create_dir(root.join("directory")).unwrap();
+        std::fs::write(root.join("directory/child"), "keep").unwrap();
+        for path in ["tracked", "ignored", "directory", "."] {
+            assert!(git.discard_paths(root, &[], &[path.into()]).await.is_err());
+        }
+        for path in ["tracked", "ignored", "directory/child"] {
+            assert_eq!(std::fs::read_to_string(root.join(path)).unwrap(), "keep");
+        }
+        git.discard_paths(root, &[], &["missing".into()]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_summaries_report_changes_commit_time_and_per_repo_errors() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        let empty = git
+            .status_summaries(&[dir.path().to_string_lossy().into_owned()])
+            .await;
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].error.is_none());
+        assert_eq!(empty[0].last_commit_at, None);
+
+        std::fs::write(dir.path().join("a.txt"), b"one").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: init").await.unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"two").unwrap();
+        std::fs::write(dir.path().join("新文件.txt"), b"new").unwrap();
+
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        let repo = dir.path().to_string_lossy().into_owned();
+        let paths = vec![repo.clone(), missing.clone(), repo.clone(), repo.clone(), repo.clone()];
+        let summaries = git.status_summaries(&paths).await;
+        assert_eq!(summaries.len(), paths.len());
+
+        let ok = &summaries[0];
+        assert_eq!(ok.path, repo);
+        assert!(ok.error.is_none());
+        assert!(!ok.is_detached);
+        assert!(ok.branch.is_some());
+        assert_eq!(ok.upstream, None);
+        assert_eq!(ok.change_count, 2);
+        assert!(ok.last_commit_at.unwrap_or(0) > 0);
+
+        assert_eq!(summaries[1].path, missing);
+        assert!(summaries[1].error.is_some());
+        assert_eq!(summaries[1].upstream, None);
+        assert_eq!(summaries[4], summaries[0]);
+    }
+
+    #[tokio::test]
+    async fn status_reports_line_stats_for_staged_unstaged_dual_renamed_and_untracked() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        // 1. 初始提交前（unborn HEAD）暂存文件即可采集行数
+        std::fs::write(dir.path().join("init.txt"), "one\ntwo\nthree\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let unborn_status = git.status(dir.path()).await.unwrap();
+        assert_eq!(unborn_status.staged.len(), 1);
+        assert_eq!(unborn_status.staged[0].additions, Some(3));
+        assert_eq!(unborn_status.staged[0].deletions, Some(0));
+
+        // 创建初始提交作为后续比较基线
+        std::fs::write(dir.path().join("dual.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        std::fs::write(
+            dir.path().join("rename_old.txt"),
+            "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("delete_staged.txt"), "d1\nd2\n").unwrap();
+        std::fs::write(dir.path().join("delete_unstaged.txt"), "u1\nu2\nu3\n").unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"\x89PNG\x00\x01").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        git.commit(dir.path(), "feat: seed").await.unwrap();
+
+        // 2. 构造暂存变更：新增、重命名+修改、删除、二进制修改、MM 暂存部分
+        std::fs::write(dir.path().join("staged_new.txt"), "n1\nn2\n").unwrap();
+        std::fs::remove_file(dir.path().join("rename_old.txt")).unwrap();
+        std::fs::write(
+            dir.path().join("rename_new.txt"),
+            "line1\nline2\nline3\nline4-edited\nline5\nline6\nline7\nline8\nline9\n",
+        )
+        .unwrap();
+        std::fs::remove_file(dir.path().join("delete_staged.txt")).unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"\x89PNG\x00\x02\x03").unwrap();
+        std::fs::write(dir.path().join("dual.txt"), "alpha\nbeta-staged\ngamma\ndelta\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+
+        // 3. 构造未暂存变更：MM 工作区部分、删除、中文路径无尾换行未跟踪文本、空未跟踪、二进制未跟踪
+        std::fs::write(
+            dir.path().join("dual.txt"),
+            "alpha\nbeta-staged\ndelta\nepsilon\n",
+        )
+        .unwrap();
+        std::fs::remove_file(dir.path().join("delete_unstaged.txt")).unwrap();
+        std::fs::create_dir_all(dir.path().join("笔记")).unwrap();
+        std::fs::write(dir.path().join("笔记/说明.md"), "第一行\r\n第二行").unwrap();
+        std::fs::write(dir.path().join("empty.txt"), b"").unwrap();
+        std::fs::write(dir.path().join("untracked.bin"), b"\x00\x01\x02").unwrap();
+
+        let status = git.status(dir.path()).await.unwrap();
+
+        fn find_file<'a>(list: &'a [StatusFile], path: &str) -> &'a StatusFile {
+            list.iter()
+                .find(|item| item.path == path)
+                .unwrap_or_else(|| panic!("missing status file {path}"))
+        }
+
+        let staged_new = find_file(&status.staged, "staged_new.txt");
+        assert_eq!((staged_new.additions, staged_new.deletions), (Some(2), Some(0)));
+
+        let renamed = find_file(&status.staged, "rename_new.txt");
+        assert_eq!(renamed.status, "R");
+        assert_eq!((renamed.additions, renamed.deletions), (Some(2), Some(1)));
+
+        let deleted_staged = find_file(&status.staged, "delete_staged.txt");
+        assert_eq!(
+            (deleted_staged.additions, deleted_staged.deletions),
+            (Some(0), Some(2))
+        );
+
+        let bin_staged = find_file(&status.staged, "bin.dat");
+        assert_eq!((bin_staged.additions, bin_staged.deletions), (None, None));
+
+        let dual_staged = find_file(&status.staged, "dual.txt");
+        assert_eq!(
+            (dual_staged.additions, dual_staged.deletions),
+            (Some(2), Some(1))
+        );
+
+        let dual_unstaged = find_file(&status.unstaged, "dual.txt");
+        assert_eq!(
+            (dual_unstaged.additions, dual_unstaged.deletions),
+            (Some(1), Some(1))
+        );
+
+        let deleted_unstaged = find_file(&status.unstaged, "delete_unstaged.txt");
+        assert_eq!(
+            (deleted_unstaged.additions, deleted_unstaged.deletions),
+            (Some(0), Some(3))
+        );
+
+        let untracked_zh = find_file(&status.unstaged, "笔记/说明.md");
+        assert_eq!(
+            (untracked_zh.additions, untracked_zh.deletions),
+            (Some(2), Some(0))
+        );
+
+        let untracked_empty = find_file(&status.unstaged, "empty.txt");
+        assert_eq!(
+            (untracked_empty.additions, untracked_empty.deletions),
+            (Some(0), Some(0))
+        );
+
+        let untracked_bin = find_file(&status.unstaged, "untracked.bin");
+        assert_eq!(
+            (untracked_bin.additions, untracked_bin.deletions),
+            (None, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn status_and_summary_classify_missing_and_not_git_repos() {
+        let missing_holder = tempfile::tempdir().unwrap();
+        let missing_path = missing_holder.path().join("moved-or-deleted");
+        let plain_dir = tempfile::tempdir().unwrap();
+
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::ZhCn)));
+
+        let summaries = git
+            .status_summaries(&[
+                missing_path.to_string_lossy().into_owned(),
+                plain_dir.path().to_string_lossy().into_owned(),
+            ])
+            .await;
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].error_kind, Some(RepoErrorKind::Missing));
+        assert!(summaries[0].error.is_some());
+        assert_eq!(summaries[1].error_kind, Some(RepoErrorKind::NotGit));
+        assert!(summaries[1].error.is_some());
+
+        let missing_err = git.status(&missing_path).await.unwrap_err();
+        assert!(missing_err.starts_with("[[MONOGIT_REPO_ERR:missing]]"));
+
+        let not_git_err = git.status(plain_dir.path()).await.unwrap_err();
+        assert!(not_git_err.starts_with("[[MONOGIT_REPO_ERR:not-git]]"));
+
+        let log_not_git_err = git.log_page(plain_dir.path(), 0, 20, false).await.unwrap_err();
+        assert!(log_not_git_err.starts_with("[[MONOGIT_REPO_ERR:not-git]]"));
+
+        // Broken .git file pointing to nonexistent gitdir still classifies as NotGit
+        std::fs::write(
+            plain_dir.path().join(".git"),
+            "gitdir: /nonexistent/path/to/gitdir\n",
+        )
+        .unwrap();
+        let broken_summary = git
+            .status_summaries(&[plain_dir.path().to_string_lossy().into_owned()])
+            .await;
+        assert_eq!(broken_summary[0].error_kind, Some(RepoErrorKind::NotGit));
+        let broken_status_err = git.status(plain_dir.path()).await.unwrap_err();
+        assert!(broken_status_err.starts_with("[[MONOGIT_REPO_ERR:not-git]]"));
     }
 }

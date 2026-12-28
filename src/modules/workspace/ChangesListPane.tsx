@@ -6,6 +6,7 @@ import {
   useState,
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from 'react'
 import { createPortal } from 'react-dom'
 import { useVirtualizer } from '@tanstack/react-virtual'
@@ -48,6 +49,7 @@ import {
   hasOpenDialog,
   useFloatingPopover,
 } from '@/components/ui'
+import { useMenuKeyboardNav } from '@/components/ui/use-menu-keyboard-nav'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
@@ -90,6 +92,7 @@ import {
 } from './changes-tree-helpers'
 import type { DiscardFilesScope } from './DiscardConfirmDialog'
 import { formatFileDir } from './diff-helpers'
+import { STATUS_BADGE_CLASSES } from './diff-rows'
 import { resolveWorkingImageSources } from './image-helpers'
 import { useCanvasBackground } from './image-preview'
 import { ImageMicroThumbnail } from './ImagePreviewParts'
@@ -157,14 +160,62 @@ export interface ChangesListPaneProps {
   commitDraftSeed?: { text: string; seq: number } | null
 }
 
-const STATUS_BADGE_CLASSES: Record<string, string> = {
-  M: 'text-[var(--warning)]',
-  A: 'text-[var(--success)]',
-  D: 'text-[var(--danger)]',
-  R: 'text-[var(--info)]',
-  C: 'text-[var(--info)]',
-  U: 'text-[var(--danger)]',
-  '?': 'text-[var(--text-tertiary)]',
+interface FloatingMenuPortalProps {
+  open: boolean
+  panelRef: RefObject<HTMLDivElement>
+  ariaLabel: string
+  position: ReturnType<typeof useFloatingPopover>
+  fallbackWidth?: number
+  requirePosition?: boolean
+  children: ReactNode
+}
+
+function FloatingMenuPortal({
+  open,
+  panelRef,
+  ariaLabel,
+  position,
+  fallbackWidth,
+  requirePosition = false,
+  children,
+}: FloatingMenuPortalProps) {
+  const reducedMotion = useReducedMotion()
+  if (typeof document === 'undefined') return null
+  const shouldRender = open && (!requirePosition || position !== null)
+
+  return createPortal(
+    <AnimatePresence>
+      {shouldRender && (
+        <motion.div
+          ref={panelRef}
+          role="menu"
+          aria-label={ariaLabel}
+          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+          animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+          transition={
+            reducedMotion
+              ? motionTransitions.reduced
+              : motionTransitions.springSnappy
+          }
+          style={{
+            position: 'fixed',
+            top: `${position?.top ?? 0}px`,
+            left: `${position?.left ?? 0}px`,
+            width: `${position?.width ?? fallbackWidth ?? 0}px`,
+            maxWidth: position ? `${position.maxWidth}px` : undefined,
+            maxHeight: position ? `${position.maxHeight}px` : undefined,
+            transformOrigin: position?.transformOrigin ?? '100% 0%',
+            visibility: requirePosition ? undefined : position ? 'visible' : 'hidden',
+          }}
+          className="z-[75] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
+        >
+          {children}
+        </motion.div>
+      )}
+    </AnimatePresence>,
+    document.body,
+  )
 }
 
 function renderCommitBranchLabel(template: string, branch: string): ReactNode {
@@ -227,7 +278,6 @@ export function ChangesListPane({
 }: ChangesListPaneProps) {
   const { locale, t } = useI18n()
   const shortcuts = useShortcuts()
-  const reducedMotion = useReducedMotion()
   const [thumbBackground] = useCanvasBackground()
   const scrollRef = useRef<HTMLDivElement>(null)
   const searchInputRef = useRef<HTMLInputElement>(null)
@@ -355,6 +405,12 @@ export function ChangesListPane({
     estimatedHeight: 248,
   })
 
+  useMenuKeyboardNav(commitMenuOpen, commitMenuPanelRef)
+  useMenuKeyboardNav(unstagedMenuOpen, unstagedMenuPanelRef)
+  useMenuKeyboardNav(filterMenuOpen, filterMenuPanelRef, {
+    selector: '[role="menuitemradio"]:not([disabled])',
+  })
+
   useEffect(() => {
     const repoChanged = prevRepoPathRef.current !== repoPath
     prevRepoPathRef.current = repoPath
@@ -367,45 +423,6 @@ export function ChangesListPane({
       setCommitMessage((prev) => (prev === '' && initialDraft !== '' ? initialDraft : prev))
     }
   }, [amendMode, initialDraft, isMerging, repoPath])
-
-  useEffect(() => {
-    if (!commitMenuOpen) return
-    const timer = window.setTimeout(() => {
-      const first = commitMenuPanelRef.current?.querySelector<HTMLButtonElement>(
-        '[role="menuitem"]:not([disabled])',
-      )
-      first?.focus()
-    }, 0)
-
-    const handleMenuKeyDown = (event: globalThis.KeyboardEvent) => {
-      const panel = commitMenuPanelRef.current
-      if (!panel) return
-      const items = Array.from(
-        panel.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'),
-      )
-      if (items.length === 0) return
-      const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
-      if (event.key === 'ArrowDown') {
-        event.preventDefault()
-        items[(currentIdx + 1) % items.length]?.focus()
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault()
-        items[(currentIdx - 1 + items.length) % items.length]?.focus()
-      } else if (event.key === 'Home') {
-        event.preventDefault()
-        items[0]?.focus()
-      } else if (event.key === 'End') {
-        event.preventDefault()
-        items[items.length - 1]?.focus()
-      }
-    }
-
-    window.addEventListener('keydown', handleMenuKeyDown)
-    return () => {
-      window.clearTimeout(timer)
-      window.removeEventListener('keydown', handleMenuKeyDown)
-    }
-  }, [commitMenuOpen])
 
   useEffect(() => {
     if (!rewriteGuard.allowed && amendMode) {
@@ -450,45 +467,6 @@ export function ChangesListPane({
     }
     prevInProgressRef.current = isMerging
   }, [commitMessage, isMerging, isRebase, status])
-
-  useEffect(() => {
-    if (!filterMenuOpen) return
-    const timer = window.setTimeout(() => {
-      const first = filterMenuPanelRef.current?.querySelector<HTMLButtonElement>(
-        '[role="menuitemradio"]:not([disabled])',
-      )
-      first?.focus()
-    }, 0)
-
-    const handleMenuKeyDown = (event: globalThis.KeyboardEvent) => {
-      const panel = filterMenuPanelRef.current
-      if (!panel) return
-      const items = Array.from(
-        panel.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]:not([disabled])'),
-      )
-      if (items.length === 0) return
-      const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
-      if (event.key === 'ArrowDown') {
-        event.preventDefault()
-        items[(currentIdx + 1) % items.length]?.focus()
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault()
-        items[(currentIdx - 1 + items.length) % items.length]?.focus()
-      } else if (event.key === 'Home') {
-        event.preventDefault()
-        items[0]?.focus()
-      } else if (event.key === 'End') {
-        event.preventDefault()
-        items[items.length - 1]?.focus()
-      }
-    }
-
-    window.addEventListener('keydown', handleMenuKeyDown)
-    return () => {
-      window.clearTimeout(timer)
-      window.removeEventListener('keydown', handleMenuKeyDown)
-    }
-  }, [filterMenuOpen])
 
   const staged = useMemo(() => status?.staged ?? [], [status])
   const unstaged = useMemo(
@@ -591,45 +569,6 @@ export function ChangesListPane({
   }, [allFilesByKey, selectedKeys])
 
   const isMultiSelectActive = selectedFilesList.length >= 2
-
-  useEffect(() => {
-    if (!unstagedMenuOpen) return
-    const timer = window.setTimeout(() => {
-      const first = unstagedMenuPanelRef.current?.querySelector<HTMLButtonElement>(
-        '[role="menuitem"]:not([disabled])',
-      )
-      first?.focus()
-    }, 0)
-
-    const handleMenuKeyDown = (event: globalThis.KeyboardEvent) => {
-      const panel = unstagedMenuPanelRef.current
-      if (!panel) return
-      const items = Array.from(
-        panel.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'),
-      )
-      if (items.length === 0) return
-      const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
-      if (event.key === 'ArrowDown') {
-        event.preventDefault()
-        items[(currentIdx + 1) % items.length]?.focus()
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault()
-        items[(currentIdx - 1 + items.length) % items.length]?.focus()
-      } else if (event.key === 'Home') {
-        event.preventDefault()
-        items[0]?.focus()
-      } else if (event.key === 'End') {
-        event.preventDefault()
-        items[items.length - 1]?.focus()
-      }
-    }
-
-    window.addEventListener('keydown', handleMenuKeyDown)
-    return () => {
-      window.clearTimeout(timer)
-      window.removeEventListener('keydown', handleMenuKeyDown)
-    }
-  }, [unstagedMenuOpen])
 
   useEffect(() => {
     if (selectedKeys.size === 0) return
@@ -803,359 +742,337 @@ export function ChangesListPane({
   const menuItemClass =
     'type-compact focus-ring flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40'
 
-  const commitPopover =
-    typeof document !== 'undefined'
-      ? createPortal(
-          <AnimatePresence>
-            {commitMenuOpen && (
-              <motion.div
-                ref={commitMenuPanelRef}
-                role="menu"
-                aria-label={t('workspace.changes.moreCommitActions')}
-                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
-                animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
-                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
-                transition={
-                  reducedMotion
-                    ? motionTransitions.reduced
-                    : motionTransitions.springSnappy
-                }
-                style={{
-                  position: 'fixed',
-                  top: `${commitMenuPosition?.top ?? 0}px`,
-                  left: `${commitMenuPosition?.left ?? 0}px`,
-                  width: `${commitMenuPosition?.width ?? 256}px`,
-                  maxWidth: commitMenuPosition
-                    ? `${commitMenuPosition.maxWidth}px`
-                    : undefined,
-                  maxHeight: commitMenuPosition
-                    ? `${commitMenuPosition.maxHeight}px`
-                    : undefined,
-                  transformOrigin: commitMenuPosition?.transformOrigin ?? '100% 0%',
-                  visibility: commitMenuPosition ? 'visible' : 'hidden',
+  const renderDiscardAllUnstagedMenuItem = (
+    closeMenu: (restoreFocus: boolean) => void,
+  ) => {
+    if (!onRequestDiscardFiles || allUnstagedDiscardableFiles.length === 0) return null
+    return (
+      <button
+        type="button"
+        role="menuitem"
+        disabled={mutating || committing}
+        onClick={() => {
+          closeMenu(false)
+          onRequestDiscardFiles(
+            allUnstagedDiscardableFiles,
+            isFilterActive
+              ? t('workspace.changes.filteredScopeLabel')
+              : undefined,
+            'all-unstaged',
+          )
+        }}
+        className={cn(
+          menuItemClass,
+          'text-[var(--danger)] hover:bg-[var(--danger-soft)]',
+        )}
+      >
+        <RotateCcw
+          aria-hidden="true"
+          className="h-3.5 w-3.5 shrink-0"
+          strokeWidth={1.65}
+        />
+        <span className="truncate">
+          {isFilterActive
+            ? t('workspace.changes.discardFilteredUnstagedAction', {
+                count: allUnstagedDiscardableFiles.length,
+              })
+            : t('workspace.changes.discardAllUnstagedAction', {
+                count: allUnstagedDiscardableFiles.length,
+              })}
+        </span>
+      </button>
+    )
+  }
+
+  const commitPopover = (
+    <FloatingMenuPortal
+      open={commitMenuOpen}
+      panelRef={commitMenuPanelRef}
+      ariaLabel={t('workspace.changes.moreCommitActions')}
+      position={commitMenuPosition}
+      fallbackWidth={256}
+    >
+      {totalCount > 0 && onOpenReview && (
+        <>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              closeCommitMenu(false)
+              onOpenReview('all')
+            }}
+            className={menuItemClass}
+          >
+            <Maximize2
+              aria-hidden="true"
+              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+              strokeWidth={1.65}
+            />
+            <span className="truncate">{t('workspace.changes.reviewAllTooltip')}</span>
+          </button>
+          {!inProgressOp && (
+            <div className="my-1 border-t border-[var(--border-subtle)]" />
+          )}
+        </>
+      )}
+
+      {!inProgressOp && headCommit && hasHeadCommitMenuItems && (
+        <>
+          <div className="mb-1 space-y-0.5 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="type-meta-mono font-medium text-[var(--text-primary)]">
+                {t('workspace.changes.lastCommitLabel')} · {headCommit.shortHash}
+              </span>
+              {headCommit.isPushed && (
+                <CapsuleBadge variant="warning">
+                  {t('workspace.changes.pushedBadge')}
+                </CapsuleBadge>
+              )}
+            </div>
+            <p className="type-meta truncate text-[var(--text-tertiary)]">
+              {headCommit.subject}
+            </p>
+          </div>
+
+          {rewriteGuard.reason === 'pushed' && (
+            <div className="mx-1 mb-1 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-2">
+              <p className="type-meta text-[var(--text-primary)]">
+                {t('workspace.changes.amendLockedPushed')}
+              </p>
+            </div>
+          )}
+
+          {rewriteGuard.reason === 'detached' && (
+            <div className="mx-1 mb-1 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-2">
+              <p className="type-meta text-[var(--text-primary)]">
+                {t('workspace.changes.amendLockedDetached')}
+              </p>
+            </div>
+          )}
+
+          {onAmendCommit && (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={mutating || committing || !rewriteGuard.allowed}
+              onClick={handleEnterAmendMode}
+              className={menuItemClass}
+            >
+              <Pencil
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                strokeWidth={1.65}
+              />
+              <span className="truncate">{t('workspace.changes.amendAction')}</span>
+            </button>
+          )}
+
+          {onRequestUndoLastCommit && (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={mutating || committing || !rewriteGuard.allowed}
+              onClick={() => {
+                closeCommitMenu(false)
+                onRequestUndoLastCommit()
+              }}
+              className={menuItemClass}
+            >
+              <Undo2
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                strokeWidth={1.65}
+              />
+              <span className="truncate">{t('workspace.changes.undoLastAction')}</span>
+            </button>
+          )}
+
+          {rewriteGuard.reason === 'pushed' && onRequestRevertHead && (
+            <>
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+              <button
+                type="button"
+                role="menuitem"
+                disabled={mutating || committing}
+                onClick={() => {
+                  closeCommitMenu(false)
+                  onRequestRevertHead()
                 }}
-                className="z-[75] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
+                className={menuItemClass}
               >
-                {totalCount > 0 && onOpenReview && (
-                  <>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        closeCommitMenu(false)
-                        onOpenReview('all')
-                      }}
-                      className={menuItemClass}
-                    >
-                      <Maximize2
-                        aria-hidden="true"
-                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                        strokeWidth={1.65}
-                      />
-                      <span className="truncate">{t('workspace.changes.reviewAllTooltip')}</span>
-                    </button>
-                    {!inProgressOp && (
-                      <div className="my-1 border-t border-[var(--border-subtle)]" />
-                    )}
-                  </>
+                <History
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--success)]"
+                  strokeWidth={1.65}
+                />
+                <span className="truncate">
+                  {t('workspace.changes.goRevertInHistory')}
+                </span>
+              </button>
+            </>
+          )}
+
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+        </>
+      )}
+
+      {!inProgressOp && (
+        <button
+          type="button"
+          role="menuitemcheckbox"
+          aria-checked={noVerify}
+          disabled={committing}
+          onClick={() => {
+            setNoVerify((prev) => !prev)
+            closeCommitMenu(false)
+          }}
+          className={cn(menuItemClass, 'justify-between')}
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <ShieldAlert
+              aria-hidden="true"
+              className={cn(
+                'h-3.5 w-3.5 shrink-0',
+                noVerify ? 'text-[var(--warning)]' : 'text-[var(--text-tertiary)]',
+              )}
+              strokeWidth={1.65}
+            />
+            <span className="truncate">{t('commitOptions.noVerifyToggle')}</span>
+          </span>
+          {noVerify && (
+            <Check
+              aria-hidden="true"
+              className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]"
+              strokeWidth={1.75}
+            />
+          )}
+        </button>
+      )}
+
+      {!inProgressOp && hasPatchMenuItems && (
+        <>
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+          {onCopyAllDiff && (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={totalCount === 0}
+              onClick={() => {
+                closeCommitMenu(false)
+                onCopyAllDiff()
+              }}
+              className={menuItemClass}
+            >
+              <ClipboardCopy
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                strokeWidth={1.65}
+              />
+              <span className="truncate">{t('patch.copyAllDiff')}</span>
+            </button>
+          )}
+          {onExportWorkspacePatch && (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={totalCount === 0}
+              onClick={() => {
+                closeCommitMenu(false)
+                onExportWorkspacePatch()
+              }}
+              className={menuItemClass}
+            >
+              <Download
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                strokeWidth={1.65}
+              />
+              <span className="truncate">{t('patch.exportWorkspace')}</span>
+            </button>
+          )}
+          {onOpenApplyPatch && (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={mutating || committing}
+              onClick={() => {
+                closeCommitMenu(false)
+                onOpenApplyPatch()
+              }}
+              className={menuItemClass}
+            >
+              <FileUp
+                aria-hidden="true"
+                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                strokeWidth={1.65}
+              />
+              <span className="truncate">{t('patch.applyAction')}</span>
+            </button>
+          )}
+        </>
+      )}
+
+      {!inProgressOp && onOpenRepoConfig && (
+        <>
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              closeCommitMenu(false)
+              onOpenRepoConfig()
+            }}
+            className={menuItemClass}
+          >
+            <SlidersHorizontal
+              aria-hidden="true"
+              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+              strokeWidth={1.65}
+            />
+            <span className="truncate">{t('repoConfig.openAction')}</span>
+          </button>
+        </>
+      )}
+
+      {!inProgressOp &&
+        onRequestDiscardFiles &&
+        (allUnstagedDiscardableFiles.length > 0 ||
+          (staged.length > 0 && allWorkspaceDiscardableFiles.length > 0)) && (
+          <>
+            <div className="my-1 border-t border-[var(--border-subtle)]" />
+            {renderDiscardAllUnstagedMenuItem(closeCommitMenu)}
+            {staged.length > 0 && allWorkspaceDiscardableFiles.length > 0 && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={mutating || committing || unresolvedCount > 0}
+                onClick={() => {
+                  closeCommitMenu(false)
+                  onRequestDiscardFiles(
+                    allWorkspaceDiscardableFiles,
+                    undefined,
+                    'all-workspace',
+                  )
+                }}
+                className={cn(
+                  menuItemClass,
+                  'text-[var(--danger)] hover:bg-[var(--danger-soft)]',
                 )}
-
-                {!inProgressOp && headCommit && hasHeadCommitMenuItems && (
-                  <>
-                    <div className="mb-1 space-y-0.5 border-b border-[var(--border-subtle)] px-2.5 py-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="type-meta-mono font-medium text-[var(--text-primary)]">
-                          {t('workspace.changes.lastCommitLabel')} · {headCommit.shortHash}
-                        </span>
-                        {headCommit.isPushed && (
-                          <CapsuleBadge variant="warning">
-                            {t('workspace.changes.pushedBadge')}
-                          </CapsuleBadge>
-                        )}
-                      </div>
-                      <p className="type-meta truncate text-[var(--text-tertiary)]">
-                        {headCommit.subject}
-                      </p>
-                    </div>
-
-                    {rewriteGuard.reason === 'pushed' && (
-                      <div className="mx-1 mb-1 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-2">
-                        <p className="type-meta text-[var(--text-primary)]">
-                          {t('workspace.changes.amendLockedPushed')}
-                        </p>
-                      </div>
-                    )}
-
-                    {rewriteGuard.reason === 'detached' && (
-                      <div className="mx-1 mb-1 rounded-[var(--radius-sm)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-2">
-                        <p className="type-meta text-[var(--text-primary)]">
-                          {t('workspace.changes.amendLockedDetached')}
-                        </p>
-                      </div>
-                    )}
-
-                    {onAmendCommit && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={mutating || committing || !rewriteGuard.allowed}
-                        onClick={handleEnterAmendMode}
-                        className={menuItemClass}
-                      >
-                        <Pencil
-                          aria-hidden="true"
-                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                          strokeWidth={1.65}
-                        />
-                        <span className="truncate">{t('workspace.changes.amendAction')}</span>
-                      </button>
-                    )}
-
-                    {onRequestUndoLastCommit && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={mutating || committing || !rewriteGuard.allowed}
-                        onClick={() => {
-                          closeCommitMenu(false)
-                          onRequestUndoLastCommit()
-                        }}
-                        className={menuItemClass}
-                      >
-                        <Undo2
-                          aria-hidden="true"
-                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                          strokeWidth={1.65}
-                        />
-                        <span className="truncate">{t('workspace.changes.undoLastAction')}</span>
-                      </button>
-                    )}
-
-                    {rewriteGuard.reason === 'pushed' && onRequestRevertHead && (
-                      <>
-                        <div className="my-1 border-t border-[var(--border-subtle)]" />
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled={mutating || committing}
-                          onClick={() => {
-                            closeCommitMenu(false)
-                            onRequestRevertHead()
-                          }}
-                          className={menuItemClass}
-                        >
-                          <History
-                            aria-hidden="true"
-                            className="h-3.5 w-3.5 shrink-0 text-[var(--success)]"
-                            strokeWidth={1.65}
-                          />
-                          <span className="truncate">
-                            {t('workspace.changes.goRevertInHistory')}
-                          </span>
-                        </button>
-                      </>
-                    )}
-
-                    <div className="my-1 border-t border-[var(--border-subtle)]" />
-                  </>
-                )}
-
-                {!inProgressOp && (
-                  <button
-                    type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={noVerify}
-                    disabled={committing}
-                    onClick={() => {
-                      setNoVerify((prev) => !prev)
-                      closeCommitMenu(false)
-                    }}
-                    className={cn(menuItemClass, 'justify-between')}
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <ShieldAlert
-                        aria-hidden="true"
-                        className={cn(
-                          'h-3.5 w-3.5 shrink-0',
-                          noVerify ? 'text-[var(--warning)]' : 'text-[var(--text-tertiary)]',
-                        )}
-                        strokeWidth={1.65}
-                      />
-                      <span className="truncate">{t('commitOptions.noVerifyToggle')}</span>
-                    </span>
-                    {noVerify && (
-                      <Check
-                        aria-hidden="true"
-                        className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]"
-                        strokeWidth={1.75}
-                      />
-                    )}
-                  </button>
-                )}
-
-                {!inProgressOp && hasPatchMenuItems && (
-                  <>
-                    <div className="my-1 border-t border-[var(--border-subtle)]" />
-                    {onCopyAllDiff && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={totalCount === 0}
-                        onClick={() => {
-                          closeCommitMenu(false)
-                          onCopyAllDiff()
-                        }}
-                        className={menuItemClass}
-                      >
-                        <ClipboardCopy
-                          aria-hidden="true"
-                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                          strokeWidth={1.65}
-                        />
-                        <span className="truncate">{t('patch.copyAllDiff')}</span>
-                      </button>
-                    )}
-                    {onExportWorkspacePatch && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={totalCount === 0}
-                        onClick={() => {
-                          closeCommitMenu(false)
-                          onExportWorkspacePatch()
-                        }}
-                        className={menuItemClass}
-                      >
-                        <Download
-                          aria-hidden="true"
-                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                          strokeWidth={1.65}
-                        />
-                        <span className="truncate">{t('patch.exportWorkspace')}</span>
-                      </button>
-                    )}
-                    {onOpenApplyPatch && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={mutating || committing}
-                        onClick={() => {
-                          closeCommitMenu(false)
-                          onOpenApplyPatch()
-                        }}
-                        className={menuItemClass}
-                      >
-                        <FileUp
-                          aria-hidden="true"
-                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                          strokeWidth={1.65}
-                        />
-                        <span className="truncate">{t('patch.applyAction')}</span>
-                      </button>
-                    )}
-                  </>
-                )}
-
-                {!inProgressOp && onOpenRepoConfig && (
-                  <>
-                    <div className="my-1 border-t border-[var(--border-subtle)]" />
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        closeCommitMenu(false)
-                        onOpenRepoConfig()
-                      }}
-                      className={menuItemClass}
-                    >
-                      <SlidersHorizontal
-                        aria-hidden="true"
-                        className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                        strokeWidth={1.65}
-                      />
-                      <span className="truncate">{t('repoConfig.openAction')}</span>
-                    </button>
-                  </>
-                )}
-
-                {!inProgressOp &&
-                  onRequestDiscardFiles &&
-                  (allUnstagedDiscardableFiles.length > 0 ||
-                    (staged.length > 0 && allWorkspaceDiscardableFiles.length > 0)) && (
-                    <>
-                      <div className="my-1 border-t border-[var(--border-subtle)]" />
-                      {allUnstagedDiscardableFiles.length > 0 && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled={mutating || committing}
-                          onClick={() => {
-                            closeCommitMenu(false)
-                            onRequestDiscardFiles(
-                              allUnstagedDiscardableFiles,
-                              isFilterActive
-                                ? t('workspace.changes.filteredScopeLabel')
-                                : undefined,
-                              'all-unstaged',
-                            )
-                          }}
-                          className={cn(
-                            menuItemClass,
-                            'text-[var(--danger)] hover:bg-[var(--danger-soft)]',
-                          )}
-                        >
-                          <RotateCcw
-                            aria-hidden="true"
-                            className="h-3.5 w-3.5 shrink-0"
-                            strokeWidth={1.65}
-                          />
-                          <span className="truncate">
-                            {isFilterActive
-                              ? t('workspace.changes.discardFilteredUnstagedAction', {
-                                  count: allUnstagedDiscardableFiles.length,
-                                })
-                              : t('workspace.changes.discardAllUnstagedAction', {
-                                  count: allUnstagedDiscardableFiles.length,
-                                })}
-                          </span>
-                        </button>
-                      )}
-                      {staged.length > 0 && allWorkspaceDiscardableFiles.length > 0 && (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled={mutating || committing || unresolvedCount > 0}
-                          onClick={() => {
-                            closeCommitMenu(false)
-                            onRequestDiscardFiles(
-                              allWorkspaceDiscardableFiles,
-                              undefined,
-                              'all-workspace',
-                            )
-                          }}
-                          className={cn(
-                            menuItemClass,
-                            'text-[var(--danger)] hover:bg-[var(--danger-soft)]',
-                          )}
-                        >
-                          <RotateCcw
-                            aria-hidden="true"
-                            className="h-3.5 w-3.5 shrink-0"
-                            strokeWidth={1.65}
-                          />
-                          <span className="truncate">
-                            {t('workspace.changes.discardAllWorkspaceAction')}
-                          </span>
-                        </button>
-                      )}
-                    </>
-                  )}
-              </motion.div>
+              >
+                <RotateCcw
+                  aria-hidden="true"
+                  className="h-3.5 w-3.5 shrink-0"
+                  strokeWidth={1.65}
+                />
+                <span className="truncate">
+                  {t('workspace.changes.discardAllWorkspaceAction')}
+                </span>
+              </button>
             )}
-          </AnimatePresence>,
-          document.body,
-        )
-      : null
+          </>
+        )}
+    </FloatingMenuPortal>
+  )
 
   const unstagedMenuStagePaths = (isFilterActive ? filteredFiles.unstaged : unstaged)
     .filter((file) => !file.staged && file.status !== 'U')
@@ -1164,207 +1081,121 @@ export function ChangesListPane({
     isFilterActive ? filteredFiles.unstaged : unstaged,
   )
 
-  const unstagedGroupPopover =
-    typeof document !== 'undefined'
-      ? createPortal(
-          <AnimatePresence>
-            {unstagedMenuOpen && (
-              <motion.div
-                ref={unstagedMenuPanelRef}
-                role="menu"
-                aria-label={t('workspace.changes.unstagedGroupMenuAria')}
-                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
-                animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
-                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
-                transition={
-                  reducedMotion
-                    ? motionTransitions.reduced
-                    : motionTransitions.springSnappy
-                }
-                style={{
-                  position: 'fixed',
-                  top: `${unstagedMenuPosition?.top ?? 0}px`,
-                  left: `${unstagedMenuPosition?.left ?? 0}px`,
-                  width: `${unstagedMenuPosition?.width ?? 224}px`,
-                  maxWidth: unstagedMenuPosition
-                    ? `${unstagedMenuPosition.maxWidth}px`
-                    : undefined,
-                  maxHeight: unstagedMenuPosition
-                    ? `${unstagedMenuPosition.maxHeight}px`
-                    : undefined,
-                  transformOrigin: unstagedMenuPosition?.transformOrigin ?? '100% 0%',
-                  visibility: unstagedMenuPosition ? 'visible' : 'hidden',
-                }}
-                className="z-[75] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={mutating || unstagedMenuStagePaths.length === 0}
-                  onClick={() => {
-                    closeUnstagedMenu(false)
-                    if (isFilterActive) {
-                      if (unstagedMenuStagePaths.length > 0) {
-                        onStagePaths(unstagedMenuStagePaths)
-                      }
-                    } else {
-                      onStagePaths([])
-                    }
-                  }}
-                  className={menuItemClass}
-                >
-                  <Plus
-                    aria-hidden="true"
-                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                    strokeWidth={1.65}
-                  />
-                  <span className="truncate">{t('workspace.changes.stageAll')}</span>
-                </button>
+  const unstagedGroupPopover = (
+    <FloatingMenuPortal
+      open={unstagedMenuOpen}
+      panelRef={unstagedMenuPanelRef}
+      ariaLabel={t('workspace.changes.unstagedGroupMenuAria')}
+      position={unstagedMenuPosition}
+      fallbackWidth={224}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        disabled={mutating || unstagedMenuStagePaths.length === 0}
+        onClick={() => {
+          closeUnstagedMenu(false)
+          if (isFilterActive) {
+            if (unstagedMenuStagePaths.length > 0) {
+              onStagePaths(unstagedMenuStagePaths)
+            }
+          } else {
+            onStagePaths([])
+          }
+        }}
+        className={menuItemClass}
+      >
+        <Plus
+          aria-hidden="true"
+          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+          strokeWidth={1.65}
+        />
+        <span className="truncate">{t('workspace.changes.stageAll')}</span>
+      </button>
 
-                {(onRequestCreateStash || onRequestStashPaths) && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    disabled={mutating || unstagedMenuStashPaths.length === 0}
-                    onClick={() => {
-                      closeUnstagedMenu(false)
-                      if (!isFilterActive && onRequestCreateStash) {
-                        onRequestCreateStash(staged.length > 0 ? 'keep-index' : 'all')
-                      } else if (onRequestStashPaths && unstagedMenuStashPaths.length > 0) {
-                        onRequestStashPaths(unstagedMenuStashPaths)
-                      }
-                    }}
-                    className={menuItemClass}
-                  >
-                    <Archive
-                      aria-hidden="true"
-                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                      strokeWidth={1.65}
-                    />
-                    <span className="truncate">
-                      {t('workspace.changes.stashUnstagedAction')}
-                    </span>
-                  </button>
-                )}
+      {(onRequestCreateStash || onRequestStashPaths) && (
+        <button
+          type="button"
+          role="menuitem"
+          disabled={mutating || unstagedMenuStashPaths.length === 0}
+          onClick={() => {
+            closeUnstagedMenu(false)
+            if (!isFilterActive && onRequestCreateStash) {
+              onRequestCreateStash(staged.length > 0 ? 'keep-index' : 'all')
+            } else if (onRequestStashPaths && unstagedMenuStashPaths.length > 0) {
+              onRequestStashPaths(unstagedMenuStashPaths)
+            }
+          }}
+          className={menuItemClass}
+        >
+          <Archive
+            aria-hidden="true"
+            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+            strokeWidth={1.65}
+          />
+          <span className="truncate">
+            {t('workspace.changes.stashUnstagedAction')}
+          </span>
+        </button>
+      )}
 
-                {onRequestDiscardFiles && allUnstagedDiscardableFiles.length > 0 && (
-                  <>
-                    <div className="my-1 border-t border-[var(--border-subtle)]" />
-                    <button
-                      type="button"
-                      role="menuitem"
-                      disabled={mutating || committing}
-                      onClick={() => {
-                        closeUnstagedMenu(false)
-                        onRequestDiscardFiles(
-                          allUnstagedDiscardableFiles,
-                          isFilterActive
-                            ? t('workspace.changes.filteredScopeLabel')
-                            : undefined,
-                          'all-unstaged',
-                        )
-                      }}
-                      className={cn(
-                        menuItemClass,
-                        'text-[var(--danger)] hover:bg-[var(--danger-soft)]',
-                      )}
-                    >
-                      <RotateCcw
-                        aria-hidden="true"
-                        className="h-3.5 w-3.5 shrink-0"
-                        strokeWidth={1.65}
-                      />
-                      <span className="truncate">
-                        {isFilterActive
-                          ? t('workspace.changes.discardFilteredUnstagedAction', {
-                              count: allUnstagedDiscardableFiles.length,
-                            })
-                          : t('workspace.changes.discardAllUnstagedAction', {
-                              count: allUnstagedDiscardableFiles.length,
-                            })}
-                      </span>
-                    </button>
-                  </>
-                )}
-              </motion.div>
+      {onRequestDiscardFiles && allUnstagedDiscardableFiles.length > 0 && (
+        <>
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+          {renderDiscardAllUnstagedMenuItem(closeUnstagedMenu)}
+        </>
+      )}
+    </FloatingMenuPortal>
+  )
+
+  const filterPopover = (
+    <FloatingMenuPortal
+      open={filterMenuOpen}
+      panelRef={filterMenuPanelRef}
+      ariaLabel={t('workspace.changes.filterStatusAria')}
+      position={filterMenuPosition}
+      requirePosition
+    >
+      {CHANGES_STATUS_FILTERS.map((filter) => {
+        const active = statusFilter === filter
+        const count = filterCounts[filter]
+        return (
+          <button
+            key={filter}
+            type="button"
+            role="menuitemradio"
+            aria-checked={active}
+            onClick={() => {
+              setStatusFilter(filter)
+              closeFilterMenu(true)
+            }}
+            className={cn(
+              menuItemClass,
+              'justify-between',
+              active && 'bg-[var(--selected)] font-medium',
             )}
-          </AnimatePresence>,
-          document.body,
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Check
+                aria-hidden="true"
+                className={cn(
+                  'h-3.5 w-3.5 shrink-0 text-[var(--accent)]',
+                  active ? 'opacity-100' : 'opacity-0',
+                )}
+                strokeWidth={2}
+              />
+              <span className="truncate">
+                {t(`workspace.changes.filter.${filter}`)}
+              </span>
+            </span>
+            <span className="type-meta-mono shrink-0 tabular-nums text-[var(--text-tertiary)]">
+              {count}
+            </span>
+          </button>
         )
-      : null
-
-  const filterPopover =
-    typeof document !== 'undefined'
-      ? createPortal(
-          <AnimatePresence>
-            {filterMenuOpen && filterMenuPosition && (
-              <motion.div
-                ref={filterMenuPanelRef}
-                role="menu"
-                aria-label={t('workspace.changes.filterStatusAria')}
-                initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
-                animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
-                exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
-                transition={
-                  reducedMotion
-                    ? motionTransitions.reduced
-                    : motionTransitions.springSnappy
-                }
-                style={{
-                  position: 'fixed',
-                  top: `${filterMenuPosition.top}px`,
-                  left: `${filterMenuPosition.left}px`,
-                  width: `${filterMenuPosition.width}px`,
-                  maxWidth: `${filterMenuPosition.maxWidth}px`,
-                  maxHeight: `${filterMenuPosition.maxHeight}px`,
-                  transformOrigin: filterMenuPosition.transformOrigin,
-                }}
-                className="z-[75] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
-              >
-                {CHANGES_STATUS_FILTERS.map((filter) => {
-                  const active = statusFilter === filter
-                  const count = filterCounts[filter]
-                  return (
-                    <button
-                      key={filter}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={active}
-                      onClick={() => {
-                        setStatusFilter(filter)
-                        closeFilterMenu(true)
-                      }}
-                      className={cn(
-                        menuItemClass,
-                        'justify-between',
-                        active && 'bg-[var(--selected)] font-medium',
-                      )}
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <Check
-                          aria-hidden="true"
-                          className={cn(
-                            'h-3.5 w-3.5 shrink-0 text-[var(--accent)]',
-                            active ? 'opacity-100' : 'opacity-0',
-                          )}
-                          strokeWidth={2}
-                        />
-                        <span className="truncate">
-                          {t(`workspace.changes.filter.${filter}`)}
-                        </span>
-                      </span>
-                      <span className="type-meta-mono shrink-0 tabular-nums text-[var(--text-tertiary)]">
-                        {count}
-                      </span>
-                    </button>
-                  )
-                })}
-              </motion.div>
-            )}
-          </AnimatePresence>,
-          document.body,
-        )
-      : null
+      })}
+    </FloatingMenuPortal>
+  )
 
   return (
     <section className="flex h-[280px] max-h-[48%] w-full shrink-0 flex-col border-b border-[var(--border-subtle)] bg-[var(--bg)] md:h-auto md:max-h-none md:w-[300px] md:border-b-0 md:border-r xl:w-[320px]">

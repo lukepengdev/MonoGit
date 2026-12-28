@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { useVirtualizer } from '@tanstack/react-virtual'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
   Archive,
@@ -29,12 +28,13 @@ import {
   hasOpenDialog,
   useFloatingPopover,
 } from '@/components/ui'
+import { useMenuKeyboardNav } from '@/components/ui/use-menu-keyboard-nav'
 import { resolvePreferredEditor, useExternalTools } from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
 import type { ConflictResolution, DiffHunk, FileDiff, StatusFile } from '@/lib/tauri'
-import { codeRowHeight, useTheme } from '@/lib/theme'
+import { useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import {
   ConflictResolverCanvas,
@@ -45,11 +45,11 @@ import {
   DiffFileMetaBadges,
   IgnoreWhitespaceLockBanner,
 } from './DiffDisplayOptions'
-import { DiffFindBar } from './DiffFindBar'
 import {
-  buildSplitRows,
-  buildUnifiedRows,
   fitSmartPathParts,
+  type SplitCell,
+  type SplitRow,
+  type UnifiedRow,
 } from './diff-helpers'
 import {
   buildLinePatch,
@@ -65,19 +65,13 @@ import {
   type LinePatchPayload,
   type LineSelectionMap,
 } from './diff-line-patch'
-import {
-  ContextExpandRow,
-  SplitLineRow,
-  UnifiedLineRow,
-  WorkingHunkHeaderRow,
-  useSyncedCodeScroll,
-} from './diff-rows'
-import { useDiffContextExpand, useDiffFindController } from './useDiffEnhancements'
-import type { FileHistoryDisplayMode } from './file-history-helpers'
+import { WorkingHunkHeaderRow } from './diff-rows'
+import { formatFileByteSize, type FileHistoryDisplayMode } from './file-history-helpers'
 import { detectLanguage } from './syntax'
 import { isVectorImage, type ImageSourcePair } from './image-helpers'
 import { ImageCompareCanvas, useImageCompareMode, type ImageNav } from './ImageCompareCanvas'
 import { SegmentedControl } from './ImagePreviewParts'
+import { SingleFileDiffCanvas } from './SingleFileDiffCanvas'
 
 export type DiffViewMode = 'unified' | 'split'
 
@@ -88,8 +82,6 @@ export type DiffFileDescriptor = Pick<
 
 export interface DiffViewerPaneProps {
   repoPath: string
-  contextKey?: string
-  readOnly?: boolean
   shortcutsEnabled?: boolean
   selectedFile: DiffFileDescriptor | null
   diff: FileDiff | null
@@ -130,13 +122,6 @@ export interface DiffViewerPaneProps {
   imageSources?: ImageSourcePair | null
   imageNav?: ImageNav | null
   onBackToGallery?: () => void
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  }
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`
 }
 
 function renderMonoSegment(template: string, token: string, value: string): ReactNode {
@@ -240,43 +225,7 @@ function MoreFileActionsPopover({
     estimatedHeight: showDisplayOptions ? 336 : 220,
   })
 
-  useEffect(() => {
-    if (!open) return
-    const timer = window.setTimeout(() => {
-      panelRef.current
-        ?.querySelector<HTMLButtonElement>(MENU_FOCUSABLE_SELECTOR)
-        ?.focus()
-    }, 0)
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      const panel = panelRef.current
-      if (!panel) return
-      const items = Array.from(
-        panel.querySelectorAll<HTMLButtonElement>(MENU_FOCUSABLE_SELECTOR),
-      )
-      if (items.length === 0) return
-      const idx = items.indexOf(document.activeElement as HTMLButtonElement)
-      if (event.key === 'ArrowDown') {
-        event.preventDefault()
-        items[(idx + 1) % items.length]?.focus()
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault()
-        items[(idx - 1 + items.length) % items.length]?.focus()
-      } else if (event.key === 'Home') {
-        event.preventDefault()
-        items[0]?.focus()
-      } else if (event.key === 'End') {
-        event.preventDefault()
-        items[items.length - 1]?.focus()
-      }
-    }
-
-    window.addEventListener('keydown', onKeyDown)
-    return () => {
-      window.clearTimeout(timer)
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [open])
+  useMenuKeyboardNav(open, panelRef, { selector: MENU_FOCUSABLE_SELECTOR })
 
   const runAction = (fn: () => void) => {
     setOpen(false)
@@ -495,8 +444,6 @@ function MoreFileActionsPopover({
  */
 export function DiffViewerPane({
   repoPath,
-  contextKey,
-  readOnly = false,
   shortcutsEnabled = true,
   selectedFile,
   diff,
@@ -557,7 +504,6 @@ export function DiffViewerPane({
       ),
     [detected.editors, editorPref, t],
   )
-  const lineHeight = codeRowHeight(codeFontSize)
   const headerLeftRef = useRef<HTMLDivElement>(null)
   const backSlotRef = useRef<HTMLDivElement>(null)
   const metaSlotRef = useRef<HTMLDivElement>(null)
@@ -566,23 +512,22 @@ export function DiffViewerPane({
   const [pathAvailableWidth, setPathAvailableWidth] = useState(0)
   const [fontMeasureTick, setFontMeasureTick] = useState(0)
   const [copiedPath, setCopiedPath] = useState(false)
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const splitScrollResetKey = `${contextKey ?? ''}:${diff?.path ?? ''}:${diff?.staged ? 1 : 0}:${diffMode}`
-  const { getInitialScrollLeft, handleCodeScroll, handleCodeWheel } = useSyncedCodeScroll(
-    scrollRef,
-    splitScrollResetKey,
-  )
+  const [findOpen, setFindOpen] = useState(false)
+  const [findRequest, setFindRequest] = useState<{ seq: number } | null>(null)
+  const findReqSeqRef = useRef(0)
+  const findCloseRef = useRef<(() => boolean) | null>(null)
+  const splitScrollResetKey = `${diff?.path ?? ''}:${diff?.staged ? 1 : 0}:${diffMode}`
   const [compareMode, setCompareMode] = useImageCompareMode()
   const [svgShowSource, setSvgShowSource] = useState(false)
   const [lineSelections, setLineSelections] = useState<LineSelectionMap>(() => new Map())
   const isSvg = selectedFile ? isVectorImage(selectedFile.path) : false
-  const isConflicted = !readOnly && selectedFile?.status === 'U'
+  const isConflicted = selectedFile?.status === 'U'
   const {
     data: conflictData,
     loading: loadingConflict,
     canBlockResolve,
     externalEditDetected,
-  } = useConflictFile(repoPath, selectedFile, !readOnly && Boolean(onSaveResolvedConflict))
+  } = useConflictFile(repoPath, selectedFile, Boolean(onSaveResolvedConflict))
   const showConflictBlockResolver = Boolean(
     isConflicted &&
       conflictData &&
@@ -595,21 +540,17 @@ export function DiffViewerPane({
   const lineSelectionEnabled = useMemo(
     () =>
       canSelectLinesInDiff(diff, {
-        readOnly,
         fileStatus: selectedFile?.status,
         ignoreWhitespace,
       }),
-    [diff, ignoreWhitespace, readOnly, selectedFile?.status],
+    [diff, ignoreWhitespace, selectedFile?.status],
   )
   const patchLockedByWhitespace = Boolean(
-    !readOnly && ignoreWhitespace && diff && !diff.isUntracked && selectedFile?.status !== 'U',
+    ignoreWhitespace && diff && !diff.isUntracked && selectedFile?.status !== 'U',
   )
   const fileSelectionKey = useMemo(
-    () =>
-      diff
-        ? `${contextKey ?? ''}:${diff.staged ? 'staged' : 'unstaged'}:${diff.path}`
-        : '',
-    [contextKey, diff],
+    () => (diff ? `${diff.staged ? 'staged' : 'unstaged'}:${diff.path}` : ''),
+    [diff],
   )
   const hunksById = useMemo(
     () => new Map((diff?.hunks ?? []).map((hunk) => [hunk.id, hunk])),
@@ -639,6 +580,10 @@ export function DiffViewerPane({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || hasOpenDialog()) return
       if (event.key === 'Escape') {
+        if (findCloseRef.current?.()) {
+          event.preventDefault()
+          return
+        }
         event.preventDefault()
         setLineSelections(new Map())
       }
@@ -684,89 +629,31 @@ export function DiffViewerPane({
   )
 
   const contextSource = useMemo(
-    () =>
-      !readOnly && selectedFile && diff ? resolveWorkingContextSource(selectedFile, diff) : null,
-    [diff, readOnly, selectedFile],
+    () => (selectedFile && diff ? resolveWorkingContextSource(selectedFile, diff) : null),
+    [diff, selectedFile],
   )
-  const contextResetKey = `${repoPath}\0${contextKey ?? ''}\0${fileSelectionKey}\0${ignoreWhitespace ? '1' : '0'}`
-  const { entries: expandedEntries, expandGap } = useDiffContextExpand(
-    workingContextKey(contextResetKey, selectedFile),
-    repoPath,
+  const contextResetKey = `${repoPath}\0${fileSelectionKey}\0${ignoreWhitespace ? '1' : '0'}`
+  const isLoadingCurrentDiff = Boolean(
+    selectedFile &&
+      loading &&
+      (!diff || diff.path !== selectedFile.path || diff.staged !== selectedFile.staged),
   )
-  const expandedContext = fileSelectionKey ? (expandedEntries.get(fileSelectionKey) ?? null) : null
-
-  const unifiedRows = useMemo(
-    () =>
-      diff && diffMode === 'unified'
-        ? buildUnifiedRows(diff, {
-            supportsContextExpand: Boolean(contextSource),
-            expandedContext,
-          })
-        : [],
-    [contextSource, diff, diffMode, expandedContext],
-  )
-
-  const splitRows = useMemo(
-    () =>
-      diff && diffMode === 'split'
-        ? buildSplitRows(diff, {
-            supportsContextExpand: Boolean(contextSource),
-            expandedContext,
-          })
-        : [],
-    [contextSource, diff, diffMode, expandedContext],
-  )
-
-  const rowCount = diffMode === 'unified' ? unifiedRows.length : splitRows.length
-
-  const virtualizer = useVirtualizer({
-    count: rowCount,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: (index) => {
-      const row = diffMode === 'unified' ? unifiedRows[index] : splitRows[index]
-      if (!row) return lineHeight
-      if (row.type === 'hunk-header') return 34
-      if (row.type === 'context-expand') return 28
-      return lineHeight
-    },
-    overscan: 20,
-  })
-
-  useEffect(() => {
-    virtualizer.measure()
-  }, [virtualizer, lineHeight, wordWrap, diffMode, rowCount])
-
   const canSearchDiff = Boolean(
     selectedFile &&
       diff &&
+      !isLoadingCurrentDiff &&
       !diff.isBinary &&
       !diff.tooLarge &&
       !showImage &&
       !showConflictBlockResolver &&
-      rowCount > 0,
+      diff.hunks.length > 0,
   )
-  const find = useDiffFindController({
-    diffMode,
-    unifiedRows,
-    splitRows,
-    resetKey: contextResetKey,
-    enabled: shortcutsEnabled && canSearchDiff,
-    scrollToRow: (rowIndex) => {
-      virtualizer.scrollToIndex(rowIndex, { align: 'center' })
-    },
-  })
 
   const findTooltip = appendShortcutHint(
     t('diff.find.openTooltip'),
     shortcuts.format('diffFind'),
     locale,
   )
-
-  useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = 0
-    }
-  }, [contextKey, diff?.path, diff?.staged, diffMode])
 
   const fullFilePath = selectedFile ? `${repoPath}/${selectedFile.path}` : repoPath
 
@@ -799,8 +686,8 @@ export function DiffViewerPane({
     }
   }, [])
 
-  const showStagedBadge = Boolean(!readOnly && selectedFile?.staged)
-  const showUntrackedBadge = Boolean(!readOnly && selectedFile?.status === '?')
+  const showStagedBadge = Boolean(selectedFile?.staged)
+  const showUntrackedBadge = Boolean(selectedFile?.status === '?')
   const showConflictBadge = isConflicted
   const showDiffStats = Boolean(
     diff && !diff.isBinary && !diff.tooLarge && !showImage && !showConflictBlockResolver,
@@ -882,7 +769,7 @@ export function DiffViewerPane({
     }, 1400)
   }, [fullFilePath, onCopyPath, selectedFile])
 
-  const showWorkingTreeActions = Boolean(!readOnly && !isConflicted && selectedFile)
+  const showWorkingTreeActions = Boolean(!isConflicted && selectedFile)
   const nextDiffMode: DiffViewMode = diffMode === 'unified' ? 'split' : 'unified'
   const toggleViewModeTooltip = t('workspace.diff.toggleViewModeTooltip', {
     mode:
@@ -892,7 +779,7 @@ export function DiffViewerPane({
   })
 
   const cleanDescription = useMemo<ReactNode>(() => {
-    if (readOnly || !isCleanWorkspace) return null
+    if (!isCleanWorkspace) return null
     const segments: ReactNode[] = []
     if (cleanBranchLabel) {
       segments.push(
@@ -929,7 +816,7 @@ export function DiffViewerPane({
       acc.push(item)
       return acc
     }, [])
-  }, [readOnly, isCleanWorkspace, cleanBranchLabel, cleanHeadShortHash, cleanStashCount, t])
+  }, [isCleanWorkspace, cleanBranchLabel, cleanHeadShortHash, cleanStashCount, t])
 
   const renderHunkRow = (hunk: DiffHunk, borderTop = true) => {
     if (!selectedFile) return null
@@ -946,7 +833,6 @@ export function DiffViewerPane({
         diff={diff}
         hunk={hunk}
         file={selectedFile}
-        readOnly={readOnly}
         patchLocked={patchLockedByWhitespace}
         mutating={mutating}
         borderTop={borderTop}
@@ -971,6 +857,50 @@ export function DiffViewerPane({
         onRequestDiscardHunk={onRequestDiscardHunk}
       />
     )
+  }
+
+  const getUnifiedLineSelection = (row: Extract<UnifiedRow, { type: 'line' }>) => {
+    const hunk = hunksById.get(row.hunkId)
+    const selectionKey = makeHunkSelectionKey(fileSelectionKey, row.hunkId)
+    const selectedIndices =
+      lineSelectionEnabled && hunk
+        ? getValidHunkSelection(lineSelections, selectionKey, hunk)
+        : null
+    return lineSelectionEnabled && selectedIndices
+      ? {
+          enabled: true,
+          selected: selectedIndices.has(row.lineIndex),
+          hunkHasSelection: selectedIndices.size > 0,
+          disabled: mutating,
+          onToggle: (shiftKey: boolean) =>
+            handleToggleLine(row.hunkId, row.lineIndex, shiftKey),
+        }
+      : undefined
+  }
+
+  const getSplitLineSelection = (
+    cell: SplitCell | null,
+    _side: 'left' | 'right',
+    row: Extract<SplitRow, { type: 'split-line' }>,
+  ) => {
+    const splitHunk = hunksById.get(row.hunkId)
+    const splitSelectionKey = makeHunkSelectionKey(fileSelectionKey, row.hunkId)
+    const splitSelected =
+      lineSelectionEnabled && splitHunk
+        ? getValidHunkSelection(lineSelections, splitSelectionKey, splitHunk)
+        : null
+    return lineSelectionEnabled && splitSelected
+      ? {
+          enabled: true,
+          selected: Boolean(cell && splitSelected.has(cell.lineIndex)),
+          hunkHasSelection: splitSelected.size > 0,
+          disabled: mutating,
+          onToggle: cell
+            ? (shiftKey: boolean) =>
+                handleToggleLine(cell.hunkId, cell.lineIndex, shiftKey)
+            : undefined,
+        }
+      : undefined
   }
 
   return (
@@ -1157,43 +1087,30 @@ export function DiffViewerPane({
                 </Button>
               </Tooltip>
 
-              <div
-                role="group"
-                aria-label={t('workspace.diff.viewModeAria')}
-                className="hidden h-7 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5 2xl:inline-flex"
-              >
-                {(['unified', 'split'] as const).map((modeOption) => {
-                  const active = diffMode === modeOption
-                  return (
-                    <button
-                      key={modeOption}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => onDiffModeChange(modeOption)}
-                      className={cn(
-                        'type-meta focus-ring inline-flex h-[22px] items-center justify-center rounded-[var(--radius-pill)] px-2.5 cursor-pointer',
-                        'transition-[color,background-color,border-color] duration-150',
-                        active
-                          ? 'border border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                          : 'border border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
-                      )}
-                    >
-                      {modeOption === 'unified'
-                        ? t('workspace.diff.unified')
-                        : t('workspace.diff.split')}
-                    </button>
-                  )
-                })}
-              </div>
+              <SegmentedControl
+                size="sm"
+                variant="pill"
+                ariaLabel={t('workspace.diff.viewModeAria')}
+                value={diffMode}
+                onChange={onDiffModeChange}
+                className="hidden 2xl:inline-flex"
+                options={[
+                  { value: 'unified', label: t('workspace.diff.unified') },
+                  { value: 'split', label: t('workspace.diff.split') },
+                ]}
+              />
 
               {canSearchDiff && (
                 <Tooltip content={findTooltip} side="bottom">
                   <Button
-                    variant={find.open ? 'secondary' : 'ghost'}
+                    variant={findOpen ? 'secondary' : 'ghost'}
                     size="icon-sm"
-                    aria-pressed={find.open}
+                    aria-pressed={findOpen}
                     aria-label={findTooltip}
-                    onClick={find.openFind}
+                    onClick={() => {
+                      findReqSeqRef.current += 1
+                      setFindRequest({ seq: findReqSeqRef.current })
+                    }}
                     className="h-7 w-7"
                   >
                     <Search className="h-3.5 w-3.5" strokeWidth={1.65} />
@@ -1240,7 +1157,7 @@ export function DiffViewerPane({
             onRevealPath={() => onRevealPath(fullFilePath)}
           />
 
-          {!readOnly && selectedFile && onOpenDedicatedReview && (
+          {selectedFile && onOpenDedicatedReview && (
             <Tooltip content={t('workspace.diff.expandReviewTooltip')} side="bottom">
               <Button
                 variant="secondary"
@@ -1260,443 +1177,209 @@ export function DiffViewerPane({
       {/* Diff 审阅主容器（16px 内边距包围，右框与上方按钮统一对齐 16px 基准线） */}
       <div className="flex min-h-0 flex-1 flex-col p-4">
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
-        {patchLockedByWhitespace && !showConflictBlockResolver && !showImage && (
-          <IgnoreWhitespaceLockBanner
-            onDisable={() => handleIgnoreWhitespaceChange(false)}
-          />
-        )}
-        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-          {find.open && canSearchDiff && (
-            <div className="absolute right-3 top-3 z-20">
-            <DiffFindBar
-              query={find.query}
-              caseSensitive={find.caseSensitive}
-              activeIndex={find.activeIndex}
-              totalMatches={find.totalMatches}
-              focusToken={find.focusToken}
-              onQueryChange={find.setQuery}
-              onCaseSensitiveChange={find.setCaseSensitive}
-              onNext={find.goNext}
-              onPrev={find.goPrev}
-              onClose={find.closeFind}
-            />
-          </div>
-        )}
-        {isConflicted &&
-          !showConflictBlockResolver &&
-          !(loadingConflict && !conflictData) &&
-          selectedFile &&
-          onResolveConflict && (
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <Eyebrow className="text-[var(--warning)]">CONFLICT</Eyebrow>
-                <p className="type-compact text-[var(--text-primary)]">
-                  {t('workspace.diff.conflictBanner')}
-                </p>
-              </div>
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={mutating}
-                  onClick={() => onResolveConflict(selectedFile.path, 'ours')}
-                >
-                  {t('workspace.diff.resolveOurs')}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={mutating}
-                  onClick={() => onResolveConflict(selectedFile.path, 'theirs')}
-                >
-                  {t('workspace.diff.resolveTheirs')}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={mutating}
-                  leftIcon={<Check className="h-3.5 w-3.5" strokeWidth={1.85} />}
-                  onClick={() => onResolveConflict(selectedFile.path, 'mark-resolved')}
-                >
-                  {t('workspace.diff.markResolved')}
-                </Button>
-              </div>
-            </div>
-          )}
-
-        {!selectedFile ? (
-          <div className="flex flex-1 items-center justify-center p-6">
-            {!readOnly && statusLoading ? (
-              <span className="type-compact text-[var(--text-tertiary)]">
-                {t('workspace.changes.loading')}
-              </span>
-            ) : !readOnly && isCleanWorkspace ? (
-              <EmptyState
-                variant="embedded"
-                eyebrow="CLEAN"
-                title={t('workspace.changes.cleanTitle')}
-                description={cleanDescription}
-                action={
-                  (onOpenHistory || (cleanStashCount > 0 && onOpenStashes)) && (
-                    <>
-                      {onOpenHistory && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          leftIcon={
-                            <GitCommitHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
-                          }
-                          onClick={onOpenHistory}
-                        >
-                          {t('workspace.changes.viewHistoryAction')}
-                        </Button>
-                      )}
-                      {cleanStashCount > 0 && onOpenStashes && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          leftIcon={<Archive className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                          onClick={onOpenStashes}
-                        >
-                          {t('workspace.changes.openStashesAction', { count: cleanStashCount })}
-                        </Button>
-                      )}
-                    </>
-                  )
-                }
-                className="max-w-[460px]"
-              />
-            ) : (
-              <EmptyState
-                variant="embedded"
-                eyebrow="DIFF INSPECTOR"
-                title={t('workspace.diff.selectTitle')}
-                description={t('workspace.diff.selectDesc')}
-                className="max-w-[440px]"
-              />
-            )}
-          </div>
-        ) : showConflictBlockResolver && conflictData && onSaveResolvedConflict ? (
-          <ConflictResolverCanvas
+          <SingleFileDiffCanvas
             repoPath={repoPath}
-            filePath={selectedFile.path}
-            conflictData={conflictData}
-            externalEditDetected={externalEditDetected}
-            mutating={mutating}
-            onSaveResolved={onSaveResolvedConflict}
-            onMarkResolved={(path) => onResolveConflict?.(path, 'mark-resolved')}
-            onOpenInEditor={(targetPath, line, toolId) =>
-              onOpenInEditor?.(targetPath, line, toolId)
+            diff={diff}
+            diffMode={diffMode}
+            wordWrap={wordWrap}
+            language={language}
+            contextResetKey={workingContextKey(contextResetKey, selectedFile)}
+            contextFileKey={fileSelectionKey}
+            contextSource={contextSource}
+            scrollResetKey={`${diff?.path ?? ''}:${diff?.staged ? 1 : 0}`}
+            syncScrollResetKey={splitScrollResetKey}
+            codeScrollKey="diff-split"
+            shortcutsEnabled={shortcutsEnabled}
+            findResetKey={contextResetKey}
+            findRequest={findRequest}
+            onFindOpenChange={setFindOpen}
+            closeFindRef={findCloseRef}
+            hunkHeaderHeight={34}
+            renderHunkHeader={(hunk, rowIndex) =>
+              renderHunkRow(hunk, diffMode === 'unified' ? rowIndex > 0 : true)
             }
-            onOpenInTerminal={(dirPath) => onOpenInTerminal?.(dirPath)}
-          />
-        ) : isConflicted && loadingConflict && !conflictData ? (
-          <div className="flex flex-1 items-center justify-center p-6">
-            <span className="type-compact text-[var(--text-tertiary)]">
-              {t('workspace.conflict.loading')}
-            </span>
-          </div>
-        ) : showImage && imageSources ? (
-          <ImageCompareCanvas
-            repoPath={repoPath}
-            filePath={selectedFile.path}
-            sources={imageSources}
-            mode={compareMode}
-            nav={imageNav}
-            onExit={onBackToGallery}
-          />
-        ) : loading && (!diff || diff.path !== selectedFile.path || diff.staged !== selectedFile.staged) ? (
-          <div className="flex flex-1 items-center justify-center p-6">
-            <span className="type-compact text-[var(--text-tertiary)]">
-              {t('workspace.diff.loading')}
-            </span>
-          </div>
-        ) : diff?.isBinary ? (
-          <div className="flex flex-1 items-center justify-center p-6">
-            <EmptyState
-              variant="embedded"
-              eyebrow="BINARY"
-              title={t('workspace.diff.binaryTitle')}
-              description={t('workspace.diff.binaryDesc')}
-              className="max-w-[440px]"
-            />
-          </div>
-        ) : diff?.tooLarge ? (
-          <div className="flex flex-1 items-center justify-center p-6">
-            <EmptyState
-              variant="embedded"
-              eyebrow="LARGE DIFF"
-              title={t('workspace.diff.tooLargeTitle', { size: formatByteSize(diff.byteSize) })}
-              description={t('workspace.diff.tooLargeDesc')}
-              className="max-w-[460px]"
-            />
-          </div>
-        ) : rowCount === 0 ? (
-          <div className="flex flex-1 items-center justify-center p-6">
-            <EmptyState
-              variant="embedded"
-              eyebrow={isConflicted ? 'CONFLICT' : 'NO DIFF'}
-              title={
-                isConflicted
-                  ? t('workspace.diff.conflictEmptyTitle')
-                  : t('workspace.diff.emptyTitle')
-              }
-              description={
-                isConflicted
-                  ? t('workspace.diff.conflictEmptyDesc')
-                  : t('workspace.diff.emptyDesc')
-              }
-              className="max-w-[440px]"
-            />
-          </div>
-        ) : (
-          <div
-            ref={scrollRef}
-            className={cn(
-              'min-h-0 flex-1 overscroll-contain',
-              wordWrap ? 'overflow-x-hidden overflow-y-auto' : 'overflow-auto',
-            )}
-          >
-            <div
-              className={cn(
-                'relative',
-                wordWrap
-                  ? 'w-full'
-                  : diffMode === 'split'
-                    ? 'w-full min-w-[640px]'
-                    : 'min-w-full w-max',
-              )}
-              style={{ height: `${virtualizer.getTotalSize()}px` }}
-            >
-              {virtualizer.getVirtualItems().map((vItem) => {
-                if (diffMode === 'unified') {
-                  const row = unifiedRows[vItem.index]
-                  if (!row) return null
-
-                  if (row.type === 'context-expand') {
-                    return (
-                      <div
-                        key={row.key}
-                        style={{
-                          position: 'absolute',
-                          top: 0,
-                          left: 0,
-                          minWidth: '100%',
-                          height: `${vItem.size}px`,
-                          transform: `translateY(${vItem.start}px)`,
-                        }}
-                      >
-                        <ContextExpandRow
-                          gap={row.gap}
-                          onExpand={(gap, direction) =>
-                            void expandGap({
-                              fileKey: fileSelectionKey,
-                              source: contextSource,
-                              gap,
-                              direction,
-                            })
-                          }
-                        />
-                      </div>
-                    )
-                  }
-
-                  if (row.type === 'hunk-header') {
-                    return (
-                      <div
-                        key={row.key}
-                        style={{
-                          position: 'absolute',
-                          top: 0,
-                          left: 0,
-                          minWidth: '100%',
-                          height: `${vItem.size}px`,
-                          transform: `translateY(${vItem.start}px)`,
-                        }}
-                      >
-                        {renderHunkRow(row.hunk, vItem.index > 0)}
-                      </div>
-                    )
-                  }
-
-                  const hunk = hunksById.get(row.hunkId)
-                  const selectionKey = makeHunkSelectionKey(fileSelectionKey, row.hunkId)
-                  const selectedIndices =
-                    lineSelectionEnabled && hunk
-                      ? getValidHunkSelection(lineSelections, selectionKey, hunk)
-                      : null
-
-                  return (
-                    <div
-                      key={row.key}
-                      ref={wordWrap ? virtualizer.measureElement : undefined}
-                      data-index={wordWrap ? vItem.index : undefined}
-                      style={{
-                        position: 'absolute',
-                        top: 0,
-                        left: 0,
-                        width: wordWrap ? '100%' : undefined,
-                        minWidth: '100%',
-                        height: wordWrap ? undefined : `${vItem.size}px`,
-                        minHeight: wordWrap ? `${lineHeight}px` : undefined,
-                        transform: `translateY(${vItem.start}px)`,
-                      }}
-                    >
-                      <UnifiedLineRow
-                        row={row}
-                        language={language}
-                        wordWrap={wordWrap}
-                        findHighlight={find.getUnifiedHighlight(vItem.index)}
-                        lineSelection={
-                          lineSelectionEnabled && selectedIndices
-                            ? {
-                                enabled: true,
-                                selected: selectedIndices.has(row.lineIndex),
-                                hunkHasSelection: selectedIndices.size > 0,
-                                disabled: mutating,
-                                onToggle: (shiftKey) =>
-                                  handleToggleLine(row.hunkId, row.lineIndex, shiftKey),
-                              }
-                            : undefined
-                        }
-                      />
-                    </div>
-                  )
-                }
-
-                const row = splitRows[vItem.index]
-                if (!row) return null
-
-                if (row.type === 'context-expand') {
-                  return (
-                    <div
-                      key={row.key}
-                      style={{
-                        position: 'absolute',
-                        top: 0,
-                        left: 0,
-                        width: '100%',
-                        height: `${vItem.size}px`,
-                        transform: `translateY(${vItem.start}px)`,
-                      }}
-                    >
-                      <ContextExpandRow
-                        gap={row.gap}
-                        onExpand={(gap, direction) =>
-                          void expandGap({
-                            fileKey: fileSelectionKey,
-                            source: contextSource,
-                            gap,
-                            direction,
-                          })
-                        }
-                      />
-                    </div>
-                  )
-                }
-
-                if (row.type === 'hunk-header') {
-                  return (
-                    <div
-                      key={row.key}
-                      style={{
-                        position: 'absolute',
-                        top: 0,
-                        left: 0,
-                        width: '100%',
-                        height: `${vItem.size}px`,
-                        transform: `translateY(${vItem.start}px)`,
-                      }}
-                    >
-                      {renderHunkRow(row.hunk)}
-                    </div>
-                  )
-                }
-
-                const splitHunk = hunksById.get(row.hunkId)
-                const splitSelectionKey = makeHunkSelectionKey(fileSelectionKey, row.hunkId)
-                const splitSelected =
-                  lineSelectionEnabled && splitHunk
-                    ? getValidHunkSelection(lineSelections, splitSelectionKey, splitHunk)
-                    : null
-
-                return (
-                  <div
-                    key={row.key}
-                    ref={wordWrap ? virtualizer.measureElement : undefined}
-                    data-index={wordWrap ? vItem.index : undefined}
-                    onWheel={
-                      wordWrap ? undefined : (event) => handleCodeWheel('diff-split', true, event)
-                    }
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      height: wordWrap ? undefined : `${vItem.size}px`,
-                      minHeight: wordWrap ? `${lineHeight}px` : undefined,
-                      transform: `translateY(${vItem.start}px)`,
-                    }}
-                  >
-                    <SplitLineRow
-                      row={row}
-                      language={language}
-                      wordWrap={wordWrap}
-                      leftFindHighlight={find.getSplitHighlight(vItem.index, 'left')}
-                      rightFindHighlight={find.getSplitHighlight(vItem.index, 'right')}
-                      leftSelection={
-                        lineSelectionEnabled && splitSelected
-                          ? {
-                              enabled: true,
-                              selected: Boolean(
-                                row.left && splitSelected.has(row.left.lineIndex),
-                              ),
-                              hunkHasSelection: splitSelected.size > 0,
-                              disabled: mutating,
-                              onToggle: row.left
-                                ? (shiftKey) =>
-                                    handleToggleLine(
-                                      row.left!.hunkId,
-                                      row.left!.lineIndex,
-                                      shiftKey,
-                                    )
-                                : undefined,
-                            }
-                          : undefined
-                      }
-                      rightSelection={
-                        lineSelectionEnabled && splitSelected
-                          ? {
-                              enabled: true,
-                              selected: Boolean(
-                                row.right && splitSelected.has(row.right.lineIndex),
-                              ),
-                              hunkHasSelection: splitSelected.size > 0,
-                              disabled: mutating,
-                              onToggle: row.right
-                                ? (shiftKey) =>
-                                    handleToggleLine(
-                                      row.right!.hunkId,
-                                      row.right!.lineIndex,
-                                      shiftKey,
-                                    )
-                                : undefined,
-                            }
-                          : undefined
-                      }
-                      scrollInsideCell={!wordWrap}
-                      codeScrollKey="diff-split"
-                      initialScrollLeft={getInitialScrollLeft('diff-split:L')}
-                      initialScrollLeftRight={getInitialScrollLeft('diff-split:R')}
-                      onCodeScroll={handleCodeScroll}
-                    />
+            getUnifiedLineSelection={getUnifiedLineSelection}
+            getSplitLineSelection={getSplitLineSelection}
+            topBanner={
+              patchLockedByWhitespace && !showConflictBlockResolver && !showImage ? (
+                <IgnoreWhitespaceLockBanner
+                  onDisable={() => handleIgnoreWhitespaceChange(false)}
+                />
+              ) : undefined
+            }
+            subBanner={
+              isConflicted &&
+              !showConflictBlockResolver &&
+              !(loadingConflict && !conflictData) &&
+              selectedFile &&
+              onResolveConflict ? (
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <Eyebrow className="text-[var(--warning)]">CONFLICT</Eyebrow>
+                    <p className="type-compact text-[var(--text-primary)]">
+                      {t('workspace.diff.conflictBanner')}
+                    </p>
                   </div>
-                )
-              })}
-            </div>
-          </div>
-        )}
-        </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={mutating}
+                      onClick={() => onResolveConflict(selectedFile.path, 'ours')}
+                    >
+                      {t('workspace.diff.resolveOurs')}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={mutating}
+                      onClick={() => onResolveConflict(selectedFile.path, 'theirs')}
+                    >
+                      {t('workspace.diff.resolveTheirs')}
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={mutating}
+                      leftIcon={<Check className="h-3.5 w-3.5" strokeWidth={1.85} />}
+                      onClick={() => onResolveConflict(selectedFile.path, 'mark-resolved')}
+                    >
+                      {t('workspace.diff.markResolved')}
+                    </Button>
+                  </div>
+                </div>
+              ) : undefined
+            }
+            overrideContent={
+              !selectedFile ? (
+                <div className="flex flex-1 items-center justify-center p-6">
+                  {statusLoading ? (
+                    <span className="type-compact text-[var(--text-tertiary)]">
+                      {t('workspace.changes.loading')}
+                    </span>
+                  ) : isCleanWorkspace ? (
+                    <EmptyState
+                      variant="embedded"
+                      eyebrow="CLEAN"
+                      title={t('workspace.changes.cleanTitle')}
+                      description={cleanDescription}
+                      action={
+                        (onOpenHistory || (cleanStashCount > 0 && onOpenStashes)) && (
+                          <>
+                            {onOpenHistory && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                leftIcon={
+                                  <GitCommitHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
+                                }
+                                onClick={onOpenHistory}
+                              >
+                                {t('workspace.changes.viewHistoryAction')}
+                              </Button>
+                            )}
+                            {cleanStashCount > 0 && onOpenStashes && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                leftIcon={<Archive className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                                onClick={onOpenStashes}
+                              >
+                                {t('workspace.changes.openStashesAction', { count: cleanStashCount })}
+                              </Button>
+                            )}
+                          </>
+                        )
+                      }
+                      className="max-w-[460px]"
+                    />
+                  ) : (
+                    <EmptyState
+                      variant="embedded"
+                      eyebrow="DIFF INSPECTOR"
+                      title={t('workspace.diff.selectTitle')}
+                      description={t('workspace.diff.selectDesc')}
+                      className="max-w-[440px]"
+                    />
+                  )}
+                </div>
+              ) : showConflictBlockResolver && conflictData && onSaveResolvedConflict ? (
+                <ConflictResolverCanvas
+                  repoPath={repoPath}
+                  filePath={selectedFile.path}
+                  conflictData={conflictData}
+                  externalEditDetected={externalEditDetected}
+                  mutating={mutating}
+                  onSaveResolved={onSaveResolvedConflict}
+                  onMarkResolved={(path) => onResolveConflict?.(path, 'mark-resolved')}
+                  onOpenInEditor={(targetPath, line, toolId) =>
+                    onOpenInEditor?.(targetPath, line, toolId)
+                  }
+                  onOpenInTerminal={(dirPath) => onOpenInTerminal?.(dirPath)}
+                />
+              ) : isConflicted && loadingConflict && !conflictData ? (
+                <div className="flex flex-1 items-center justify-center p-6">
+                  <span className="type-compact text-[var(--text-tertiary)]">
+                    {t('workspace.conflict.loading')}
+                  </span>
+                </div>
+              ) : showImage && imageSources ? (
+                <ImageCompareCanvas
+                  repoPath={repoPath}
+                  filePath={selectedFile.path}
+                  sources={imageSources}
+                  mode={compareMode}
+                  nav={imageNav}
+                  onExit={onBackToGallery}
+                />
+              ) : isLoadingCurrentDiff ? (
+                <div className="flex flex-1 items-center justify-center p-6">
+                  <span className="type-compact text-[var(--text-tertiary)]">
+                    {t('workspace.diff.loading')}
+                  </span>
+                </div>
+              ) : diff?.isBinary ? (
+                <div className="flex flex-1 items-center justify-center p-6">
+                  <EmptyState
+                    variant="embedded"
+                    eyebrow="BINARY"
+                    title={t('workspace.diff.binaryTitle')}
+                    description={t('workspace.diff.binaryDesc')}
+                    className="max-w-[440px]"
+                  />
+                </div>
+              ) : diff?.tooLarge ? (
+                <div className="flex flex-1 items-center justify-center p-6">
+                  <EmptyState
+                    variant="embedded"
+                    eyebrow="LARGE DIFF"
+                    title={t('workspace.diff.tooLargeTitle', { size: formatFileByteSize(diff.byteSize) })}
+                    description={t('workspace.diff.tooLargeDesc')}
+                    className="max-w-[460px]"
+                  />
+                </div>
+              ) : undefined
+            }
+            emptyDiffContent={
+              <div className="flex flex-1 items-center justify-center p-6">
+                <EmptyState
+                  variant="embedded"
+                  eyebrow={isConflicted ? 'CONFLICT' : 'NO DIFF'}
+                  title={
+                    isConflicted
+                      ? t('workspace.diff.conflictEmptyTitle')
+                      : t('workspace.diff.emptyTitle')
+                  }
+                  description={
+                    isConflicted
+                      ? t('workspace.diff.conflictEmptyDesc')
+                      : t('workspace.diff.emptyDesc')
+                  }
+                  className="max-w-[440px]"
+                />
+              </div>
+            }
+          />
         </div>
       </div>
     </section>

@@ -131,7 +131,7 @@ export function canContinueRebase(unresolvedCount: number, mutating: boolean): b
   return unresolvedCount === 0 && !mutating
 }
 
-export function composeCommitMessageText(title: string, body: string): string {
+function composeCommitMessageText(title: string, body: string): string {
   const s = title.trim()
   const b = body.trim()
   if (s && b) return `${s}\n\n${b}`

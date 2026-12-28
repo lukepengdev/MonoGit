@@ -521,6 +521,31 @@ function useRepoListLoader<T>(
   }, [read, applyItems, setLoading])
 }
 
+/** 封装 Tauri 异步事件订阅的卸载竞态取消逻辑：若卸载时尚未 resolve 则在回调到达时立即释放。 */
+function mountTauriListener<T = void>(
+  subscribe: (handler: (payload: T) => void) => Promise<() => void>,
+  handler: (payload: T) => void,
+): () => void {
+  let active = true
+  let unlisten: (() => void) | null = null
+
+  void subscribe((payload) => {
+    if (!active) return
+    handler(payload)
+  }).then((fn) => {
+    if (active) {
+      unlisten = fn
+    } else {
+      fn()
+    }
+  })
+
+  return () => {
+    active = false
+    unlisten?.()
+  }
+}
+
 function MonoGitWorkspace() {
   const { locale, t } = useI18n()
   const { toast } = useToast()
@@ -843,8 +868,14 @@ function MonoGitWorkspace() {
   } | null>(null)
   const changesReviewRef = useRef(changesReview)
   changesReviewRef.current = changesReview
-  const changesReviewOpenRef = useRef(false)
-  changesReviewOpenRef.current = changesReview !== null
+  const hasDedicatedOverlay = Boolean(
+    reflogOpen ||
+      stashReview ||
+      changesReview ||
+      historyReview ||
+      fileHistoryView ||
+      compareSession,
+  )
   const [detachedReviewStatus, setDetachedReviewStatus] = useState<RepoStatus | null>(null)
   const [loadingDetachedReviewStatus, setLoadingDetachedReviewStatus] = useState(false)
   const detachedReviewStatusReqSeq = useRef(0)
@@ -1272,7 +1303,7 @@ function MonoGitWorkspace() {
       if (
         effectiveRepoPathRef.current &&
         selectedFileRef.current &&
-        !changesReviewOpenRef.current
+        !changesReviewRef.current
       ) {
         void loadDiffFor(effectiveRepoPathRef.current, selectedFileRef.current, next)
       }
@@ -1339,7 +1370,7 @@ function MonoGitWorkspace() {
           patchSummaryFromStatus(repoPath, nextStatus, hasRemoteHint)
         }
 
-        if (!changesReviewOpenRef.current) {
+        if (!changesReviewRef.current) {
           await loadDiffFor(repoPath, nextSelected, undefined, silent)
         }
         if (
@@ -1418,13 +1449,32 @@ function MonoGitWorkspace() {
   )
 
   const clearChangesReviewState = useCallback(() => {
-    changesReviewOpenRef.current = false
     changesReviewRef.current = null
     setChangesReview(null)
     detachedReviewStatusReqSeq.current += 1
     setDetachedReviewStatus(null)
     setLoadingDetachedReviewStatus(false)
   }, [])
+
+  const clearAllDedicatedOverlays = useCallback(() => {
+    setReflogOpen(false)
+    setHistoryReview(null)
+    clearChangesReviewState()
+    setStashReview(null)
+    setFileHistoryView(null)
+    setCompareSession(null)
+  }, [clearChangesReviewState])
+
+  const navigateToWorkspaceView = useCallback(
+    (view: WorkspaceViewId) => {
+      clearAllDedicatedOverlays()
+      setActiveView(view)
+      if (showOverview && activeRepoId) {
+        setTabs((prev) => openRepoTab(prev, activeRepoId))
+      }
+    },
+    [activeRepoId, clearAllDedicatedOverlays, showOverview],
+  )
 
   const refreshDetachedReviewStatus = useCallback(
     async (targetRepoPath: string, silent = false, resetBeforeLoad = false) => {
@@ -2064,6 +2114,119 @@ function MonoGitWorkspace() {
   )
   refreshHistoryRef.current = refreshHistory
 
+  const syncDomainRefreshes = useCallback(
+    (
+      repoPath: string,
+      opts: {
+        silent?: boolean
+        status?: 'silent' | 'manual'
+        branches?: boolean
+        tags?: boolean
+        remotes?: boolean
+        stashes?: boolean
+        worktrees?: boolean | 'if-visible'
+        gitConfig?: boolean
+        history?: boolean
+        insights?: 'if-visible' | 'dirty-only'
+        forceInsights?: boolean
+        overviewInsights?: boolean
+        forceOverviewInsights?: boolean
+        reflog?: boolean
+        compare?: boolean
+        fileHistory?: boolean
+      },
+    ) => {
+      const silent = opts.silent ?? true
+      if (opts.status === 'manual') {
+        if (changesReviewRef.current) {
+          if (changesReviewRef.current.repoPath === repoPath) {
+            void refreshRepoStatus(repoPath)
+          } else {
+            void refreshDetachedReviewStatus(changesReviewRef.current.repoPath)
+          }
+        } else if (activeViewRef.current === 'changes') {
+          void refreshRepoStatus(repoPath)
+        } else {
+          void refreshRepoStatus(repoPath, undefined, true)
+        }
+      } else if (opts.status === 'silent') {
+        void refreshRepoStatus(repoPath, undefined, true)
+      }
+      if (opts.branches) {
+        void loadBranches(repoPath, silent)
+      }
+      if (opts.tags) {
+        void loadTags(repoPath, silent)
+      }
+      if (opts.remotes) {
+        void loadRemotes(repoPath, silent)
+      }
+      if (opts.stashes) {
+        void loadStashes(repoPath, silent)
+      }
+      if (
+        opts.worktrees === true ||
+        (opts.worktrees === 'if-visible' && activeViewRef.current === 'worktrees')
+      ) {
+        worktreesDirtyRef.current = false
+        void loadWorktrees(repoPath, silent)
+      } else if (opts.worktrees === 'if-visible') {
+        worktreesDirtyRef.current = true
+      }
+      if (opts.gitConfig) {
+        void loadActiveRepoGitConfig(repoPath)
+      }
+      if (opts.history) {
+        if (activeViewRef.current === 'history') {
+          historyDirtyRef.current = false
+          void refreshHistory(repoPath, silent)
+        } else {
+          historyDirtyRef.current = true
+        }
+      }
+      if (opts.insights === 'if-visible') {
+        if (activeViewRef.current === 'insights' && !showOverviewRef.current) {
+          insightsDirtyRef.current = false
+          void loadRepoInsights(repoPath, opts.forceInsights ?? false)
+        } else {
+          insightsDirtyRef.current = true
+        }
+      } else if (opts.insights === 'dirty-only') {
+        insightsDirtyRef.current = true
+      }
+      if (opts.overviewInsights) {
+        if (showOverviewRef.current && overviewSubviewRef.current === 'insights') {
+          overviewInsightsDirtyRef.current = false
+          void loadOverviewInsights(opts.forceOverviewInsights ?? false)
+        } else {
+          overviewInsightsDirtyRef.current = true
+        }
+      }
+      if (opts.reflog && reflogOpenRef.current) {
+        setReflogRefreshToken((prev) => prev + 1)
+      }
+      if (opts.compare && compareSessionRef.current) {
+        setCompareRefreshToken((prev) => prev + 1)
+      }
+      if (opts.fileHistory && fileHistoryViewRef.current) {
+        setFileHistoryRefreshToken((prev) => prev + 1)
+      }
+    },
+    [
+      loadActiveRepoGitConfig,
+      loadBranches,
+      loadOverviewInsights,
+      loadRemotes,
+      loadRepoInsights,
+      loadStashes,
+      loadTags,
+      loadWorktrees,
+      refreshDetachedReviewStatus,
+      refreshHistory,
+      refreshRepoStatus,
+    ],
+  )
+
   const loadMoreHistory = useCallback(async () => {
     const targetPath = effectiveRepoPath
     if (!targetPath || !historyHasMore || loadingMoreHistory) return
@@ -2307,12 +2470,7 @@ function MonoGitWorkspace() {
     const reason = getRepoUnavailableReason(activeRepoSummary)
     if (reason) {
       invalidateRepoSnapshot(activeRepo.path)
-      setHistoryReview(null)
-      clearChangesReviewState()
-      setStashReview(null)
-      setFileHistoryView(null)
-      setCompareSession(null)
-      setReflogOpen(false)
+      clearAllDedicatedOverlays()
       insightsReqSeq.current += 1
       insightsDirtyRef.current = false
       setInsightsState({
@@ -2350,7 +2508,7 @@ function MonoGitWorkspace() {
   }, [
     activeRepo,
     activeRepoSummary,
-    clearChangesReviewState,
+    clearAllDedicatedOverlays,
     effectiveRepoPath,
     invalidateRepoSnapshot,
   ])
@@ -2365,19 +2523,14 @@ function MonoGitWorkspace() {
     }
 
     if (isTauriRuntime()) {
-      let unlisten: (() => void) | null = null
-      let cancelled = false
-
       void repoWatchStart(effectiveRepoPath).catch(() => {
         // 监听失败不阻塞手动刷新
       })
 
-      void onRepoChanged((payload) => {
-        if (cancelled) return
+      const unlistenRepoChanged = mountTauriListener(onRepoChanged, (payload) => {
         if (payload.path !== effectiveRepoPath) return
         const plan = resolveRepoRefreshPlan(payload)
         if (plan.status) {
-          void refreshRepoStatus(effectiveRepoPath, undefined, true)
           const detachedReview = changesReviewRef.current
           if (
             detachedReview &&
@@ -2389,78 +2542,25 @@ function MonoGitWorkspace() {
             void refreshDetachedReviewStatus(detachedReview.repoPath, true)
           }
         }
-        if (plan.branches) {
-          void loadBranches(effectiveRepoPath, true)
-        }
-        if (plan.tags) {
-          void loadTags(effectiveRepoPath, true)
-        }
-        if (plan.remotes) {
-          void loadRemotes(effectiveRepoPath, true)
-        }
-        if (plan.stashes) {
-          void loadStashes(effectiveRepoPath, true)
-        }
-        if (
-          plan.worktrees ||
-          (plan.worktreesIfVisible && activeViewRef.current === 'worktrees')
-        ) {
-          worktreesDirtyRef.current = false
-          void loadWorktrees(effectiveRepoPath, true)
-        } else if (plan.worktreesIfVisible) {
-          worktreesDirtyRef.current = true
-        }
-        if (plan.gitConfig) {
-          void loadActiveRepoGitConfig(effectiveRepoPath)
-        }
-        if (plan.history) {
-          if (activeViewRef.current === 'history') {
-            historyDirtyRef.current = false
-            void refreshHistory(effectiveRepoPath, true)
-          } else {
-            historyDirtyRef.current = true
-          }
-        }
-        if (plan.history || plan.status) {
-          if (
-            plan.history &&
-            activeViewRef.current === 'insights' &&
-            !showOverviewRef.current
-          ) {
-            insightsDirtyRef.current = false
-            void loadRepoInsights(effectiveRepoPath, false)
-          } else {
-            insightsDirtyRef.current = true
-          }
-          if (plan.history) {
-            if (showOverviewRef.current && overviewSubviewRef.current === 'insights') {
-              overviewInsightsDirtyRef.current = false
-              void loadOverviewInsights(false)
-            } else {
-              overviewInsightsDirtyRef.current = true
-            }
-          }
-        }
-        if (plan.reflog && reflogOpenRef.current) {
-          setReflogRefreshToken((prev) => prev + 1)
-        }
-        if (plan.compare && compareSessionRef.current) {
-          setCompareRefreshToken((prev) => prev + 1)
-        }
-        if ((plan.fileHistory || plan.fileBlame) && fileHistoryViewRef.current) {
-          setFileHistoryRefreshToken((prev) => prev + 1)
-        }
-      }).then((fn) => {
-        if (cancelled) {
-          fn()
-        } else {
-          unlisten = fn
-        }
+        syncDomainRefreshes(effectiveRepoPath, {
+          status: plan.status ? 'silent' : undefined,
+          branches: plan.branches,
+          tags: plan.tags,
+          remotes: plan.remotes,
+          stashes: plan.stashes,
+          worktrees: plan.worktrees ? true : plan.worktreesIfVisible ? 'if-visible' : undefined,
+          gitConfig: plan.gitConfig,
+          history: plan.history,
+          insights: plan.history ? 'if-visible' : plan.status ? 'dirty-only' : undefined,
+          overviewInsights: plan.history,
+          reflog: plan.reflog,
+          compare: plan.compare,
+          fileHistory: plan.fileHistory || plan.fileBlame,
+        })
       })
 
       return () => {
-        cancelled = true
-        unlisten?.()
+        unlistenRepoChanged()
         void repoWatchStop()
       }
     }
@@ -2472,22 +2572,14 @@ function MonoGitWorkspace() {
       }
       timer = window.setTimeout(() => {
         timer = null
-        void refreshRepoStatus(effectiveRepoPath, undefined, true)
-        void loadBranches(effectiveRepoPath, true)
-        void loadTags(effectiveRepoPath, true)
-        void loadRemotes(effectiveRepoPath, true)
-        if (activeViewRef.current === 'history') {
-          historyDirtyRef.current = false
-          void refreshHistory(effectiveRepoPath, true)
-        } else {
-          historyDirtyRef.current = true
-        }
-        if (activeViewRef.current === 'insights' && !showOverviewRef.current) {
-          insightsDirtyRef.current = false
-          void loadRepoInsights(effectiveRepoPath, false)
-        } else {
-          insightsDirtyRef.current = true
-        }
+        syncDomainRefreshes(effectiveRepoPath, {
+          status: 'silent',
+          branches: true,
+          tags: true,
+          remotes: true,
+          history: true,
+          insights: 'if-visible',
+        })
       }, 180)
     }
     window.addEventListener('focus', handleFocus)
@@ -2500,17 +2592,8 @@ function MonoGitWorkspace() {
   }, [
     effectiveRepoPath,
     isActiveRepoUnavailable,
-    loadActiveRepoGitConfig,
-    loadBranches,
-    loadOverviewInsights,
-    loadRemotes,
-    loadRepoInsights,
-    loadStashes,
-    loadTags,
-    loadWorktrees,
     refreshDetachedReviewStatus,
-    refreshHistory,
-    refreshRepoStatus,
+    syncDomainRefreshes,
   ])
 
   // 切回历史或工作树视图时立即补刷切页期间累积的变更，避免展示过期快照
@@ -2619,11 +2702,8 @@ function MonoGitWorkspace() {
 
   useEffect(() => {
     if (!isTauriRuntime()) return
-    let unlisten: (() => void) | null = null
-    let cancelled = false
-
-    void onAutoFetchUpdated(({ changedPaths }) => {
-      if (cancelled || changedPaths.length === 0) return
+    return mountTauriListener(onAutoFetchUpdated, ({ changedPaths }) => {
+      if (changedPaths.length === 0) return
       void refreshSummaries(changedPaths)
       const currentPath = effectiveRepoPathRef.current
       const basePath = activeRepoBasePathRef.current
@@ -2632,57 +2712,20 @@ function MonoGitWorkspace() {
         (changedPaths.includes(currentPath) ||
           (basePath !== null && changedPaths.includes(basePath)))
       ) {
-        void refreshRepoStatus(currentPath, undefined, true)
-        void loadBranches(currentPath, true)
-        void loadTags(currentPath, true)
-        void loadRemotes(currentPath, true)
-        if (activeViewRef.current === 'history') {
-          historyDirtyRef.current = false
-          void refreshHistory(currentPath, true)
-        } else {
-          historyDirtyRef.current = true
-        }
-        if (activeViewRef.current === 'insights' && !showOverviewRef.current) {
-          insightsDirtyRef.current = false
-          void loadRepoInsights(currentPath, false)
-        } else {
-          insightsDirtyRef.current = true
-        }
-        if (showOverviewRef.current && overviewSubviewRef.current === 'insights') {
-          overviewInsightsDirtyRef.current = false
-          void loadOverviewInsights(false)
-        } else {
-          overviewInsightsDirtyRef.current = true
-        }
-        if (reflogOpenRef.current) {
-          setReflogRefreshToken((prev) => prev + 1)
-        }
-        if (compareSessionRef.current) {
-          setCompareRefreshToken((prev) => prev + 1)
-        }
-      }
-    }).then((fn) => {
-      if (cancelled) {
-        fn()
-      } else {
-        unlisten = fn
+        syncDomainRefreshes(currentPath, {
+          status: 'silent',
+          branches: true,
+          tags: true,
+          remotes: true,
+          history: true,
+          insights: 'if-visible',
+          overviewInsights: true,
+          reflog: true,
+          compare: true,
+        })
       }
     })
-
-    return () => {
-      cancelled = true
-      unlisten?.()
-    }
-  }, [
-    loadBranches,
-    loadOverviewInsights,
-    loadRemotes,
-    loadRepoInsights,
-    loadTags,
-    refreshHistory,
-    refreshRepoStatus,
-    refreshSummaries,
-  ])
+  }, [refreshSummaries, syncDomainRefreshes])
 
   const handleSelectFile = useCallback(
     (file: StatusFile) => {
@@ -2717,7 +2760,6 @@ function MonoGitWorkspace() {
         fileKey: targetFile ? changeFileKey(targetFile) : null,
         seedDiff,
       }
-      changesReviewOpenRef.current = true
       changesReviewRef.current = nextReview
       setChangesReview(nextReview)
     },
@@ -2746,7 +2788,6 @@ function MonoGitWorkspace() {
         fileKey: null,
         seedDiff: null,
       }
-      changesReviewOpenRef.current = true
       changesReviewRef.current = nextReview
       setChangesReview(nextReview)
       if (wt.path === effectiveRepoPath) {
@@ -6249,28 +6290,13 @@ function MonoGitWorkspace() {
         ...DEFAULT_HISTORY_SEARCH_FILTERS,
         dateYmd,
       }
-      setReflogOpen(false)
-      setHistoryReview(null)
-      clearChangesReviewState()
-      setStashReview(null)
-      setFileHistoryView(null)
-      setCompareSession(null)
       setHistorySearchFilters(nextFilters)
       historySearchFiltersRef.current = nextFilters
-      setActiveView('history')
-      if (showOverview && activeRepoId) {
-        setTabs((prev) => openRepoTab(prev, activeRepoId))
-      }
+      navigateToWorkspaceView('history')
       historyDirtyRef.current = false
       void refreshHistory(effectiveRepoPath, false, undefined, undefined, nextFilters)
     },
-    [
-      activeRepoId,
-      clearChangesReviewState,
-      effectiveRepoPath,
-      refreshHistory,
-      showOverview,
-    ],
+    [effectiveRepoPath, navigateToWorkspaceView, refreshHistory],
   )
 
   const [pendingRemoveRemote, setPendingRemoveRemote] = useState<RemoteInfo | null>(null)
@@ -6433,30 +6459,21 @@ function MonoGitWorkspace() {
     await refreshSummaries(allPaths, { isFull: true })
     const currentPath = effectiveRepoPathRef.current
     if (currentPath) {
-      void refreshRepoStatus(currentPath, undefined, true)
-      void loadBranches(currentPath, true)
-      void loadTags(currentPath, true)
-      void loadRemotes(currentPath, true)
-      if (activeViewRef.current === 'history') {
-        historyDirtyRef.current = false
-        void refreshHistory(currentPath, true)
-      } else {
-        historyDirtyRef.current = true
-      }
-      if (compareSessionRef.current) {
-        setCompareRefreshToken((prev) => prev + 1)
-      }
+      syncDomainRefreshes(currentPath, {
+        status: 'silent',
+        branches: true,
+        tags: true,
+        remotes: true,
+        history: true,
+        compare: true,
+      })
     }
   }, [
     fetchingAll,
     liveSummaries,
-    loadBranches,
-    loadRemotes,
-    loadTags,
-    refreshHistory,
-    refreshRepoStatus,
     refreshSummaries,
     repos,
+    syncDomainRefreshes,
     t,
     toast,
   ])
@@ -7130,29 +7147,14 @@ function MonoGitWorkspace() {
 
   // 全局快捷键与托盘/菜单「设置」入口事件
   useEffect(() => {
-    let active = true
-    let unlisten: (() => void) | null = null
-    void onOpenSettings(() => {
-      if (!active) return
+    return mountTauriListener<void>(onOpenSettings, () => {
       setPaletteState((prev) => ({ ...prev, open: false }))
       setSettingsOpen(true)
-    }).then((fn) => {
-      if (active) {
-        unlisten = fn
-      } else {
-        fn()
-      }
     })
-    return () => {
-      active = false
-      unlisten?.()
-    }
   }, [])
 
   // 托盘退居后台、关闭窗口或退出前同步刷盘提交草稿，并无感释放空闲缓存
   useEffect(() => {
-    let active = true
-    let unlisten: (() => void) | null = null
     const purgeIdleCaches = () => {
       purgeIdleImageCaches()
       clearHighlightCache()
@@ -7160,19 +7162,12 @@ function MonoGitWorkspace() {
         purgeIdleWorkspaceSnapshots(prev, effectiveRepoPathRef.current),
       )
     }
-    if (isTauriRuntime()) {
-      void onFlushDrafts(() => {
-        if (!active) return
-        flushDraftsNow()
-        purgeIdleCaches()
-      }).then((fn) => {
-        if (active) {
-          unlisten = fn
-        } else {
-          fn()
-        }
-      })
-    }
+    const unlistenFlushDrafts = isTauriRuntime()
+      ? mountTauriListener<void>(onFlushDrafts, () => {
+          flushDraftsNow()
+          purgeIdleCaches()
+        })
+      : null
     const handlePageHide = () => flushDraftsNow()
     const handleVisibilityChange = () => {
       if (document.hidden) {
@@ -7182,8 +7177,7 @@ function MonoGitWorkspace() {
     window.addEventListener('pagehide', handlePageHide)
     document.addEventListener('visibilitychange', handleVisibilityChange)
     return () => {
-      active = false
-      unlisten?.()
+      unlistenFlushDrafts?.()
       window.removeEventListener('pagehide', handlePageHide)
       document.removeEventListener('visibilitychange', handleVisibilityChange)
       flushDraftsNow()
@@ -7193,12 +7187,7 @@ function MonoGitWorkspace() {
   // 全局 Webview 拖放监听 + 终端 CLI 单实例二次唤醒路径事件
   useEffect(() => {
     if (!isTauriRuntime()) return
-    let active = true
-    let unlistenDrop: (() => void) | null = null
-    let unlistenCli: (() => void) | null = null
-
-    void onWebviewDragDrop((event) => {
-      if (!active) return
+    const unlistenDrop = mountTauriListener(onWebviewDragDrop, (event) => {
       if (event.type === 'enter' || event.type === 'over') {
         setDragDropOverlayVisible(true)
         setDropHoverGroupId(
@@ -7221,29 +7210,15 @@ function MonoGitWorkspace() {
         setDropHoverGroupId(null)
         void handleIncomingRepoPathsRef.current(event.paths, hoveredGroupId)
       }
-    }).then((fn) => {
-      if (active) {
-        unlistenDrop = fn
-      } else {
-        fn()
-      }
     })
 
-    void onCliOpenPaths((paths) => {
-      if (!active) return
+    const unlistenCli = mountTauriListener(onCliOpenPaths, (paths) => {
       void handleIncomingRepoPathsRef.current(paths, null)
-    }).then((fn) => {
-      if (active) {
-        unlistenCli = fn
-      } else {
-        fn()
-      }
     })
 
     return () => {
-      active = false
-      unlistenDrop?.()
-      unlistenCli?.()
+      unlistenDrop()
+      unlistenCli()
     }
   }, [])
 
@@ -7506,21 +7481,31 @@ function MonoGitWorkspace() {
     [stopDeviceApp, t, toast],
   )
 
-  const handleShutdownEmulatorForSession = useCallback(
-    async (session: RunSessionSnapshot) => {
-      const targetId = session.runtimeDeviceId ?? session.deviceId ?? ''
-      setShuttingDownEmulatorRunId(session.runId)
+  const shutdownEmulatorTarget = useCallback(
+    async (
+      target: {
+        projectKind: ProjectKind
+        deviceId: string
+        emulatorName: string | null | undefined
+        worktreePath: string
+        mainRepoPath: string
+        displayName: string
+      },
+      pendingId: string,
+      setPendingId: (updater: (cur: string | null) => string | null) => void,
+    ) => {
+      setPendingId(() => pendingId)
       try {
         await shutdownRunEmulator({
-          projectKind: session.projectKind,
-          deviceId: targetId,
-          emulatorName: session.emulatorName,
-          worktreePath: session.worktreePath,
-          mainRepoPath: session.mainRepoPath,
+          projectKind: target.projectKind,
+          deviceId: target.deviceId,
+          emulatorName: target.emulatorName,
+          worktreePath: target.worktreePath,
+          mainRepoPath: target.mainRepoPath,
         })
         toast({
           title: t('runner.toast.emulatorShutdown', {
-            name: session.emulatorName ?? session.deviceLabel ?? targetId,
+            name: target.displayName,
           }),
           variant: 'neutral',
           duration: 2000,
@@ -7532,42 +7517,48 @@ function MonoGitWorkspace() {
           variant: 'danger',
         })
       } finally {
-        setShuttingDownEmulatorRunId((cur) => (cur === session.runId ? null : cur))
+        setPendingId((cur) => (cur === pendingId ? null : cur))
       }
     },
     [shutdownRunEmulator, t, toast],
   )
 
+  const handleShutdownEmulatorForSession = useCallback(
+    (session: RunSessionSnapshot) => {
+      const targetId = session.runtimeDeviceId ?? session.deviceId ?? ''
+      return shutdownEmulatorTarget(
+        {
+          projectKind: session.projectKind,
+          deviceId: targetId,
+          emulatorName: session.emulatorName,
+          worktreePath: session.worktreePath,
+          mainRepoPath: session.mainRepoPath,
+          displayName: session.emulatorName ?? session.deviceLabel ?? targetId,
+        },
+        session.runId,
+        setShuttingDownEmulatorRunId,
+      )
+    },
+    [shutdownEmulatorTarget],
+  )
+
   const handleShutdownEmulatorForDevice = useCallback(
     async (kind: ProjectKind, device: RunDevice) => {
       if (!effectiveRepoPath || !mainWorktreePath) return
-      setShuttingDownDeviceId(device.id)
-      try {
-        await shutdownRunEmulator({
+      await shutdownEmulatorTarget(
+        {
           projectKind: kind,
           deviceId: device.id,
           emulatorName: device.emulatorName,
           worktreePath: effectiveRepoPath,
           mainRepoPath: mainWorktreePath,
-        })
-        toast({
-          title: t('runner.toast.emulatorShutdown', {
-            name: device.displayName,
-          }),
-          variant: 'neutral',
-          duration: 2000,
-        })
-      } catch (err) {
-        toast({
-          title: t('runner.toast.emulatorShutdownFailed'),
-          description: formatInvokeError(err),
-          variant: 'danger',
-        })
-      } finally {
-        setShuttingDownDeviceId((cur) => (cur === device.id ? null : cur))
-      }
+          displayName: device.displayName,
+        },
+        device.id,
+        setShuttingDownDeviceId,
+      )
     },
-    [effectiveRepoPath, mainWorktreePath, shutdownRunEmulator, t, toast],
+    [effectiveRepoPath, mainWorktreePath, shutdownEmulatorTarget],
   )
 
   const handleSyncRunFilesNow = useCallback(
@@ -7609,64 +7600,32 @@ function MonoGitWorkspace() {
       void handleRetryMissingRepo(activeRepo, { source: 'workspace' })
       return
     }
-    void loadBranches(effectiveRepoPath)
-    void loadTags(effectiveRepoPath)
-    void loadRemotes(effectiveRepoPath)
-    void loadStashes(effectiveRepoPath)
-    worktreesDirtyRef.current = false
-    void loadWorktrees(effectiveRepoPath)
-    void loadActiveRepoGitConfig(effectiveRepoPath)
-    if (changesReviewRef.current) {
-      if (changesReviewRef.current.repoPath === effectiveRepoPath) {
-        void refreshRepoStatus(effectiveRepoPath)
-      } else {
-        void refreshDetachedReviewStatus(changesReviewRef.current.repoPath)
-      }
-    } else if (activeViewRef.current === 'changes') {
-      void refreshRepoStatus(effectiveRepoPath)
-    } else {
-      void refreshRepoStatus(effectiveRepoPath, undefined, true)
-    }
-    if (activeViewRef.current === 'history') {
-      historyDirtyRef.current = false
-      void refreshHistory(effectiveRepoPath)
-    } else {
-      historyDirtyRef.current = true
-    }
-    if (activeViewRef.current === 'insights') {
-      insightsDirtyRef.current = false
-      void loadRepoInsights(effectiveRepoPath, true)
-    } else {
-      insightsDirtyRef.current = true
-    }
-    if (reflogOpenRef.current) {
-      setReflogRefreshToken((prev) => prev + 1)
-    }
-    if (compareSessionRef.current) {
-      setCompareRefreshToken((prev) => prev + 1)
-    }
-    if (fileHistoryViewRef.current) {
-      setFileHistoryRefreshToken((prev) => prev + 1)
-    }
+    syncDomainRefreshes(effectiveRepoPath, {
+      silent: false,
+      status: 'manual',
+      branches: true,
+      tags: true,
+      remotes: true,
+      stashes: true,
+      worktrees: true,
+      gitConfig: true,
+      history: true,
+      insights: 'if-visible',
+      forceInsights: true,
+      reflog: true,
+      compare: true,
+      fileHistory: true,
+    })
   }, [
     activeRepo,
     allRepoPaths,
     effectiveRepoPath,
     handleRetryMissingRepo,
     isActiveRepoUnavailable,
-    loadActiveRepoGitConfig,
-    loadBranches,
     loadOverviewInsights,
-    loadRemotes,
-    loadRepoInsights,
-    loadStashes,
-    loadTags,
-    loadWorktrees,
-    refreshDetachedReviewStatus,
-    refreshHistory,
-    refreshRepoStatus,
     refreshSummaries,
     showOverview,
+    syncDomainRefreshes,
   ])
 
   useEffect(() => {
@@ -7723,16 +7682,7 @@ function MonoGitWorkspace() {
 
       const selectView = (view: WorkspaceViewId) => {
         event.preventDefault()
-        setReflogOpen(false)
-        setHistoryReview(null)
-        clearChangesReviewState()
-        setStashReview(null)
-        setFileHistoryView(null)
-        setCompareSession(null)
-        setActiveView(view)
-        if (showOverview && activeRepoId) {
-          setTabs((prev) => openRepoTab(prev, activeRepoId))
-        }
+        navigateToWorkspaceView(view)
       }
 
       if (shortcuts.matches('viewChanges', event)) {
@@ -7747,12 +7697,7 @@ function MonoGitWorkspace() {
         shortcuts.matches('toggleSidebar', event) &&
         !showOverview &&
         !paletteOpen &&
-        !reflogOpen &&
-        !stashReview &&
-        !changesReview &&
-        !historyReview &&
-        !fileHistoryView &&
-        !compareSession
+        !hasDedicatedOverlay
       ) {
         event.preventDefault()
         handleToggleSidebarCollapsed()
@@ -7761,12 +7706,7 @@ function MonoGitWorkspace() {
         !showOverview &&
         !paletteOpen &&
         effectiveRepoPath &&
-        !reflogOpen &&
-        !stashReview &&
-        !changesReview &&
-        !historyReview &&
-        !fileHistoryView &&
-        !compareSession
+        !hasDedicatedOverlay
       ) {
         event.preventDefault()
         if (activeRepoChangeCount > 0) {
@@ -7814,26 +7754,20 @@ function MonoGitWorkspace() {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [
     activeRepoChangeCount,
-    activeRepoId,
     allRepoPaths,
-    changesReview,
-    clearChangesReviewState,
-    compareSession,
     effectiveRepoPath,
-    fileHistoryView,
     handleInspectStash,
     handleNewTab,
     handleOpenCloneDialog,
     handleOpenRepo,
     handleToggleSidebarCollapsed,
     handleTopBarPrimaryRun,
-    historyReview,
+    hasDedicatedOverlay,
     isActiveRepoUnavailable,
-    reflogOpen,
+    navigateToWorkspaceView,
     refreshSummaries,
     shortcuts,
     showOverview,
-    stashReview,
     stashes,
     paletteOpen,
     paletteState.mode,
@@ -8444,17 +8378,9 @@ function MonoGitWorkspace() {
 
   const handleOpenReflog = useCallback(() => {
     if (!effectiveRepoPath) return
-    setFileHistoryView(null)
-    setStashReview(null)
-    clearChangesReviewState()
-    setCompareSession(null)
-    setHistoryReview(null)
-    setActiveView('history')
+    navigateToWorkspaceView('history')
     setReflogOpen(true)
-    if (showOverview && activeRepoId) {
-      setTabs((prev) => openRepoTab(prev, activeRepoId))
-    }
-  }, [activeRepoId, clearChangesReviewState, effectiveRepoPath, showOverview])
+  }, [effectiveRepoPath, navigateToWorkspaceView])
 
   const handleInspectCommitFromReflog = useCallback(
     async (commit: CommitSummary, fileIndex: number) => {
@@ -8517,19 +8443,6 @@ function MonoGitWorkspace() {
   )
 
   const commandPaletteActions = useMemo<CommandPaletteAction[]>(() => {
-    const switchRepoView = (view: WorkspaceViewId) => {
-      setReflogOpen(false)
-      setHistoryReview(null)
-      clearChangesReviewState()
-      setStashReview(null)
-      setFileHistoryView(null)
-      setCompareSession(null)
-      setActiveView(view)
-      if (showOverview && activeRepoId) {
-        setTabs((prev) => openRepoTab(prev, activeRepoId))
-      }
-    }
-
     const repoReady = Boolean(effectiveRepoPath) && !isActiveRepoUnavailable
 
     const canUndoHead =
@@ -8546,7 +8459,7 @@ function MonoGitWorkspace() {
         keywords: ['changes', 'workspace', 'diff', '变更'],
         shortcut: shortcuts.format('viewChanges') ?? undefined,
         disabled: !repoReady,
-        onExecute: () => switchRepoView('changes'),
+        onExecute: () => navigateToWorkspaceView('changes'),
       },
       {
         id: 'view-history',
@@ -8554,7 +8467,7 @@ function MonoGitWorkspace() {
         keywords: ['history', 'commits', 'log', '历史'],
         shortcut: shortcuts.format('viewHistory') ?? undefined,
         disabled: !repoReady,
-        onExecute: () => switchRepoView('history'),
+        onExecute: () => navigateToWorkspaceView('history'),
       },
       {
         id: 'view-worktrees',
@@ -8562,7 +8475,7 @@ function MonoGitWorkspace() {
         keywords: ['worktree', 'worktrees', 'agent', '工作树'],
         shortcut: shortcuts.format('viewWorktrees') ?? undefined,
         disabled: !repoReady,
-        onExecute: () => switchRepoView('worktrees'),
+        onExecute: () => navigateToWorkspaceView('worktrees'),
       },
       {
         id: 'view-insights',
@@ -8570,7 +8483,7 @@ function MonoGitWorkspace() {
         keywords: ['insights', 'stats', 'statistics', 'sloc', 'heatmap', '统计', '热力图', '代码量'],
         shortcut: shortcuts.format('viewInsights') ?? undefined,
         disabled: !repoReady,
-        onExecute: () => switchRepoView('insights'),
+        onExecute: () => navigateToWorkspaceView('insights'),
       },
       {
         id: 'open-overview',
@@ -8821,12 +8734,10 @@ function MonoGitWorkspace() {
   }, [
     activeRepo,
     activeRepoChangeCount,
-    activeRepoId,
     activeRunInspection?.nativeIde?.available,
     activeWorktreeRunSession,
     allRepoPaths,
     branches,
-    clearChangesReviewState,
     commandPaletteRebaseCandidate,
     effectiveRepoPath,
     handleCopyAllDiff,
@@ -8848,6 +8759,7 @@ function MonoGitWorkspace() {
     hasInProgressOp,
     isActiveRepoUnavailable,
     mutating,
+    navigateToWorkspaceView,
     openMergeDialog,
     openRunLogsDrawer,
     setThemeMode,
@@ -8880,10 +8792,6 @@ function MonoGitWorkspace() {
             appUpdater.showPill && appUpdater.checkResult
               ? {
                   version: appUpdater.checkResult.latestVersion,
-                  phase:
-                    appUpdater.phase === 'downloading' || appUpdater.phase === 'ready'
-                      ? appUpdater.phase
-                      : 'available',
                   onClick: () => appUpdater.setDialogOpen(true),
                 }
               : null,
@@ -9332,28 +9240,18 @@ function MonoGitWorkspace() {
           changesShortcutsEnabled={
             !showOverview &&
             !paletteOpen &&
-            !reflogOpen &&
-            changesReview === null &&
-            stashReview === null &&
-            fileHistoryView === null &&
-            compareSession === null &&
+            !hasDedicatedOverlay &&
             activeView === 'changes'
           }
           historyShortcutsEnabled={
             !showOverview &&
             !paletteOpen &&
-            !reflogOpen &&
-            historyReview === null &&
-            fileHistoryView === null &&
-            compareSession === null &&
+            !hasDedicatedOverlay &&
             activeView === 'history'
           }
           historyVisible={
             !showOverview &&
-            !reflogOpen &&
-            historyReview === null &&
-            fileHistoryView === null &&
-            compareSession === null &&
+            !hasDedicatedOverlay &&
             activeView === 'history'
           }
           onOpenRepo={() => void handleOpenRepo()}

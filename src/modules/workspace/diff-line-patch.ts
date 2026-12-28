@@ -35,7 +35,7 @@ const EMPTY_INDEX_SET: ReadonlySet<number> = new Set<number>()
 const DEFAULT_NO_NEWLINE_TEXT = '\\ No newline at end of file'
 
 /** 仅新增（+）与删除（-）行支持行级勾选 */
-export function isSelectableDiffLine(line: Pick<DiffLine, 'kind'>): boolean {
+function isSelectableDiffLine(line: Pick<DiffLine, 'kind'>): boolean {
   return line.kind === 'add' || line.kind === 'delete'
 }
 

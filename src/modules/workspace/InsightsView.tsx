@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Check,
   Code2,
@@ -56,6 +56,110 @@ import {
 import { buildAiSlimmingReport } from './insights-report'
 
 type RadarTabId = 'oversized' | 'churn' | 'stale'
+
+interface RadarTableColumn<T> {
+  key: string
+  header: string
+  headerClassName?: string
+  cellClassName?: string
+  render: (row: T) => ReactNode
+}
+
+interface RadarTableProps<T extends { path: string }> {
+  rows: readonly T[]
+  emptyText: string
+  pathHeader: string
+  languageHeader: string
+  actionsHeader: string
+  getLanguage: (row: T) => { name: string; color: string }
+  renderPathExtra?: (row: T) => ReactNode
+  columns: readonly RadarTableColumn<T>[]
+  renderActions: (path: string) => ReactNode
+}
+
+function RadarTable<T extends { path: string }>({
+  rows,
+  emptyText,
+  pathHeader,
+  languageHeader,
+  actionsHeader,
+  getLanguage,
+  renderPathExtra,
+  columns,
+  renderActions,
+}: RadarTableProps<T>) {
+  if (rows.length === 0) {
+    return (
+      <p className="type-compact py-2 text-[var(--text-tertiary)]">
+        {emptyText}
+      </p>
+    )
+  }
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[660px] border-collapse text-left">
+        <thead>
+          <tr className="type-meta border-b border-[var(--border-subtle)] font-medium text-[var(--text-tertiary)]">
+            <th className="py-2 pr-3">{pathHeader}</th>
+            <th className="px-3 py-2">{languageHeader}</th>
+            {columns.map((col) => (
+              <th key={col.key} className={col.headerClassName}>
+                {col.header}
+              </th>
+            ))}
+            <th className="py-2 pl-3 text-right">{actionsHeader}</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-[var(--border-subtle)]">
+          {rows.map((row) => {
+            const lang = getLanguage(row)
+            const pathExtra = renderPathExtra?.(row)
+            return (
+              <tr
+                key={row.path}
+                className="transition-[background-color] duration-150 hover:bg-[var(--surface-hover)] motion-reduce:transition-none"
+              >
+                <td className="py-2.5 pr-3">
+                  {pathExtra ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="type-meta-mono [overflow-wrap:anywhere] text-[var(--text-primary)]">
+                        {row.path}
+                      </span>
+                      {pathExtra}
+                    </div>
+                  ) : (
+                    <span className="type-meta-mono [overflow-wrap:anywhere] text-[var(--text-primary)]">
+                      {row.path}
+                    </span>
+                  )}
+                </td>
+                <td className="type-meta px-3 py-2.5 text-[var(--text-secondary)]">
+                  <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                    <span
+                      aria-hidden="true"
+                      className="h-2 w-2 shrink-0 rounded-[var(--radius-pill)]"
+                      style={{ backgroundColor: lang.color }}
+                    />
+                    <span>{lang.name}</span>
+                  </span>
+                </td>
+                {columns.map((col) => (
+                  <td key={col.key} className={col.cellClassName}>
+                    {col.render(row)}
+                  </td>
+                ))}
+                <td className="py-2.5 pl-3 text-right">
+                  {renderActions(row.path)}
+                </td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
+}
 
 export interface InsightsViewProps {
   repoPath: string
@@ -953,100 +1057,73 @@ export function InsightsView({
                   </div>
 
                   {radarTab === 'oversized' ? (
-                    oversizedRows.length === 0 ? (
-                      <p className="type-compact py-2 text-[var(--text-tertiary)]">
-                        {t('insights.files.empty')}
-                      </p>
-                    ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full min-w-[660px] border-collapse text-left">
-                          <thead>
-                            <tr className="type-meta border-b border-[var(--border-subtle)] font-medium text-[var(--text-tertiary)]">
-                              <th className="py-2 pr-3">
-                                {t('insights.files.colPath')}
-                              </th>
-                              <th className="px-3 py-2">
-                                {t('insights.files.colLanguage')}
-                              </th>
-                              <th className="px-3 py-2 text-right">
-                                {t('insights.files.colLines')}
-                              </th>
-                              <th className="w-[160px] px-3 py-2">
-                                {t('insights.files.colShare')}
-                              </th>
-                              <th className="py-2 pl-3 text-right">
-                                {t('insights.files.colActions')}
-                              </th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[var(--border-subtle)]">
-                            {oversizedRows.map((file) => {
-                              const barWidth = Math.max(
-                                3,
-                                Math.round((file.sharePct / maxOversizedShare) * 100),
-                              )
-                              return (
-                                <tr
-                                  key={file.path}
-                                  className="transition-[background-color] duration-150 hover:bg-[var(--surface-hover)] motion-reduce:transition-none"
-                                >
-                                  <td className="py-2.5 pr-3">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <span className="type-meta-mono [overflow-wrap:anywhere] text-[var(--text-primary)]">
-                                        {file.path}
-                                      </span>
-                                      {file.isLargeWarning && (
-                                        <CapsuleBadge variant="warning">
-                                          {t('insights.files.largeBadge')}
-                                        </CapsuleBadge>
-                                      )}
-                                    </div>
-                                  </td>
-                                  <td className="type-meta px-3 py-2.5 text-[var(--text-secondary)]">
-                                    <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                                      <span
-                                        aria-hidden="true"
-                                        className="h-2 w-2 shrink-0 rounded-[var(--radius-pill)]"
-                                        style={{ backgroundColor: file.colorVar }}
-                                      />
-                                      <span>{file.languageName}</span>
-                                    </span>
-                                  </td>
-                                  <td className="type-meta-mono px-3 py-2.5 text-right whitespace-nowrap">
-                                    <span className="font-medium text-[var(--text-primary)]">
-                                      {formatInsightsNumber(file.totalLines)}
-                                    </span>
-                                    <span className="text-[var(--text-tertiary)]">
-                                      {' '}
-                                      / {formatInsightsNumber(file.sloc)}
-                                    </span>
-                                  </td>
-                                  <td className="px-3 py-2.5">
-                                    <div className="flex items-center gap-2">
-                                      <div className="h-1.5 flex-1 overflow-hidden rounded-[var(--radius-pill)] bg-[var(--surface-raised)]">
-                                        <div
-                                          className="h-full rounded-[var(--radius-pill)]"
-                                          style={{
-                                            width: `${barWidth}%`,
-                                            backgroundColor: file.colorVar,
-                                          }}
-                                        />
-                                      </div>
-                                      <span className="type-meta-mono w-11 shrink-0 text-right text-[var(--text-tertiary)]">
-                                        {file.sharePct.toFixed(1)}%
-                                      </span>
-                                    </div>
-                                  </td>
-                                  <td className="py-2.5 pl-3 text-right">
-                                    {renderFileActions(file.path)}
-                                  </td>
-                                </tr>
-                              )
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    )
+                    <RadarTable
+                      rows={oversizedRows}
+                      emptyText={t('insights.files.empty')}
+                      pathHeader={t('insights.files.colPath')}
+                      languageHeader={t('insights.files.colLanguage')}
+                      actionsHeader={t('insights.files.colActions')}
+                      getLanguage={(file) => ({
+                        name: file.languageName,
+                        color: file.colorVar,
+                      })}
+                      renderPathExtra={(file) =>
+                        file.isLargeWarning ? (
+                          <CapsuleBadge variant="warning">
+                            {t('insights.files.largeBadge')}
+                          </CapsuleBadge>
+                        ) : null
+                      }
+                      renderActions={renderFileActions}
+                      columns={[
+                        {
+                          key: 'lines',
+                          header: t('insights.files.colLines'),
+                          headerClassName: 'px-3 py-2 text-right',
+                          cellClassName:
+                            'type-meta-mono px-3 py-2.5 text-right whitespace-nowrap',
+                          render: (file) => (
+                            <>
+                              <span className="font-medium text-[var(--text-primary)]">
+                                {formatInsightsNumber(file.totalLines)}
+                              </span>
+                              <span className="text-[var(--text-tertiary)]">
+                                {' '}
+                                / {formatInsightsNumber(file.sloc)}
+                              </span>
+                            </>
+                          ),
+                        },
+                        {
+                          key: 'share',
+                          header: t('insights.files.colShare'),
+                          headerClassName: 'w-[160px] px-3 py-2',
+                          cellClassName: 'px-3 py-2.5',
+                          render: (file) => {
+                            const barWidth = Math.max(
+                              3,
+                              Math.round((file.sharePct / maxOversizedShare) * 100),
+                            )
+                            return (
+                              <div className="flex items-center gap-2">
+                                <div className="h-1.5 flex-1 overflow-hidden rounded-[var(--radius-pill)] bg-[var(--surface-raised)]">
+                                  <div
+                                    className="h-full rounded-[var(--radius-pill)]"
+                                    style={{
+                                      width: `${barWidth}%`,
+                                      backgroundColor: file.colorVar,
+                                    }}
+                                  />
+                                </div>
+                                <span className="type-meta-mono w-11 shrink-0 text-right text-[var(--text-tertiary)]">
+                                  {file.sharePct.toFixed(1)}%
+                                </span>
+                              </div>
+                            )
+                          },
+                        },
+                      ]}
+                    />
                   ) : loading && !radar ? (
                     <div className="space-y-2.5 py-2">
                       {Array.from({ length: 4 }, (_, idx) => (
@@ -1061,183 +1138,127 @@ export function InsightsView({
                       {t('insights.radar.unavailable')}
                     </p>
                   ) : radarTab === 'churn' ? (
-                    radar.churnFiles.length === 0 ? (
-                      <p className="type-compact py-2 text-[var(--text-tertiary)]">
-                        {t('insights.radar.churnEmpty', {
-                          days: String(radar.churnDays),
-                        })}
-                      </p>
-                    ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full min-w-[660px] border-collapse text-left">
-                          <thead>
-                            <tr className="type-meta border-b border-[var(--border-subtle)] font-medium text-[var(--text-tertiary)]">
-                              <th className="py-2 pr-3">
-                                {t('insights.files.colPath')}
-                              </th>
-                              <th className="px-3 py-2">
-                                {t('insights.files.colLanguage')}
-                              </th>
-                              <th className="px-3 py-2 text-right">
-                                {t('insights.radar.colChurnCount')}
-                              </th>
-                              <th className="px-3 py-2 text-right">
-                                {t('insights.radar.colChurnLines')}
-                              </th>
-                              <th className="px-3 py-2 text-right">
-                                {t('insights.radar.colLastModified')}
-                              </th>
-                              <th className="py-2 pl-3 text-right">
-                                {t('insights.files.colActions')}
-                              </th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[var(--border-subtle)]">
-                            {radar.churnFiles.map((file) => {
-                              const langColor =
-                                languageColorMap[file.languageKey] ??
-                                languageColorVar(99)
-                              const lastModifiedLabel =
-                                file.lastModifiedAt > 0
-                                  ? formatRelativeTime(file.lastModifiedAt, locale)
-                                  : '—'
-                              return (
-                                <tr
-                                  key={file.path}
-                                  className="transition-[background-color] duration-150 hover:bg-[var(--surface-hover)] motion-reduce:transition-none"
-                                >
-                                  <td className="py-2.5 pr-3">
-                                    <span className="type-meta-mono [overflow-wrap:anywhere] text-[var(--text-primary)]">
-                                      {file.path}
-                                    </span>
-                                  </td>
-                                  <td className="type-meta px-3 py-2.5 text-[var(--text-secondary)]">
-                                    <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                                      <span
-                                        aria-hidden="true"
-                                        className="h-2 w-2 shrink-0 rounded-[var(--radius-pill)]"
-                                        style={{ backgroundColor: langColor }}
-                                      />
-                                      <span>{file.languageName}</span>
-                                    </span>
-                                  </td>
-                                  <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                                    <CapsuleBadge variant="warning" mono>
-                                      {t('insights.radar.churnBadge', {
-                                        count: formatInsightsNumber(file.commits),
-                                      })}
-                                    </CapsuleBadge>
-                                  </td>
-                                  <td className="type-meta-mono px-3 py-2.5 text-right whitespace-nowrap">
-                                    <span className="text-[var(--success)]">
-                                      +{formatInsightsNumber(file.additions)}
-                                    </span>{' '}
-                                    /{' '}
-                                    <span className="text-[var(--danger)]">
-                                      −{formatInsightsNumber(file.deletions)}
-                                    </span>
-                                  </td>
-                                  <td className="type-meta px-3 py-2.5 text-right whitespace-nowrap text-[var(--text-tertiary)]">
-                                    {lastModifiedLabel}
-                                  </td>
-                                  <td className="py-2.5 pl-3 text-right">
-                                    {renderFileActions(file.path)}
-                                  </td>
-                                </tr>
-                              )
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    )
-                  ) : radar.staleFiles.length === 0 ? (
-                    <p className="type-compact py-2 text-[var(--text-tertiary)]">
-                      {t('insights.radar.staleEmpty', {
+                    <RadarTable
+                      rows={radar.churnFiles}
+                      emptyText={t('insights.radar.churnEmpty', {
+                        days: String(radar.churnDays),
+                      })}
+                      pathHeader={t('insights.files.colPath')}
+                      languageHeader={t('insights.files.colLanguage')}
+                      actionsHeader={t('insights.files.colActions')}
+                      getLanguage={(file) => ({
+                        name: file.languageName,
+                        color:
+                          languageColorMap[file.languageKey] ??
+                          languageColorVar(99),
+                      })}
+                      renderActions={renderFileActions}
+                      columns={[
+                        {
+                          key: 'churnCount',
+                          header: t('insights.radar.colChurnCount'),
+                          headerClassName: 'px-3 py-2 text-right',
+                          cellClassName: 'px-3 py-2.5 text-right whitespace-nowrap',
+                          render: (file) => (
+                            <CapsuleBadge variant="warning" mono>
+                              {t('insights.radar.churnBadge', {
+                                count: formatInsightsNumber(file.commits),
+                              })}
+                            </CapsuleBadge>
+                          ),
+                        },
+                        {
+                          key: 'churnLines',
+                          header: t('insights.radar.colChurnLines'),
+                          headerClassName: 'px-3 py-2 text-right',
+                          cellClassName:
+                            'type-meta-mono px-3 py-2.5 text-right whitespace-nowrap',
+                          render: (file) => (
+                            <>
+                              <span className="text-[var(--success)]">
+                                +{formatInsightsNumber(file.additions)}
+                              </span>{' '}
+                              /{' '}
+                              <span className="text-[var(--danger)]">
+                                −{formatInsightsNumber(file.deletions)}
+                              </span>
+                            </>
+                          ),
+                        },
+                        {
+                          key: 'lastModified',
+                          header: t('insights.radar.colLastModified'),
+                          headerClassName: 'px-3 py-2 text-right',
+                          cellClassName:
+                            'type-meta px-3 py-2.5 text-right whitespace-nowrap text-[var(--text-tertiary)]',
+                          render: (file) =>
+                            file.lastModifiedAt > 0
+                              ? formatRelativeTime(file.lastModifiedAt, locale)
+                              : '—',
+                        },
+                      ]}
+                    />
+                  ) : (
+                    <RadarTable
+                      rows={radar.staleFiles}
+                      emptyText={t('insights.radar.staleEmpty', {
                         days: String(radar.staleDays),
                       })}
-                    </p>
-                  ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full min-w-[660px] border-collapse text-left">
-                        <thead>
-                          <tr className="type-meta border-b border-[var(--border-subtle)] font-medium text-[var(--text-tertiary)]">
-                            <th className="py-2 pr-3">
-                              {t('insights.files.colPath')}
-                            </th>
-                            <th className="px-3 py-2">
-                              {t('insights.files.colLanguage')}
-                            </th>
-                            <th className="px-3 py-2 text-right">
-                              {t('insights.radar.colStaleSloc')}
-                            </th>
-                            <th className="px-3 py-2 text-right">
-                              {t('insights.radar.colStaleDays')}
-                            </th>
-                            <th className="px-3 py-2 text-right">
-                              {t('insights.radar.colLastModified')}
-                            </th>
-                            <th className="py-2 pl-3 text-right">
-                              {t('insights.files.colActions')}
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[var(--border-subtle)]">
-                          {radar.staleFiles.map((file) => {
-                            const langColor =
-                              languageColorMap[file.languageKey] ??
-                              languageColorVar(99)
-                            const lastModifiedLabel =
-                              file.lastModifiedAt > 0
-                                ? formatRelativeTime(file.lastModifiedAt, locale)
-                                : '—'
-                            return (
-                              <tr
-                                key={file.path}
-                                className="transition-[background-color] duration-150 hover:bg-[var(--surface-hover)] motion-reduce:transition-none"
-                              >
-                                <td className="py-2.5 pr-3">
-                                  <span className="type-meta-mono [overflow-wrap:anywhere] text-[var(--text-primary)]">
-                                    {file.path}
-                                  </span>
-                                </td>
-                                <td className="type-meta px-3 py-2.5 text-[var(--text-secondary)]">
-                                  <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-                                    <span
-                                      aria-hidden="true"
-                                      className="h-2 w-2 shrink-0 rounded-[var(--radius-pill)]"
-                                      style={{ backgroundColor: langColor }}
-                                    />
-                                    <span>{file.languageName}</span>
-                                  </span>
-                                </td>
-                                <td className="type-meta-mono px-3 py-2.5 text-right whitespace-nowrap">
-                                  <span className="font-medium text-[var(--text-primary)]">
-                                    {formatInsightsNumber(file.sloc)}
-                                  </span>
-                                  <span className="text-[var(--text-tertiary)]">
-                                    {' '}
-                                    / {formatInsightsNumber(file.totalLines)}
-                                  </span>
-                                </td>
-                                <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                                  <CapsuleBadge variant="subtle" mono>
-                                    {t('insights.radar.staleDaysValue', {
-                                      days: formatInsightsNumber(file.staleDays),
-                                    })}
-                                  </CapsuleBadge>
-                                </td>
-                                <td className="type-meta px-3 py-2.5 text-right whitespace-nowrap text-[var(--text-tertiary)]">
-                                  {lastModifiedLabel}
-                                </td>
-                                <td className="py-2.5 pl-3 text-right">
-                                  {renderFileActions(file.path)}
-                                </td>
-                              </tr>
-                            )
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
+                      pathHeader={t('insights.files.colPath')}
+                      languageHeader={t('insights.files.colLanguage')}
+                      actionsHeader={t('insights.files.colActions')}
+                      getLanguage={(file) => ({
+                        name: file.languageName,
+                        color:
+                          languageColorMap[file.languageKey] ??
+                          languageColorVar(99),
+                      })}
+                      renderActions={renderFileActions}
+                      columns={[
+                        {
+                          key: 'staleSloc',
+                          header: t('insights.radar.colStaleSloc'),
+                          headerClassName: 'px-3 py-2 text-right',
+                          cellClassName:
+                            'type-meta-mono px-3 py-2.5 text-right whitespace-nowrap',
+                          render: (file) => (
+                            <>
+                              <span className="font-medium text-[var(--text-primary)]">
+                                {formatInsightsNumber(file.sloc)}
+                              </span>
+                              <span className="text-[var(--text-tertiary)]">
+                                {' '}
+                                / {formatInsightsNumber(file.totalLines)}
+                              </span>
+                            </>
+                          ),
+                        },
+                        {
+                          key: 'staleDays',
+                          header: t('insights.radar.colStaleDays'),
+                          headerClassName: 'px-3 py-2 text-right',
+                          cellClassName: 'px-3 py-2.5 text-right whitespace-nowrap',
+                          render: (file) => (
+                            <CapsuleBadge variant="subtle" mono>
+                              {t('insights.radar.staleDaysValue', {
+                                days: formatInsightsNumber(file.staleDays),
+                              })}
+                            </CapsuleBadge>
+                          ),
+                        },
+                        {
+                          key: 'lastModified',
+                          header: t('insights.radar.colLastModified'),
+                          headerClassName: 'px-3 py-2 text-right',
+                          cellClassName:
+                            'type-meta px-3 py-2.5 text-right whitespace-nowrap text-[var(--text-tertiary)]',
+                          render: (file) =>
+                            file.lastModifiedAt > 0
+                              ? formatRelativeTime(file.lastModifiedAt, locale)
+                              : '—',
+                        },
+                      ]}
+                    />
                   )}
                 </Panel>
               )}

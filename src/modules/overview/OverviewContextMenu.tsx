@@ -29,6 +29,7 @@ import {
   stepMoveRepo,
   type SidebarReorderCommit,
 } from '@/components/layout/repo-sidebar-core'
+import { handleMenuRovingKeyDown } from '@/components/ui/use-menu-keyboard-nav'
 import { clampContextMenuPosition } from '@/lib/desktop-behavior'
 import {
   resolvePreferredEditor,
@@ -192,25 +193,7 @@ export function OverviewContextMenu({
         onClose(true)
         return
       }
-      if (!menuRef.current) return
-      const items = Array.from(
-        menuRef.current.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'),
-      )
-      if (items.length === 0) return
-      const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
-      if (event.key === 'ArrowDown') {
-        event.preventDefault()
-        items[(currentIdx + 1) % items.length]?.focus()
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault()
-        items[(currentIdx - 1 + items.length) % items.length]?.focus()
-      } else if (event.key === 'Home') {
-        event.preventDefault()
-        items[0]?.focus()
-      } else if (event.key === 'End') {
-        event.preventDefault()
-        items[items.length - 1]?.focus()
-      }
+      handleMenuRovingKeyDown(event, menuRef.current)
     }
 
     const handleDismiss = () => onClose(false)

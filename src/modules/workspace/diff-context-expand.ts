@@ -77,7 +77,7 @@ export function hunkGapStartAfter(hunk: DiffHunk): number {
   return hunk.oldLines === 0 ? hunk.oldStart + 1 : hunk.oldStart + hunk.oldLines
 }
 
-export function hunkNewStartAfter(hunk: DiffHunk): number {
+function hunkNewStartAfter(hunk: DiffHunk): number {
   return hunk.newLines === 0 ? hunk.newStart + 1 : hunk.newStart + hunk.newLines
 }
 
@@ -174,7 +174,7 @@ export function computeExpandFetchRange(input: {
   return { startLine: start, endLine: Math.max(start, endLine) }
 }
 
-export function createEmptyExpandedEntry(): ExpandedContextEntry {
+function createEmptyExpandedEntry(): ExpandedContextEntry {
   return {
     lines: new Map(),
     totalLines: null,

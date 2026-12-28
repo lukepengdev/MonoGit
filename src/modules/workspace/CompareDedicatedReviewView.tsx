@@ -16,9 +16,7 @@ import {
   GitCommitHorizontal,
   GitMerge,
   List,
-  PanelLeft,
   Search,
-  WrapText,
   X,
 } from 'lucide-react'
 import {
@@ -33,7 +31,7 @@ import {
 import { resolvePreferredEditor, useExternalTools } from '@/lib/external-tools'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
-import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
+import { useShortcuts } from '@/lib/shortcuts'
 import {
   formatInvokeError,
   repoCompareSummary,
@@ -41,8 +39,7 @@ import {
   type CompareMode,
   type CompareSummary,
 } from '@/lib/tauri'
-import { codeRowHeight, useTheme } from '@/lib/theme'
-import { cn } from '@/lib/utils'
+import { cn, isEditableTarget } from '@/lib/utils'
 import type { MergeRequestTarget } from './BranchDialogs'
 import { createBranchRefResolver } from './branch-helpers'
 import type { ChangesViewMode } from './changes-tree-helpers'
@@ -58,17 +55,10 @@ import {
 import { CompareReviewPane } from './CompareReviewPane'
 import { resolveCompareContextSource } from './diff-context-expand'
 import { DiffFileMetaBadges } from './DiffDisplayOptions'
-import { DiffFindBar } from './DiffFindBar'
-import { buildSplitRows, buildUnifiedRows } from './diff-helpers'
-import {
-  ContextExpandRow,
-  HunkHeaderText,
-  SplitLineRow,
-  STATUS_BADGE_CLASSES,
-  UnifiedLineRow,
-  useSyncedCodeScroll,
-} from './diff-rows'
+import { STATUS_BADGE_CLASSES } from './diff-rows'
+import { DiffToolbarActions, useReviewShortcutHints } from './DiffToolbarActions'
 import type { DiffViewMode } from './DiffViewerPane'
+import { formatFileByteSize } from './file-history-helpers'
 import {
   imageFormatLabel,
   isImagePath,
@@ -78,9 +68,9 @@ import {
 import { ImageCompareCanvas, useImageCompareMode } from './ImageCompareCanvas'
 import { SegmentedControl } from './ImagePreviewParts'
 import type { RebaseRequestTarget } from './rebase-helpers'
+import { SingleFileDiffCanvas } from './SingleFileDiffCanvas'
 import { detectLanguage } from './syntax'
 import { useCompareFileDiffs } from './useCompareFileDiffs'
-import { useDiffContextExpand, useDiffFindController } from './useDiffEnhancements'
 
 export interface CompareDedicatedReviewViewProps {
   repoPath: string
@@ -112,22 +102,6 @@ export interface CompareDedicatedReviewViewProps {
   onOpenInEditor?: (filePath: string) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
-}
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  if (target.isContentEditable) return true
-  return (
-    ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
-    target.closest('[role="menu"]') !== null
-  )
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  }
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`
 }
 
 function formatRefBadge(refName: string): string {
@@ -170,10 +144,9 @@ export function CompareDedicatedReviewView({
   onCopyPath,
   onRevealPath,
 }: CompareDedicatedReviewViewProps) {
-  const { locale, t } = useI18n()
+  const { t, locale } = useI18n()
   const reducedMotion = useReducedMotion()
   const shortcuts = useShortcuts()
-  const { codeFontSize } = useTheme()
   const { detected, editorPref } = useExternalTools()
   const preferredEditor = useMemo(
     () =>
@@ -185,7 +158,6 @@ export function CompareDedicatedReviewView({
       ),
     [detected.editors, editorPref, t],
   )
-  const lineHeight = codeRowHeight(codeFontSize)
 
   const [drawerOpen, setDrawerOpen] = useState(true)
   const [drawerTab, setDrawerTab] = useState<'files' | 'commits'>('files')
@@ -203,15 +175,17 @@ export function CompareDedicatedReviewView({
     null,
   )
   const allJumpSeqRef = useRef(0)
+  const [singleFindOpen, setSingleFindOpen] = useState(false)
+  const [singleFindRequest, setSingleFindRequest] = useState<{ seq: number } | null>(null)
   const [allFindRequest, setAllFindRequest] = useState<{ seq: number } | null>(null)
   const findReqSeqRef = useRef(0)
+  const singleFindCloseRef = useRef<(() => boolean) | null>(null)
 
   const [imageMode, setImageMode] = useImageCompareMode()
   const [svgViewMode, setSvgViewMode] = useState<'preview' | 'source'>('preview')
   const [copiedPath, setCopiedPath] = useState(false)
   const copiedTimerRef = useRef<number | null>(null)
 
-  const singleScrollRef = useRef<HTMLDivElement>(null)
   const drawerScrollRef = useRef<HTMLDivElement>(null)
   const commitsScrollRef = useRef<HTMLDivElement>(null)
 
@@ -344,11 +318,6 @@ export function CompareDedicatedReviewView({
   )
 
   const expandResetKey = buildCompareSessionKey(repoPath, baseRef, headRef, mode, ignoreWhitespace)
-  const { entries: expandedEntries, expandGap } = useDiffContextExpand(
-    expandResetKey,
-    repoPath,
-  )
-  const expandedContext = activeFile ? (expandedEntries.get(activeFile.path) ?? null) : null
   const contextSource = useMemo(
     () =>
       activeFile && activeDiff
@@ -356,77 +325,7 @@ export function CompareDedicatedReviewView({
         : null,
     [activeDiff, activeFile, baseObjectRef],
   )
-
-  const unifiedRows = useMemo(
-    () =>
-      activeDiff && diffMode === 'unified'
-        ? buildUnifiedRows(activeDiff, {
-            supportsContextExpand: Boolean(contextSource),
-            expandedContext,
-          })
-        : [],
-    [activeDiff, contextSource, diffMode, expandedContext],
-  )
-  const splitRows = useMemo(
-    () =>
-      activeDiff && diffMode === 'split'
-        ? buildSplitRows(activeDiff, {
-            supportsContextExpand: Boolean(contextSource),
-            expandedContext,
-          })
-        : [],
-    [activeDiff, contextSource, diffMode, expandedContext],
-  )
-  const rowCount = diffMode === 'unified' ? unifiedRows.length : splitRows.length
-
-  const singleVirtualizer = useVirtualizer({
-    count: rowCount,
-    getScrollElement: () => singleScrollRef.current,
-    estimateSize: (index) => {
-      const row = diffMode === 'unified' ? unifiedRows[index] : splitRows[index]
-      if (!row) return lineHeight
-      if (row.type === 'hunk-header') return 32
-      if (row.type === 'context-expand') return 28
-      return lineHeight
-    },
-    overscan: 20,
-  })
-
-  useEffect(() => {
-    singleVirtualizer.measure()
-  }, [singleVirtualizer, lineHeight, wordWrap, diffMode, rowCount])
-
-  const canSearchSingleDiff = Boolean(
-    displayMode === 'single' &&
-      activeFile &&
-      activeDiff &&
-      !activeDiff.isBinary &&
-      !activeDiff.tooLarge &&
-      !showImage &&
-      rowCount > 0,
-  )
-  const singleFind = useDiffFindController({
-    diffMode,
-    unifiedRows,
-    splitRows,
-    resetKey: `${expandResetKey}\0${activeFile?.path ?? ''}`,
-    enabled: isVisible && canSearchSingleDiff,
-    scrollToRow: (rowIndex) => {
-      singleVirtualizer.scrollToIndex(rowIndex, { align: 'center' })
-    },
-  })
-
-  useEffect(() => {
-    if (singleScrollRef.current) {
-      singleScrollRef.current.scrollTop = 0
-    }
-  }, [activeFile?.path, baseRef, diffMode, displayMode, headRef, mode])
-
   const splitScrollKey = `compare-single:${repoPath}:${baseRef}:${headRef}:${mode}:${activeFile?.path ?? ''}:${diffMode}`
-  const { getInitialScrollLeft, handleCodeScroll, handleCodeWheel } = useSyncedCodeScroll(
-    singleScrollRef,
-    splitScrollKey,
-  )
 
   const drawerVirtualizer = useVirtualizer({
     count: drawerRows.length,
@@ -472,8 +371,7 @@ export function CompareDedicatedReviewView({
 
       if (event.key === 'Escape') {
         event.preventDefault()
-        if (displayMode === 'single' && singleFind.open) {
-          singleFind.closeFind()
+        if (displayMode === 'single' && singleFindCloseRef.current?.()) {
           return
         }
         onClose()
@@ -513,29 +411,9 @@ export function CompareDedicatedReviewView({
     onClose,
     safeFileIndex,
     shortcuts,
-    singleFind,
   ])
 
-  const findTooltip = appendShortcutHint(
-    t('diff.find.openTooltip'),
-    shortcuts.format('diffFind'),
-    locale,
-  )
-  const toggleDrawerTooltip = appendShortcutHint(
-    t('review.toggleDrawerTooltip'),
-    shortcuts.format('reviewToggleDrawer'),
-    locale,
-  )
-  const prevFileTooltip = appendShortcutHint(
-    t('review.prevFileTooltip'),
-    shortcuts.format('reviewPrevFile'),
-    locale,
-  )
-  const nextFileTooltip = appendShortcutHint(
-    t('review.nextFileTooltip'),
-    shortcuts.format('reviewNextFile'),
-    locale,
-  )
+  const { prevFileTooltip, nextFileTooltip } = useReviewShortcutHints()
 
   const handleCopyActivePath = useCallback(
     (path: string) => {
@@ -561,20 +439,6 @@ export function CompareDedicatedReviewView({
 
   const mergeTargetRef = useMemo(() => {
     if (!canMutateCurrentBranch) return null
-    if (headRef !== 'HEAD' && headRef !== currentBranchLabel) return headRef
-    if (baseRef !== 'HEAD' && baseRef !== currentBranchLabel) return baseRef
-    return null
-  }, [baseRef, canMutateCurrentBranch, currentBranchLabel, headRef])
-
-  const rebaseTargetRef = useMemo(() => {
-    if (!canMutateCurrentBranch) return null
-    if (
-      headRef === currentBranchLabel &&
-      baseRef !== 'HEAD' &&
-      baseRef !== currentBranchLabel
-    ) {
-      return baseRef
-    }
     if (headRef !== 'HEAD' && headRef !== currentBranchLabel) return headRef
     if (baseRef !== 'HEAD' && baseRef !== currentBranchLabel) return baseRef
     return null
@@ -683,6 +547,7 @@ export function CompareDedicatedReviewView({
           wordWrap={wordWrap}
           findRequest={allFindRequest}
           isVisible={isVisible}
+          hideOutline={drawerOpen}
           jumpFileRequest={allJumpRequest}
           onActiveFileChange={(idx) => setFileIndex(idx)}
           onFocusSingleFile={(idx) => {
@@ -845,273 +710,97 @@ export function CompareDedicatedReviewView({
           </div>
 
           {/* 主体画布 */}
-          {showImage && imageSources ? (
-            <div className="flex min-h-0 flex-1 flex-col p-3">
-              <div className="mb-2 flex items-center justify-end">
-                <SegmentedControl
-                  value={imageMode}
-                  ariaLabel={t('workspace.image.compareAria')}
-                  options={[
-                    { value: 'side', label: t('workspace.image.modeSide') },
-                    { value: 'swipe', label: t('workspace.image.modeSwipe') },
-                    { value: 'onion', label: t('workspace.image.modeOnion') },
-                  ]}
-                  onChange={setImageMode}
-                />
-              </div>
-              <div className="flex min-h-0 flex-1 overflow-hidden">
-                <ImageCompareCanvas
-                  repoPath={repoPath}
-                  filePath={activeFile.path}
-                  sources={imageSources}
-                  mode={imageMode}
-                  nav={
-                    files.length > 1
-                      ? {
-                          index: safeFileIndex,
-                          total: files.length,
-                          onStep: (delta) =>
-                            setFileIndex(
-                              (safeFileIndex + delta + files.length) % files.length,
-                            ),
-                        }
-                      : null
-                  }
-                />
-              </div>
-            </div>
-          ) : !activeFileState || activeFileState.status === 'loading' ? (
-            <div className="flex flex-1 items-center justify-center p-6">
-              <span className="type-compact text-[var(--text-tertiary)]">
-                {t('review.loading')}
-              </span>
-            </div>
-          ) : activeFileState.status === 'error' ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
-              <span className="type-compact text-[var(--text-tertiary)]">
-                {activeFileState.message || t('review.loadFailed')}
-              </span>
-              <Button variant="secondary" size="sm" onClick={() => retryFile(activeFile.path)}>
-                {t('review.retry')}
-              </Button>
-            </div>
-          ) : !activeDiff || activeDiff.isBinary ? (
-            <div className="flex flex-1 items-center justify-center p-6">
-              <span className="type-compact text-[var(--text-tertiary)]">
-                {t('review.binary')}
-              </span>
-            </div>
-          ) : activeDiff.tooLarge ? (
-            <div className="flex flex-1 items-center justify-center p-6">
-              <span className="type-compact text-[var(--text-tertiary)]">
-                {t('review.tooLarge', { size: formatByteSize(activeDiff.byteSize) })}
-              </span>
-            </div>
-          ) : rowCount === 0 ? (
-            <div className="flex flex-1 items-center justify-center p-6">
-              <span className="type-compact text-[var(--text-tertiary)]">
-                {t('review.empty')}
-              </span>
-            </div>
-          ) : (
-            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-              {singleFind.open && canSearchSingleDiff && (
-                <div className="absolute right-3 top-3 z-20">
-                  <DiffFindBar
-                    query={singleFind.query}
-                    caseSensitive={singleFind.caseSensitive}
-                    activeIndex={singleFind.activeIndex}
-                    totalMatches={singleFind.totalMatches}
-                    focusToken={singleFind.focusToken}
-                    onQueryChange={singleFind.setQuery}
-                    onCaseSensitiveChange={singleFind.setCaseSensitive}
-                    onNext={singleFind.goNext}
-                    onPrev={singleFind.goPrev}
-                    onClose={singleFind.closeFind}
-                  />
-                </div>
-              )}
-
-              <div
-                ref={singleScrollRef}
-                className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain"
-              >
-                <div
-                  style={{
-                    height: `${singleVirtualizer.getTotalSize()}px`,
-                    position: 'relative',
-                    width: '100%',
-                  }}
-                >
-                  {singleVirtualizer.getVirtualItems().map((vItem) => {
-                    if (diffMode === 'unified') {
-                      const row = unifiedRows[vItem.index]
-                      if (!row) return null
-                      if (row.type === 'hunk-header') {
-                        return (
-                          <div
-                            key={row.key}
-                            style={{
-                              position: 'absolute',
-                              top: 0,
-                              left: 0,
-                              width: '100%',
-                              height: `${vItem.size}px`,
-                              transform: `translateY(${vItem.start}px)`,
-                            }}
-                          >
-                            <HunkHeaderText header={row.hunk.header} borderTop={vItem.index > 0} />
-                          </div>
-                        )
-                      }
-                      if (row.type === 'context-expand') {
-                        return (
-                          <div
-                            key={row.key}
-                            style={{
-                              position: 'absolute',
-                              top: 0,
-                              left: 0,
-                              width: '100%',
-                              height: `${vItem.size}px`,
-                              transform: `translateY(${vItem.start}px)`,
-                            }}
-                          >
-                            <ContextExpandRow
-                              gap={row.gap}
-                              onExpand={(gap, dir) => {
-                                if (!contextSource) return
-                                void expandGap({
-                                  fileKey: activeFile.path,
-                                  source: contextSource,
-                                  gap,
-                                  direction: dir,
-                                })
-                              }}
-                            />
-                          </div>
-                        )
-                      }
-                      return (
-                        <div
-                          key={row.key}
-                          data-index={vItem.index}
-                          ref={wordWrap ? singleVirtualizer.measureElement : undefined}
-                          onWheel={(event) => {
-                            if (!wordWrap) {
-                              handleCodeWheel(splitScrollKey, false, event)
+          <SingleFileDiffCanvas
+            repoPath={repoPath}
+            diff={activeDiff}
+            diffMode={diffMode}
+            wordWrap={wordWrap}
+            language={language}
+            contextResetKey={expandResetKey}
+            contextFileKey={activeFile.path}
+            contextSource={contextSource}
+            scrollResetKey={`${baseRef}\0${headRef}\0${mode}\0${displayMode}\0${activeFile.path}`}
+            syncScrollResetKey={splitScrollKey}
+            codeScrollKey={splitScrollKey}
+            shortcutsEnabled={isVisible && displayMode === 'single'}
+            findResetKey={`${expandResetKey}\0${activeFile.path}`}
+            findRequest={singleFindRequest}
+            onFindOpenChange={setSingleFindOpen}
+            closeFindRef={singleFindCloseRef}
+            unifiedScrollInsideCell
+            overrideContent={
+              showImage && imageSources ? (
+                <div className="flex min-h-0 flex-1 flex-col p-3">
+                  <div className="mb-2 flex items-center justify-end">
+                    <SegmentedControl
+                      value={imageMode}
+                      ariaLabel={t('workspace.image.compareAria')}
+                      options={[
+                        { value: 'side', label: t('workspace.image.modeSide') },
+                        { value: 'swipe', label: t('workspace.image.modeSwipe') },
+                        { value: 'onion', label: t('workspace.image.modeOnion') },
+                      ]}
+                      onChange={setImageMode}
+                    />
+                  </div>
+                  <div className="flex min-h-0 flex-1 overflow-hidden">
+                    <ImageCompareCanvas
+                      repoPath={repoPath}
+                      filePath={activeFile.path}
+                      sources={imageSources}
+                      mode={imageMode}
+                      nav={
+                        files.length > 1
+                          ? {
+                              index: safeFileIndex,
+                              total: files.length,
+                              onStep: (delta) =>
+                                setFileIndex(
+                                  (safeFileIndex + delta + files.length) % files.length,
+                                ),
                             }
-                          }}
-                          style={{
-                            position: 'absolute',
-                            top: 0,
-                            left: 0,
-                            width: '100%',
-                            height: wordWrap ? undefined : `${vItem.size}px`,
-                            minHeight: wordWrap ? `${lineHeight}px` : undefined,
-                            transform: `translateY(${vItem.start}px)`,
-                          }}
-                        >
-                          <UnifiedLineRow
-                            row={row}
-                            language={language}
-                            wordWrap={wordWrap}
-                            findHighlight={singleFind.getUnifiedHighlight(vItem.index)}
-                            scrollInsideCell={!wordWrap}
-                            codeScrollKey={splitScrollKey}
-                            initialScrollLeft={getInitialScrollLeft(splitScrollKey)}
-                            onCodeScroll={handleCodeScroll}
-                          />
-                        </div>
-                      )
-                    }
-
-                    const row = splitRows[vItem.index]
-                    if (!row) return null
-                    if (row.type === 'hunk-header') {
-                      return (
-                        <div
-                          key={row.key}
-                          style={{
-                            position: 'absolute',
-                            top: 0,
-                            left: 0,
-                            width: '100%',
-                            height: `${vItem.size}px`,
-                            transform: `translateY(${vItem.start}px)`,
-                          }}
-                        >
-                          <HunkHeaderText header={row.hunk.header} borderTop={vItem.index > 0} />
-                        </div>
-                      )
-                    }
-                    if (row.type === 'context-expand') {
-                      return (
-                        <div
-                          key={row.key}
-                          style={{
-                            position: 'absolute',
-                            top: 0,
-                            left: 0,
-                            width: '100%',
-                            height: `${vItem.size}px`,
-                            transform: `translateY(${vItem.start}px)`,
-                          }}
-                        >
-                          <ContextExpandRow
-                            gap={row.gap}
-                            onExpand={(gap, dir) => {
-                              if (!contextSource) return
-                              void expandGap({
-                                fileKey: activeFile.path,
-                                source: contextSource,
-                                gap,
-                                direction: dir,
-                              })
-                            }}
-                          />
-                        </div>
-                      )
-                    }
-                    return (
-                      <div
-                        key={row.key}
-                        data-index={vItem.index}
-                        ref={wordWrap ? singleVirtualizer.measureElement : undefined}
-                        onWheel={(event) => {
-                          if (!wordWrap) {
-                            handleCodeWheel(splitScrollKey, true, event)
-                          }
-                        }}
-                        style={{
-                          position: 'absolute',
-                          top: 0,
-                          left: 0,
-                          width: '100%',
-                          height: wordWrap ? undefined : `${vItem.size}px`,
-                          minHeight: wordWrap ? `${lineHeight}px` : undefined,
-                          transform: `translateY(${vItem.start}px)`,
-                        }}
-                      >
-                        <SplitLineRow
-                          row={row}
-                          language={language}
-                          wordWrap={wordWrap}
-                          leftFindHighlight={singleFind.getSplitHighlight(vItem.index, 'left')}
-                          rightFindHighlight={singleFind.getSplitHighlight(vItem.index, 'right')}
-                          scrollInsideCell={!wordWrap}
-                          codeScrollKey={splitScrollKey}
-                          initialScrollLeft={getInitialScrollLeft(`${splitScrollKey}:L`)}
-                          initialScrollLeftRight={getInitialScrollLeft(`${splitScrollKey}:R`)}
-                          onCodeScroll={handleCodeScroll}
-                        />
-                      </div>
-                    )
-                  })}
+                          : null
+                      }
+                    />
+                  </div>
                 </div>
+              ) : !activeFileState || activeFileState.status === 'loading' ? (
+                <div className="flex flex-1 items-center justify-center p-6">
+                  <span className="type-compact text-[var(--text-tertiary)]">
+                    {t('review.loading')}
+                  </span>
+                </div>
+              ) : activeFileState.status === 'error' ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6">
+                  <span className="type-compact text-[var(--text-tertiary)]">
+                    {activeFileState.message || t('review.loadFailed')}
+                  </span>
+                  <Button variant="secondary" size="sm" onClick={() => retryFile(activeFile.path)}>
+                    {t('review.retry')}
+                  </Button>
+                </div>
+              ) : !activeDiff || activeDiff.isBinary ? (
+                <div className="flex flex-1 items-center justify-center p-6">
+                  <span className="type-compact text-[var(--text-tertiary)]">
+                    {t('review.binary')}
+                  </span>
+                </div>
+              ) : activeDiff.tooLarge ? (
+                <div className="flex flex-1 items-center justify-center p-6">
+                  <span className="type-compact text-[var(--text-tertiary)]">
+                    {t('review.tooLarge', { size: formatFileByteSize(activeDiff.byteSize) })}
+                  </span>
+                </div>
+              ) : undefined
+            }
+            emptyDiffContent={
+              <div className="flex flex-1 items-center justify-center p-6">
+                <span className="type-compact text-[var(--text-tertiary)]">
+                  {t('review.empty')}
+                </span>
               </div>
-            </div>
-          )}
+            }
+          />
         </div>
       </div>
     )
@@ -1242,11 +931,11 @@ export function CompareDedicatedReviewView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {rebaseTargetRef && onRequestRebase && (
+          {mergeTargetRef && onRequestRebase && (
             <Tooltip
               content={t('compare.rebaseTooltip', {
                 current: currentBranchLabel,
-                target: formatRefBadge(rebaseTargetRef),
+                target: formatRefBadge(mergeTargetRef),
               })}
               side="bottom"
             >
@@ -1255,7 +944,7 @@ export function CompareDedicatedReviewView({
                 size="sm"
                 disabled={mutating}
                 leftIcon={<GitCommitHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                onClick={() => onRequestRebase(resolveTransferTarget(rebaseTargetRef))}
+                onClick={() => onRequestRebase(resolveTransferTarget(mergeTargetRef))}
                 className="hidden h-7 px-2.5 type-meta lg:inline-flex"
               >
                 {t('compare.rebaseAction')}
@@ -1285,122 +974,49 @@ export function CompareDedicatedReviewView({
           )}
 
           {/* 单文件 / 全部文件 */}
-          <div
-            role="group"
-            aria-label={t('review.modeAria')}
-            className="inline-flex h-7 items-center gap-0.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
-          >
-            {(['single', 'all'] as const).map((option) => {
-              const active = displayMode === option
-              return (
-                <button
-                  key={option}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onDisplayModeChange(option)}
-                  className={cn(
-                    'type-meta focus-ring inline-flex h-[22px] items-center rounded-[var(--radius-xs)] border px-2 cursor-pointer transition-[color,background-color,border-color] duration-150',
-                    active
-                      ? 'border-[var(--border)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                  )}
-                >
-                  {option === 'single' ? t('review.modeSingle') : t('review.modeAll')}
-                </button>
-              )
-            })}
-          </div>
+          <SegmentedControl
+            size="sm"
+            variant="rect"
+            ariaLabel={t('review.modeAria')}
+            value={displayMode}
+            onChange={onDisplayModeChange}
+            options={[
+              { value: 'single', label: t('review.modeSingle') },
+              { value: 'all', label: t('review.modeAll') },
+            ]}
+          />
 
           {/* 统一 / 分栏 */}
-          <div
-            role="group"
-            aria-label={t('workspace.diff.viewModeAria')}
-            className="inline-flex h-7 items-center gap-0.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
-          >
-            {(['unified', 'split'] as const).map((option) => {
-              const active = diffMode === option
-              return (
-                <button
-                  key={option}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onDiffModeChange(option)}
-                  className={cn(
-                    'type-meta focus-ring inline-flex h-[22px] items-center rounded-[var(--radius-xs)] border px-2 cursor-pointer transition-[color,background-color,border-color] duration-150',
-                    active
-                      ? 'border-[var(--border)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                  )}
-                >
-                  {option === 'unified'
-                    ? t('workspace.diff.unified')
-                    : t('workspace.diff.split')}
-                </button>
-              )
-            })}
-          </div>
+          <SegmentedControl
+            size="sm"
+            variant="rect"
+            ariaLabel={t('workspace.diff.viewModeAria')}
+            value={diffMode}
+            onChange={onDiffModeChange}
+            options={[
+              { value: 'unified', label: t('workspace.diff.unified') },
+              { value: 'split', label: t('workspace.diff.split') },
+            ]}
+          />
 
-          <Tooltip content={t('diff.displayOptions.ignoreWhitespace')} side="bottom">
-            <Button
-              variant={ignoreWhitespace ? 'secondary' : 'ghost'}
-              size="sm"
-              aria-pressed={ignoreWhitespace}
-              aria-label={t('diff.displayOptions.ignoreWhitespace')}
-              onClick={() => onIgnoreWhitespaceChange(!ignoreWhitespace)}
-              className="type-meta-mono h-7 px-2"
-            >
-              -w
-            </Button>
-          </Tooltip>
-
-          <Tooltip content={t('diff.displayOptions.wordWrap')} side="bottom">
-            <Button
-              variant={wordWrap ? 'secondary' : 'ghost'}
-              size="icon-sm"
-              aria-pressed={wordWrap}
-              aria-label={t('diff.displayOptions.wordWrap')}
-              onClick={() => onWordWrapChange(!wordWrap)}
-              className="h-7 w-7"
-            >
-              <WrapText className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          </Tooltip>
-
-          <Tooltip content={findTooltip} side="bottom">
-            <Button
-              variant={displayMode === 'single' && singleFind.open ? 'secondary' : 'ghost'}
-              size="icon-sm"
-              aria-label={findTooltip}
-              disabled={files.length === 0 || baseRef === headRef}
-              onClick={() => {
-                if (displayMode === 'single') {
-                  singleFind.openFind()
-                } else {
-                  findReqSeqRef.current += 1
-                  setAllFindRequest({ seq: findReqSeqRef.current })
-                }
-              }}
-              className="h-7 w-7"
-            >
-              <Search className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          </Tooltip>
-
-          <Tooltip content={toggleDrawerTooltip} side="bottom">
-            <Button
-              variant="secondary"
-              size="icon-sm"
-              className={cn(
-                'h-7 w-7',
-                !drawerOpen && 'border-[var(--border-hover)] bg-[var(--selected)]',
-              )}
-              aria-pressed={drawerOpen}
-              aria-label={toggleDrawerTooltip}
-              onClick={() => setDrawerOpen((prev) => !prev)}
-            >
-              <PanelLeft className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          </Tooltip>
+          <DiffToolbarActions
+            ignoreWhitespace={ignoreWhitespace}
+            onToggleIgnoreWhitespace={() => onIgnoreWhitespaceChange(!ignoreWhitespace)}
+            wordWrap={wordWrap}
+            onToggleWordWrap={() => onWordWrapChange(!wordWrap)}
+            findActive={displayMode === 'single' && singleFindOpen}
+            findDisabled={files.length === 0 || baseRef === headRef}
+            onOpenFind={() => {
+              findReqSeqRef.current += 1
+              if (displayMode === 'single') {
+                setSingleFindRequest({ seq: findReqSeqRef.current })
+              } else {
+                setAllFindRequest({ seq: findReqSeqRef.current })
+              }
+            }}
+            drawerOpen={drawerOpen}
+            onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
+          />
         </div>
       </header>
 

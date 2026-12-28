@@ -55,20 +55,14 @@ export function translateFromDict<K extends string>(
   return interpolate(template, params)
 }
 
-let activePreference: LocalePreference = 'system'
 let activeLocale: Locale = resolveSystemLocale()
 let testingLocaleOverride: Locale | null = null
-
-export function getLocalePreference(): LocalePreference {
-  return activePreference
-}
 
 export function getResolvedLocale(): Locale {
   return testingLocaleOverride ?? activeLocale
 }
 
-export function syncActiveLocale(preference: LocalePreference, resolved: Locale): void {
-  activePreference = preference
+export function syncActiveLocale(resolved: Locale): void {
   activeLocale = resolved
 }
 

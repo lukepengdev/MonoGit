@@ -16,7 +16,7 @@ export interface RepoConfigFormValues {
 
 export type EditableConfigKey = keyof RepoConfigFormValues
 
-export const CONFIG_EDITABLE_KEYS: readonly EditableConfigKey[] = [
+const CONFIG_EDITABLE_KEYS: readonly EditableConfigKey[] = [
   'userName',
   'userEmail',
   'pullRebase',

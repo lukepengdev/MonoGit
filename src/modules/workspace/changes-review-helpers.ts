@@ -1,5 +1,6 @@
 import type { DiffHunk, FileDiff, RepoStatus, StatusFile } from '@/lib/tauri'
 import {
+  appendDiffContentRows,
   isGeneratedPath,
   MANY_FILES_THRESHOLD,
   type CollapseReason,
@@ -7,17 +8,11 @@ import {
   type ReviewNoticeKind,
 } from './commit-review-helpers'
 import {
-  diffSupportsContextExpand,
   workingContextKey,
   type ContextGapControl,
   type ExpandedContextEntry,
 } from './diff-context-expand'
-import {
-  buildSplitRows,
-  buildUnifiedRows,
-  type SplitRow,
-  type UnifiedRow,
-} from './diff-helpers'
+import type { SplitRow, UnifiedRow } from './diff-helpers'
 import type { DiffViewMode } from './DiffViewerPane'
 import { isImagePath, isVectorImage } from './image-helpers'
 import { sortChangesWithConflictsFirst } from './merge-helpers'
@@ -313,142 +308,52 @@ export function buildChangesReviewRows(input: {
         isLastInFile: true,
       })
     } else {
-      const diffState = diffs.get(fileKey)
-      if (!diffState || diffState.status === 'loading') {
-        rows.push({
+      appendDiffContentRows({
+        rows,
+        rowFileKey,
+        diffState: diffs.get(fileKey),
+        mode,
+        supportsContextExpand: true,
+        expandedContext: expandedByFile?.get(workingContextKey(fileKey, file)) ?? null,
+        makeNoticeRow: (notice): ChangesReviewRow => ({
           type: 'notice',
-          key: `notice:${rowFileKey}`,
           fileKey,
           fileIndex,
-          notice: 'loading',
-          isLastInFile: true,
-        })
-      } else if (diffState.status === 'error') {
-        rows.push({
-          type: 'notice',
-          key: `notice:${rowFileKey}`,
+          ...notice,
+        }),
+        makeHunkHeaderRow: (hunk, key, isLastInFile): ChangesReviewRow => ({
+          type: 'hunk-header',
+          key,
           fileKey,
           fileIndex,
-          notice: 'error',
-          errorMessage: diffState.message,
-          isLastInFile: true,
-        })
-      } else if (diffState.diff.isBinary) {
-        rows.push({
-          type: 'notice',
-          key: `notice:${rowFileKey}`,
+          hunk,
+          isLastInFile,
+        }),
+        makeContextExpandRow: (gap, key, isLastInFile): ChangesReviewRow => ({
+          type: 'context-expand',
+          key,
           fileKey,
           fileIndex,
-          notice: 'binary',
-          isLastInFile: true,
-        })
-      } else if (diffState.diff.tooLarge) {
-        rows.push({
-          type: 'notice',
-          key: `notice:${rowFileKey}`,
+          gap,
+          isLastInFile,
+        }),
+        makeUnifiedLineRow: (row, key, isLastInFile): ChangesReviewRow => ({
+          type: 'line',
+          key,
           fileKey,
           fileIndex,
-          notice: 'too-large',
-          byteSize: diffState.diff.byteSize,
-          isLastInFile: true,
-        })
-      } else if (mode === 'unified') {
-        const unified = buildUnifiedRows(diffState.diff, {
-          supportsContextExpand: diffSupportsContextExpand(diffState.diff),
-          expandedContext: expandedByFile?.get(workingContextKey(fileKey, file)) ?? null,
-        })
-        if (unified.length === 0) {
-          rows.push({
-            type: 'notice',
-            key: `notice:${rowFileKey}`,
-            fileKey,
-            fileIndex,
-            notice: 'empty',
-            isLastInFile: true,
-          })
-        } else {
-          for (let i = 0; i < unified.length; i++) {
-            const item = unified[i]
-            const isLastInFile = i === unified.length - 1
-            if (item.type === 'hunk-header') {
-              rows.push({
-                type: 'hunk-header',
-                key: `uh:${rowFileKey}:${item.key}`,
-                fileKey,
-                fileIndex,
-                hunk: item.hunk,
-                isLastInFile,
-              })
-            } else if (item.type === 'context-expand') {
-              rows.push({
-                type: 'context-expand',
-                key: `ce:${rowFileKey}:${item.key}`,
-                fileKey,
-                fileIndex,
-                gap: item.gap,
-                isLastInFile,
-              })
-            } else {
-              rows.push({
-                type: 'line',
-                key: `ul:${rowFileKey}:${item.key}`,
-                fileKey,
-                fileIndex,
-                row: item,
-                isLastInFile,
-              })
-            }
-          }
-        }
-      } else {
-        const split = buildSplitRows(diffState.diff, {
-          supportsContextExpand: diffSupportsContextExpand(diffState.diff),
-          expandedContext: expandedByFile?.get(workingContextKey(fileKey, file)) ?? null,
-        })
-        if (split.length === 0) {
-          rows.push({
-            type: 'notice',
-            key: `notice:${rowFileKey}`,
-            fileKey,
-            fileIndex,
-            notice: 'empty',
-            isLastInFile: true,
-          })
-        } else {
-          for (let i = 0; i < split.length; i++) {
-            const item = split[i]
-            const isLastInFile = i === split.length - 1
-            if (item.type === 'hunk-header') {
-              rows.push({
-                type: 'hunk-header',
-                key: `sh:${rowFileKey}:${item.key}`,
-                fileKey,
-                fileIndex,
-                hunk: item.hunk,
-                isLastInFile,
-              })
-            } else if (item.type === 'context-expand') {
-              rows.push({
-                type: 'context-expand',
-                key: `ce:${rowFileKey}:${item.key}`,
-                fileKey,
-                fileIndex,
-                gap: item.gap,
-                isLastInFile,
-              })
-            } else {
-              rows.push({
-                type: 'split-line',
-                key: `sl:${rowFileKey}:${item.key}`,
-                fileKey,
-                fileIndex,
-                row: item,
-                isLastInFile,
-              })
-            }
-          }
-        }
-      }
+          row,
+          isLastInFile,
+        }),
+        makeSplitLineRow: (row, key, isLastInFile): ChangesReviewRow => ({
+          type: 'split-line',
+          key,
+          fileKey,
+          fileIndex,
+          row,
+          isLastInFile,
+        }),
+      })
     }
 
     fileEndIndexes.push(rows.length - 1)

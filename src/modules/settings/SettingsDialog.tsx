@@ -6,22 +6,17 @@ import {
   useMemo,
   useRef,
   useState,
+  type RefObject,
 } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
-  AlertTriangle,
   ArrowRight,
-  ArrowUpRight,
-  Check,
-  Copy,
   Cpu,
   GitBranch,
   Keyboard,
-  RefreshCw,
   Search,
   SlidersHorizontal,
-  Terminal,
   X,
   type LucideIcon,
 } from 'lucide-react'
@@ -32,11 +27,7 @@ import {
   ConfirmDialog,
   EmptyState,
   Eyebrow,
-  SectionHeader,
-  Select,
   SettingCard,
-  SettingRow,
-  Switch,
   Tooltip,
   isTopMostDialog,
   registerOpenDialog,
@@ -51,18 +42,8 @@ import {
   parseBooleanPreference,
   writeLocalBoolPreference,
 } from '@/lib/desktop-behavior'
-import {
-  formatCommandTemplatePreview,
-  resolvePreferredEditor,
-  resolvePreferredTerminal,
-  useExternalTools,
-} from '@/lib/external-tools'
-import {
-  SUPPORTED_LOCALES,
-  useI18n,
-  type Locale,
-  type LocalePreference,
-} from '@/lib/i18n'
+import { useExternalTools } from '@/lib/external-tools'
+import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import {
   SHORTCUT_DEFINITIONS,
@@ -74,7 +55,6 @@ import {
   cliToolInstall,
   cliToolStatus,
   cliToolUninstall,
-  copyText,
   formatInvokeError,
   gitEnvironment,
   isTauriRuntime,
@@ -91,9 +71,7 @@ import {
   type RunCacheStats,
 } from '@/lib/tauri'
 import { formatByteSize } from '@/modules/runner/run-config'
-import { CODE_FONT_SIZES, UI_FONT_SIZES, useTheme, type ThemeMode } from '@/lib/theme'
 import { cn } from '@/lib/utils'
-import { GitConfigForm } from '@/modules/workspace/GitConfigForm'
 import {
   buildUpdateConfigRequest,
   countDirtyConfigFields,
@@ -104,12 +82,14 @@ import {
 } from '@/modules/workspace/repo-config-helpers'
 import {
   AUTO_FETCH_INTERVAL_KV_KEY,
-  AUTO_FETCH_INTERVAL_OPTIONS,
   parseAutoFetchIntervalMinutes,
   readInitialAutoFetchIntervalMinutes,
   writeLocalAutoFetchIntervalMinutes,
   type AutoFetchIntervalMinutes,
 } from '@/modules/workspace/refresh-helpers'
+import { EnvironmentSection } from './EnvironmentSection'
+import { GeneralSection } from './GeneralSection'
+import { GitSection } from './GitSection'
 import { ShortcutsSection } from './ShortcutsSection'
 
 export type SettingsSectionId = 'general' | 'git' | 'shortcuts' | 'environment'
@@ -150,6 +130,60 @@ const SECTION_ICONS: Record<SettingsSectionId, LucideIcon> = {
   environment: Cpu,
 }
 
+interface SettingsSearchInputProps {
+  inputRef: RefObject<HTMLInputElement>
+  value: string
+  isSearching: boolean
+  onChange: (value: string) => void
+  onClear: () => void
+}
+
+function SettingsSearchInput({
+  inputRef,
+  value,
+  isSearching,
+  onChange,
+  onClear,
+}: SettingsSearchInputProps) {
+  const { t } = useI18n()
+
+  return (
+    <div className="relative flex items-center">
+      <Search
+        aria-hidden="true"
+        className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[var(--text-tertiary)]"
+        strokeWidth={1.75}
+      />
+      <input
+        ref={inputRef}
+        type="text"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={t('settings.search.placeholder')}
+        aria-label={t('settings.search.ariaLabel')}
+        className="type-compact focus-ring h-8 w-full rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface)] pl-8 pr-8 text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] transition-[border-color] duration-150 hover:border-[var(--border-hover)]"
+      />
+      {isSearching && (
+        <div className="absolute right-1.5">
+          <Tooltip content={t('settings.search.clear')} side="bottom">
+            <button
+              type="button"
+              onClick={() => {
+                onClear()
+                inputRef.current?.focus()
+              }}
+              aria-label={t('settings.search.clear')}
+              className="focus-ring inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[var(--radius-pill)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3 w-3" strokeWidth={1.85} />
+            </button>
+          </Tooltip>
+        </div>
+      )}
+    </div>
+  )
+}
+
 /**
  * MonoGit 居中双栏设置弹窗（⌘,）：
  * 左栏搜索与分类导航，右栏承载通用设置、全局 Git 配置（~/.gitconfig）、快捷键与环境诊断。
@@ -167,14 +201,7 @@ export function SettingsDialog({
   onGlobalGitConfigSaved,
   updater,
 }: SettingsDialogProps) {
-  const {
-    preference,
-    locale,
-    systemLocale,
-    setPreference,
-    t,
-  } = useI18n()
-  const { mode, setMode, uiFontSize, setUiFontSize, codeFontSize, setCodeFontSize } = useTheme()
+  const { t } = useI18n()
   const shortcuts = useShortcuts()
   const { toast } = useToast()
   const tRef = useRef(t)
@@ -201,7 +228,6 @@ export function SettingsDialog({
   const [envInfo, setEnvInfo] = useState<AppInfo | null>(null)
   const [refreshingGit, setRefreshingGit] = useState(false)
   const [localGitEnv, setLocalGitEnv] = useState<GitEnvironment | null>(gitEnv)
-  const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [cacheStats, setCacheStats] = useState<RunCacheStats | null>(null)
   const [loadingCacheStats, setLoadingCacheStats] = useState(false)
   const [clearingCache, setClearingCache] = useState(false)
@@ -283,9 +309,7 @@ export function SettingsDialog({
           if (active) setCliStatus(st)
         })
         .catch(() => {})
-    }
 
-    if (desktopRuntime) {
       void Promise.all([
         kvGet(DESKTOP_CLOSE_TO_TRAY_KEY),
         kvGet(DESKTOP_HIDE_DOCK_WHEN_CLOSED_KEY),
@@ -471,22 +495,69 @@ export function SettingsDialog({
     }
   }
 
-  const handleCopy = async (key: string, label: string, value: string) => {
+  const runCliMutation = async <T,>(
+    task: () => Promise<T>,
+    onSuccess: (result: T) => void,
+    clearFeedbackBefore = true,
+  ) => {
+    setCliMutating(true)
+    if (clearFeedbackBefore) {
+      setCliFeedbackMsg(null)
+    }
     try {
-      await copyText(value)
-      setCopiedKey(key)
-      toast({ title: t('settings.env.copySuccess', { label }), variant: 'success', duration: 2200 })
-      window.setTimeout(() => {
-        setCopiedKey((cur) => (cur === key ? null : cur))
-      }, 1800)
+      const result = await task()
+      onSuccess(result)
     } catch (err) {
       toast({
         title: t('error.actionFailed'),
         description: formatInvokeError(err),
         variant: 'danger',
       })
+    } finally {
+      setCliMutating(false)
     }
   }
+
+  const handleCliUninstall = () =>
+    runCliMutation(cliToolUninstall, (next) => {
+      setCliStatus(next)
+      setCliFallbackSuggested(false)
+      toast({
+        title: t('settings.env.cliUninstalledToast'),
+        variant: 'neutral',
+        duration: 2200,
+      })
+    })
+
+  const handleCliInstall = (useUserDir: boolean) =>
+    runCliMutation(
+      () => cliToolInstall(useUserDir),
+      (res) => {
+        setCliStatus(res.status)
+        if (useUserDir) {
+          setCliFallbackSuggested(false)
+          setCliFeedbackMsg(null)
+          toast({
+            title: res.message,
+            variant: 'success',
+            duration: 2600,
+          })
+          return
+        }
+        if (res.permissionDenied) {
+          setCliFallbackSuggested(true)
+          setCliFeedbackMsg(res.message)
+        } else {
+          setCliFallbackSuggested(false)
+          toast({
+            title: res.message,
+            variant: 'success',
+            duration: 2400,
+          })
+        }
+      },
+      !useUserDir,
+    )
 
   const globalDirtyCount = useMemo(
     () => countDirtyConfigFields(globalInitial, globalValues),
@@ -794,126 +865,6 @@ export function SettingsDialog({
     )
   }, [isSearching, searchItems, trimmedQuery])
 
-  const autoFetchOptions = useMemo(
-    () =>
-      AUTO_FETCH_INTERVAL_OPTIONS.map((mins) => ({
-        value: String(mins),
-        label:
-          mins === 0
-            ? t('settings.git.autoFetchOff')
-            : t('settings.git.autoFetchMinutes', { minutes: mins }),
-      })),
-    [t],
-  )
-
-  const themeOptions = useMemo(
-    () => [
-      { value: 'system', label: t('settings.appearance.system') },
-      { value: 'light', label: t('settings.appearance.light') },
-      { value: 'dark', label: t('settings.appearance.dark') },
-    ],
-    [t],
-  )
-
-  const uiFontSizeOptions = useMemo(
-    () =>
-      UI_FONT_SIZES.map((value) => ({
-        value,
-        label: t(`settings.font.ui.${value}` as const),
-      })),
-    [t],
-  )
-
-  const codeFontSizeOptions = useMemo(
-    () => CODE_FONT_SIZES.map((size) => ({ value: String(size), label: `${size} px` })),
-    [],
-  )
-
-  const languageOptions = useMemo(
-    () => [
-      { value: 'system', label: t('settings.language.followSystem') },
-      ...SUPPORTED_LOCALES.map((loc: Locale) => ({
-        value: loc,
-        label: t(`settings.language.autonym.${loc}`),
-      })),
-    ],
-    [t],
-  )
-
-  const autoResolvedEditor = useMemo(
-    () =>
-      resolvePreferredEditor(
-        externalTools.editors,
-        { toolId: 'auto', customCommand: '' },
-        t('settings.externalTools.customOption'),
-        t('settings.externalTools.systemDefault'),
-      ),
-    [externalTools.editors, t],
-  )
-
-  const activeResolvedEditor = useMemo(
-    () =>
-      resolvePreferredEditor(
-        externalTools.editors,
-        { toolId: editorPref.toolId, customCommand: customEditorInput },
-        t('settings.externalTools.customOption'),
-        t('settings.externalTools.systemDefault'),
-      ),
-    [customEditorInput, editorPref.toolId, externalTools.editors, t],
-  )
-
-  const autoResolvedTerminal = useMemo(
-    () => resolvePreferredTerminal(externalTools.terminals, { toolId: 'auto' }),
-    [externalTools.terminals],
-  )
-
-  const editorOptions = useMemo(
-    () => [
-      {
-        value: 'auto',
-        label: t('settings.externalTools.autoOption', { name: autoResolvedEditor.name }),
-      },
-      ...externalTools.editors.map((tool) => ({
-        value: tool.id,
-        label: tool.id === 'system' ? t('settings.externalTools.systemDefault') : tool.name,
-        description: tool.available
-          ? t('settings.externalTools.detectedSuffix')
-          : t('settings.externalTools.notInstalledSuffix'),
-      })),
-      {
-        value: 'custom',
-        label: t('settings.externalTools.customOption'),
-      },
-    ],
-    [autoResolvedEditor.name, externalTools.editors, t],
-  )
-
-  const terminalOptions = useMemo(
-    () => [
-      {
-        value: 'auto',
-        label: t('settings.externalTools.autoOption', { name: autoResolvedTerminal.name }),
-      },
-      ...externalTools.terminals.map((tool) => ({
-        value: tool.id,
-        label: tool.name,
-        description: tool.available
-          ? t('settings.externalTools.detectedSuffix')
-          : t('settings.externalTools.notInstalledSuffix'),
-      })),
-    ],
-    [autoResolvedTerminal.name, externalTools.terminals, t],
-  )
-
-  const activeEditorCommandTemplate =
-    editorPref.toolId === 'custom'
-      ? customEditorInput.trim()
-      : activeResolvedEditor.commandPreview
-  const expandedCommandExample = useMemo(
-    () => formatCommandTemplatePreview(activeEditorCommandTemplate),
-    [activeEditorCommandTemplate],
-  )
-
   const activeDescriptor = sections.find((s) => s.id === activeSection) ?? sections[0]
   const transition = reducedMotion ? motionTransitions.reduced : motionTransitions.easeSoft
 
@@ -969,386 +920,56 @@ export function SettingsDialog({
 
     if (activeSection === 'general') {
       return (
-        <div className="flex-1 space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
-          <div>
-            <SectionHeader eyebrow="APPEARANCE" title={t('settings.appearance.sectionTitle')} />
-            <SettingCard className="rounded-[var(--radius-subpanel)]">
-              <SettingRow
-                label={t('settings.appearance.label')}
-                description={t('settings.appearance.desc')}
-              >
-                <Select
-                  value={mode}
-                  options={themeOptions}
-                  ariaLabel={t('settings.appearance.label')}
-                  onChange={(next) => {
-                    if (next === 'system' || next === 'light' || next === 'dark') {
-                      setMode(next as ThemeMode)
-                    }
-                  }}
-                  className="w-full sm:w-44"
-                />
-              </SettingRow>
-              <CardDivider inset />
-              <SettingRow label={t('settings.font.ui.label')}>
-                <Select
-                  value={uiFontSize}
-                  options={uiFontSizeOptions}
-                  ariaLabel={t('settings.font.ui.label')}
-                  onChange={(next) => {
-                    if (next === 'small' || next === 'default' || next === 'large') {
-                      setUiFontSize(next)
-                    }
-                  }}
-                  className="w-full sm:w-44"
-                />
-              </SettingRow>
-              <CardDivider inset />
-              <SettingRow label={t('settings.font.code.label')}>
-                <Select
-                  value={String(codeFontSize)}
-                  options={codeFontSizeOptions}
-                  ariaLabel={t('settings.font.code.label')}
-                  onChange={(next) => setCodeFontSize(Number(next))}
-                  className="w-full sm:w-44"
-                />
-              </SettingRow>
-            </SettingCard>
-          </div>
-
-          <div>
-            <SectionHeader eyebrow="LANGUAGE" title={t('settings.language.sectionTitle')} />
-            <SettingCard className="rounded-[var(--radius-subpanel)]">
-              <SettingRow
-                label={t('settings.language.label')}
-                description={
-                  preference === 'system'
-                    ? t('settings.language.systemDesc', {
-                        resolved: t(`settings.language.autonym.${systemLocale}`),
-                      })
-                    : t('settings.language.fixedDesc', {
-                        resolved: t(`settings.language.autonym.${locale}`),
-                      })
-                }
-              >
-                <Select
-                  value={preference}
-                  options={languageOptions}
-                  ariaLabel={t('settings.language.ariaLabel')}
-                  onChange={(next) => {
-                    if (next === 'system' || next === 'zh-CN' || next === 'en') {
-                      setPreference(next as LocalePreference)
-                    }
-                  }}
-                  className="w-full sm:w-44"
-                />
-              </SettingRow>
-            </SettingCard>
-          </div>
-
-          <div>
-            <SectionHeader
-              eyebrow="EXTERNAL TOOLS"
-              title={t('settings.externalTools.sectionTitle')}
-              action={
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  isLoading={loadingExternalTools}
-                  leftIcon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                  onClick={() => void refreshExternalTools()}
-                >
-                  {t('settings.externalTools.rescan')}
-                </Button>
-              }
-            />
-            <SettingCard className="rounded-[var(--radius-subpanel)]">
-              <SettingRow
-                label={t('settings.externalTools.editorLabel')}
-                description={t('settings.externalTools.editorDesc')}
-              >
-                <Select
-                  value={editorPref.toolId}
-                  options={editorOptions}
-                  ariaLabel={t('settings.externalTools.editorLabel')}
-                  onChange={(next) => {
-                    void setEditorPref({
-                      toolId: next,
-                      customCommand: customEditorInput,
-                    })
-                  }}
-                  className="w-full sm:w-52"
-                />
-              </SettingRow>
-
-              {editorPref.toolId === 'custom' && (
-                <>
-                  <CardDivider inset />
-                  <SettingRow
-                    label={t('settings.externalTools.customCommandLabel')}
-                    description={t('settings.externalTools.customCommandDesc')}
-                  >
-                    <input
-                      type="text"
-                      value={customEditorInput}
-                      onChange={(event) => {
-                        const nextValue = event.target.value
-                        setCustomEditorInput(nextValue)
-                      }}
-                      onBlur={() => {
-                        void setEditorPref({
-                          toolId: 'custom',
-                          customCommand: customEditorInput,
-                        })
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter') {
-                          void setEditorPref({
-                            toolId: 'custom',
-                            customCommand: customEditorInput,
-                          })
-                        }
-                      }}
-                      aria-label={t('settings.externalTools.customCommandLabel')}
-                      placeholder={t('settings.externalTools.customCommandPlaceholder')}
-                      spellCheck={false}
-                      className="type-meta-mono focus-ring h-9 w-full rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] px-3 text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-quaternary)] transition-[border-color] duration-150 hover:border-[var(--border-hover)] sm:w-64"
-                    />
-                  </SettingRow>
-                </>
-              )}
-
-              <CardDivider inset />
-
-              <SettingRow
-                label={t('settings.externalTools.terminalLabel')}
-                description={t('settings.externalTools.terminalDesc')}
-              >
-                <Select
-                  value={terminalPref.toolId}
-                  options={terminalOptions}
-                  ariaLabel={t('settings.externalTools.terminalLabel')}
-                  onChange={(next) => {
-                    void setTerminalPref({ toolId: next })
-                  }}
-                  className="w-full sm:w-52"
-                />
-              </SettingRow>
-
-              <CardDivider inset />
-
-              <SettingRow label={t('settings.externalTools.previewLabel')}>
-                <span
-                  title={expandedCommandExample || undefined}
-                  className="type-meta-mono min-w-0 max-w-full truncate text-[var(--text-secondary)] sm:max-w-[300px]"
-                >
-                  {activeEditorCommandTemplate || t('settings.externalTools.previewEmpty')}
-                </span>
-              </SettingRow>
-            </SettingCard>
-          </div>
-
-          <div>
-            <SectionHeader eyebrow="DESKTOP BEHAVIOR" title={t('settings.desktop.sectionTitle')} />
-            <SettingCard className="rounded-[var(--radius-subpanel)]">
-              <SettingRow
-                label={t('settings.desktop.closeToTrayTitle')}
-                description={t('settings.desktop.closeToTrayDesc')}
-              >
-                <Switch
-                  checked={closeToTray}
-                  onCheckedChange={handleCloseToTrayChange}
-                  aria-label={t('settings.desktop.closeToTrayTitle')}
-                />
-              </SettingRow>
-
-              {macDesktop && (
-                <>
-                  <CardDivider inset />
-                  <SettingRow
-                    label={t('settings.desktop.hideDockTitle')}
-                    description={
-                      closeToTray
-                        ? t('settings.desktop.hideDockDesc')
-                        : t('settings.desktop.hideDockNeedTray')
-                    }
-                  >
-                    <Switch
-                      checked={hideDockWhenClosed}
-                      disabled={!closeToTray}
-                      onCheckedChange={handleHideDockChange}
-                      aria-label={t('settings.desktop.hideDockTitle')}
-                    />
-                  </SettingRow>
-                </>
-              )}
-            </SettingCard>
-          </div>
-        </div>
+        <GeneralSection
+          macDesktop={macDesktop}
+          closeToTray={closeToTray}
+          hideDockWhenClosed={hideDockWhenClosed}
+          onCloseToTrayChange={handleCloseToTrayChange}
+          onHideDockChange={handleHideDockChange}
+          externalTools={externalTools}
+          editorPref={editorPref}
+          terminalPref={terminalPref}
+          loadingExternalTools={loadingExternalTools}
+          customEditorInput={customEditorInput}
+          onCustomEditorInputChange={setCustomEditorInput}
+          onRefreshExternalTools={refreshExternalTools}
+          onSetEditorPref={setEditorPref}
+          onSetTerminalPref={setTerminalPref}
+        />
       )
     }
 
     if (activeSection === 'git') {
       return (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="flex-1 space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
-            {activeRepoName && onOpenActiveRepoConfig && (
-              <div className="space-y-3 rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--bg)] p-4">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Eyebrow>ACTIVE REPO</Eyebrow>
-                      <span className="type-compact-medium text-[var(--text-primary)]">
-                        {activeRepoName}
-                      </span>
-                      <CapsuleBadge
-                        variant={activeRepoOverrideCount > 0 ? 'info' : 'subtle'}
-                      >
-                        {activeRepoOverrideCount > 0
-                          ? t('repoConfig.overrideCountBadge', {
-                              count: activeRepoOverrideCount,
-                            })
-                          : t('repoConfig.inheritAllBadge')}
-                      </CapsuleBadge>
-                    </div>
-                    <p className="type-meta text-[var(--text-tertiary)]">
-                      {t('settings.git.bridgeDesc', { name: activeRepoName })}
-                    </p>
-                  </div>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={savingGlobalConfig}
-                    onClick={handleTryOpenActiveRepoConfig}
-                    className="shrink-0"
-                  >
-                    <span className="inline-flex items-center gap-1">
-                      <span>{t('settings.git.bridgeAction')}</span>
-                      <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.65} />
-                    </span>
-                  </Button>
-                </div>
-
-                {bridgeGuardOpen && globalDirtyCount > 0 && (
-                  <div className="flex flex-col gap-3 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] p-3.5 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="flex min-w-0 items-start gap-2.5">
-                      <AlertTriangle
-                        aria-hidden="true"
-                        className="mt-0.5 h-4 w-4 shrink-0 text-[var(--warning)]"
-                        strokeWidth={1.75}
-                      />
-                      <div className="min-w-0 space-y-0.5">
-                        <p className="type-compact-medium text-[var(--text-primary)]">
-                          {t('settings.git.unsavedBridgeGuardTitle', {
-                            count: globalDirtyCount,
-                          })}
-                        </p>
-                        <p className="type-meta text-[var(--text-secondary)]">
-                          {t('settings.git.unsavedBridgeGuardDesc')}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={savingGlobalConfig}
-                        onClick={() => setBridgeGuardOpen(false)}
-                      >
-                        {t('repoConfig.guardContinue')}
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={savingGlobalConfig}
-                        onClick={() => {
-                          handleDiscardGlobalConfig()
-                          onOpenChange(false)
-                          onOpenActiveRepoConfig()
-                        }}
-                      >
-                        {t('repoConfig.guardDiscardAndGo')}
-                      </Button>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        isLoading={savingGlobalConfig}
-                        onClick={() =>
-                          void persistGlobalConfig(() => {
-                            onOpenChange(false)
-                            onOpenActiveRepoConfig()
-                          })
-                        }
-                      >
-                        {t('repoConfig.guardSaveAndGo')}
-                      </Button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="space-y-2">
-              <SectionHeader eyebrow="REMOTE SYNC" title={t('settings.git.autoFetchSection')} />
-              <SettingCard className="rounded-[var(--radius-subpanel)]">
-                <SettingRow
-                  label={t('settings.git.autoFetchLabel')}
-                  description={t('settings.git.autoFetchDesc')}
-                >
-                  <Select
-                    value={String(autoFetchInterval)}
-                    options={autoFetchOptions}
-                    ariaLabel={t('settings.git.autoFetchLabel')}
-                    onChange={handleAutoFetchIntervalChange}
-                    className="w-full sm:w-44"
-                  />
-                </SettingRow>
-              </SettingCard>
-            </div>
-
-            <GitConfigForm
-              scope="global"
-              config={globalConfig}
-              values={globalValues}
-              disabled={savingGlobalConfig}
-              loading={loadingGlobalConfig && !globalConfig}
-              onChange={setGlobalValues}
-            />
-          </div>
-
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg)] px-4 py-3 sm:px-6">
-            <div>
-              {globalDirtyCount > 0 ? (
-                <CapsuleBadge variant="warning">
-                  {t('settings.git.unsavedCount', { count: globalDirtyCount })}
-                </CapsuleBadge>
-              ) : (
-                <span className="type-meta text-[var(--text-tertiary)]">
-                  {t('settings.git.globalSynced')}
-                </span>
-              )}
-            </div>
-            <div className="flex items-center gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={globalDirtyCount === 0 || savingGlobalConfig}
-                onClick={handleDiscardGlobalConfig}
-              >
-                {t('settings.git.discardChanges')}
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                isLoading={savingGlobalConfig}
-                disabled={loadingGlobalConfig || globalDirtyCount === 0}
-                onClick={() => void persistGlobalConfig()}
-              >
-                {t('settings.git.saveGlobalAction')}
-              </Button>
-            </div>
-          </div>
-        </div>
+        <GitSection
+          autoFetchInterval={autoFetchInterval}
+          onAutoFetchIntervalChange={handleAutoFetchIntervalChange}
+          activeRepoName={activeRepoName}
+          activeRepoOverrideCount={activeRepoOverrideCount}
+          canOpenActiveRepoConfig={Boolean(onOpenActiveRepoConfig)}
+          globalConfig={globalConfig}
+          globalValues={globalValues}
+          onGlobalValuesChange={setGlobalValues}
+          loadingGlobalConfig={loadingGlobalConfig}
+          savingGlobalConfig={savingGlobalConfig}
+          globalDirtyCount={globalDirtyCount}
+          bridgeGuardOpen={bridgeGuardOpen}
+          onDismissBridgeGuard={() => setBridgeGuardOpen(false)}
+          onTryOpenActiveRepoConfig={handleTryOpenActiveRepoConfig}
+          onDiscardGlobalConfig={handleDiscardGlobalConfig}
+          onDiscardAndOpenActiveRepoConfig={() => {
+            handleDiscardGlobalConfig()
+            onOpenChange(false)
+            onOpenActiveRepoConfig?.()
+          }}
+          onSaveGlobalConfig={() => void persistGlobalConfig()}
+          onSaveAndOpenActiveRepoConfig={() =>
+            void persistGlobalConfig(() => {
+              onOpenChange(false)
+              onOpenActiveRepoConfig?.()
+            })
+          }
+        />
       )
     }
 
@@ -1357,417 +978,25 @@ export function SettingsDialog({
     }
 
     return (
-      <div className="flex-1 space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
-        <div>
-          <SectionHeader
-            eyebrow="GIT CLI"
-            title={t('settings.env.gitSection')}
-            action={
-              <Button
-                variant="secondary"
-                size="sm"
-                isLoading={refreshingGit}
-                leftIcon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                onClick={() => void handleRefreshGit()}
-              >
-                {t('settings.env.gitRefresh')}
-              </Button>
-            }
-          />
-          <SettingCard className="rounded-[var(--radius-subpanel)]">
-            <SettingRow
-              label={t('settings.env.gitStatusLabel')}
-              description={localGitEnv?.message}
-            >
-              {localGitEnv ? (
-                <CapsuleBadge variant={localGitEnv.available ? 'success' : 'warning'} dot>
-                  {localGitEnv.available
-                    ? t('settings.env.gitReadyBadge')
-                    : t('settings.env.gitUnavailableBadge')}
-                </CapsuleBadge>
-              ) : (
-                <CapsuleBadge variant="subtle" dot>
-                  {t('settings.env.gitCheckingBadge')}
-                </CapsuleBadge>
-              )}
-            </SettingRow>
-
-            <CardDivider inset />
-
-            <SettingRow label={t('settings.env.gitVersionLabel')}>
-              <span className="type-meta-mono text-[var(--text-secondary)]">
-                {localGitEnv?.version ?? t('settings.env.unknown')}
-              </span>
-            </SettingRow>
-
-            <CardDivider inset />
-
-            <SettingRow label={t('settings.env.gitPathLabel')}>
-              <span
-                title={localGitEnv?.executablePath ?? undefined}
-                className="type-meta-mono min-w-0 max-w-full truncate text-[var(--text-secondary)] sm:max-w-[300px]"
-              >
-                {localGitEnv?.executablePath ?? t('settings.env.unknown')}
-              </span>
-            </SettingRow>
-          </SettingCard>
-        </div>
-
-        <div>
-          <SectionHeader eyebrow="RUNTIME" title={t('settings.env.appSection')} />
-          <SettingCard className="rounded-[var(--radius-subpanel)]">
-            <SettingRow label={t('settings.env.runtimeLabel')}>
-              <CapsuleBadge variant={desktopRuntime ? 'success' : 'subtle'} dot>
-                {desktopRuntime ? t('runtime.desktop') : t('runtime.browser')}
-              </CapsuleBadge>
-            </SettingRow>
-
-            <CardDivider inset />
-
-            <SettingRow label={t('settings.env.versionLabel')}>
-              <span className="type-meta-mono tabular-nums text-[var(--text-secondary)]">
-                v{envInfo?.version ?? '0.5.0'}
-              </span>
-            </SettingRow>
-
-            {updater && (
-              <>
-                <CardDivider inset />
-                <SettingRow
-                  label={t('settings.env.updateCheckLabel')}
-                  description={
-                    updater.phase === 'available' || updater.phase === 'ready'
-                      ? t('settings.env.updateAvailableDesc', {
-                          version: `v${(updater.latestVersion ?? '').replace(/^[vV]+/, '')}`,
-                        })
-                      : updater.phase === 'up-to-date'
-                        ? t('settings.env.updateUpToDateDesc')
-                        : t('settings.env.updateCheckDesc')
-                  }
-                >
-                  <div className="flex items-center gap-2">
-                    {(updater.phase === 'available' || updater.phase === 'ready') &&
-                      updater.latestVersion && (
-                        <CapsuleBadge variant="info" mono>
-                          ↑ v{updater.latestVersion.replace(/^[vV]+/, '')}
-                        </CapsuleBadge>
-                      )}
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      isLoading={updater.phase === 'checking'}
-                      onClick={updater.onCheckUpdates}
-                    >
-                      {t('settings.env.updateCheckBtn')}
-                    </Button>
-                  </div>
-                </SettingRow>
-
-                <CardDivider inset />
-
-                <SettingRow
-                  label={t('settings.env.updateAutoLabel')}
-                  description={t('settings.env.updateAutoDesc')}
-                >
-                  <Switch
-                    checked={updater.autoCheck}
-                    onCheckedChange={updater.onToggleAutoCheck}
-                    aria-label={t('settings.env.updateAutoLabel')}
-                  />
-                </SettingRow>
-              </>
-            )}
-
-            <CardDivider inset />
-
-            <SettingRow label={t('settings.env.dbPathLabel')}>
-              <div className="flex min-w-0 max-w-full items-center gap-2">
-                <span
-                  title={envInfo?.dbPath ?? undefined}
-                  className="type-meta-mono min-w-0 flex-1 truncate text-[var(--text-secondary)] sm:flex-initial sm:max-w-[240px]"
-                >
-                  {envInfo?.dbPath ?? 'monogit.sqlite'}
-                </span>
-                {envInfo?.dbPath && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    leftIcon={
-                      copiedKey === 'dbPath' ? (
-                        <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" strokeWidth={1.65} />
-                      )
-                    }
-                    onClick={() =>
-                      void handleCopy('dbPath', t('settings.env.dbPathLabel'), envInfo.dbPath)
-                    }
-                  >
-                    {copiedKey === 'dbPath' ? t('settings.env.copied') : t('settings.env.copy')}
-                  </Button>
-                )}
-              </div>
-            </SettingRow>
-          </SettingCard>
-        </div>
-
-        {desktopRuntime && (
-          <div>
-            <SectionHeader eyebrow="COMMAND LINE" title={t('settings.env.cliSection')} />
-            <SettingCard className="rounded-[var(--radius-subpanel)]">
-              <SettingRow
-                label={t('settings.env.cliLabel')}
-                description={
-                  cliStatus?.installed && cliStatus.installPath
-                    ? t('settings.env.cliInstalledDesc', { path: cliStatus.installPath })
-                    : t('settings.env.cliNotInstalledDesc', {
-                        path: cliStatus?.recommendedPath ?? '/usr/local/bin/monogit',
-                      })
-                }
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <CapsuleBadge
-                    variant={
-                      cliStatus?.installed
-                        ? cliStatus.managedByMonogit
-                          ? 'success'
-                          : 'warning'
-                        : 'subtle'
-                    }
-                    dot
-                  >
-                    {cliStatus?.installed
-                      ? cliStatus.managedByMonogit
-                        ? t('settings.env.cliBadgeInstalled')
-                        : t('settings.env.cliBadgeUnmanaged')
-                      : t('settings.env.cliBadgeNotInstalled')}
-                  </CapsuleBadge>
-                  {cliStatus?.installed ? (
-                    <Button
-                      variant="destructive"
-                      size="sm"
-                      disabled={cliMutating || !cliStatus.managedByMonogit}
-                      isLoading={cliMutating}
-                      onClick={() => {
-                        setCliMutating(true)
-                        setCliFeedbackMsg(null)
-                        void cliToolUninstall()
-                          .then((next) => {
-                            setCliStatus(next)
-                            setCliFallbackSuggested(false)
-                            toast({
-                              title: t('settings.env.cliUninstalledToast'),
-                              variant: 'neutral',
-                              duration: 2200,
-                            })
-                          })
-                          .catch((err) => {
-                            toast({
-                              title: t('error.actionFailed'),
-                              description: formatInvokeError(err),
-                              variant: 'danger',
-                            })
-                          })
-                          .finally(() => setCliMutating(false))
-                      }}
-                    >
-                      {t('settings.env.cliUninstallBtn')}
-                    </Button>
-                  ) : (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={cliMutating}
-                      isLoading={cliMutating}
-                      leftIcon={<Terminal className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                      onClick={() => {
-                        setCliMutating(true)
-                        setCliFeedbackMsg(null)
-                        void cliToolInstall(false)
-                          .then((res) => {
-                            setCliStatus(res.status)
-                            if (res.permissionDenied) {
-                              setCliFallbackSuggested(true)
-                              setCliFeedbackMsg(res.message)
-                            } else {
-                              setCliFallbackSuggested(false)
-                              toast({
-                                title: res.message,
-                                variant: 'success',
-                                duration: 2400,
-                              })
-                            }
-                          })
-                          .catch((err) => {
-                            toast({
-                              title: t('error.actionFailed'),
-                              description: formatInvokeError(err),
-                              variant: 'danger',
-                            })
-                          })
-                          .finally(() => setCliMutating(false))
-                      }}
-                    >
-                      {t('settings.env.cliInstallBtn')}
-                    </Button>
-                  )}
-                </div>
-              </SettingRow>
-
-              {cliFallbackSuggested && (
-                <>
-                  <CardDivider inset />
-                  <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-                    <p className="type-compact min-w-0 flex-1 text-[var(--warning)]">
-                      {cliFeedbackMsg || t('settings.env.cliPermissionFallbackDesc')}
-                    </p>
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      isLoading={cliMutating}
-                      onClick={() => {
-                        setCliMutating(true)
-                        void cliToolInstall(true)
-                          .then((res) => {
-                            setCliStatus(res.status)
-                            setCliFallbackSuggested(false)
-                            setCliFeedbackMsg(null)
-                            toast({
-                              title: res.message,
-                              variant: 'success',
-                              duration: 2600,
-                            })
-                          })
-                          .catch((err) => {
-                            toast({
-                              title: t('error.actionFailed'),
-                              description: formatInvokeError(err),
-                              variant: 'danger',
-                            })
-                          })
-                          .finally(() => setCliMutating(false))
-                      }}
-                    >
-                      {t('settings.env.cliInstallUserDirBtn')}
-                    </Button>
-                  </div>
-                </>
-              )}
-
-              {cliStatus?.installed && cliStatus.pathExportHint && (
-                <>
-                  <CardDivider inset />
-                  <SettingRow
-                    label={t('settings.env.cliPathHintLabel')}
-                    description={t('settings.env.cliPathHintDesc')}
-                  >
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      leftIcon={
-                        copiedKey === 'cliPathHint' ? (
-                          <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" strokeWidth={1.65} />
-                        )
-                      }
-                      onClick={() =>
-                        void handleCopy(
-                          'cliPathHint',
-                          'PATH',
-                          cliStatus.pathExportHint ?? '',
-                        )
-                      }
-                    >
-                      {copiedKey === 'cliPathHint'
-                        ? t('settings.env.copied')
-                        : t('settings.env.cliCopyExportBtn')}
-                    </Button>
-                  </SettingRow>
-                </>
-              )}
-
-              <CardDivider inset />
-
-              <SettingRow
-                label={t('settings.env.cliUsageLabel')}
-                description={t('settings.env.cliUsageDesc')}
-              >
-                <div className="flex items-center gap-2">
-                  <code className="type-meta-mono rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-raised)] px-2.5 py-1 text-[var(--text-primary)]">
-                    monogit .
-                  </code>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    leftIcon={
-                      copiedKey === 'cliUsage' ? (
-                        <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" strokeWidth={1.65} />
-                      )
-                    }
-                    onClick={() =>
-                      void handleCopy('cliUsage', 'monogit .', 'monogit .')
-                    }
-                  >
-                    {copiedKey === 'cliUsage' ? t('settings.env.copied') : t('settings.env.copy')}
-                  </Button>
-                </div>
-              </SettingRow>
-            </SettingCard>
-          </div>
-        )}
-
-        {desktopRuntime && (
-          <div>
-            <SectionHeader
-              eyebrow="RUN CACHE"
-              title={t('settings.env.runCacheSection')}
-              action={
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  isLoading={loadingCacheStats}
-                  leftIcon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                  onClick={() => void handleRefreshCacheStats()}
-                >
-                  {t('settings.env.runCacheRefresh')}
-                </Button>
-              }
-            />
-            <SettingCard className="rounded-[var(--radius-subpanel)]">
-              <SettingRow
-                label={t('settings.env.runCacheLabel')}
-                description={
-                  cacheStats && cacheStats.totalBytes > 0
-                    ? t('settings.env.runCacheDesc', {
-                        derived: formatByteSize(cacheStats.derivedDataBytes),
-                        entries: cacheStats.derivedDataEntries,
-                        spm: formatByteSize(cacheStats.spmBytes),
-                        cargo: formatByteSize(cacheStats.cargoBytes),
-                      })
-                    : t('settings.env.runCacheEmpty')
-                }
-              >
-                <div className="flex items-center gap-2.5">
-                  <span className="type-meta-mono tabular-nums text-[var(--text-secondary)]">
-                    {formatByteSize(cacheStats?.totalBytes ?? 0)}
-                  </span>
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    disabled={!cacheStats || cacheStats.totalBytes === 0 || clearingCache}
-                    onClick={() => setConfirmClearCacheOpen(true)}
-                  >
-                    {t('settings.env.runCacheClear')}
-                  </Button>
-                </div>
-              </SettingRow>
-            </SettingCard>
-          </div>
-        )}
-      </div>
+      <EnvironmentSection
+        desktopRuntime={desktopRuntime}
+        envInfo={envInfo}
+        localGitEnv={localGitEnv}
+        refreshingGit={refreshingGit}
+        onRefreshGit={handleRefreshGit}
+        updater={updater}
+        cliStatus={cliStatus}
+        cliMutating={cliMutating}
+        cliFallbackSuggested={cliFallbackSuggested}
+        cliFeedbackMsg={cliFeedbackMsg}
+        onCliUninstall={handleCliUninstall}
+        onCliInstall={handleCliInstall}
+        cacheStats={cacheStats}
+        loadingCacheStats={loadingCacheStats}
+        clearingCache={clearingCache}
+        onRefreshCacheStats={handleRefreshCacheStats}
+        onRequestClearCache={() => setConfirmClearCacheOpen(true)}
+      />
     )
   }
 
@@ -1801,39 +1030,13 @@ export function SettingsDialog({
             {/* 桌面端左栏（224px）：搜索 + 分类导航 + 版本锚点 */}
             <aside className="hidden w-[224px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg)] select-none md:flex">
               <div className="p-3 pb-2">
-                <div className="relative flex items-center">
-                  <Search
-                    aria-hidden="true"
-                    className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[var(--text-tertiary)]"
-                    strokeWidth={1.75}
-                  />
-                  <input
-                    ref={searchInputRef}
-                    type="text"
-                    value={searchQuery}
-                    onChange={(event) => setSearchQuery(event.target.value)}
-                    placeholder={t('settings.search.placeholder')}
-                    aria-label={t('settings.search.ariaLabel')}
-                    className="type-compact focus-ring h-8 w-full rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface)] pl-8 pr-8 text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] transition-[border-color] duration-150 hover:border-[var(--border-hover)]"
-                  />
-                  {isSearching && (
-                    <div className="absolute right-1.5">
-                      <Tooltip content={t('settings.search.clear')} side="bottom">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSearchQuery('')
-                            searchInputRef.current?.focus()
-                          }}
-                          aria-label={t('settings.search.clear')}
-                          className="focus-ring inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[var(--radius-pill)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          <X className="h-3 w-3" strokeWidth={1.85} />
-                        </button>
-                      </Tooltip>
-                    </div>
-                  )}
-                </div>
+                <SettingsSearchInput
+                  inputRef={searchInputRef}
+                  value={searchQuery}
+                  isSearching={isSearching}
+                  onChange={setSearchQuery}
+                  onClear={() => setSearchQuery('')}
+                />
               </div>
 
               <nav
@@ -1948,39 +1151,13 @@ export function SettingsDialog({
                 })}
               </div>
 
-              <div className="relative flex items-center">
-                <Search
-                  aria-hidden="true"
-                  className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-[var(--text-tertiary)]"
-                  strokeWidth={1.75}
-                />
-                <input
-                  ref={mobileSearchInputRef}
-                  type="text"
-                  value={searchQuery}
-                  onChange={(event) => setSearchQuery(event.target.value)}
-                  placeholder={t('settings.search.placeholder')}
-                  aria-label={t('settings.search.ariaLabel')}
-                  className="type-compact focus-ring h-8 w-full rounded-[var(--radius-pill)] border border-[var(--border)] bg-[var(--surface)] pl-8 pr-8 text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] transition-[border-color] duration-150 hover:border-[var(--border-hover)]"
-                />
-                {isSearching && (
-                  <div className="absolute right-1.5">
-                    <Tooltip content={t('settings.search.clear')} side="bottom">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSearchQuery('')
-                          mobileSearchInputRef.current?.focus()
-                        }}
-                        aria-label={t('settings.search.clear')}
-                        className="focus-ring inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[var(--radius-pill)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <X className="h-3 w-3" strokeWidth={1.85} />
-                      </button>
-                    </Tooltip>
-                  </div>
-                )}
-              </div>
+              <SettingsSearchInput
+                inputRef={mobileSearchInputRef}
+                value={searchQuery}
+                isSearching={isSearching}
+                onChange={setSearchQuery}
+                onClear={() => setSearchQuery('')}
+              />
             </div>
 
             {/* 右栏内容视图 */}

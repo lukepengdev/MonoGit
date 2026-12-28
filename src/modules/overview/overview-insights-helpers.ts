@@ -7,7 +7,6 @@ import {
   computeCodingRhythmSummary,
   formatInsightsNumber,
   languageColorVar,
-  type CodingRhythmSummary,
 } from '@/modules/workspace/insights-helpers'
 
 export type OverviewSubview = 'repos' | 'insights'
@@ -30,7 +29,7 @@ export const DEFAULT_AUTHOR_EMAIL_FILTER_PREF: AuthorEmailFilterPref = {
   includeAllAuthors: false,
 }
 
-export { computeCodingRhythmSummary, type CodingRhythmSummary }
+export { computeCodingRhythmSummary }
 
 export function normalizeEmailKey(email: string): string {
   return email.trim().toLowerCase()
@@ -181,7 +180,7 @@ export function resetAuthorEmailFilterPref(
   }
 }
 
-export function formatLocalYmd(date: Date): string {
+function formatLocalYmd(date: Date): string {
   const y = date.getFullYear()
   const m = String(date.getMonth() + 1).padStart(2, '0')
   const d = String(date.getDate()).padStart(2, '0')

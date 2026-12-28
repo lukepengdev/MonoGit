@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertCircle, ArrowDown, ArrowUp, Check, Clock, GitBranch, Loader2, Minus } from 'lucide-react'
+import { AlertCircle, ArrowDown, ArrowUp, Check, Clock, GitBranch, Loader2 } from 'lucide-react'
 import { Button, CapsuleBadge, Dialog, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import type { RepoGroupRecord, RepoRecord, RepoStatusSummary } from '@/lib/tauri'
@@ -12,6 +12,7 @@ import {
   type BatchPushCandidate,
   type BatchPushScope,
 } from './batch-push-helpers'
+import { MonoCheckbox } from './MonoCheckbox'
 
 const BATCH_PUSH_CONCURRENCY = 3
 
@@ -35,27 +36,6 @@ interface BatchPushRunItem {
   candidate: BatchPushCandidate
   status: RunItemStatus
   message?: string
-}
-
-function MonoCheckbox({ state }: { state: 'none' | 'partial' | 'all' }) {
-  const checked = state !== 'none'
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border transition-[background-color,border-color,color] duration-150',
-        checked
-          ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]'
-          : 'border-[var(--border-hover)] bg-[var(--surface)] text-transparent',
-      )}
-    >
-      {state === 'all' ? (
-        <Check className="h-3 w-3" strokeWidth={2.25} />
-      ) : state === 'partial' ? (
-        <Minus className="h-3 w-3" strokeWidth={2.25} />
-      ) : null}
-    </span>
-  )
 }
 
 function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
@@ -404,7 +384,7 @@ export function BatchPushDialog({
         className="focus-ring flex min-h-[42px] w-full cursor-pointer items-center justify-between gap-3 px-3 py-2 text-left transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]"
       >
         <span className="flex min-w-0 flex-1 items-center gap-2.5">
-          <MonoCheckbox state={checked ? 'all' : 'none'} />
+          <MonoCheckbox checked={checked} />
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-2">
               <span className="type-compact-medium truncate text-[var(--text-primary)]">
@@ -544,24 +524,16 @@ export function BatchPushDialog({
             <>
               {selectableIds.length > 0 && (
                 <div className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] px-3 py-2">
-                  <button
-                    type="button"
-                    role="checkbox"
-                    aria-checked={
-                      selectAllState === 'all'
-                        ? true
-                        : selectAllState === 'partial'
-                          ? 'mixed'
-                          : false
-                    }
-                    onClick={handleToggleAll}
-                    className="focus-ring flex cursor-pointer items-center gap-2.5 rounded-[var(--radius-xs)] text-left"
+                  <MonoCheckbox
+                    checked={selectAllState === 'all'}
+                    indeterminate={selectAllState === 'partial'}
+                    onToggle={handleToggleAll}
+                    className="flex items-center gap-2.5 text-left"
                   >
-                    <MonoCheckbox state={selectAllState} />
                     <span className="type-compact-medium text-[var(--text-primary)]">
                       {t('overview.batchPush.selectAll')}
                     </span>
-                  </button>
+                  </MonoCheckbox>
                   <span className="type-meta-mono tabular-nums text-[var(--text-tertiary)]">
                     {t('overview.batchPush.selectedCount', {
                       selected: selectedCandidates.length,
@@ -593,24 +565,16 @@ export function BatchPushDialog({
                             className="overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)]"
                           >
                             <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3 py-1.5">
-                              <button
-                                type="button"
-                                role="checkbox"
-                                aria-checked={
-                                  bucketState === 'all'
-                                    ? true
-                                    : bucketState === 'partial'
-                                      ? 'mixed'
-                                      : false
-                                }
-                                onClick={() => handleToggleBucket(bucketIds)}
-                                className="focus-ring flex cursor-pointer items-center gap-2 rounded-[var(--radius-xs)] text-left"
+                              <MonoCheckbox
+                                checked={bucketState === 'all'}
+                                indeterminate={bucketState === 'partial'}
+                                onToggle={() => handleToggleBucket(bucketIds)}
+                                className="flex items-center gap-2 text-left"
                               >
-                                <MonoCheckbox state={bucketState} />
                                 <span className="type-meta font-medium text-[var(--text-secondary)]">
                                   {bucket.label}
                                 </span>
-                              </button>
+                              </MonoCheckbox>
                               <span className="type-meta-mono tabular-nums text-[var(--text-quaternary)]">
                                 {bucket.items.length}
                               </span>

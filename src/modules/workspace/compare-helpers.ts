@@ -32,7 +32,6 @@ export type CompareDrawerRow =
       additions: number
       deletions: number
       collapsed: boolean
-      entries: CompareFileEntry[]
     }
   | {
       type: 'file'
@@ -263,7 +262,6 @@ export function buildCompareDrawerRows(
       additions,
       deletions,
       collapsed: isCollapsed,
-      entries: dirEntries,
     })
 
     if (isCollapsed) return

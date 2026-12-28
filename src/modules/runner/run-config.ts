@@ -36,7 +36,7 @@ const VALID_PROJECT_KINDS = new Set<ProjectKind>([
   'custom',
 ])
 
-export function isProjectKind(value: unknown): value is ProjectKind {
+function isProjectKind(value: unknown): value is ProjectKind {
   return typeof value === 'string' && VALID_PROJECT_KINDS.has(value as ProjectKind)
 }
 

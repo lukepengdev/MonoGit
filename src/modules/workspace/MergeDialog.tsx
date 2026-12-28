@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Check, Cloud, GitBranch, Search, Tag, X } from 'lucide-react'
 import { Button, CapsuleBadge, Dialog, Eyebrow, Select, type SelectOption } from '@/components/ui'
@@ -60,6 +60,476 @@ export interface MergeDialogProps {
 function targetKey(target: MergeRequestTarget | null): string {
   if (!target) return ''
   return `${target.kind}:${target.ref}`
+}
+
+interface MergeRefRowProps {
+  size: number
+  start: number
+  selected: boolean
+  disabled: boolean
+  layout?: 'row' | 'stacked'
+  onClick: () => void
+  children: ReactNode
+}
+
+function MergeRefRow({
+  size,
+  start,
+  selected,
+  disabled,
+  layout = 'row',
+  onClick,
+  children,
+}: MergeRefRowProps) {
+  return (
+    <div
+      style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: '100%',
+        height: `${size}px`,
+        transform: `translateY(${start}px)`,
+      }}
+      className="flex items-center px-1.5"
+    >
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={onClick}
+        className={cn(
+          'focus-ring relative flex w-full rounded-[var(--radius-sm)] px-2.5 text-left cursor-pointer transition-[color,background-color] duration-150',
+          layout === 'stacked'
+            ? 'h-[44px] flex-col justify-center'
+            : 'h-[40px] items-center justify-between gap-2',
+          selected
+            ? 'bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0 before:top-[8px] before:bottom-[8px] before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
+            : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+        )}
+      >
+        {children}
+      </button>
+    </div>
+  )
+}
+
+function MergeNamedRefRow({
+  size,
+  start,
+  selected,
+  disabled,
+  icon,
+  name,
+  subtitle,
+  badge,
+  hash,
+  onClick,
+}: {
+  size: number
+  start: number
+  selected: boolean
+  disabled: boolean
+  icon: ReactNode
+  name: string
+  subtitle?: string
+  badge?: ReactNode
+  hash?: string
+  onClick: () => void
+}) {
+  return (
+    <MergeRefRow
+      size={size}
+      start={start}
+      selected={selected}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      <span className="flex min-w-0 flex-1 items-center gap-2">
+        {icon}
+        <span className="min-w-0 flex-1">
+          <span
+            className={cn(
+              'type-compact block truncate font-mono text-[var(--text-primary)]',
+              selected && 'font-medium',
+            )}
+          >
+            {name}
+          </span>
+          {subtitle && (
+            <span className="type-meta block truncate text-[var(--text-quaternary)]">
+              {subtitle}
+            </span>
+          )}
+        </span>
+      </span>
+      <span className="flex shrink-0 items-center gap-1.5">
+        {badge}
+        {hash && (
+          <span className="type-meta-mono text-[var(--text-tertiary)]">
+            {hash}
+          </span>
+        )}
+        {selected && (
+          <Check
+            aria-hidden="true"
+            className="h-3.5 w-3.5 text-[var(--text-primary)]"
+            strokeWidth={2}
+          />
+        )}
+      </span>
+    </MergeRefRow>
+  )
+}
+
+interface MergeTargetPickerProps {
+  pickerTab: MergePickerTab
+  onPickerTabChange: (tab: MergePickerTab) => void
+  sourceBranchRef: string
+  sourceBranchOptions: readonly SelectOption[]
+  onSourceBranchChange: (next: string) => void
+  hasSelectedTarget: boolean
+  onHidePicker: () => void
+  query: string
+  onQueryChange: (next: string) => void
+  searchPlaceholder: string
+  searchInputRef: RefObject<HTMLInputElement>
+  listScrollRef: RefObject<HTMLDivElement>
+  listHeight: number
+  listCount: number
+  loadingCandidates: boolean
+  loadingMoreCandidates: boolean
+  showLoadMore: boolean
+  filteredCommits: readonly CommitSummary[]
+  filteredBranches: readonly BranchInfo[]
+  filteredTags: readonly TagInfo[]
+  currentSelectedKey: string
+  mutating: boolean
+  locale: 'zh-CN' | 'en'
+  branchRef: (branch: BranchInfo) => string
+  virtualizer: ReturnType<typeof useVirtualizer<HTMLDivElement, Element>>
+  onLoadMoreCommits: () => void
+  onSelectCommit: (commit: CommitSummary) => void
+  onSelectBranch: (branch: BranchInfo) => void
+  onSelectTag: (tag: TagInfo) => void
+}
+
+function MergeTargetPicker({
+  pickerTab,
+  onPickerTabChange,
+  sourceBranchRef,
+  sourceBranchOptions,
+  onSourceBranchChange,
+  hasSelectedTarget,
+  onHidePicker,
+  query,
+  onQueryChange,
+  searchPlaceholder,
+  searchInputRef,
+  listScrollRef,
+  listHeight,
+  listCount,
+  loadingCandidates,
+  loadingMoreCandidates,
+  showLoadMore,
+  filteredCommits,
+  filteredBranches,
+  filteredTags,
+  currentSelectedKey,
+  mutating,
+  locale,
+  branchRef,
+  virtualizer,
+  onLoadMoreCommits,
+  onSelectCommit,
+  onSelectBranch,
+  onSelectTag,
+}: MergeTargetPickerProps) {
+  const { t } = useI18n()
+
+  return (
+    <div className="overflow-hidden rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)]">
+      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-subtle)] p-2">
+        <div
+          role="tablist"
+          aria-label={t('branch.merge.sourceLabel')}
+          className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface)] p-0.5"
+        >
+          {(
+            [
+              { id: 'commits', label: t('branch.merge.tabCommits') },
+              { id: 'branches', label: t('branch.merge.tabBranches') },
+              { id: 'tags', label: t('branch.merge.tabTags') },
+            ] as const
+          ).map((item) => {
+            const active = pickerTab === item.id
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => {
+                  onPickerTabChange(item.id)
+                  onQueryChange('')
+                }}
+                className={cn(
+                  'type-meta focus-ring inline-flex h-[26px] items-center rounded-[var(--radius-xs)] border px-2.5 cursor-pointer transition-[color,background-color,border-color] duration-150',
+                  active
+                    ? 'border-[var(--border)] bg-[var(--surface-raised)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                    : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                {item.label}
+              </button>
+            )
+          })}
+        </div>
+
+        {pickerTab === 'commits' && (
+          <div className="min-w-[160px] flex-1">
+            <Select
+              options={sourceBranchOptions}
+              value={sourceBranchRef}
+              disabled={mutating}
+              ariaLabel={t('branch.merge.sourceBranchAria')}
+              onChange={onSourceBranchChange}
+            />
+          </div>
+        )}
+
+        {hasSelectedTarget && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="ml-auto h-7 px-2 type-meta"
+            onClick={onHidePicker}
+          >
+            {t('branch.merge.hidePicker')}
+          </Button>
+        )}
+      </div>
+
+      <div className="flex h-9 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface)] px-3">
+        <Search
+          aria-hidden="true"
+          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+          strokeWidth={1.65}
+        />
+        <input
+          ref={searchInputRef}
+          type="text"
+          value={query}
+          onChange={(event) => onQueryChange(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && query.length > 0) {
+              event.preventDefault()
+              event.stopPropagation()
+              onQueryChange('')
+            }
+          }}
+          placeholder={searchPlaceholder}
+          aria-label={searchPlaceholder}
+          className="type-compact min-w-0 flex-1 bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] outline-none"
+        />
+        {query.length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              onQueryChange('')
+              searchInputRef.current?.focus()
+            }}
+            aria-label={t('settings.search.clear')}
+            className="focus-ring inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+          </button>
+        )}
+      </div>
+
+      <div
+        ref={listScrollRef}
+        style={{ height: listHeight }}
+        className="overflow-y-auto overscroll-contain bg-[var(--surface)]"
+      >
+        {pickerTab === 'commits' && loadingCandidates && filteredCommits.length === 0 ? (
+          <div className="flex h-full items-center justify-center px-4 text-center">
+            <span className="type-compact text-[var(--text-tertiary)]">
+              {t('workspace.history.loading')}
+            </span>
+          </div>
+        ) : listCount === 0 ? (
+          <div className="flex h-full items-center justify-center px-4 text-center">
+            <span className="type-compact text-[var(--text-tertiary)]">
+              {pickerTab === 'commits'
+                ? t('branch.merge.emptyCandidates')
+                : pickerTab === 'branches'
+                  ? t('branch.merge.emptyBranches')
+                  : t('branch.merge.emptyTags')}
+            </span>
+          </div>
+        ) : (
+          <div
+            className="relative w-full"
+            style={{ height: `${virtualizer.getTotalSize()}px` }}
+          >
+            {virtualizer.getVirtualItems().map((vItem) => {
+              if (pickerTab === 'commits') {
+                if (showLoadMore && vItem.index === filteredCommits.length) {
+                  return (
+                    <div
+                      key="load-more-candidates"
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${vItem.size}px`,
+                        transform: `translateY(${vItem.start}px)`,
+                      }}
+                      className="flex items-center justify-center px-2"
+                    >
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        isLoading={loadingMoreCandidates}
+                        onClick={onLoadMoreCommits}
+                      >
+                        {t('branch.merge.loadMoreCommits')}
+                      </Button>
+                    </div>
+                  )
+                }
+
+                const commit = filteredCommits[vItem.index]
+                if (!commit) return null
+                const isSelected = currentSelectedKey === `commit:${commit.hash}`
+                const visibleRefs = sortCommitRefsForDisplay(commit.refs).slice(0, 2)
+
+                return (
+                  <MergeRefRow
+                    key={commit.hash}
+                    size={vItem.size}
+                    start={vItem.start}
+                    selected={isSelected}
+                    disabled={mutating}
+                    layout="stacked"
+                    onClick={() => onSelectCommit(commit)}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <span
+                          className={cn(
+                            'type-compact truncate text-[var(--text-primary)]',
+                            isSelected && 'font-medium',
+                          )}
+                        >
+                          {commit.subject}
+                        </span>
+                        {visibleRefs.map((refItem) => (
+                          <CommitRefPill
+                            key={`${refItem.kind}:${refItem.name}`}
+                            refItem={refItem}
+                            maxWidthClass="max-w-[96px]"
+                          />
+                        ))}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <span className="type-meta-mono text-[var(--text-tertiary)]">
+                          {commit.shortHash}
+                        </span>
+                        {isSelected && (
+                          <Check
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 text-[var(--text-primary)]"
+                            strokeWidth={2}
+                          />
+                        )}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 type-meta text-[var(--text-quaternary)]">
+                      <span className="truncate">{commit.authorName}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="shrink-0 tabular-nums">
+                        {formatRelativeTime(commit.authoredAt, locale)}
+                      </span>
+                    </div>
+                  </MergeRefRow>
+                )
+              }
+
+              if (pickerTab === 'branches') {
+                const branch = filteredBranches[vItem.index]
+                if (!branch) return null
+                const isSelected = currentSelectedKey === `branch:${branchRef(branch)}`
+                return (
+                  <MergeNamedRefRow
+                    key={`${branch.isRemote ? 'r' : 'l'}:${branch.name}`}
+                    size={vItem.size}
+                    start={vItem.start}
+                    selected={isSelected}
+                    disabled={mutating}
+                    icon={
+                      branch.isRemote ? (
+                        <Cloud
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                      ) : (
+                        <GitBranch
+                          aria-hidden="true"
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                          strokeWidth={1.65}
+                        />
+                      )
+                    }
+                    name={branch.name}
+                    subtitle={branch.commitSubject || undefined}
+                    badge={
+                      branch.isMerged ? (
+                        <CapsuleBadge variant="subtle">
+                          {t('branch.merge.alreadyMergedBadge')}
+                        </CapsuleBadge>
+                      ) : null
+                    }
+                    hash={branch.commitHash || undefined}
+                    onClick={() => onSelectBranch(branch)}
+                  />
+                )
+              }
+
+              const tag = filteredTags[vItem.index]
+              if (!tag) return null
+              const tagRef = buildTagStartPointRef(tag.name)
+              const isSelected = currentSelectedKey === `tag:${tagRef}`
+              const tagDesc = tag.isAnnotated && tag.message ? tag.message.split(/\r?\n/)[0] : ''
+
+              return (
+                <MergeNamedRefRow
+                  key={tag.name}
+                  size={vItem.size}
+                  start={vItem.start}
+                  selected={isSelected}
+                  disabled={mutating}
+                  icon={
+                    <Tag
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.65}
+                    />
+                  }
+                  name={tag.name}
+                  subtitle={tagDesc || undefined}
+                  hash={tag.shortHash || undefined}
+                  onClick={() => onSelectTag(tag)}
+                />
+              )
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  )
 }
 
 /**
@@ -580,389 +1050,39 @@ export function MergeDialog({
       <div className="space-y-4">
         {/* 目标选择面板（支持在「提交节点 / 分支 / 标签」中搜索点选） */}
         {pickerExpanded && (
-          <div className="overflow-hidden rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)]">
-            <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border-subtle)] p-2">
-              <div
-                role="tablist"
-                aria-label={t('branch.merge.sourceLabel')}
-                className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface)] p-0.5"
-              >
-                {(
-                  [
-                    { id: 'commits', label: t('branch.merge.tabCommits') },
-                    { id: 'branches', label: t('branch.merge.tabBranches') },
-                    { id: 'tags', label: t('branch.merge.tabTags') },
-                  ] as const
-                ).map((item) => {
-                  const active = pickerTab === item.id
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => {
-                        setPickerTab(item.id)
-                        setQuery('')
-                      }}
-                      className={cn(
-                        'type-meta focus-ring inline-flex h-[26px] items-center rounded-[var(--radius-xs)] border px-2.5 cursor-pointer transition-[color,background-color,border-color] duration-150',
-                        active
-                          ? 'border-[var(--border)] bg-[var(--surface-raised)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                          : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                      )}
-                    >
-                      {item.label}
-                    </button>
-                  )
-                })}
-              </div>
-
-              {pickerTab === 'commits' && (
-                <div className="min-w-[160px] flex-1">
-                  <Select
-                    options={sourceBranchOptions}
-                    value={sourceBranchRef}
-                    disabled={mutating}
-                    ariaLabel={t('branch.merge.sourceBranchAria')}
-                    onChange={(next) => setSourceBranchRef(next)}
-                  />
-                </div>
-              )}
-
-              {selectedTarget && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="ml-auto h-7 px-2 type-meta"
-                  onClick={() => setPickerExpanded(false)}
-                >
-                  {t('branch.merge.hidePicker')}
-                </Button>
-              )}
-            </div>
-
-            <div className="flex h-9 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface)] px-3">
-              <Search
-                aria-hidden="true"
-                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                strokeWidth={1.65}
-              />
-              <input
-                ref={searchInputRef}
-                type="text"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Escape' && query.length > 0) {
-                    event.preventDefault()
-                    event.stopPropagation()
-                    setQuery('')
-                  }
-                }}
-                placeholder={searchPlaceholder}
-                aria-label={searchPlaceholder}
-                className="type-compact min-w-0 flex-1 bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] outline-none"
-              />
-              {query.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuery('')
-                    searchInputRef.current?.focus()
-                  }}
-                  aria-label={t('settings.search.clear')}
-                  className="focus-ring inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" strokeWidth={1.75} />
-                </button>
-              )}
-            </div>
-
-            <div
-              ref={listScrollRef}
-              style={{ height: listHeight }}
-              className="overflow-y-auto overscroll-contain bg-[var(--surface)]"
-            >
-              {pickerTab === 'commits' && loadingCandidates && filteredCommits.length === 0 ? (
-                <div className="flex h-full items-center justify-center px-4 text-center">
-                  <span className="type-compact text-[var(--text-tertiary)]">
-                    {t('workspace.history.loading')}
-                  </span>
-                </div>
-              ) : listCount === 0 ? (
-                <div className="flex h-full items-center justify-center px-4 text-center">
-                  <span className="type-compact text-[var(--text-tertiary)]">
-                    {pickerTab === 'commits'
-                      ? t('branch.merge.emptyCandidates')
-                      : pickerTab === 'branches'
-                        ? t('branch.merge.emptyBranches')
-                        : t('branch.merge.emptyTags')}
-                  </span>
-                </div>
-              ) : (
-                <div
-                  className="relative w-full"
-                  style={{ height: `${virtualizer.getTotalSize()}px` }}
-                >
-                  {virtualizer.getVirtualItems().map((vItem) => {
-                    if (pickerTab === 'commits') {
-                      if (showLoadMore && vItem.index === filteredCommits.length) {
-                        return (
-                          <div
-                            key="load-more-candidates"
-                            style={{
-                              position: 'absolute',
-                              top: 0,
-                              left: 0,
-                              width: '100%',
-                              height: `${vItem.size}px`,
-                              transform: `translateY(${vItem.start}px)`,
-                            }}
-                            className="flex items-center justify-center px-2"
-                          >
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              isLoading={loadingMoreCandidates}
-                              onClick={() =>
-                                void loadCandidates(sourceBranchRef, true, candidatesNextSkip)
-                              }
-                            >
-                              {t('branch.merge.loadMoreCommits')}
-                            </Button>
-                          </div>
-                        )
-                      }
-
-                      const commit = filteredCommits[vItem.index]
-                      if (!commit) return null
-                      const isSelected = currentSelectedKey === `commit:${commit.hash}`
-                      const visibleRefs = sortCommitRefsForDisplay(commit.refs).slice(0, 2)
-
-                      return (
-                        <div
-                          key={commit.hash}
-                          style={{
-                            position: 'absolute',
-                            top: 0,
-                            left: 0,
-                            width: '100%',
-                            height: `${vItem.size}px`,
-                            transform: `translateY(${vItem.start}px)`,
-                          }}
-                          className="flex items-center px-1.5"
-                        >
-                          <button
-                            type="button"
-                            disabled={mutating}
-                            onClick={() => handleSelectCommit(commit)}
-                            className={cn(
-                              'focus-ring relative flex h-[44px] w-full flex-col justify-center rounded-[var(--radius-sm)] px-2.5 text-left cursor-pointer transition-[color,background-color] duration-150',
-                              isSelected
-                                ? 'bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0 before:top-[8px] before:bottom-[8px] before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
-                                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
-                            )}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                                <span
-                                  className={cn(
-                                    'type-compact truncate text-[var(--text-primary)]',
-                                    isSelected && 'font-medium',
-                                  )}
-                                >
-                                  {commit.subject}
-                                </span>
-                                {visibleRefs.map((refItem) => (
-                                  <CommitRefPill
-                                    key={`${refItem.kind}:${refItem.name}`}
-                                    refItem={refItem}
-                                    maxWidthClass="max-w-[96px]"
-                                  />
-                                ))}
-                              </span>
-                              <span className="flex shrink-0 items-center gap-1.5">
-                                <span className="type-meta-mono text-[var(--text-tertiary)]">
-                                  {commit.shortHash}
-                                </span>
-                                {isSelected && (
-                                  <Check
-                                    aria-hidden="true"
-                                    className="h-3.5 w-3.5 text-[var(--text-primary)]"
-                                    strokeWidth={2}
-                                  />
-                                )}
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-1.5 type-meta text-[var(--text-quaternary)]">
-                              <span className="truncate">{commit.authorName}</span>
-                              <span aria-hidden="true">·</span>
-                              <span className="shrink-0 tabular-nums">
-                                {formatRelativeTime(commit.authoredAt, locale)}
-                              </span>
-                            </div>
-                          </button>
-                        </div>
-                      )
-                    }
-
-                    if (pickerTab === 'branches') {
-                      const branch = filteredBranches[vItem.index]
-                      if (!branch) return null
-                      const isSelected = currentSelectedKey === `branch:${branchRef(branch)}`
-                      return (
-                        <div
-                          key={`${branch.isRemote ? 'r' : 'l'}:${branch.name}`}
-                          style={{
-                            position: 'absolute',
-                            top: 0,
-                            left: 0,
-                            width: '100%',
-                            height: `${vItem.size}px`,
-                            transform: `translateY(${vItem.start}px)`,
-                          }}
-                          className="flex items-center px-1.5"
-                        >
-                          <button
-                            type="button"
-                            disabled={mutating}
-                            onClick={() => handleSelectBranch(branch)}
-                            className={cn(
-                              'focus-ring relative flex h-[40px] w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 text-left cursor-pointer transition-[color,background-color] duration-150',
-                              isSelected
-                                ? 'bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0 before:top-[8px] before:bottom-[8px] before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
-                                : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
-                            )}
-                          >
-                            <span className="flex min-w-0 flex-1 items-center gap-2">
-                              {branch.isRemote ? (
-                                <Cloud
-                                  aria-hidden="true"
-                                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                                  strokeWidth={1.65}
-                                />
-                              ) : (
-                                <GitBranch
-                                  aria-hidden="true"
-                                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                                  strokeWidth={1.65}
-                                />
-                              )}
-                              <span className="min-w-0 flex-1">
-                                <span
-                                  className={cn(
-                                    'type-compact block truncate font-mono text-[var(--text-primary)]',
-                                    isSelected && 'font-medium',
-                                  )}
-                                >
-                                  {branch.name}
-                                </span>
-                                {branch.commitSubject && (
-                                  <span className="type-meta block truncate text-[var(--text-quaternary)]">
-                                    {branch.commitSubject}
-                                  </span>
-                                )}
-                              </span>
-                            </span>
-                            <span className="flex shrink-0 items-center gap-1.5">
-                              {branch.isMerged && (
-                                <CapsuleBadge variant="subtle">
-                                  {t('branch.merge.alreadyMergedBadge')}
-                                </CapsuleBadge>
-                              )}
-                              {branch.commitHash && (
-                                <span className="type-meta-mono text-[var(--text-tertiary)]">
-                                  {branch.commitHash}
-                                </span>
-                              )}
-                              {isSelected && (
-                                <Check
-                                  aria-hidden="true"
-                                  className="h-3.5 w-3.5 text-[var(--text-primary)]"
-                                  strokeWidth={2}
-                                />
-                              )}
-                            </span>
-                          </button>
-                        </div>
-                      )
-                    }
-
-                    const tag = filteredTags[vItem.index]
-                    if (!tag) return null
-                    const tagRef = buildTagStartPointRef(tag.name)
-                    const isSelected = currentSelectedKey === `tag:${tagRef}`
-                    const tagDesc = tag.isAnnotated && tag.message ? tag.message.split(/\r?\n/)[0] : ''
-
-                    return (
-                      <div
-                        key={tag.name}
-                        style={{
-                          position: 'absolute',
-                          top: 0,
-                          left: 0,
-                          width: '100%',
-                          height: `${vItem.size}px`,
-                          transform: `translateY(${vItem.start}px)`,
-                        }}
-                        className="flex items-center px-1.5"
-                      >
-                        <button
-                          type="button"
-                          disabled={mutating}
-                          onClick={() => handleSelectTag(tag)}
-                          className={cn(
-                            'focus-ring relative flex h-[40px] w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 text-left cursor-pointer transition-[color,background-color] duration-150',
-                            isSelected
-                              ? 'bg-[var(--selected-strong)] text-[var(--text-primary)] before:absolute before:left-0 before:top-[8px] before:bottom-[8px] before:w-0.5 before:rounded-full before:bg-[var(--accent)]'
-                              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
-                          )}
-                        >
-                          <span className="flex min-w-0 flex-1 items-center gap-2">
-                            <Tag
-                              aria-hidden="true"
-                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                              strokeWidth={1.65}
-                            />
-                            <span className="min-w-0 flex-1">
-                              <span
-                                className={cn(
-                                  'type-compact block truncate font-mono text-[var(--text-primary)]',
-                                  isSelected && 'font-medium',
-                                )}
-                              >
-                                {tag.name}
-                              </span>
-                              {tagDesc && (
-                                <span className="type-meta block truncate text-[var(--text-quaternary)]">
-                                  {tagDesc}
-                                </span>
-                              )}
-                            </span>
-                          </span>
-                          <span className="flex shrink-0 items-center gap-1.5">
-                            {tag.shortHash && (
-                              <span className="type-meta-mono text-[var(--text-tertiary)]">
-                                {tag.shortHash}
-                              </span>
-                            )}
-                            {isSelected && (
-                              <Check
-                                aria-hidden="true"
-                                className="h-3.5 w-3.5 text-[var(--text-primary)]"
-                                strokeWidth={2}
-                              />
-                            )}
-                          </span>
-                        </button>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
+          <MergeTargetPicker
+            pickerTab={pickerTab}
+            onPickerTabChange={setPickerTab}
+            sourceBranchRef={sourceBranchRef}
+            sourceBranchOptions={sourceBranchOptions}
+            onSourceBranchChange={setSourceBranchRef}
+            hasSelectedTarget={Boolean(selectedTarget)}
+            onHidePicker={() => setPickerExpanded(false)}
+            query={query}
+            onQueryChange={setQuery}
+            searchPlaceholder={searchPlaceholder}
+            searchInputRef={searchInputRef}
+            listScrollRef={listScrollRef}
+            listHeight={listHeight}
+            listCount={listCount}
+            loadingCandidates={loadingCandidates}
+            loadingMoreCandidates={loadingMoreCandidates}
+            showLoadMore={showLoadMore}
+            filteredCommits={filteredCommits}
+            filteredBranches={filteredBranches}
+            filteredTags={filteredTags}
+            currentSelectedKey={currentSelectedKey}
+            mutating={mutating}
+            locale={locale}
+            branchRef={branchRef}
+            virtualizer={virtualizer}
+            onLoadMoreCommits={() =>
+              void loadCandidates(sourceBranchRef, true, candidatesNextSkip)
+            }
+            onSelectCommit={handleSelectCommit}
+            onSelectBranch={handleSelectBranch}
+            onSelectTag={handleSelectTag}
+          />
         )}
 
         {/* 合并摘要与实时预检 */}

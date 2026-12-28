@@ -1,14 +1,12 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type MutableRefObject,
   type ReactNode,
 } from 'react'
-import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   Check,
   ChevronDown,
@@ -19,7 +17,6 @@ import {
 } from 'lucide-react'
 import { Button, CapsuleBadge, Eyebrow, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import { useShortcuts } from '@/lib/shortcuts'
 import type {
   ConflictResolution,
   DiffHunk,
@@ -27,7 +24,6 @@ import type {
   InProgressOpKind,
   StatusFile,
 } from '@/lib/tauri'
-import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import {
   autoCollapseChangeReason,
@@ -40,9 +36,7 @@ import {
   type ChangesReviewScope,
 } from './changes-review-helpers'
 import {
-  activeFileIndexAt,
   formatCommitFileDisplay,
-  resolveReviewFileStep,
   type CollapseReason,
   type FileDiffState,
 } from './commit-review-helpers'
@@ -65,6 +59,7 @@ import {
   DiffFileMetaBadges,
   IgnoreWhitespaceLockBanner,
 } from './DiffDisplayOptions'
+import type { DiffSearchRow } from './diff-search'
 import { DiffFindBar } from './DiffFindBar'
 import {
   ContextExpandRow,
@@ -75,6 +70,7 @@ import {
   useSyncedCodeScroll,
 } from './diff-rows'
 import type { DiffViewMode } from './DiffViewerPane'
+import { formatFileByteSize } from './file-history-helpers'
 import { useDiffContextExpand, useDiffFindController } from './useDiffEnhancements'
 import {
   imageFormatLabel,
@@ -83,9 +79,10 @@ import {
   resolveWorkingImageSources,
 } from './image-helpers'
 import { ImageCompareCanvas, useImageCompareMode } from './ImageCompareCanvas'
-import { SegmentedControl } from './ImagePreviewParts'
+import { ChangeRatioBar, SegmentedControl } from './ImagePreviewParts'
 import { ReviewOutline, type ReviewOutlineFile } from './ReviewOutline'
 import { detectLanguage } from './syntax'
+import { useAllFilesReviewOverlay } from './useAllFilesReviewOverlay'
 
 const FILE_HEADER_HEIGHT = 44
 const CONFLICT_BANNER_HEIGHT = 56
@@ -99,7 +96,6 @@ const END_ROW_HEIGHT = 64
 export interface ChangesReviewPaneProps {
   repoPath: string
   branchLabel: string
-  isMerging: boolean
   inProgressKind?: InProgressOpKind | null
   scope: ChangesReviewScope
   files: readonly StatusFile[]
@@ -137,55 +133,6 @@ export interface ChangesReviewPaneProps {
   onRevealPath: (path: string) => void
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  if (target.isContentEditable) return true
-  return (
-    ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
-    target.closest('[role="menu"]') !== null
-  )
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  }
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`
-}
-
-function ChangeRatioBar({
-  additions,
-  deletions,
-  widthClass,
-}: {
-  additions: number
-  deletions: number
-  widthClass: string
-}) {
-  const total = additions + deletions
-  if (total <= 0) return null
-  const addPct = (additions / total) * 100
-  const delPct = (deletions / total) * 100
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        'flex h-1 shrink-0 overflow-hidden rounded-[var(--radius-pill)] bg-[var(--surface-raised)]',
-        widthClass,
-      )}
-    >
-      {additions > 0 && (
-        <span style={{ width: `${addPct}%` }} className="h-full bg-[var(--success)]" />
-      )}
-      {deletions > 0 && (
-        <span style={{ width: `${delPct}%` }} className="h-full bg-[var(--danger)]" />
-      )}
-    </span>
-  )
-}
-
-export { WorkingHunkHeaderRow } from './diff-rows'
-
 /**
  * 工作区「全部文件」连续文档流审阅画布：
  * - 顶部工作区摘要卡 + `scrollMargin` 虚拟滚动文件 Diff 卡片，全宽自适应
@@ -195,7 +142,6 @@ export { WorkingHunkHeaderRow } from './diff-rows'
 export function ChangesReviewPane({
   repoPath,
   branchLabel,
-  isMerging,
   inProgressKind = null,
   scope,
   files,
@@ -233,35 +179,9 @@ export function ChangesReviewPane({
   onRevealPath,
 }: ChangesReviewPaneProps) {
   const { t } = useI18n()
-  const shortcuts = useShortcuts()
-  const { uiFontSize, codeFontSize } = useTheme()
-  const lineHeight = codeRowHeight(codeFontSize)
   const scopeKey = `${repoPath}\0${scope}`
 
-  const paneRootRef = useRef<HTMLDivElement>(null)
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const headerRef = useRef<HTMLDivElement>(null)
-  const pinnedHeaderRef = useRef<HTMLDivElement>(null)
-  const { getInitialScrollLeft, handleCodeScroll, handleCodeWheel } = useSyncedCodeScroll(
-    scrollRef,
-    scopeKey,
-  )
-
-  const pendingJumpFileKeyRef = useRef<string | null>(null)
   const handledJumpSeqRef = useRef<number>(0)
-  const lockedActiveRef = useRef<{ fileKey: string; scrollTop: number } | null>(null)
-  const focusHeaderRafRef = useRef<number | null>(null)
-  const suppressAnchorRef = useRef(false)
-  const anchorRef = useRef<{
-    scopeKey: string
-    diffMode: DiffViewMode
-    fileKey: string
-    fileStart: number
-  } | null>(null)
-  const syncOverlayRef = useRef<() => void>(() => {})
-
-  const [headerHeight, setHeaderHeight] = useState(0)
-  const [scrollbarWidth, setScrollbarWidth] = useState(0)
   const [compareMode, setCompareMode] = useImageCompareMode()
   const [lineSelections, setLineSelections] = useState<LineSelectionMap>(() => new Map())
 
@@ -374,14 +294,6 @@ export function ChangesReviewPane({
     keys: Set<string>
   }>(() => ({ scopeKey, keys: new Set() }))
 
-  const [overlay, setOverlay] = useState<{
-    activeFileIndex: number
-    pinnedFileIndex: number | null
-  }>({
-    activeFileIndex: -1,
-    pinnedFileIndex: null,
-  })
-
   const expandedOverrides = useMemo(
     () =>
       expandedState.scopeKey === scopeKey
@@ -396,14 +308,6 @@ export function ChangesReviewPane({
         : new Set<string>(),
     [scopeKey, svgSourceState],
   )
-
-  const fileIndexByKey = useMemo(() => {
-    const map = new Map<string, number>()
-    files.forEach((file, idx) => {
-      map.set(changeFileKey(file), idx)
-    })
-    return map
-  }, [files])
 
   const nonConflictUnstagedPaths = useMemo(
     () => files.filter((file) => !file.staged && file.status !== 'U').map((file) => file.path),
@@ -438,14 +342,48 @@ export function ChangesReviewPane({
     [files],
   )
 
-  const virtualizer = useVirtualizer({
-    count: rows.length,
-    scrollMargin: headerHeight,
-    getScrollElement: () => scrollRef.current,
-    getItemKey: (index) => rows[index]?.key ?? index,
-    estimateSize: (index) => {
+  const hasInProgressOp = Boolean(inProgressKind)
+  const getChangeIdentity = useCallback((file: StatusFile) => changeFileKey(file), [])
+
+  const {
+    lineHeight,
+    paneRootRef,
+    scrollRef,
+    headerRef,
+    pinnedHeaderRef,
+    headerHeight,
+    scrollbarWidth,
+    virtualizer,
+    virtualItems,
+    totalListSize,
+    activeFileIndex,
+    pinnedFileIndex,
+    handleScroll,
+    handleJumpToTop,
+    handleJumpToFile,
+    collapseScrollGuard,
+    suppressNextAnchor,
+    clearLockedActive,
+    resolveJumpTargetIndex,
+  } = useAllFilesReviewOverlay<StatusFile, (typeof rows)[number], string>({
+    sessionKey: scopeKey,
+    diffMode,
+    wordWrap,
+    isVisible,
+    files,
+    getFileIdentity: getChangeIdentity,
+    isFileExpanded: (file) => isChangeFileExpanded(file, files.length, expandedOverrides),
+    onExpandFile: (file) => {
+      const next = new Map(expandedOverrides)
+      next.set(changeFileKey(file), true)
+      setExpandedState({ scopeKey, overrides: next })
+    },
+    rows,
+    fileHeaderIndexes,
+    fileEndIndexes,
+    estimateRowSize: (index, rowLineHeight) => {
       const row = rows[index]
-      if (!row) return lineHeight
+      if (!row) return rowLineHeight
       switch (row.type) {
         case 'file-header':
           return FILE_HEADER_HEIGHT
@@ -465,20 +403,27 @@ export function ChangesReviewPane({
           return END_ROW_HEIGHT
         case 'line':
         case 'split-line':
-          return lineHeight
+          return rowLineHeight
       }
     },
-    overscan: 16,
+    headerMeasureKey: `${hasInProgressOp}:${stagedCount}:${unstagedCount}`,
+    fileHeaderHeight: FILE_HEADER_HEIGHT,
+    defaultSummaryHeaderHeight: 100,
   })
+
+  const { getInitialScrollLeft, handleCodeScroll, handleCodeWheel } = useSyncedCodeScroll(
+    scrollRef,
+    scopeKey,
+  )
 
   const allFind = useDiffFindController({
     diffMode,
-    unifiedRows: diffMode === 'unified' ? rows : [],
-    splitRows: diffMode === 'split' ? rows : [],
+    unifiedRows: diffMode === 'unified' ? (rows as readonly DiffSearchRow[]) : [],
+    splitRows: diffMode === 'split' ? (rows as readonly DiffSearchRow[]) : [],
     resetKey: expandResetKey,
     enabled: isVisible && rows.length > 0,
     scrollToRow: (rowIndex) => {
-      lockedActiveRef.current = null
+      clearLockedActive()
       virtualizer.scrollToIndex(rowIndex, { align: 'center' })
     },
   })
@@ -489,70 +434,6 @@ export function ChangesReviewPane({
     handledFindSeqRef.current = findRequest.seq
     allFind.openFind()
   }, [allFind, findRequest])
-
-  const virtualItems = virtualizer.getVirtualItems()
-  const totalListSize = virtualizer.getTotalSize()
-
-  useLayoutEffect(() => {
-    virtualizer.measure()
-    virtualizer.getTotalSize()
-  }, [virtualizer, codeFontSize, diffMode, wordWrap, rows.length])
-
-  useLayoutEffect(() => {
-    pendingJumpFileKeyRef.current = null
-    lockedActiveRef.current = null
-    suppressAnchorRef.current = false
-    anchorRef.current = null
-    if (focusHeaderRafRef.current !== null) {
-      window.cancelAnimationFrame(focusHeaderRafRef.current)
-      focusHeaderRafRef.current = null
-    }
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = 0
-    }
-    setOverlay({ activeFileIndex: -1, pinnedFileIndex: null })
-  }, [scopeKey])
-
-  useEffect(
-    () => () => {
-      if (focusHeaderRafRef.current !== null) {
-        window.cancelAnimationFrame(focusHeaderRafRef.current)
-        focusHeaderRafRef.current = null
-      }
-    },
-    [],
-  )
-
-  const measureHeaderAndScrollbar = useCallback(() => {
-    const headerEl = headerRef.current
-    const scroller = scrollRef.current
-    if (headerEl) {
-      const nextHeight = headerEl.offsetHeight
-      setHeaderHeight((prev) => (prev === nextHeight ? prev : nextHeight))
-    }
-    if (scroller) {
-      const nextScrollbar = Math.max(0, scroller.offsetWidth - scroller.clientWidth)
-      setScrollbarWidth((prev) => (prev === nextScrollbar ? prev : nextScrollbar))
-    }
-  }, [])
-
-  useLayoutEffect(() => {
-    measureHeaderAndScrollbar()
-  }, [measureHeaderAndScrollbar, files.length, uiFontSize, diffMode, rows.length, isMerging, stagedCount, unstagedCount])
-
-  useEffect(() => {
-    const headerEl = headerRef.current
-    const scroller = scrollRef.current
-    if (!headerEl && !scroller) return
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(() => {
-      measureHeaderAndScrollbar()
-      syncOverlayRef.current()
-    })
-    if (headerEl) observer.observe(headerEl)
-    if (scroller) observer.observe(scroller)
-    return () => observer.disconnect()
-  }, [measureHeaderAndScrollbar])
 
   // 视口内可见且已展开的文本文件按需懒加载
   useEffect(() => {
@@ -594,333 +475,54 @@ export function ChangesReviewPane({
     virtualItems,
   ])
 
-  const recordAnchor = useCallback(() => {
-    const scroller = scrollRef.current
-    if (!scroller || scroller.scrollTop <= 0 || fileHeaderIndexes.length === 0) {
-      anchorRef.current = null
-      return
-    }
-    virtualizer.getTotalSize()
-    const cache = virtualizer.measurementsCache
-    const stickyTop = scroller.scrollTop
-    let anchorFile = 0
-    for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
-      const start = cache[fileHeaderIndexes[i]]?.start ?? 0
-      if (start <= stickyTop) {
-        anchorFile = i
-      } else {
-        break
-      }
-    }
-    const file = files[anchorFile]
-    if (!file) {
-      anchorRef.current = null
-      return
-    }
-    const rowIndex = fileHeaderIndexes[anchorFile]
-    const fileStart = rowIndex !== undefined ? (cache[rowIndex]?.start ?? 0) : 0
-    anchorRef.current = {
-      scopeKey,
-      diffMode,
-      fileKey: changeFileKey(file),
-      fileStart,
-    }
-  }, [diffMode, fileHeaderIndexes, files, scopeKey, virtualizer])
-
-  const syncOverlayFromScroll = useCallback(() => {
-    const scroller = scrollRef.current
-    if (!scroller) return
-    virtualizer.getTotalSize()
-    const cache = virtualizer.measurementsCache
-    const scrollTop = scroller.scrollTop
-    const summaryEnd = headerHeight || (cache[0]?.start ?? 100)
-
-    const stickyTop = scrollTop
-    let nextActiveFileIndex = -1
-    const lockedKey = lockedActiveRef.current?.fileKey ?? null
-    const lockedIdx = lockedKey !== null ? (fileIndexByKey.get(lockedKey) ?? -1) : -1
-    if (lockedIdx >= 0) {
-      nextActiveFileIndex = lockedIdx
-    } else if (fileHeaderIndexes.length > 0) {
-      const atBottom =
-        scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8
-      if (atBottom) {
-        nextActiveFileIndex = fileHeaderIndexes.length - 1
-      } else {
-        const firstFileStart = cache[fileHeaderIndexes[0]]?.start ?? summaryEnd
-        if (stickyTop + 24 >= firstFileStart) {
-          let candidateRowIdx = fileHeaderIndexes[0]
-          for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
-            const rowIdx = fileHeaderIndexes[i]
-            const start = cache[rowIdx]?.start ?? 0
-            if (start <= stickyTop + 16) {
-              candidateRowIdx = rowIdx
-            } else {
-              break
-            }
-          }
-          nextActiveFileIndex = activeFileIndexAt(fileHeaderIndexes, candidateRowIdx)
-        }
-      }
-    }
-
-    let nextPinnedFileIndex: number | null = null
-    let pinnedTransformY = 0
-    if (fileHeaderIndexes.length > 0) {
-      let candidateFile = -1
-      for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
-        const start = cache[fileHeaderIndexes[i]]?.start ?? 0
-        if (start <= stickyTop) {
-          candidateFile = i
-        } else {
-          break
-        }
-      }
-      if (candidateFile >= 0) {
-        const file = files[candidateFile]
-        const start = cache[fileHeaderIndexes[candidateFile]]?.start ?? 0
-        const endIdx = fileEndIndexes[candidateFile] ?? fileHeaderIndexes[candidateFile]
-        const endBottom = cache[endIdx]?.end ?? start + FILE_HEADER_HEIGHT
-        if (
-          file &&
-          isChangeFileExpanded(file, files.length, expandedOverrides) &&
-          stickyTop < endBottom
-        ) {
-          nextPinnedFileIndex = candidateFile
-          const delta = endBottom - FILE_HEADER_HEIGHT - stickyTop
-          pinnedTransformY = delta < 0 ? Math.max(-FILE_HEADER_HEIGHT, delta) : 0
-        }
-      }
-    }
-
-    if (pinnedHeaderRef.current) {
-      pinnedHeaderRef.current.style.transform = `translateY(${pinnedTransformY}px)`
-    }
-
-    setOverlay((prev) =>
-      prev.activeFileIndex === nextActiveFileIndex &&
-      prev.pinnedFileIndex === nextPinnedFileIndex
-        ? prev
-        : {
-            activeFileIndex: nextActiveFileIndex,
-            pinnedFileIndex: nextPinnedFileIndex,
-          },
-    )
-  }, [
-    expandedOverrides,
-    fileEndIndexes,
-    fileHeaderIndexes,
-    fileIndexByKey,
-    files,
-    headerHeight,
-    virtualizer,
-  ])
-
-  syncOverlayRef.current = syncOverlayFromScroll
-
   const lastReportedActiveKeyRef = useRef<string | null>(null)
   useEffect(() => {
-    const activeFile = overlay.activeFileIndex >= 0 ? files[overlay.activeFileIndex] : undefined
+    const activeFile = activeFileIndex >= 0 ? files[activeFileIndex] : undefined
     const nextKey = activeFile ? changeFileKey(activeFile) : null
     if (lastReportedActiveKeyRef.current !== nextKey) {
       lastReportedActiveKeyRef.current = nextKey
       onActiveFileChange?.(nextKey)
     }
-  }, [files, onActiveFileChange, overlay.activeFileIndex])
-
-  useLayoutEffect(() => {
-    const scroller = scrollRef.current
-    virtualizer.getTotalSize()
-    const cache = virtualizer.measurementsCache
-
-    const pendingKey = pendingJumpFileKeyRef.current
-    if (pendingKey !== null) {
-      const targetIndex = fileIndexByKey.get(pendingKey)
-      const rowIndex = targetIndex !== undefined ? fileHeaderIndexes[targetIndex] : undefined
-      const start = rowIndex !== undefined ? cache[rowIndex]?.start : undefined
-      if (start !== undefined) {
-        pendingJumpFileKeyRef.current = null
-        suppressAnchorRef.current = false
-        virtualizer.scrollToOffset(Math.max(0, start))
-        lockedActiveRef.current = {
-          fileKey: pendingKey,
-          scrollTop: scroller?.scrollTop ?? Math.max(0, start),
-        }
-        syncOverlayFromScroll()
-        recordAnchor()
-        return
-      }
-      pendingJumpFileKeyRef.current = null
-    }
-
-    const anchor = anchorRef.current
-    if (
-      !suppressAnchorRef.current &&
-      scroller &&
-      scroller.scrollTop > 0 &&
-      anchor &&
-      anchor.scopeKey === scopeKey &&
-      anchor.diffMode === diffMode
-    ) {
-      const anchorIndex = fileIndexByKey.get(anchor.fileKey)
-      const rowIndex = anchorIndex !== undefined ? fileHeaderIndexes[anchorIndex] : undefined
-      const nextStart = rowIndex !== undefined ? cache[rowIndex]?.start : undefined
-      if (nextStart !== undefined && Math.abs(nextStart - anchor.fileStart) >= 1) {
-        const delta = nextStart - anchor.fileStart
-        virtualizer.scrollToOffset(Math.max(0, scroller.scrollTop + delta))
-        if (lockedActiveRef.current) {
-          lockedActiveRef.current.scrollTop = scroller.scrollTop
-        }
-      }
-    }
-
-    suppressAnchorRef.current = false
-    syncOverlayFromScroll()
-    recordAnchor()
-  }, [
-    diffMode,
-    fileHeaderIndexes,
-    fileIndexByKey,
-    headerHeight,
-    lineHeight,
-    overlay.pinnedFileIndex,
-    recordAnchor,
-    rows,
-    scopeKey,
-    syncOverlayFromScroll,
-    virtualizer,
-  ])
-
-  const handleScroll = useCallback(() => {
-    const scroller = scrollRef.current
-    if (
-      lockedActiveRef.current &&
-      scroller &&
-      Math.abs(scroller.scrollTop - lockedActiveRef.current.scrollTop) > 2
-    ) {
-      lockedActiveRef.current = null
-    }
-    syncOverlayFromScroll()
-    recordAnchor()
-  }, [recordAnchor, syncOverlayFromScroll])
-
-  const focusFileHeaderToggle = useCallback((fileIndex: number) => {
-    if (focusHeaderRafRef.current !== null) {
-      window.cancelAnimationFrame(focusHeaderRafRef.current)
-    }
-    focusHeaderRafRef.current = window.requestAnimationFrame(() => {
-      focusHeaderRafRef.current = null
-      const target = paneRootRef.current?.querySelector<HTMLElement>(
-        `[data-review-file-toggle="${fileIndex}"]`,
-      )
-      target?.focus({ preventScroll: true })
-    })
-  }, [])
-
-  const blurFileHeaderToggleIfFocused = useCallback(() => {
-    const active = document.activeElement
-    if (
-      active instanceof HTMLElement &&
-      paneRootRef.current?.contains(active) &&
-      active.matches('[data-review-file-toggle]')
-    ) {
-      active.blur()
-    }
-  }, [])
-
-  const scrollToFileStart = useCallback(
-    (fileIndex: number) => {
-      const file = files[fileIndex]
-      const rowIndex = fileHeaderIndexes[fileIndex]
-      if (!file || rowIndex === undefined) return
-      virtualizer.getTotalSize()
-      const start = virtualizer.measurementsCache[rowIndex]?.start
-      if (start !== undefined) {
-        virtualizer.scrollToOffset(Math.max(0, start))
-      } else {
-        virtualizer.scrollToIndex(rowIndex, { align: 'start' })
-      }
-      lockedActiveRef.current = {
-        fileKey: changeFileKey(file),
-        scrollTop: scrollRef.current?.scrollTop ?? Math.max(0, start ?? 0),
-      }
-      syncOverlayFromScroll()
-      recordAnchor()
-    },
-    [fileHeaderIndexes, files, recordAnchor, syncOverlayFromScroll, virtualizer],
-  )
-
-  const handleJumpToTop = useCallback(() => {
-    pendingJumpFileKeyRef.current = null
-    lockedActiveRef.current = null
-    suppressAnchorRef.current = true
-    virtualizer.scrollToOffset(0)
-    syncOverlayFromScroll()
-  }, [syncOverlayFromScroll, virtualizer])
-
-  const handleJumpToFile = useCallback(
-    (fileIndex: number) => {
-      const file = files[fileIndex]
-      if (!file) return
-      const key = changeFileKey(file)
-      suppressAnchorRef.current = true
-      if (!isChangeFileExpanded(file, files.length, expandedOverrides)) {
-        pendingJumpFileKeyRef.current = key
-        const next = new Map(expandedOverrides)
-        next.set(key, true)
-        setExpandedState({ scopeKey, overrides: next })
-        return
-      }
-      pendingJumpFileKeyRef.current = null
-      scrollToFileStart(fileIndex)
-    },
-    [expandedOverrides, files, scopeKey, scrollToFileStart],
-  )
+  }, [activeFileIndex, files, onActiveFileChange])
 
   useEffect(() => {
     if (!jumpFileRequest || handledJumpSeqRef.current === jumpFileRequest.seq) {
       return
     }
     handledJumpSeqRef.current = jumpFileRequest.seq
-    const targetIndex = fileIndexByKey.get(jumpFileRequest.fileKey)
+    const targetIndex = resolveJumpTargetIndex(jumpFileRequest.fileKey)
     if (targetIndex !== undefined) {
       handleJumpToFile(targetIndex)
     }
-  }, [fileIndexByKey, handleJumpToFile, jumpFileRequest])
+  }, [handleJumpToFile, jumpFileRequest, resolveJumpTargetIndex])
 
   const toggleFile = useCallback(
     (fileIndex: number) => {
       const file = files[fileIndex]
       if (!file) return
       const key = changeFileKey(file)
-      suppressAnchorRef.current = true
+      suppressNextAnchor()
       const isExpanded = isChangeFileExpanded(file, files.length, expandedOverrides)
       const next = new Map(expandedOverrides)
       next.set(key, !isExpanded)
       setExpandedState({ scopeKey, overrides: next })
 
-      if (isExpanded && scrollRef.current) {
-        virtualizer.getTotalSize()
-        const rowIndex = fileHeaderIndexes[fileIndex]
-        const start =
-          rowIndex !== undefined ? (virtualizer.measurementsCache[rowIndex]?.start ?? 0) : 0
-        if (start < scrollRef.current.scrollTop) {
-          virtualizer.scrollToOffset(Math.max(0, start))
-        }
+      if (isExpanded) {
+        collapseScrollGuard(fileIndex)
       }
     },
-    [expandedOverrides, fileHeaderIndexes, files, scopeKey, virtualizer],
+    [collapseScrollGuard, expandedOverrides, files, scopeKey, suppressNextAnchor],
   )
 
   const toggleExpandAll = useCallback(() => {
-    suppressAnchorRef.current = true
+    suppressNextAnchor()
     const next = new Map<string, boolean>()
     const targetExpanded = !allExpanded
     for (const file of files) {
       next.set(changeFileKey(file), targetExpanded)
     }
     setExpandedState({ scopeKey, overrides: next })
-  }, [allExpanded, files, scopeKey])
+  }, [allExpanded, files, scopeKey, suppressNextAnchor])
 
   const toggleSvgSource = useCallback(
     (fileKey: string, showSource: boolean) => {
@@ -937,62 +539,6 @@ export function ChangesReviewPane({
     },
     [scopeKey],
   )
-
-  // ⌥↑ / ⌥↓（或自定义文件跳转快捷键）跳转上/下一个文件
-  useEffect(() => {
-    if (!isVisible) return
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return
-      if (hasOpenDialog() || isEditableTarget(event.target)) return
-      const delta = shortcuts.matches('reviewNextFile', event)
-        ? 1
-        : shortcuts.matches('reviewPrevFile', event)
-          ? -1
-          : 0
-      if (delta === 0) return
-      if (fileHeaderIndexes.length === 0) return
-
-      const scroller = scrollRef.current
-      if (!scroller) return
-      virtualizer.getTotalSize()
-      const cache = virtualizer.measurementsCache
-      const fileStarts = fileHeaderIndexes.map((rowIdx) => cache[rowIdx]?.start ?? 0)
-      const lockedIndex =
-        lockedActiveRef.current !== null
-          ? (fileIndexByKey.get(lockedActiveRef.current.fileKey) ?? null)
-          : null
-      const target = resolveReviewFileStep({
-        fileStarts,
-        scrollTop: scroller.scrollTop,
-        lockedFileIndex: lockedIndex,
-        delta,
-      })
-
-      if (!target) return
-      event.preventDefault()
-      if (target.kind === 'top') {
-        handleJumpToTop()
-        blurFileHeaderToggleIfFocused()
-        return
-      }
-      scrollToFileStart(target.fileIndex)
-      focusFileHeaderToggle(target.fileIndex)
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [
-    blurFileHeaderToggleIfFocused,
-    fileHeaderIndexes,
-    fileIndexByKey,
-    focusFileHeaderToggle,
-    handleJumpToTop,
-    isVisible,
-    scrollToFileStart,
-    shortcuts,
-    virtualizer,
-  ])
 
   const formatCollapseLabel = (reason: CollapseReason): string | null => {
     switch (reason) {
@@ -1269,7 +815,7 @@ export function ChangesReviewPane({
             </>
           )}
 
-          {(inProgressKind || isMerging) && (
+          {hasInProgressOp && (
             <CapsuleBadge variant="warning" dot>
               {inProgressKind === 'rebase'
                 ? t('workspace.rebase.badge')
@@ -1359,7 +905,7 @@ export function ChangesReviewPane({
         : notice === 'binary'
           ? t('review.binary')
           : notice === 'too-large'
-            ? t('review.tooLarge', { size: formatByteSize(byteSize ?? 0) })
+            ? t('review.tooLarge', { size: formatFileByteSize(byteSize ?? 0) })
             : t('review.empty')
 
     return (
@@ -1370,7 +916,7 @@ export function ChangesReviewPane({
   }
 
   const pinnedFile =
-    overlay.pinnedFileIndex !== null ? files[overlay.pinnedFileIndex] : null
+    pinnedFileIndex !== null ? files[pinnedFileIndex] : null
   const pinnedCollapseReason = pinnedFile
     ? autoCollapseChangeReason(pinnedFile, files.length)
     : null
@@ -1409,14 +955,14 @@ export function ChangesReviewPane({
           style={{ right: `${scrollbarWidth}px` }}
           className="pointer-events-none absolute left-0 top-0 z-20"
         >
-          {overlay.pinnedFileIndex !== null && pinnedFile && (
+          {pinnedFileIndex !== null && pinnedFile && (
             <div className="h-11 overflow-hidden">
               <div
                 ref={pinnedHeaderRef}
                 className="pointer-events-auto h-11 w-full px-4 sm:px-6"
               >
                 {renderFileHeader(
-                  overlay.pinnedFileIndex,
+                  pinnedFileIndex,
                   true,
                   pinnedCollapseReason,
                   false,
@@ -1488,7 +1034,7 @@ export function ChangesReviewPane({
                 const cardWrapClass = 'h-full w-full px-4 sm:px-6'
 
                 if (row.type === 'file-header') {
-                  const isPinnedRow = overlay.pinnedFileIndex === row.fileIndex
+                  const isPinnedRow = pinnedFileIndex === row.fileIndex
                   return (
                     <div
                       key={row.key}
@@ -1918,7 +1464,7 @@ export function ChangesReviewPane({
       {!hideOutline && (
         <ReviewOutline
           files={outlineFiles}
-          activeFileIndex={overlay.activeFileIndex}
+          activeFileIndex={activeFileIndex}
           topLabel={t('changesReview.outlineTop')}
           showCommitShortcut={false}
           onJumpToTop={handleJumpToTop}

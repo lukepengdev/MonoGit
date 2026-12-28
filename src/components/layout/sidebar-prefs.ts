@@ -1,4 +1,4 @@
-export const SIDEBAR_COLLAPSED_STORAGE_KEY = 'monogit.sidebarCollapsed'
+const SIDEBAR_COLLAPSED_STORAGE_KEY = 'monogit.sidebarCollapsed'
 export const SIDEBAR_COLLAPSED_KV_KEY = 'workspace.sidebarCollapsed'
 
 export type BranchListTab = 'local' | 'remote'

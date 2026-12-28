@@ -30,7 +30,6 @@ export interface AppUpdaterController {
   installResult: UpdateInstallResult | null
   errorMessage: string | null
   autoCheck: boolean
-  ignoredVersion: string | null
   showPill: boolean
   openUpdater: () => void
   checkNow: (silent?: boolean) => Promise<void>
@@ -209,7 +208,6 @@ export function useAppUpdater(): AppUpdaterController {
     installResult,
     errorMessage,
     autoCheck,
-    ignoredVersion,
     showPill,
     openUpdater,
     checkNow,

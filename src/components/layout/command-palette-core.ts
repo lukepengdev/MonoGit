@@ -25,7 +25,6 @@ export interface CommandPaletteItem {
   section: string | null
   groupLabel?: string | null
   matchIndices: number[]
-  disabled?: boolean
   repo?: RepoRecord
   branch?: BranchInfo
   actionId?: string

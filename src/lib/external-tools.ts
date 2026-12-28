@@ -39,12 +39,12 @@ export interface ResolvedExternalTerminal {
   available: boolean
 }
 
-export const DEFAULT_EDITOR_PREFERENCE: ExternalEditorPreference = {
+const DEFAULT_EDITOR_PREFERENCE: ExternalEditorPreference = {
   toolId: 'auto',
   customCommand: '',
 }
 
-export const DEFAULT_TERMINAL_PREFERENCE: ExternalTerminalPreference = {
+const DEFAULT_TERMINAL_PREFERENCE: ExternalTerminalPreference = {
   toolId: 'auto',
 }
 
@@ -259,7 +259,7 @@ function notifyExternalToolsChanged(): void {
   }
 }
 
-export async function refreshExternalToolsStore(forceDetect = false): Promise<void> {
+async function refreshExternalToolsStore(forceDetect = false): Promise<void> {
   const [detected, prefs] = await Promise.all([
     forceDetect || !cachedDetected
       ? detectExternalTools().catch(

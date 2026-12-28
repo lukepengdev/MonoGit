@@ -6,6 +6,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
@@ -38,6 +39,7 @@ import {
   X,
 } from 'lucide-react'
 import { Button, EmptyState, Kbd, Tooltip, useFloatingPopover } from '@/components/ui'
+import { handleMenuRovingKeyDown } from '@/components/ui/use-menu-keyboard-nav'
 import {
   resolvePreferredEditor,
   resolvePreferredTerminal,
@@ -636,6 +638,28 @@ export function OverviewView({
     )
   }
 
+  const buildRepoTriggerProps = (repo: RepoRecord) => ({
+    type: 'button' as const,
+    'data-dnd-repo-id': repo.id,
+    'aria-haspopup': 'menu' as const,
+    'aria-current': openSet.has(repo.id) ? ('true' as const) : undefined,
+    title: repo.path,
+    onPointerDown: (event: ReactPointerEvent<HTMLButtonElement>) =>
+      startPointerTracking('repo', repo.id, event),
+    onClick: () => {
+      if (consumeSuppressedClick()) return
+      setContextMenu(null)
+      onOpenRepo(repo.id)
+    },
+    onKeyDown: (event: ReactKeyboardEvent<HTMLButtonElement>) =>
+      handleRepoKeyDown(repo, event),
+    onContextMenu: (event: ReactMouseEvent<HTMLButtonElement>) => {
+      event.preventDefault()
+      event.stopPropagation()
+      openRepoMenu(repo, event.clientX, event.clientY, event.currentTarget)
+    },
+  })
+
   const renderCard = (repo: RepoRecord, compact: boolean) => {
     const summary = summaries[repo.path]
     const isOpen = openSet.has(repo.id)
@@ -647,131 +671,90 @@ export function OverviewView({
     const branch = summary?.branch ?? repo.headLabel
     const relative = summary?.lastCommitAt ? formatRelativeTime(summary.lastCommitAt, locale) : ''
 
-    if (compact) {
-      return (
-        <li key={repo.id} className="relative min-w-0">
-          {dropPos && <DropLineVertical position={dropPos} />}
-          <button
-            type="button"
-            data-dnd-repo-id={repo.id}
-            aria-haspopup="menu"
-            aria-current={isOpen ? 'true' : undefined}
-            title={repo.path}
-            onPointerDown={(event) => startPointerTracking('repo', repo.id, event)}
-            onClick={() => {
-              if (consumeSuppressedClick()) return
-              setContextMenu(null)
-              onOpenRepo(repo.id)
-            }}
-            onKeyDown={(event) => handleRepoKeyDown(repo, event)}
-            onContextMenu={(event: ReactMouseEvent<HTMLButtonElement>) => {
-              event.preventDefault()
-              event.stopPropagation()
-              openRepoMenu(repo, event.clientX, event.clientY, event.currentTarget)
-            }}
-            className={cn(
-              'focus-ring flex h-full min-h-[68px] w-full cursor-pointer flex-col justify-between rounded-[var(--radius-control)] border bg-[var(--surface)] px-3.5 py-2.5 text-left',
-              'transition-[background-color,border-color,opacity] duration-150',
-              isDraggingThis
-                ? 'border-dashed border-[var(--border-hover)] opacity-35'
-                : 'border-[var(--border)] hover:border-[var(--border-hover)] hover:bg-[var(--surface-hover)]',
-            )}
-          >
-            <span className="flex w-full items-center justify-between gap-2">
-              <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                <span className="type-compact-medium min-w-0 truncate text-[var(--text-primary)]">
-                  <HighlightedName name={repo.name} indices={matches.get(repo.id) ?? []} />
-                </span>
-                {isOpen && (
-                  <span
-                    title={t('overview.openedInTab')}
-                    className="h-1.5 w-1.5 shrink-0 rounded-[var(--radius-pill)] bg-[var(--accent)]"
-                  >
-                    <span className="sr-only">{t('overview.openedInTab')}</span>
-                  </span>
-                )}
-              </span>
-              {relative && (
-                <span className="type-badge shrink-0 tabular-nums text-[var(--text-quaternary)]">
-                  {relative}
-                </span>
-              )}
-            </span>
-
-            <span className="type-meta mt-1.5 flex w-full items-center justify-between gap-2">
-              <span className="type-meta-mono flex min-w-0 items-center gap-1 text-[var(--text-tertiary)]">
-                {branch && (
-                  <>
-                    <GitBranch aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.65} />
-                    <span className="truncate">{branch}</span>
-                  </>
-                )}
-              </span>
-              <span className="flex shrink-0 items-center gap-2">
-                {renderStatusMeta(summary, true)}
-              </span>
-            </span>
-          </button>
-        </li>
-      )
-    }
-
     return (
       <li key={repo.id} className="relative min-w-0">
         {dropPos && <DropLineVertical position={dropPos} />}
         <button
-          type="button"
-          data-dnd-repo-id={repo.id}
-          aria-haspopup="menu"
-          aria-current={isOpen ? 'true' : undefined}
-          title={repo.path}
-          onPointerDown={(event) => startPointerTracking('repo', repo.id, event)}
-          onClick={() => {
-            if (consumeSuppressedClick()) return
-            setContextMenu(null)
-            onOpenRepo(repo.id)
-          }}
-          onKeyDown={(event) => handleRepoKeyDown(repo, event)}
-          onContextMenu={(event: ReactMouseEvent<HTMLButtonElement>) => {
-            event.preventDefault()
-            event.stopPropagation()
-            openRepoMenu(repo, event.clientX, event.clientY, event.currentTarget)
-          }}
+          {...buildRepoTriggerProps(repo)}
           className={cn(
-            'focus-ring flex h-full min-h-[112px] w-full cursor-pointer flex-col rounded-[var(--radius-card)] border bg-[var(--surface)] p-4 text-left',
+            'focus-ring flex h-full w-full cursor-pointer flex-col border bg-[var(--surface)] text-left',
             'transition-[background-color,border-color,opacity] duration-150',
+            compact
+              ? 'min-h-[68px] justify-between rounded-[var(--radius-control)] px-3.5 py-2.5'
+              : 'min-h-[112px] rounded-[var(--radius-card)] p-4',
             isDraggingThis
               ? 'border-dashed border-[var(--border-hover)] opacity-35'
               : 'border-[var(--border)] hover:border-[var(--border-hover)] hover:bg-[var(--surface-hover)]',
           )}
         >
-          <span className="flex w-full items-start gap-2">
-            <span className="type-body-medium min-w-0 flex-1 text-[var(--text-primary)] [overflow-wrap:anywhere]">
-              <HighlightedName name={repo.name} indices={matches.get(repo.id) ?? []} />
-            </span>
-            {isOpen && (
-              <span
-                title={t('overview.openedInTab')}
-                className="mt-2 h-1.5 w-1.5 shrink-0 rounded-[var(--radius-pill)] bg-[var(--accent)]"
-              >
-                <span className="sr-only">{t('overview.openedInTab')}</span>
+          {compact ? (
+            <>
+              <span className="flex w-full items-center justify-between gap-2">
+                <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span className="type-compact-medium min-w-0 truncate text-[var(--text-primary)]">
+                    <HighlightedName name={repo.name} indices={matches.get(repo.id) ?? []} />
+                  </span>
+                  {isOpen && (
+                    <span
+                      title={t('overview.openedInTab')}
+                      className="h-1.5 w-1.5 shrink-0 rounded-[var(--radius-pill)] bg-[var(--accent)]"
+                    >
+                      <span className="sr-only">{t('overview.openedInTab')}</span>
+                    </span>
+                  )}
+                </span>
+                {relative && (
+                  <span className="type-badge shrink-0 tabular-nums text-[var(--text-quaternary)]">
+                    {relative}
+                  </span>
+                )}
               </span>
-            )}
-          </span>
 
-          {branch && (
-            <span className="type-meta-mono mt-1 flex min-w-0 items-start gap-1.5 text-[var(--text-tertiary)]">
-              <GitBranch aria-hidden="true" className="mt-[3px] h-3 w-3 shrink-0" strokeWidth={1.65} />
-              <span className="min-w-0 [overflow-wrap:anywhere]">{branch}</span>
-            </span>
+              <span className="type-meta mt-1.5 flex w-full items-center justify-between gap-2">
+                <span className="type-meta-mono flex min-w-0 items-center gap-1 text-[var(--text-tertiary)]">
+                  {branch && (
+                    <>
+                      <GitBranch aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.65} />
+                      <span className="truncate">{branch}</span>
+                    </>
+                  )}
+                </span>
+                <span className="flex shrink-0 items-center gap-2">
+                  {renderStatusMeta(summary, true)}
+                </span>
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="flex w-full items-start gap-2">
+                <span className="type-body-medium min-w-0 flex-1 text-[var(--text-primary)] [overflow-wrap:anywhere]">
+                  <HighlightedName name={repo.name} indices={matches.get(repo.id) ?? []} />
+                </span>
+                {isOpen && (
+                  <span
+                    title={t('overview.openedInTab')}
+                    className="mt-2 h-1.5 w-1.5 shrink-0 rounded-[var(--radius-pill)] bg-[var(--accent)]"
+                  >
+                    <span className="sr-only">{t('overview.openedInTab')}</span>
+                  </span>
+                )}
+              </span>
+
+              {branch && (
+                <span className="type-meta-mono mt-1 flex min-w-0 items-start gap-1.5 text-[var(--text-tertiary)]">
+                  <GitBranch aria-hidden="true" className="mt-[3px] h-3 w-3 shrink-0" strokeWidth={1.65} />
+                  <span className="min-w-0 [overflow-wrap:anywhere]">{branch}</span>
+                </span>
+              )}
+
+              <span className="type-meta mt-auto flex w-full items-center gap-3 pt-4">
+                {renderStatusMeta(summary, true)}
+                {relative && (
+                  <span className="ml-auto shrink-0 text-[var(--text-quaternary)]">{relative}</span>
+                )}
+              </span>
+            </>
           )}
-
-          <span className="type-meta mt-auto flex w-full items-center gap-3 pt-4">
-            {renderStatusMeta(summary, true)}
-            {relative && (
-              <span className="ml-auto shrink-0 text-[var(--text-quaternary)]">{relative}</span>
-            )}
-          </span>
         </button>
       </li>
     )
@@ -802,23 +785,7 @@ export function OverviewView({
           <DropLineHorizontal className="!absolute -top-px left-3 right-3 z-10" />
         )}
         <button
-          type="button"
-          data-dnd-repo-id={repo.id}
-          aria-haspopup="menu"
-          aria-current={isOpen ? 'true' : undefined}
-          title={repo.path}
-          onPointerDown={(event) => startPointerTracking('repo', repo.id, event)}
-          onClick={() => {
-            if (consumeSuppressedClick()) return
-            setContextMenu(null)
-            onOpenRepo(repo.id)
-          }}
-          onKeyDown={(event) => handleRepoKeyDown(repo, event)}
-          onContextMenu={(event: ReactMouseEvent<HTMLButtonElement>) => {
-            event.preventDefault()
-            event.stopPropagation()
-            openRepoMenu(repo, event.clientX, event.clientY, event.currentTarget)
-          }}
+          {...buildRepoTriggerProps(repo)}
           className="focus-ring flex min-h-[40px] min-w-0 flex-1 cursor-pointer items-center gap-4 text-left"
         >
           <span className="flex w-[180px] shrink-0 items-center gap-2 sm:w-[216px]">
@@ -1706,25 +1673,7 @@ export function OverviewView({
                   visibility: addMenuPosition ? 'visible' : 'hidden',
                 }}
                 onKeyDown={(event) => {
-                  if (!addMenuPanelRef.current) return
-                  const items = Array.from(
-                    addMenuPanelRef.current.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
-                  )
-                  if (items.length === 0) return
-                  const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
-                  if (event.key === 'ArrowDown') {
-                    event.preventDefault()
-                    items[(currentIdx + 1) % items.length]?.focus()
-                  } else if (event.key === 'ArrowUp') {
-                    event.preventDefault()
-                    items[(currentIdx - 1 + items.length) % items.length]?.focus()
-                  } else if (event.key === 'Home') {
-                    event.preventDefault()
-                    items[0]?.focus()
-                  } else if (event.key === 'End') {
-                    event.preventDefault()
-                    items[items.length - 1]?.focus()
-                  }
+                  handleMenuRovingKeyDown(event, addMenuPanelRef.current)
                 }}
                 className="fixed z-[70] rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
               >

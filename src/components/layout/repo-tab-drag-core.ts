@@ -15,12 +15,12 @@ export interface PointerSample {
   t: number
 }
 
-export const TAB_DRAG_HYSTERESIS_PX = 4
+const TAB_DRAG_HYSTERESIS_PX = 4
 export const TAB_DRAG_MAX_RUBBERBAND_PX = 14
-export const TAB_DRAG_RUBBERBAND_CONSTANT = 0.55
+const TAB_DRAG_RUBBERBAND_CONSTANT = 0.55
 export const TAB_DRAG_MAX_RELEASE_VELOCITY = 1600
-export const TAB_DRAG_VELOCITY_WINDOW_MS = 80
-export const TAB_DRAG_VELOCITY_STALE_MS = 100
+const TAB_DRAG_VELOCITY_WINDOW_MS = 80
+const TAB_DRAG_VELOCITY_STALE_MS = 100
 
 /**
  * Apple 渐进阻力橡胶回弹函数：越界越远越难拉动，极限渐近 maxPull。

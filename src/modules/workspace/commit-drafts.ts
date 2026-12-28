@@ -4,7 +4,7 @@ import type { ChangesViewMode } from './changes-tree-helpers'
 export const COMMIT_DRAFTS_KV_KEY = 'workspace.commitDrafts'
 export const COMMIT_DRAFTS_STORAGE_KEY = 'monogit.commitDrafts'
 export const CHANGES_VIEW_MODE_KV_KEY = 'workspace.changesViewMode'
-export const CHANGES_VIEW_MODE_STORAGE_KEY = 'monogit.changesViewMode'
+const CHANGES_VIEW_MODE_STORAGE_KEY = 'monogit.changesViewMode'
 export const MAX_COMMIT_DRAFTS = 50
 
 export interface CommitDraftEntry {

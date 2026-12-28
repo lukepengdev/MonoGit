@@ -1,4 +1,4 @@
-import type { CommitFileChange, FileDiff } from '@/lib/tauri'
+import type { CommitFileChange, DiffHunk, FileDiff } from '@/lib/tauri'
 import {
   diffSupportsContextExpand,
   type ContextGapControl,
@@ -14,7 +14,7 @@ import {
 import type { DiffViewMode } from './DiffViewerPane'
 import { isImagePath, isVectorImage } from './image-helpers'
 
-export const LARGE_FILE_CHANGE_THRESHOLD = 300
+const LARGE_FILE_CHANGE_THRESHOLD = 300
 export const MANY_FILES_THRESHOLD = 15
 
 export type CollapseReason = 'generated' | 'large' | 'binary' | 'many-files' | null
@@ -213,6 +213,149 @@ export function parseCommitBodyBlocks(body: string): CommitBodyBlock[] {
   return blocks
 }
 
+/**
+ * 将单个文件 Diff 状态追加为虚拟滚动通知行或正文行（Unified / Split 共用），
+ * 直接透传 FileDiff 引用以命中 buildUnifiedRows / buildSplitRows 的 WeakMap 缓存。
+ */
+export function appendDiffContentRows<TRow>(input: {
+  rows: TRow[]
+  rowFileKey: string
+  diffState: FileDiffState | undefined
+  mode: DiffViewMode
+  supportsContextExpand: boolean
+  expandedContext: ExpandedContextEntry | null
+  makeNoticeRow: (notice: {
+    key: string
+    notice: ReviewNoticeKind
+    errorMessage?: string
+    byteSize?: number
+    isLastInFile: true
+  }) => TRow
+  makeHunkHeaderRow: (hunk: DiffHunk, key: string, isLastInFile: boolean) => TRow
+  makeContextExpandRow: (gap: ContextGapControl, key: string, isLastInFile: boolean) => TRow
+  makeUnifiedLineRow: (
+    row: Extract<UnifiedRow, { type: 'line' }>,
+    key: string,
+    isLastInFile: boolean,
+  ) => TRow
+  makeSplitLineRow: (
+    row: Extract<SplitRow, { type: 'split-line' }>,
+    key: string,
+    isLastInFile: boolean,
+  ) => TRow
+}): void {
+  const {
+    rows,
+    rowFileKey,
+    diffState,
+    mode,
+    supportsContextExpand,
+    expandedContext,
+    makeNoticeRow,
+    makeHunkHeaderRow,
+    makeContextExpandRow,
+    makeUnifiedLineRow,
+    makeSplitLineRow,
+  } = input
+
+  if (!diffState || diffState.status === 'loading') {
+    rows.push(
+      makeNoticeRow({
+        key: `notice:${rowFileKey}`,
+        notice: 'loading',
+        isLastInFile: true,
+      }),
+    )
+    return
+  }
+  if (diffState.status === 'error') {
+    rows.push(
+      makeNoticeRow({
+        key: `notice:${rowFileKey}`,
+        notice: 'error',
+        errorMessage: diffState.message,
+        isLastInFile: true,
+      }),
+    )
+    return
+  }
+  if (diffState.diff.isBinary) {
+    rows.push(
+      makeNoticeRow({
+        key: `notice:${rowFileKey}`,
+        notice: 'binary',
+        isLastInFile: true,
+      }),
+    )
+    return
+  }
+  if (diffState.diff.tooLarge) {
+    rows.push(
+      makeNoticeRow({
+        key: `notice:${rowFileKey}`,
+        notice: 'too-large',
+        byteSize: diffState.diff.byteSize,
+        isLastInFile: true,
+      }),
+    )
+    return
+  }
+
+  const expandOpts = {
+    supportsContextExpand: supportsContextExpand && diffSupportsContextExpand(diffState.diff),
+    expandedContext,
+  }
+
+  if (mode === 'unified') {
+    const unified = buildUnifiedRows(diffState.diff, expandOpts)
+    if (unified.length === 0) {
+      rows.push(
+        makeNoticeRow({
+          key: `notice:${rowFileKey}`,
+          notice: 'empty',
+          isLastInFile: true,
+        }),
+      )
+      return
+    }
+    for (let i = 0; i < unified.length; i += 1) {
+      const item = unified[i]
+      const isLastInFile = i === unified.length - 1
+      if (item.type === 'hunk-header') {
+        rows.push(makeHunkHeaderRow(item.hunk, `uh:${rowFileKey}:${item.key}`, isLastInFile))
+      } else if (item.type === 'context-expand') {
+        rows.push(makeContextExpandRow(item.gap, `ce:${rowFileKey}:${item.key}`, isLastInFile))
+      } else {
+        rows.push(makeUnifiedLineRow(item, `ul:${rowFileKey}:${item.key}`, isLastInFile))
+      }
+    }
+    return
+  }
+
+  const split = buildSplitRows(diffState.diff, expandOpts)
+  if (split.length === 0) {
+    rows.push(
+      makeNoticeRow({
+        key: `notice:${rowFileKey}`,
+        notice: 'empty',
+        isLastInFile: true,
+      }),
+    )
+    return
+  }
+  for (let i = 0; i < split.length; i += 1) {
+    const item = split[i]
+    const isLastInFile = i === split.length - 1
+    if (item.type === 'hunk-header') {
+      rows.push(makeHunkHeaderRow(item.hunk, `sh:${rowFileKey}:${item.key}`, isLastInFile))
+    } else if (item.type === 'context-expand') {
+      rows.push(makeContextExpandRow(item.gap, `ce:${rowFileKey}:${item.key}`, isLastInFile))
+    } else {
+      rows.push(makeSplitLineRow(item, `sl:${rowFileKey}:${item.key}`, isLastInFile))
+    }
+  }
+}
+
 /** 将全部变更文件扁平化为单一虚拟滚动行描述 */
 export function buildReviewRows(input: {
   commitHash: string
@@ -299,132 +442,47 @@ export function buildReviewRows(input: {
         isLastInFile: true,
       })
     } else {
-      const diffState = diffs.get(file.path)
-      if (!diffState || diffState.status === 'loading') {
-        rows.push({
+      appendDiffContentRows({
+        rows,
+        rowFileKey: fileKey,
+        diffState: diffs.get(file.path),
+        mode,
+        supportsContextExpand: canExpandContext,
+        expandedContext: expandedByFile?.get(file.path) ?? null,
+        makeNoticeRow: (notice): ReviewRow => ({
           type: 'notice',
-          key: `notice:${fileKey}`,
           fileIndex,
-          notice: 'loading',
-          isLastInFile: true,
-        })
-      } else if (diffState.status === 'error') {
-        rows.push({
-          type: 'notice',
-          key: `notice:${fileKey}`,
+          ...notice,
+        }),
+        makeHunkHeaderRow: (hunk, key, isLastInFile): ReviewRow => ({
+          type: 'hunk-header',
+          key,
           fileIndex,
-          notice: 'error',
-          errorMessage: diffState.message,
-          isLastInFile: true,
-        })
-      } else if (diffState.diff.isBinary) {
-        rows.push({
-          type: 'notice',
-          key: `notice:${fileKey}`,
+          header: hunk.header,
+          isLastInFile,
+        }),
+        makeContextExpandRow: (gap, key, isLastInFile): ReviewRow => ({
+          type: 'context-expand',
+          key,
           fileIndex,
-          notice: 'binary',
-          isLastInFile: true,
-        })
-      } else if (diffState.diff.tooLarge) {
-        rows.push({
-          type: 'notice',
-          key: `notice:${fileKey}`,
+          gap,
+          isLastInFile,
+        }),
+        makeUnifiedLineRow: (row, key, isLastInFile): ReviewRow => ({
+          type: 'line',
+          key,
           fileIndex,
-          notice: 'too-large',
-          byteSize: diffState.diff.byteSize,
-          isLastInFile: true,
-        })
-      } else if (mode === 'unified') {
-        const unified = buildUnifiedRows(diffState.diff, {
-          supportsContextExpand:
-            canExpandContext && diffSupportsContextExpand(diffState.diff),
-          expandedContext: expandedByFile?.get(file.path) ?? null,
-        })
-        if (unified.length === 0) {
-          rows.push({
-            type: 'notice',
-            key: `notice:${fileKey}`,
-            fileIndex,
-            notice: 'empty',
-            isLastInFile: true,
-          })
-        } else {
-          for (let i = 0; i < unified.length; i++) {
-            const item = unified[i]
-            const isLastInFile = i === unified.length - 1
-            if (item.type === 'hunk-header') {
-              rows.push({
-                type: 'hunk-header',
-                key: `uh:${fileKey}:${item.key}`,
-                fileIndex,
-                header: item.hunk.header,
-                isLastInFile,
-              })
-            } else if (item.type === 'context-expand') {
-              rows.push({
-                type: 'context-expand',
-                key: `ce:${fileKey}:${item.key}`,
-                fileIndex,
-                gap: item.gap,
-                isLastInFile,
-              })
-            } else {
-              rows.push({
-                type: 'line',
-                key: `ul:${fileKey}:${item.key}`,
-                fileIndex,
-                row: item,
-                isLastInFile,
-              })
-            }
-          }
-        }
-      } else {
-        const split = buildSplitRows(diffState.diff, {
-          supportsContextExpand:
-            canExpandContext && diffSupportsContextExpand(diffState.diff),
-          expandedContext: expandedByFile?.get(file.path) ?? null,
-        })
-        if (split.length === 0) {
-          rows.push({
-            type: 'notice',
-            key: `notice:${fileKey}`,
-            fileIndex,
-            notice: 'empty',
-            isLastInFile: true,
-          })
-        } else {
-          for (let i = 0; i < split.length; i++) {
-            const item = split[i]
-            const isLastInFile = i === split.length - 1
-            if (item.type === 'hunk-header') {
-              rows.push({
-                type: 'hunk-header',
-                key: `sh:${fileKey}:${item.key}`,
-                fileIndex,
-                header: item.hunk.header,
-                isLastInFile,
-              })
-            } else if (item.type === 'context-expand') {
-              rows.push({
-                type: 'context-expand',
-                key: `ce:${fileKey}:${item.key}`,
-                fileIndex,
-                gap: item.gap,
-                isLastInFile,
-              })
-            } else {
-              rows.push({
-                type: 'split-line',
-                key: `sl:${fileKey}:${item.key}`,
-                fileIndex,
-                row: item,
-                isLastInFile,
-              })
-            }
-          }
-        }
-      }
+          row,
+          isLastInFile,
+        }),
+        makeSplitLineRow: (row, key, isLastInFile): ReviewRow => ({
+          type: 'split-line',
+          key,
+          fileIndex,
+          row,
+          isLastInFile,
+        }),
+      })
     }
 
     fileEndIndexes.push(rows.length - 1)

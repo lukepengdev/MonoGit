@@ -1241,18 +1241,6 @@ pub async fn repo_merge_abort(state: State<'_, AppState>, path: String) -> Resul
 }
 
 #[tauri::command]
-pub async fn repo_merge_branch(
-    state: State<'_, AppState>,
-    path: String,
-    branch: String,
-) -> Result<SyncResult, String> {
-    state
-        .git
-        .merge_branch(Path::new(path.trim()), &branch)
-        .await
-}
-
-#[tauri::command]
 pub async fn repo_fetch(
     state: State<'_, AppState>,
     path: String,
@@ -2581,7 +2569,7 @@ pub async fn run_sync_worktree_files(
 #[tauri::command]
 pub async fn run_cache_stats(state: State<'_, AppState>) -> Result<RunCacheStats, String> {
     let cache_root = state.runner.cache_root().to_path_buf();
-    tokio::task::spawn_blocking(move || RunManager::new(cache_root).cache_stats())
+    tokio::task::spawn_blocking(move || RunManager::cache_stats_at(&cache_root))
         .await
         .map_err(|err| format!("Failed to inspect run cache stats: {err}"))
 }
@@ -2592,7 +2580,7 @@ pub async fn run_cache_clear(
     scope: Option<String>,
 ) -> Result<u64, String> {
     let cache_root = state.runner.cache_root().to_path_buf();
-    tokio::task::spawn_blocking(move || RunManager::new(cache_root).clear_cache(scope.as_deref()))
+    tokio::task::spawn_blocking(move || RunManager::clear_cache_at(&cache_root, scope.as_deref()))
         .await
         .map_err(|err| format!("Failed to clear run cache: {err}"))?
 }

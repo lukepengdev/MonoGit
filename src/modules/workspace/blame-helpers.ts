@@ -17,7 +17,6 @@ export interface BlameRow extends BlameLine {
   groupId: string
   isGroupStart: boolean
   groupSize: number
-  ageTier: BlameAgeTier
   ageColorVar: string
 }
 
@@ -126,7 +125,6 @@ export function buildBlameRows(
         groupId,
         isGroupStart: idx === run.start,
         groupSize,
-        ageTier,
         ageColorVar: blameAgeTierColorVar(ageTier),
       }
     }

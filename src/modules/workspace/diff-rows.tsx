@@ -54,7 +54,6 @@ export interface WorkingHunkHeaderRowProps {
   diff: FileDiff | null
   hunk: DiffHunk
   file: Pick<StatusFile, 'path' | 'origPath' | 'status' | 'staged'>
-  readOnly?: boolean
   patchLocked?: boolean
   mutating: boolean
   borderTop?: boolean
@@ -716,7 +715,7 @@ export const UnifiedLineRow = memo(
 )
 
 /** 分栏视图（Split）单侧单元格渲染 */
-export function SplitCellView({
+function SplitCellView({
   cell,
   language,
   lineSelection,
@@ -990,7 +989,6 @@ export function WorkingHunkHeaderRow({
   diff,
   hunk,
   file,
-  readOnly = false,
   patchLocked: lockedByOptions = false,
   mutating,
   borderTop = true,
@@ -1003,10 +1001,9 @@ export function WorkingHunkHeaderRow({
   onRequestDiscardHunk,
 }: WorkingHunkHeaderRowProps) {
   const { t } = useI18n()
-  const isConflicted = !readOnly && !file.staged && file.status === 'U'
+  const isConflicted = !file.staged && file.status === 'U'
   const patchLocked = lockedByOptions || Boolean(diff && !diff.isUntracked && !diff.fileHeader)
   const showLineActionBar =
-    !readOnly &&
     !patchLocked &&
     !isConflicted &&
     Boolean(diff && !diff.isUntracked) &&
@@ -1102,7 +1099,7 @@ export function WorkingHunkHeaderRow({
         {hunk.header}
       </span>
 
-      {!readOnly && !isConflicted && diff && (
+      {!isConflicted && diff && (
         <div className="flex shrink-0 items-center gap-1.5">
           {diff.isUntracked ? (
             <>

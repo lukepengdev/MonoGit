@@ -236,7 +236,6 @@ pub struct AndroidToolchain {
 
 #[derive(Debug, Clone)]
 pub struct DevEcoToolchain {
-    pub app_contents: PathBuf,
     pub sdk_home: Option<PathBuf>,
     pub hvigorw_path: Option<PathBuf>,
     pub ohpm_path: Option<PathBuf>,
@@ -394,8 +393,16 @@ pub fn extract_local_url(text: &str) -> Option<String> {
     None
 }
 
-fn parse_nvm_version_tuple(name: &str) -> (u64, u64, u64) {
-    let trimmed = name.trim().trim_start_matches('v');
+pub(crate) struct TempFileGuard(pub(crate) PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub(crate) fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
     let mut parts = trimmed.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
     (
         parts.next().unwrap_or(0),
@@ -435,12 +442,12 @@ fn discover_nvm_bin(home: &Path) -> Option<PathBuf> {
         let ka = a
             .file_name()
             .and_then(|s| s.to_str())
-            .map(parse_nvm_version_tuple)
+            .map(parse_semver_tuple)
             .unwrap_or((0, 0, 0));
         let kb = b
             .file_name()
             .and_then(|s| s.to_str())
-            .map(parse_nvm_version_tuple)
+            .map(parse_semver_tuple)
             .unwrap_or((0, 0, 0));
         kb.cmp(&ka)
     });
@@ -601,7 +608,6 @@ pub fn find_deveco_toolchain() -> Option<DevEcoToolchain> {
     let emulator = app_contents.join("tools/emulator/Emulator");
 
     Some(DevEcoToolchain {
-        app_contents,
         sdk_home,
         hvigorw_path: hvigorw.is_file().then_some(hvigorw),
         ohpm_path: ohpm.is_file().then_some(ohpm),
@@ -656,13 +662,11 @@ pub struct SpawnCommandSpec {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub envs: Vec<(String, String)>,
-    pub env_removals: Vec<String>,
     pub detect_url: bool,
     pub use_process_group: bool,
 }
 
 pub struct SpawnCommandResult {
-    pub exit_code: Option<i32>,
     pub success: bool,
     pub cancelled: bool,
     pub recent_error_lines: Vec<String>,
@@ -674,7 +678,7 @@ impl RunContext {
         self.cancelled.load(Ordering::Acquire) || *self.cancel_rx.borrow()
     }
 
-    pub fn update_phase(&self, phase: RunPhase, command_preview: Option<String>) {
+    fn update_snapshot_and_emit(&self, mutate: impl FnOnce(&mut RunSessionSnapshot)) {
         let snapshot = {
             let Ok(mut guard) = self.sessions.lock() else {
                 return;
@@ -682,14 +686,7 @@ impl RunContext {
             let Some(session) = guard.get_mut(&self.run_id) else {
                 return;
             };
-            session.snapshot.phase = phase;
-            session.snapshot.is_active = phase.is_active();
-            if !phase.is_active() && session.snapshot.ended_at_ms.is_none() {
-                session.snapshot.ended_at_ms = Some(now_millis());
-            }
-            if let Some(preview) = command_preview {
-                session.snapshot.command_preview = preview;
-            }
+            mutate(&mut session.snapshot);
             session.snapshot.clone()
         };
         let _ = self.app_handle.emit_to(
@@ -700,6 +697,19 @@ impl RunContext {
                 appended_logs: Vec::new(),
             },
         );
+    }
+
+    pub fn update_phase(&self, phase: RunPhase, command_preview: Option<String>) {
+        self.update_snapshot_and_emit(|snapshot| {
+            snapshot.phase = phase;
+            snapshot.is_active = phase.is_active();
+            if !phase.is_active() && snapshot.ended_at_ms.is_none() {
+                snapshot.ended_at_ms = Some(now_millis());
+            }
+            if let Some(preview) = command_preview {
+                snapshot.command_preview = preview;
+            }
+        });
     }
 
     pub fn update_runtime_target(
@@ -709,63 +719,32 @@ impl RunContext {
         emulator_name: Option<String>,
         emulator_running: bool,
     ) {
-        let snapshot = {
-            let Ok(mut guard) = self.sessions.lock() else {
-                return;
-            };
-            let Some(session) = guard.get_mut(&self.run_id) else {
-                return;
-            };
-            if session.snapshot.device_id.is_none() {
-                session.snapshot.device_id = device_id.clone();
+        self.update_snapshot_and_emit(|snapshot| {
+            if snapshot.device_id.is_none() {
+                snapshot.device_id = device_id.clone();
             }
             if let Some(dev_id) = device_id {
-                session.snapshot.runtime_device_id = Some(dev_id);
+                snapshot.runtime_device_id = Some(dev_id);
             }
             if let Some(kind) = device_kind {
-                session.snapshot.runtime_device_kind = Some(kind);
+                snapshot.runtime_device_kind = Some(kind);
             }
             if let Some(emu_name) = emulator_name {
-                session.snapshot.emulator_name = Some(emu_name);
+                snapshot.emulator_name = Some(emu_name);
             }
-            session.snapshot.emulator_running = emulator_running;
-            session.snapshot.clone()
-        };
-        let _ = self.app_handle.emit_to(
-            tray::MAIN_WINDOW_LABEL,
-            RUN_EVENT_NAME,
-            RunEventPayload {
-                session: snapshot,
-                appended_logs: Vec::new(),
-            },
-        );
+            snapshot.emulator_running = emulator_running;
+        });
     }
 
     pub fn set_launched_app(&self, bundle_id: String, pid: Option<u32>) {
-        let snapshot = {
-            let Ok(mut guard) = self.sessions.lock() else {
-                return;
-            };
-            let Some(session) = guard.get_mut(&self.run_id) else {
-                return;
-            };
-            session.snapshot.launched_bundle_id = Some(bundle_id);
-            session.snapshot.launched_pid = pid;
-            session.snapshot.clone()
-        };
-        let _ = self.app_handle.emit_to(
-            tray::MAIN_WINDOW_LABEL,
-            RUN_EVENT_NAME,
-            RunEventPayload {
-                session: snapshot,
-                appended_logs: Vec::new(),
-            },
-        );
+        self.update_snapshot_and_emit(|snapshot| {
+            snapshot.launched_bundle_id = Some(bundle_id);
+            snapshot.launched_pid = pid;
+        });
     }
 
-    pub fn append_system_log(&self, level: &str, text: impl Into<String>) {
-        let line_text = text.into();
-        if line_text.trim().is_empty() {
+    fn append_log_and_emit(&self, stream: &str, level: &str, text: String) {
+        if text.trim().is_empty() {
             return;
         }
         let payload = {
@@ -775,7 +754,7 @@ impl RunContext {
             let Some(session) = guard.get_mut(&self.run_id) else {
                 return;
             };
-            let line = push_session_log_line(session, "system", level, line_text);
+            let line = push_session_log_line(session, stream, level, text);
             RunEventPayload {
                 session: session.snapshot.clone(),
                 appended_logs: vec![line],
@@ -784,6 +763,10 @@ impl RunContext {
         let _ = self
             .app_handle
             .emit_to(tray::MAIN_WINDOW_LABEL, RUN_EVENT_NAME, payload);
+    }
+
+    pub fn append_system_log(&self, level: &str, text: impl Into<String>) {
+        self.append_log_and_emit("system", level, text.into());
     }
 
     pub fn append_stream_log(&self, stream: &str, raw_text: &str) {
@@ -792,70 +775,25 @@ impl RunContext {
             return;
         }
         let level = classify_log_level(stream, &clean);
-        let payload = {
-            let Ok(mut guard) = self.sessions.lock() else {
-                return;
-            };
-            let Some(session) = guard.get_mut(&self.run_id) else {
-                return;
-            };
-            let line = push_session_log_line(session, stream, level, clean);
-            RunEventPayload {
-                session: session.snapshot.clone(),
-                appended_logs: vec![line],
-            }
-        };
-        let _ = self
-            .app_handle
-            .emit_to(tray::MAIN_WINDOW_LABEL, RUN_EVENT_NAME, payload);
+        self.append_log_and_emit(stream, level, clean);
     }
 
     pub fn finish_error(&self, message: String, hint: Option<String>) {
-        let snapshot = {
-            let Ok(mut guard) = self.sessions.lock() else {
-                return;
-            };
-            let Some(session) = guard.get_mut(&self.run_id) else {
-                return;
-            };
-            session.snapshot.phase = RunPhase::Failed;
-            session.snapshot.is_active = false;
-            session.snapshot.ended_at_ms = Some(now_millis());
-            session.snapshot.error_message = Some(message);
-            session.snapshot.error_hint = hint;
-            session.snapshot.clone()
-        };
-        let _ = self.app_handle.emit_to(
-            tray::MAIN_WINDOW_LABEL,
-            RUN_EVENT_NAME,
-            RunEventPayload {
-                session: snapshot,
-                appended_logs: Vec::new(),
-            },
-        );
+        self.update_snapshot_and_emit(|snapshot| {
+            snapshot.phase = RunPhase::Failed;
+            snapshot.is_active = false;
+            snapshot.ended_at_ms = Some(now_millis());
+            snapshot.error_message = Some(message);
+            snapshot.error_hint = hint;
+        });
     }
 
     pub fn finish_stopped(&self) {
-        let snapshot = {
-            let Ok(mut guard) = self.sessions.lock() else {
-                return;
-            };
-            let Some(session) = guard.get_mut(&self.run_id) else {
-                return;
-            };
-            session.snapshot.phase = RunPhase::Stopped;
-            session.snapshot.is_active = false;
-            session.snapshot.ended_at_ms = Some(now_millis());
-            session.snapshot.clone()
-        };
-        let _ = self.app_handle.emit_to(
-            tray::MAIN_WINDOW_LABEL,
-            RUN_EVENT_NAME,
-            RunEventPayload {
-                session: snapshot,
-                appended_logs: Vec::new(),
-            },
-        );
+        self.update_snapshot_and_emit(|snapshot| {
+            snapshot.phase = RunPhase::Stopped;
+            snapshot.is_active = false;
+            snapshot.ended_at_ms = Some(now_millis());
+        });
     }
 
     pub async fn sleep_cancellable(&mut self, dur: Duration) -> bool {
@@ -875,7 +813,6 @@ impl RunContext {
     ) -> Result<SpawnCommandResult, String> {
         if self.is_cancelled() {
             return Ok(SpawnCommandResult {
-                exit_code: None,
                 success: false,
                 cancelled: true,
                 recent_error_lines: Vec::new(),
@@ -891,9 +828,6 @@ impl RunContext {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        for key in &spec.env_removals {
-            cmd.env_remove(key);
-        }
         for (key, val) in &spec.envs {
             cmd.env(key, val);
         }
@@ -913,30 +847,7 @@ impl RunContext {
             self.active_pgid.store(pid_i32, Ordering::Release);
         }
 
-        let (line_tx, mut line_rx) = mpsc::channel::<(String, String)>(256);
-        if let Some(stdout) = child.stdout.take() {
-            let tx = line_tx.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if tx.send(("stdout".to_string(), line)).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        if let Some(stderr) = child.stderr.take() {
-            let tx = line_tx.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if tx.send(("stderr".to_string(), line)).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(line_tx);
+        let mut line_rx = spawn_child_output_readers(&mut child, 256);
 
         let mut pending: Vec<RunLogLine> = Vec::new();
         let mut recent_errors: VecDeque<String> = VecDeque::with_capacity(40);
@@ -952,40 +863,15 @@ impl RunContext {
                 maybe_line = line_rx.recv() => {
                     match maybe_line {
                         Some((stream, raw_text)) => {
-                            let clean = sanitize_terminal_line(&raw_text);
-                            if clean.is_empty() {
-                                continue;
-                            }
-                            let level = classify_log_level(&stream, &clean);
-                            if level == "error" {
-                                if recent_errors.len() >= 40 {
-                                    recent_errors.pop_front();
-                                }
-                                recent_errors.push_back(clean.clone());
-                            }
-                            if tail_lines.len() >= 80 {
-                                tail_lines.pop_front();
-                            }
-                            tail_lines.push_back(clean.clone());
-
-                            let detected = if spec.detect_url {
-                                extract_local_url(&clean)
-                            } else {
-                                None
-                            };
-
-                            if let Ok(mut guard) = self.sessions.lock() {
-                                if let Some(session) = guard.get_mut(&self.run_id) {
-                                    if let Some(ref url) = detected {
-                                        if session.snapshot.detected_url.is_none() {
-                                            session.snapshot.detected_url = Some(url.clone());
-                                        }
-                                    }
-                                    let entry = push_session_log_line(session, &stream, level, clean);
-                                    pending.push(entry);
-                                }
-                            }
-                            if detected.is_some() || pending.len() >= 64 {
+                            let hit_url = self.record_command_output_line(
+                                &stream,
+                                &raw_text,
+                                spec.detect_url,
+                                &mut recent_errors,
+                                &mut tail_lines,
+                                &mut pending,
+                            );
+                            if hit_url || pending.len() >= 64 {
                                 self.flush_pending_logs(&mut pending);
                             }
                         }
@@ -1008,27 +894,14 @@ impl RunContext {
         }
 
         while let Ok((stream, raw_text)) = line_rx.try_recv() {
-            let clean = sanitize_terminal_line(&raw_text);
-            if clean.is_empty() {
-                continue;
-            }
-            let level = classify_log_level(&stream, &clean);
-            if level == "error" {
-                if recent_errors.len() >= 40 {
-                    recent_errors.pop_front();
-                }
-                recent_errors.push_back(clean.clone());
-            }
-            if tail_lines.len() >= 80 {
-                tail_lines.pop_front();
-            }
-            tail_lines.push_back(clean.clone());
-            if let Ok(mut guard) = self.sessions.lock() {
-                if let Some(session) = guard.get_mut(&self.run_id) {
-                    let entry = push_session_log_line(session, &stream, level, clean);
-                    pending.push(entry);
-                }
-            }
+            self.record_command_output_line(
+                &stream,
+                &raw_text,
+                false,
+                &mut recent_errors,
+                &mut tail_lines,
+                &mut pending,
+            );
         }
 
         self.flush_pending_logs(&mut pending);
@@ -1050,12 +923,56 @@ impl RunContext {
         self.active_pgid.store(0, Ordering::Release);
 
         Ok(SpawnCommandResult {
-            exit_code: status.and_then(|s| s.code()),
             success: !was_cancelled && status.is_some_and(|s| s.success()),
             cancelled: was_cancelled,
             recent_error_lines: recent_errors.into_iter().collect(),
             tail_lines: tail_lines.into_iter().collect(),
         })
+    }
+
+    fn record_command_output_line(
+        &self,
+        stream: &str,
+        raw_text: &str,
+        detect_url: bool,
+        recent_errors: &mut VecDeque<String>,
+        tail_lines: &mut VecDeque<String>,
+        pending: &mut Vec<RunLogLine>,
+    ) -> bool {
+        let clean = sanitize_terminal_line(raw_text);
+        if clean.is_empty() {
+            return false;
+        }
+        let level = classify_log_level(stream, &clean);
+        if level == "error" {
+            if recent_errors.len() >= 40 {
+                recent_errors.pop_front();
+            }
+            recent_errors.push_back(clean.clone());
+        }
+        if tail_lines.len() >= 80 {
+            tail_lines.pop_front();
+        }
+        tail_lines.push_back(clean.clone());
+
+        let detected = if detect_url {
+            extract_local_url(&clean)
+        } else {
+            None
+        };
+
+        if let Ok(mut guard) = self.sessions.lock() {
+            if let Some(session) = guard.get_mut(&self.run_id) {
+                if let Some(ref url) = detected {
+                    if session.snapshot.detected_url.is_none() {
+                        session.snapshot.detected_url = Some(url.clone());
+                    }
+                }
+                let entry = push_session_log_line(session, stream, level, clean);
+                pending.push(entry);
+            }
+        }
+        detected.is_some()
     }
 
     fn flush_pending_logs(&self, pending: &mut Vec<RunLogLine>) {
@@ -1083,6 +1000,58 @@ impl RunContext {
     }
 }
 
+fn spawn_stream_line_reader<R>(
+    reader: R,
+    stream_name: &'static str,
+    tx: mpsc::Sender<(String, String)>,
+) where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if tx.send((stream_name.to_string(), line)).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+pub(crate) fn spawn_child_output_readers(
+    child: &mut tokio::process::Child,
+    channel_capacity: usize,
+) -> mpsc::Receiver<(String, String)> {
+    let (line_tx, line_rx) = mpsc::channel::<(String, String)>(channel_capacity);
+    if let Some(stdout) = child.stdout.take() {
+        spawn_stream_line_reader(stdout, "stdout", line_tx.clone());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_stream_line_reader(stderr, "stderr", line_tx.clone());
+    }
+    drop(line_tx);
+    line_rx
+}
+
+async fn signal_process_group(pgid: i32, signal: &str) {
+    #[cfg(unix)]
+    if pgid > 0 {
+        let neg_pgid = format!("-{pgid}");
+        let _ = Command::new("/bin/kill")
+            .args([signal, "--", &neg_pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(not(unix))]
+    let _ = (pgid, signal);
+}
+
+pub(crate) async fn terminate_process_group(pgid: i32) {
+    signal_process_group(pgid, "-TERM").await;
+}
+
 async fn terminate_child_and_group(
     child: &mut tokio::process::Child,
     pgid: i32,
@@ -1090,26 +1059,13 @@ async fn terminate_child_and_group(
 ) {
     #[cfg(unix)]
     if use_process_group && pgid > 0 {
-        let neg_pgid = format!("-{pgid}");
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", "--", &neg_pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        signal_process_group(pgid, "-TERM").await;
 
         let exited = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         if exited.is_ok() {
             return;
         }
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &neg_pgid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        signal_process_group(pgid, "-KILL").await;
     }
 
     #[cfg(not(unix))]
@@ -1385,19 +1341,7 @@ impl RunManager {
             return Ok(false);
         }
 
-        #[cfg(unix)]
-        if pgid > 0 {
-            let neg = format!("-{pgid}");
-            let _ = Command::new("/bin/kill")
-                .args(["-TERM", "--", &neg])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
-        #[cfg(not(unix))]
-        let _ = pgid;
+        terminate_process_group(pgid).await;
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
@@ -1722,10 +1666,10 @@ impl RunManager {
         }
     }
 
-    pub fn cache_stats(&self) -> RunCacheStats {
-        let spm_dir = self.cache_root.join("spm");
-        let dd_dir = self.cache_root.join("derived-data");
-        let cargo_dir = self.cache_root.join("cargo");
+    pub fn cache_stats_at(cache_root: &Path) -> RunCacheStats {
+        let spm_dir = cache_root.join("spm");
+        let dd_dir = cache_root.join("derived-data");
+        let cargo_dir = cache_root.join("cargo");
 
         let spm_bytes = dir_size_bytes(&spm_dir);
         let derived_data_bytes = dir_size_bytes(&dd_dir);
@@ -1739,7 +1683,7 @@ impl RunManager {
             .unwrap_or(0);
 
         RunCacheStats {
-            root_path: self.cache_root.to_string_lossy().into_owned(),
+            root_path: cache_root.to_string_lossy().into_owned(),
             total_bytes: spm_bytes + derived_data_bytes + cargo_bytes,
             spm_bytes,
             derived_data_bytes,
@@ -1748,17 +1692,17 @@ impl RunManager {
         }
     }
 
-    pub fn clear_cache(&self, scope: Option<&str>) -> Result<u64, String> {
+    pub fn clear_cache_at(cache_root: &Path, scope: Option<&str>) -> Result<u64, String> {
         let normalized = scope.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("all");
         let targets: Vec<PathBuf> = match normalized {
             "all" => vec![
-                self.cache_root.join("derived-data"),
-                self.cache_root.join("spm"),
-                self.cache_root.join("cargo"),
+                cache_root.join("derived-data"),
+                cache_root.join("spm"),
+                cache_root.join("cargo"),
             ],
-            "derived-data" => vec![self.cache_root.join("derived-data")],
-            "spm" => vec![self.cache_root.join("spm")],
-            "cargo" => vec![self.cache_root.join("cargo")],
+            "derived-data" => vec![cache_root.join("derived-data")],
+            "spm" => vec![cache_root.join("spm")],
+            "cargo" => vec![cache_root.join("cargo")],
             other => return Err(format!("Unsupported cache scope: {other}")),
         };
 
@@ -1771,6 +1715,14 @@ impl RunManager {
             }
         }
         Ok(reclaimed)
+    }
+
+    pub fn cache_stats(&self) -> RunCacheStats {
+        Self::cache_stats_at(&self.cache_root)
+    }
+
+    pub fn clear_cache(&self, scope: Option<&str>) -> Result<u64, String> {
+        Self::clear_cache_at(&self.cache_root, scope)
     }
 }
 
@@ -1830,7 +1782,39 @@ async fn run_control_command(program: &Path, args: &[&str]) -> Result<(), String
     Ok(())
 }
 
+fn bootstrap_worktree_sync(ctx: &RunContext, req: &RunRequest) -> bool {
+    ctx.update_phase(RunPhase::Bootstrapping, None);
+    if req.sync_files.is_empty() {
+        return true;
+    }
+
+    let main_repo = Path::new(&req.main_repo_path);
+    let wt = Path::new(&req.worktree_path);
+    match bootstrap::sync_worktree_ignored_files(main_repo, wt, &req.sync_files, false) {
+        Ok(report) if !report.copied.is_empty() => {
+            ctx.append_system_log(
+                "info",
+                format!(
+                    "{}: {}",
+                    pick(ctx.locale, "已同步本地配置文件", "Synced local config files"),
+                    report.copied.join(", ")
+                ),
+            );
+            true
+        }
+        Ok(_) => true,
+        Err(err) => {
+            ctx.finish_error(err, None);
+            false
+        }
+    }
+}
+
 async fn execute_run_pipeline(mut ctx: RunContext, req: RunRequest) {
+    if !bootstrap_worktree_sync(&ctx, &req) {
+        return;
+    }
+
     match req.project_kind {
         ProjectKind::XcodeIos | ProjectKind::XcodeMacos => {
             xcode::run_xcode(&mut ctx, &req).await;
@@ -1890,6 +1874,7 @@ mod tests {
         std::fs::write(spm_dir.join("pkg.swift"), vec![2u8; 512]).unwrap();
 
         let stats = manager.cache_stats();
+        assert_eq!(stats, RunManager::cache_stats_at(root.path()));
         assert_eq!(stats.derived_data_bytes, 1024);
         assert_eq!(stats.spm_bytes, 512);
         assert_eq!(stats.total_bytes, 1536);
@@ -1900,9 +1885,17 @@ mod tests {
         assert!(!dd_dir.exists());
         assert!(spm_dir.exists());
 
-        let cleared = manager.clear_cache(Some("all")).expect("clear all");
+        let cleared = RunManager::clear_cache_at(root.path(), Some("all")).expect("clear all");
         assert_eq!(cleared, 512);
         assert_eq!(manager.cache_stats().total_bytes, 0);
+        assert_eq!(RunManager::cache_stats_at(root.path()).total_bytes, 0);
+    }
+
+    #[test]
+    fn parses_three_part_version_tuples() {
+        assert_eq!(parse_semver_tuple("v22.11.0"), (22, 11, 0));
+        assert_eq!(parse_semver_tuple("27.3"), (27, 3, 0));
+        assert_eq!(parse_semver_tuple("18"), (18, 0, 0));
     }
 
     fn dummy_session(run_id: &str, phase: RunPhase, started_at_ms: i64) -> StoredSession {

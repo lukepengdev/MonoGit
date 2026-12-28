@@ -8,6 +8,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
+use super::import::resolve_git_pointer_dirs;
 use crate::i18n::{pick, AppLocale};
 use crate::tray::MAIN_WINDOW_LABEL;
 
@@ -99,79 +100,15 @@ pub struct GitWatchDirs {
 /// 纯文件系统解析仓库自身的 Git 目录（`own_git_dir`）与公共 Git 目录（`common_git_dir`），
 /// 零子进程开销，用于支持 Linked Worktree 监听与同仓后台去重。
 pub fn resolve_git_watch_dirs(repo_root: &Path) -> GitWatchDirs {
-    let dot_git = repo_root.join(".git");
-    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
-        return GitWatchDirs {
+    match resolve_git_pointer_dirs(repo_root, false) {
+        Some((own, common)) => GitWatchDirs {
+            own_git_dir: Some(own),
+            common_git_dir: Some(common),
+        },
+        None => GitWatchDirs {
             own_git_dir: None,
             common_git_dir: None,
-        };
-    };
-
-    if meta.is_dir() {
-        let canonical = std::fs::canonicalize(&dot_git).unwrap_or(dot_git);
-        return GitWatchDirs {
-            own_git_dir: Some(canonical.clone()),
-            common_git_dir: Some(canonical),
-        };
-    }
-
-    if !meta.is_file() {
-        return GitWatchDirs {
-            own_git_dir: None,
-            common_git_dir: None,
-        };
-    }
-
-    let Ok(content) = std::fs::read_to_string(&dot_git) else {
-        return GitWatchDirs {
-            own_git_dir: None,
-            common_git_dir: None,
-        };
-    };
-
-    let Some(raw_gitdir) = content
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .and_then(|line| line.strip_prefix("gitdir:"))
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-    else {
-        return GitWatchDirs {
-            own_git_dir: None,
-            common_git_dir: None,
-        };
-    };
-
-    let gitdir_path = Path::new(raw_gitdir);
-    let resolved_own = if gitdir_path.is_absolute() {
-        gitdir_path.to_path_buf()
-    } else {
-        repo_root.join(gitdir_path)
-    };
-    let own = std::fs::canonicalize(&resolved_own).unwrap_or(resolved_own);
-
-    let commondir_file = own.join("commondir");
-    let common = if let Ok(raw_common) = std::fs::read_to_string(&commondir_file) {
-        let trimmed = raw_common.trim();
-        if trimmed.is_empty() {
-            own.clone()
-        } else {
-            let common_rel = Path::new(trimmed);
-            let joined = if common_rel.is_absolute() {
-                common_rel.to_path_buf()
-            } else {
-                own.join(common_rel)
-            };
-            std::fs::canonicalize(&joined).unwrap_or(joined)
-        }
-    } else {
-        own.clone()
-    };
-
-    GitWatchDirs {
-        own_git_dir: Some(own),
-        common_git_dir: Some(common),
+        },
     }
 }
 

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { ArrowDown, ArrowUp, GitBranch, Menu } from 'lucide-react'
+import { GitBranch, Menu } from 'lucide-react'
 import { CapsuleBadge, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 
@@ -7,8 +7,6 @@ export interface TopBarProps {
   title: string
   branchLabel?: string | null
   branchSlot?: ReactNode
-  ahead?: number
-  behind?: number
   actions?: ReactNode
   onOpenMobileSidebar?: () => void
 }
@@ -21,8 +19,6 @@ export function TopBar({
   title,
   branchLabel,
   branchSlot,
-  ahead = 0,
-  behind = 0,
   actions,
   onOpenMobileSidebar,
 }: TopBarProps) {
@@ -65,24 +61,6 @@ export function TopBar({
               </span>
             </CapsuleBadge>
           )
-        )}
-
-        {ahead > 0 && (
-          <CapsuleBadge variant="info" mono className="no-drag hidden shrink-0 sm:inline-flex">
-            <span className="inline-flex items-center gap-0.5">
-              <ArrowUp aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
-              <span>{ahead}</span>
-            </span>
-          </CapsuleBadge>
-        )}
-
-        {behind > 0 && (
-          <CapsuleBadge variant="warning" mono className="no-drag hidden shrink-0 sm:inline-flex">
-            <span className="inline-flex items-center gap-0.5">
-              <ArrowDown aria-hidden="true" className="h-3 w-3" strokeWidth={1.75} />
-              <span>{behind}</span>
-            </span>
-          </CapsuleBadge>
         )}
       </div>
 

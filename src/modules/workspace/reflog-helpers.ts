@@ -11,7 +11,7 @@ export const REFLOG_FILTERS: readonly ReflogFilter[] = [
   'checkout',
 ]
 
-export function matchesReflogFilter(entry: ReflogEntry, filter: ReflogFilter): boolean {
+function matchesReflogFilter(entry: ReflogEntry, filter: ReflogFilter): boolean {
   switch (filter) {
     case 'all':
       return true

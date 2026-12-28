@@ -214,7 +214,6 @@ export function CommandPalette({
 
   const executeItem = useCallback(
     (item: CommandPaletteItem) => {
-      if (item.disabled) return
       close()
       if (item.kind === 'repo' && item.repo) {
         onSelectRepo(item.repo.id)

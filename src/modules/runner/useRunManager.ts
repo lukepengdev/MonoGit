@@ -143,40 +143,45 @@ export function useRunManager() {
     }
   }, [])
 
+  const commitConfigMap = useCallback(async (nextMap: RepoRunConfigMap) => {
+    configsRef.current = nextMap
+    setConfigsByMainRepo(nextMap)
+    try {
+      await kvSet(REPO_RUN_CONFIGS_KV_KEY, serializeRepoRunConfigMap(nextMap), false)
+    } catch {
+      // 忽略后台持久化抖动，内存状态保持一致
+    }
+  }, [])
+
   const saveRepoPref = useCallback(
     async (mainRepoPath: string, updater: RepoRunPreference | ((prev: RepoRunPreference) => RepoRunPreference)) => {
       const current = configsRef.current[mainRepoPath] ?? {}
       const updated = typeof updater === 'function' ? updater(current) : updater
-      const nextMap: RepoRunConfigMap = {
+      await commitConfigMap({
         ...configsRef.current,
         [mainRepoPath]: updated,
-      }
-      configsRef.current = nextMap
-      setConfigsByMainRepo(nextMap)
-      try {
-        await kvSet(REPO_RUN_CONFIGS_KV_KEY, serializeRepoRunConfigMap(nextMap), false)
-      } catch {
-        // 忽略后台持久化抖动，内存状态保持一致
-      }
+      })
     },
-    [],
+    [commitConfigMap],
   )
 
-  const migrateRepoPath = useCallback((oldPath: string, newPath: string) => {
-    const { next, changed } = migratePathRecord(configsRef.current, oldPath, newPath)
-    if (!changed) return
-    configsRef.current = next
-    setConfigsByMainRepo(next)
-    void kvSet(REPO_RUN_CONFIGS_KV_KEY, serializeRepoRunConfigMap(next), false).catch(() => {})
-  }, [])
+  const migrateRepoPath = useCallback(
+    (oldPath: string, newPath: string) => {
+      const { next, changed } = migratePathRecord(configsRef.current, oldPath, newPath)
+      if (!changed) return
+      void commitConfigMap(next)
+    },
+    [commitConfigMap],
+  )
 
-  const removeRepoConfig = useCallback((repoPath: string) => {
-    const { next, changed } = removePathRecord(configsRef.current, repoPath)
-    if (!changed) return
-    configsRef.current = next
-    setConfigsByMainRepo(next)
-    void kvSet(REPO_RUN_CONFIGS_KV_KEY, serializeRepoRunConfigMap(next), false).catch(() => {})
-  }, [])
+  const removeRepoConfig = useCallback(
+    (repoPath: string) => {
+      const { next, changed } = removePathRecord(configsRef.current, repoPath)
+      if (!changed) return
+      void commitConfigMap(next)
+    },
+    [commitConfigMap],
+  )
 
   const inspectWorktree = useCallback(
     async (
@@ -480,7 +485,6 @@ export function useRunManager() {
     drawerOpen,
     setDrawerOpen,
     activeDrawerRunId,
-    setActiveDrawerRunId,
     inspectWorktree,
     refreshDevices,
     saveRepoPref,

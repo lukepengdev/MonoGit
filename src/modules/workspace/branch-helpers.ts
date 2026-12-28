@@ -1,52 +1,17 @@
 import type { BranchInfo, CommitSummary, RepoStatus } from '@/lib/tauri'
+import {
+  validateGitRefName,
+  type RefValidationReason,
+  type RefValidationResult,
+} from './ref-validation'
 
-export type BranchValidationReason = 'empty' | 'syntax' | 'chars' | null
+export type BranchValidationReason = RefValidationReason
 
-export interface BranchValidationResult {
-  valid: boolean
-  reason: BranchValidationReason
-}
+export type BranchValidationResult = RefValidationResult
 
 /** 校验本地分支名是否符合 Git ref-format 安全规则（与 Rust 后端 `validate_branch_name` 对齐）。 */
 export function validateBranchNameClient(name: string): BranchValidationResult {
-  const trimmed = name.trim()
-  if (!trimmed) {
-    return { valid: false, reason: 'empty' }
-  }
-  if (
-    trimmed === '@' ||
-    trimmed.startsWith('-') ||
-    trimmed.startsWith('/') ||
-    trimmed.endsWith('/') ||
-    trimmed.endsWith('.') ||
-    trimmed.endsWith('.lock') ||
-    trimmed.includes('..') ||
-    trimmed.includes('@{') ||
-    trimmed.includes('//')
-  ) {
-    return { valid: false, reason: 'syntax' }
-  }
-
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i)
-    const ch = trimmed[i]
-    if (
-      code <= 0x1f ||
-      code === 0x7f ||
-      /\s/.test(ch) ||
-      ch === '~' ||
-      ch === '^' ||
-      ch === ':' ||
-      ch === '?' ||
-      ch === '*' ||
-      ch === '[' ||
-      ch === '\\'
-    ) {
-      return { valid: false, reason: 'chars' }
-    }
-  }
-
-  return { valid: true, reason: null }
+  return validateGitRefName(name)
 }
 
 /** 从远程分支短名（如 `origin/feat/ui`）提取默认本地分支名（`feat/ui`）。 */

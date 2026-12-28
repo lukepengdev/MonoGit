@@ -14,7 +14,7 @@ const IMAGE_MIME: Record<string, string> = {
 }
 
 /** 适应模式下矢量图与小尺寸图标的最大放大倍数 */
-export const MAX_IMAGE_UPSCALE = 8
+const MAX_IMAGE_UPSCALE = 8
 
 export interface ImageSource {
   kind: FileBlobSource
@@ -36,7 +36,7 @@ export interface ImageSize {
   height: number
 }
 
-export function imageExtension(path: string): string | null {
+function imageExtension(path: string): string | null {
   const name = path.slice(path.lastIndexOf('/') + 1)
   const dot = name.lastIndexOf('.')
   if (dot <= 0) return null

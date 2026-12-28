@@ -437,7 +437,7 @@ for (let fn = 1; fn <= 12; fn += 1) {
 
 const ALLOWED_PUNCTUATION = new Set([',', '.', '/', ';', "'", '[', ']', '\\', '-', '=', '`'])
 
-export function normalizeKeyIdentifier(key: string, code?: string): string | null {
+function normalizeKeyIdentifier(key: string, code?: string): string | null {
   if (code) {
     if (IGNORED_CODES.has(code)) return null
     if (code in CODE_KEY_MAP) {
@@ -462,7 +462,7 @@ export function normalizeKeyIdentifier(key: string, code?: string): string | nul
   return null
 }
 
-export function canonicalizeBinding(raw: ShortcutBinding): ShortcutBinding | null {
+function canonicalizeBinding(raw: ShortcutBinding): ShortcutBinding | null {
   const key = normalizeKeyIdentifier(raw.key)
   if (!key) return null
   const binding: ShortcutBinding = { key }
@@ -638,7 +638,7 @@ const OVERLAPPING_SCOPES: Record<ShortcutScope, readonly ShortcutScope[]> = {
   settings: ['global', 'settings'],
 }
 
-export function scopesOverlap(a: ShortcutScope, b: ShortcutScope): boolean {
+function scopesOverlap(a: ShortcutScope, b: ShortcutScope): boolean {
   return OVERLAPPING_SCOPES[a].includes(b)
 }
 

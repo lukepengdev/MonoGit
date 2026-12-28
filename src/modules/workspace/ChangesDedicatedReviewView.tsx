@@ -16,11 +16,9 @@ import {
   GitBranch,
   List,
   Minus,
-  PanelLeft,
   Plus,
   RefreshCw,
   Search,
-  WrapText,
   X,
 } from 'lucide-react'
 import {
@@ -43,8 +41,7 @@ import type {
   RepoStatus,
   StatusFile,
 } from '@/lib/tauri'
-import { codeRowHeight, useTheme } from '@/lib/theme'
-import { cn } from '@/lib/utils'
+import { cn, isEditableTarget } from '@/lib/utils'
 import {
   buildScopedChangeFiles,
   changeFileKey,
@@ -62,7 +59,7 @@ import {
   type ChangesViewMode,
 } from './changes-tree-helpers'
 import { resolveInProgressOp } from './commit-ops-helpers'
-import { ChangesReviewPane, WorkingHunkHeaderRow } from './ChangesReviewPane'
+import { ChangesReviewPane } from './ChangesReviewPane'
 import {
   ConflictResolverCanvas,
   useConflictFile,
@@ -73,8 +70,7 @@ import {
   DiffFileMetaBadges,
   IgnoreWhitespaceLockBanner,
 } from './DiffDisplayOptions'
-import { DiffFindBar } from './DiffFindBar'
-import { buildSplitRows, buildUnifiedRows } from './diff-helpers'
+import type { SplitCell, SplitRow, UnifiedRow } from './diff-helpers'
 import {
   buildLinePatch,
   canSelectLinesInDiff,
@@ -90,14 +86,12 @@ import {
   type LineSelectionMap,
 } from './diff-line-patch'
 import {
-  ContextExpandRow,
-  SplitLineRow,
   STATUS_BADGE_CLASSES,
-  UnifiedLineRow,
-  useSyncedCodeScroll,
+  WorkingHunkHeaderRow,
 } from './diff-rows'
-import { useDiffContextExpand, useDiffFindController } from './useDiffEnhancements'
+import { DiffToolbarActions, useReviewShortcutHints } from './DiffToolbarActions'
 import type { DiffViewMode } from './DiffViewerPane'
+import { formatFileByteSize } from './file-history-helpers'
 import {
   imageFormatLabel,
   isImagePath,
@@ -106,6 +100,7 @@ import {
 } from './image-helpers'
 import { ImageCompareCanvas, useImageCompareMode } from './ImageCompareCanvas'
 import { SegmentedControl } from './ImagePreviewParts'
+import { SingleFileDiffCanvas } from './SingleFileDiffCanvas'
 import { detectLanguage } from './syntax'
 import {
   useWorkingTreeFileDiffs,
@@ -185,22 +180,6 @@ type RailRow =
       insideTree: boolean
     }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  if (target.isContentEditable) return true
-  return (
-    ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
-    target.closest('[role="menu"]') !== null
-  )
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  }
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`
-}
-
 /**
  * 工作区变更「专职 Diff 审阅模式」：
  * - 覆盖左侧栏与主内容顶栏，仅保留顶部 44px 仓库标签栏，释放全画幅审阅空间
@@ -252,7 +231,6 @@ export function ChangesDedicatedReviewView({
   const { locale, t } = useI18n()
   const resolvedBackLabel = backLabel ?? t('changesReview.backToChanges')
   const shortcuts = useShortcuts()
-  const { codeFontSize } = useTheme()
   const { detected, editorPref } = useExternalTools()
   const preferredEditor = useMemo(
     () =>
@@ -265,7 +243,6 @@ export function ChangesDedicatedReviewView({
     [detected.editors, editorPref, t],
   )
   const reducedMotion = useReducedMotion()
-  const lineHeight = codeRowHeight(codeFontSize)
 
   const [drawerOpen, setDrawerOpen] = useState(true)
   const [localViewMode, setLocalViewMode] = useState<ChangesViewMode>('flat')
@@ -275,8 +252,11 @@ export function ChangesDedicatedReviewView({
   const wordWrap = controlledWordWrap ?? localWordWrap
   const handleIgnoreWhitespaceChange = onIgnoreWhitespaceChange ?? setLocalIgnoreWhitespace
   const handleWordWrapChange = onWordWrapChange ?? setLocalWordWrap
+  const [singleFindOpen, setSingleFindOpen] = useState(false)
+  const [singleFindRequest, setSingleFindRequest] = useState<{ seq: number } | null>(null)
   const [allFindRequest, setAllFindRequest] = useState<{ seq: number } | null>(null)
   const findReqSeqRef = useRef(0)
+  const singleFindCloseRef = useRef<(() => boolean) | null>(null)
   const [drawerQuery, setDrawerQuery] = useState('')
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set())
   const [compareMode, setCompareMode] = useImageCompareMode()
@@ -292,7 +272,6 @@ export function ChangesDedicatedReviewView({
   const jumpSeqRef = useRef(0)
 
   const drawerScrollRef = useRef<HTMLDivElement>(null)
-  const singleScrollRef = useRef<HTMLDivElement>(null)
   const clearAllModeSelectionRef = useRef<(() => boolean) | null>(null)
   const [singleLineSelections, setSingleLineSelections] = useState<LineSelectionMap>(
     () => new Map(),
@@ -314,7 +293,6 @@ export function ChangesDedicatedReviewView({
   )
   const scopedStats = useMemo(() => sumStatusStats(scopedFiles), [scopedFiles])
   const inProgressOp = resolveInProgressOp(status)
-  const isMerging = Boolean(inProgressOp)
   const unresolvedCount = useMemo(
     () => (status?.unstaged ?? []).filter((file) => file.status === 'U').length,
     [status],
@@ -617,89 +595,7 @@ export function ChangesDedicatedReviewView({
     [activeFile, readyDiff],
   )
   const singleExpandResetKey = `${repoPath}\0${activeKey ?? ''}\0${ignoreWhitespace ? '1' : '0'}`
-  const { entries: singleExpandedEntries, expandGap: expandSingleGap } = useDiffContextExpand(
-    workingContextKey(singleExpandResetKey, activeFile),
-    repoPath,
-  )
-  const singleExpandedContext = activeKey ? (singleExpandedEntries.get(activeKey) ?? null) : null
-
-  const unifiedRows = useMemo(
-    () =>
-      readyDiff && diffMode === 'unified'
-        ? buildUnifiedRows(readyDiff, {
-            supportsContextExpand: Boolean(singleContextSource),
-            expandedContext: singleExpandedContext,
-          })
-        : [],
-    [readyDiff, diffMode, singleContextSource, singleExpandedContext],
-  )
-  const splitRows = useMemo(
-    () =>
-      readyDiff && diffMode === 'split'
-        ? buildSplitRows(readyDiff, {
-            supportsContextExpand: Boolean(singleContextSource),
-            expandedContext: singleExpandedContext,
-          })
-        : [],
-    [readyDiff, diffMode, singleContextSource, singleExpandedContext],
-  )
-  const rowCount = diffMode === 'unified' ? unifiedRows.length : splitRows.length
-
-  const singleVirtualizer = useVirtualizer({
-    count: rowCount,
-    getScrollElement: () => singleScrollRef.current,
-    estimateSize: (index) => {
-      const row = diffMode === 'unified' ? unifiedRows[index] : splitRows[index]
-      if (!row) return lineHeight
-      if (row.type === 'hunk-header') return 34
-      if (row.type === 'context-expand') return 28
-      return lineHeight
-    },
-    overscan: 20,
-  })
-
-  useEffect(() => {
-    singleVirtualizer.measure()
-  }, [singleVirtualizer, lineHeight, wordWrap, diffMode, activeKey, rowCount])
-
-  const canSearchSingleDiff = Boolean(
-    mode === 'single' &&
-      activeFile &&
-      readyDiff &&
-      !readyDiff.isBinary &&
-      !readyDiff.tooLarge &&
-      !showImage &&
-      !showConflictBlockResolver &&
-      rowCount > 0,
-  )
-  const singleFind = useDiffFindController({
-    diffMode,
-    unifiedRows,
-    splitRows,
-    resetKey: singleExpandResetKey,
-    enabled: isVisible && canSearchSingleDiff,
-    scrollToRow: (rowIndex) => {
-      singleVirtualizer.scrollToIndex(rowIndex, { align: 'center' })
-    },
-  })
-
-  const findTooltip = appendShortcutHint(
-    t('diff.find.openTooltip'),
-    shortcuts.format('diffFind'),
-    locale,
-  )
-
-  useEffect(() => {
-    if (singleScrollRef.current) {
-      singleScrollRef.current.scrollTop = 0
-    }
-  }, [activeKey, repoPath, diffMode, mode])
-
   const splitScrollKey = `changes-dedicated:${repoPath}:${activeKey ?? ''}:${diffMode}`
-  const { getInitialScrollLeft, handleCodeScroll, handleCodeWheel } = useSyncedCodeScroll(
-    singleScrollRef,
-    splitScrollKey,
-  )
 
   const drawerVirtualizer = useVirtualizer({
     count: railRows.length,
@@ -735,8 +631,7 @@ export function ChangesDedicatedReviewView({
 
       if (event.key === 'Escape') {
         event.preventDefault()
-        if (mode === 'single' && singleFind.open) {
-          singleFind.closeFind()
+        if (mode === 'single' && singleFindCloseRef.current?.()) {
           return
         }
         if (mode === 'single') {
@@ -790,46 +685,21 @@ export function ChangesDedicatedReviewView({
     safeSingleIndex,
     scopedFiles,
     shortcuts,
-    singleFind,
     singleLineSelections,
     singleValidHunkSignatures,
   ])
 
-  const prevFileTooltip = appendShortcutHint(
-    t('review.prevFileTooltip'),
-    shortcuts.format('reviewPrevFile'),
-    locale,
-  )
-  const nextFileTooltip = appendShortcutHint(
-    t('review.nextFileTooltip'),
-    shortcuts.format('reviewNextFile'),
-    locale,
-  )
-  const toggleDrawerTooltip = appendShortcutHint(
-    t('review.toggleDrawerTooltip'),
-    shortcuts.format('reviewToggleDrawer'),
-    locale,
-  )
+  const {
+    prevFileTooltip,
+    nextFileTooltip,
+    jumpFileHintLabel,
+    toggleDrawerHintLabel,
+  } = useReviewShortcutHints()
   const refreshTooltip = appendShortcutHint(
     t('workspace.changes.refreshTooltip'),
     shortcuts.format('refresh'),
     locale,
   )
-  const prevFileShortcut = shortcuts.format('reviewPrevFile')
-  const nextFileShortcut = shortcuts.format('reviewNextFile')
-  const jumpFileShortcut =
-    prevFileShortcut && nextFileShortcut
-      ? prevFileShortcut === '⌥↑' && nextFileShortcut === '⌥↓'
-        ? '⌥↑↓'
-        : `${prevFileShortcut}/${nextFileShortcut}`
-      : prevFileShortcut || nextFileShortcut
-  const drawerShortcut = shortcuts.format('reviewToggleDrawer')
-  const jumpFileHintLabel = jumpFileShortcut
-    ? t('review.shortcut.jumpFile', { shortcut: jumpFileShortcut })
-    : t('review.shortcut.jumpFilePlain')
-  const toggleDrawerHintLabel = drawerShortcut
-    ? t('review.shortcut.toggleDrawer', { shortcut: drawerShortcut })
-    : t('review.shortcut.toggleDrawerPlain')
 
   const toggleSvgSource = (key: string, showSource: boolean) => {
     setSvgSourceState((prev) => {
@@ -957,6 +827,95 @@ export function ChangesDedicatedReviewView({
     const statusColor = STATUS_BADGE_CLASSES[activeFile.status] ?? 'text-[var(--text-tertiary)]'
     const absolutePath = `${repoPath}/${activeFile.path}`
     const activeStats = resolveChangeFileStats(activeFile, diffState)
+
+    const renderSingleHunkHeader = (hunk: DiffHunk, rowIndex: number) => {
+      const selectionKey = makeHunkSelectionKey(singleFileSelectionKey, hunk.id)
+      const selectedIndices = singleLineSelectionEnabled
+        ? getValidHunkSelection(singleLineSelections, selectionKey, hunk)
+        : null
+      const stats =
+        singleLineSelectionEnabled && selectedIndices
+          ? getHunkSelectionStats(hunk, selectedIndices)
+          : null
+      return (
+        <WorkingHunkHeaderRow
+          diff={readyDiff}
+          hunk={hunk}
+          file={activeFile}
+          patchLocked={singlePatchLockedByWhitespace}
+          mutating={mutating}
+          borderTop={rowIndex > 0}
+          lineSelection={
+            stats && stats.total > 0
+              ? {
+                  stats,
+                  onSelectAll: () =>
+                    setSingleLineSelections((prev) =>
+                      selectAllLinesInHunk(prev, selectionKey, hunk),
+                    ),
+                  onClear: () =>
+                    setSingleLineSelections((prev) =>
+                      clearHunkLineSelection(prev, selectionKey),
+                    ),
+                  onStageSelected: () => handleApplySingleSelectedLines(hunk, 'stage'),
+                  onUnstageSelected: () => handleApplySingleSelectedLines(hunk, 'unstage'),
+                  onRequestDiscardSelected: () =>
+                    handleApplySingleSelectedLines(hunk, 'discard'),
+                }
+              : null
+          }
+          onStageFilePath={(path) => onStagePaths([path])}
+          onStageHunk={onStageHunk}
+          onUnstageHunk={onUnstageHunk}
+          onRequestDiscardFile={onRequestDiscardFile}
+          onRequestDiscardHunk={onRequestDiscardHunk}
+        />
+      )
+    }
+
+    const getSingleUnifiedLineSelection = (row: Extract<UnifiedRow, { type: 'line' }>) => {
+      const hunk = singleHunksById.get(row.hunkId)
+      const selectionKey = makeHunkSelectionKey(singleFileSelectionKey, row.hunkId)
+      const selectedIndices =
+        singleLineSelectionEnabled && hunk
+          ? getValidHunkSelection(singleLineSelections, selectionKey, hunk)
+          : null
+      return singleLineSelectionEnabled && selectedIndices
+        ? {
+            enabled: true,
+            selected: selectedIndices.has(row.lineIndex),
+            hunkHasSelection: selectedIndices.size > 0,
+            disabled: mutating,
+            onToggle: (shiftKey: boolean) =>
+              handleToggleSingleLine(row.hunkId, row.lineIndex, shiftKey),
+          }
+        : undefined
+    }
+
+    const getSingleSplitLineSelection = (
+      cell: SplitCell | null,
+      _side: 'left' | 'right',
+      row: Extract<SplitRow, { type: 'split-line' }>,
+    ) => {
+      const splitHunk = singleHunksById.get(row.hunkId)
+      const splitSelectionKey = makeHunkSelectionKey(singleFileSelectionKey, row.hunkId)
+      const splitSelected =
+        singleLineSelectionEnabled && splitHunk
+          ? getValidHunkSelection(singleLineSelections, splitSelectionKey, splitHunk)
+          : null
+      return singleLineSelectionEnabled && splitSelected
+        ? {
+            enabled: true,
+            selected: Boolean(cell && splitSelected.has(cell.lineIndex)),
+            hunkHasSelection: splitSelected.size > 0,
+            disabled: mutating,
+            onToggle: cell
+              ? (shiftKey: boolean) =>
+                  handleToggleSingleLine(cell.hunkId, cell.lineIndex, shiftKey)
+              : undefined,
+          }
+        : undefined
+    }
 
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)]">
@@ -1155,496 +1114,173 @@ export function ChangesDedicatedReviewView({
         {/* 16px surface-raised Diff 审阅容器 */}
         <div className="flex min-h-0 flex-1 flex-col p-4">
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface-raised)]">
-            {singlePatchLockedByWhitespace && !showConflictBlockResolver && !showImage && (
-              <IgnoreWhitespaceLockBanner
-                onDisable={() => handleIgnoreWhitespaceChange(false)}
-              />
-            )}
-            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-              {singleFind.open && canSearchSingleDiff && (
-                <div className="absolute right-3 top-3 z-20">
-                <DiffFindBar
-                  query={singleFind.query}
-                  caseSensitive={singleFind.caseSensitive}
-                  activeIndex={singleFind.activeIndex}
-                  totalMatches={singleFind.totalMatches}
-                  focusToken={singleFind.focusToken}
-                  onQueryChange={singleFind.setQuery}
-                  onCaseSensitiveChange={singleFind.setCaseSensitive}
-                  onNext={singleFind.goNext}
-                  onPrev={singleFind.goPrev}
-                  onClose={singleFind.closeFind}
-                />
-              </div>
-            )}
-            {isConflicted &&
-              !showConflictBlockResolver &&
-              !(loadingConflict && !conflictData) &&
-              onResolveConflict && (
-                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <Eyebrow className="text-[var(--warning)]">CONFLICT</Eyebrow>
-                    <p className="type-compact text-[var(--text-primary)]">
-                      {t('workspace.diff.conflictBanner')}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={mutating}
-                      onClick={() => onResolveConflict(activeFile.path, 'ours')}
-                    >
-                      {t('workspace.diff.resolveOurs')}
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={mutating}
-                      onClick={() => onResolveConflict(activeFile.path, 'theirs')}
-                    >
-                      {t('workspace.diff.resolveTheirs')}
-                    </Button>
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={mutating}
-                      leftIcon={<Check className="h-3.5 w-3.5" strokeWidth={1.85} />}
-                      onClick={() => onResolveConflict(activeFile.path, 'mark-resolved')}
-                    >
-                      {t('workspace.diff.markResolved')}
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-            {showConflictBlockResolver && conflictData && onSaveResolvedConflict ? (
-              <ConflictResolverCanvas
-                repoPath={repoPath}
-                filePath={activeFile.path}
-                conflictData={conflictData}
-                externalEditDetected={externalEditDetected}
-                mutating={mutating}
-                onSaveResolved={onSaveResolvedConflict}
-                onMarkResolved={(path) => onResolveConflict?.(path, 'mark-resolved')}
-                onOpenInEditor={(targetPath, line, toolId) =>
-                  onOpenInEditor?.(targetPath, line, toolId)
-                }
-                onOpenInTerminal={(dirPath) => onOpenInTerminal?.(dirPath)}
-              />
-            ) : isConflicted && loadingConflict && !conflictData ? (
-              <div className="flex flex-1 items-center justify-center p-6">
-                <span className="type-compact text-[var(--text-tertiary)]">
-                  {t('workspace.conflict.loading')}
-                </span>
-              </div>
-            ) : showImage && imageSources ? (
-              <ImageCompareCanvas
-                repoPath={repoPath}
-                filePath={activeFile.path}
-                sources={imageSources}
-                mode={compareMode}
-              />
-            ) : !diffState || diffState.status === 'loading' ? (
-              <div className="flex flex-1 items-center justify-center p-6">
-                <span className="type-compact text-[var(--text-tertiary)]">
-                  {t('review.loading')}
-                </span>
-              </div>
-            ) : diffState.status === 'error' ? (
-              <div className="flex flex-1 items-center justify-center p-6">
-                <EmptyState
-                  variant="embedded"
-                  eyebrow="ERROR"
-                  title={t('review.loadFailed')}
-                  description={diffState.message}
-                  action={
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => retryFile(activeFile)}
-                    >
-                      {t('review.retry')}
-                    </Button>
-                  }
-                  className="max-w-[440px]"
-                />
-              </div>
-            ) : diffState.diff.isBinary ? (
-              <div className="flex flex-1 items-center justify-center p-6">
-                <EmptyState
-                  variant="embedded"
-                  eyebrow="BINARY"
-                  title={t('workspace.diff.binaryTitle')}
-                  description={t('workspace.diff.binaryDesc')}
-                  className="max-w-[440px]"
-                />
-              </div>
-            ) : diffState.diff.tooLarge ? (
-              <div className="flex flex-1 items-center justify-center p-6">
-                <EmptyState
-                  variant="embedded"
-                  eyebrow="LARGE DIFF"
-                  title={t('workspace.diff.tooLargeTitle', {
-                    size: formatByteSize(diffState.diff.byteSize),
-                  })}
-                  description={t('workspace.diff.tooLargeDesc')}
-                  className="max-w-[460px]"
-                />
-              </div>
-            ) : rowCount === 0 ? (
-              <div className="flex flex-1 items-center justify-center p-6">
-                <EmptyState
-                  variant="embedded"
-                  eyebrow={isConflicted ? 'CONFLICT' : 'NO DIFF'}
-                  title={
-                    isConflicted
-                      ? t('workspace.diff.conflictEmptyTitle')
-                      : t('workspace.diff.emptyTitle')
-                  }
-                  description={
-                    isConflicted
-                      ? t('workspace.diff.conflictEmptyDesc')
-                      : t('workspace.diff.emptyDesc')
-                  }
-                  className="max-w-[440px]"
-                />
-              </div>
-            ) : (
-              <div
-                ref={singleScrollRef}
-                className={cn(
-                  'min-h-0 flex-1 overscroll-contain',
-                  wordWrap ? 'overflow-x-hidden overflow-y-auto' : 'overflow-auto',
-                )}
-              >
-                <div
-                  className={cn(
-                    'relative',
-                    wordWrap
-                      ? 'w-full'
-                      : diffMode === 'split'
-                        ? 'w-full min-w-[640px]'
-                        : 'min-w-full w-max',
-                  )}
-                  style={{ height: `${singleVirtualizer.getTotalSize()}px` }}
-                >
-                  {singleVirtualizer.getVirtualItems().map((vItem) => {
-                    if (diffMode === 'unified') {
-                      const row = unifiedRows[vItem.index]
-                      if (!row) return null
-                      if (row.type === 'context-expand') {
-                        return (
-                          <div
-                            key={row.key}
-                            style={{
-                              position: 'absolute',
-                              top: 0,
-                              left: 0,
-                              minWidth: '100%',
-                              height: `${vItem.size}px`,
-                              transform: `translateY(${vItem.start}px)`,
-                            }}
-                          >
-                            <ContextExpandRow
-                              gap={row.gap}
-                              onExpand={(gap, direction) =>
-                                void expandSingleGap({
-                                  fileKey: singleFileSelectionKey,
-                                  source: singleContextSource,
-                                  gap,
-                                  direction,
-                                })
-                              }
-                            />
-                          </div>
-                        )
-                      }
-                      if (row.type === 'hunk-header') {
-                        const selectionKey = makeHunkSelectionKey(
-                          singleFileSelectionKey,
-                          row.hunk.id,
-                        )
-                        const selectedIndices = singleLineSelectionEnabled
-                          ? getValidHunkSelection(singleLineSelections, selectionKey, row.hunk)
-                          : null
-                        const stats =
-                          singleLineSelectionEnabled && selectedIndices
-                            ? getHunkSelectionStats(row.hunk, selectedIndices)
-                            : null
-                        return (
-                          <div
-                            key={row.key}
-                            style={{
-                              position: 'absolute',
-                              top: 0,
-                              left: 0,
-                              minWidth: '100%',
-                              height: `${vItem.size}px`,
-                              transform: `translateY(${vItem.start}px)`,
-                            }}
-                          >
-                            <WorkingHunkHeaderRow
-                              diff={readyDiff}
-                              hunk={row.hunk}
-                              file={activeFile}
-                              patchLocked={singlePatchLockedByWhitespace}
-                              mutating={mutating}
-                              borderTop={vItem.index > 0}
-                              lineSelection={
-                                stats && stats.total > 0
-                                  ? {
-                                      stats,
-                                      onSelectAll: () =>
-                                        setSingleLineSelections((prev) =>
-                                          selectAllLinesInHunk(prev, selectionKey, row.hunk),
-                                        ),
-                                      onClear: () =>
-                                        setSingleLineSelections((prev) =>
-                                          clearHunkLineSelection(prev, selectionKey),
-                                        ),
-                                      onStageSelected: () =>
-                                        handleApplySingleSelectedLines(row.hunk, 'stage'),
-                                      onUnstageSelected: () =>
-                                        handleApplySingleSelectedLines(row.hunk, 'unstage'),
-                                      onRequestDiscardSelected: () =>
-                                        handleApplySingleSelectedLines(row.hunk, 'discard'),
-                                    }
-                                  : null
-                              }
-                              onStageFilePath={(path) => onStagePaths([path])}
-                              onStageHunk={onStageHunk}
-                              onUnstageHunk={onUnstageHunk}
-                              onRequestDiscardFile={onRequestDiscardFile}
-                              onRequestDiscardHunk={onRequestDiscardHunk}
-                            />
-                          </div>
-                        )
-                      }
-                      const hunk = singleHunksById.get(row.hunkId)
-                      const selectionKey = makeHunkSelectionKey(singleFileSelectionKey, row.hunkId)
-                      const selectedIndices =
-                        singleLineSelectionEnabled && hunk
-                          ? getValidHunkSelection(singleLineSelections, selectionKey, hunk)
-                          : null
-                      return (
-                        <div
-                          key={row.key}
-                          ref={wordWrap ? singleVirtualizer.measureElement : undefined}
-                          data-index={wordWrap ? vItem.index : undefined}
-                          style={{
-                            position: 'absolute',
-                            top: 0,
-                            left: 0,
-                            width: wordWrap ? '100%' : undefined,
-                            minWidth: '100%',
-                            height: wordWrap ? undefined : `${vItem.size}px`,
-                            minHeight: wordWrap ? `${lineHeight}px` : undefined,
-                            transform: `translateY(${vItem.start}px)`,
-                          }}
-                        >
-                          <UnifiedLineRow
-                            row={row}
-                            language={language}
-                            wordWrap={wordWrap}
-                            findHighlight={singleFind.getUnifiedHighlight(vItem.index)}
-                            lineSelection={
-                              singleLineSelectionEnabled && selectedIndices
-                                ? {
-                                    enabled: true,
-                                    selected: selectedIndices.has(row.lineIndex),
-                                    hunkHasSelection: selectedIndices.size > 0,
-                                    disabled: mutating,
-                                    onToggle: (shiftKey) =>
-                                      handleToggleSingleLine(row.hunkId, row.lineIndex, shiftKey),
-                                  }
-                                : undefined
-                            }
-                          />
-                        </div>
-                      )
-                    }
-
-                    const row = splitRows[vItem.index]
-                    if (!row) return null
-                    if (row.type === 'context-expand') {
-                      return (
-                        <div
-                          key={row.key}
-                          style={{
-                            position: 'absolute',
-                            top: 0,
-                            left: 0,
-                            width: '100%',
-                            height: `${vItem.size}px`,
-                            transform: `translateY(${vItem.start}px)`,
-                          }}
-                        >
-                          <ContextExpandRow
-                            gap={row.gap}
-                            onExpand={(gap, direction) =>
-                              void expandSingleGap({
-                                fileKey: singleFileSelectionKey,
-                                source: singleContextSource,
-                                gap,
-                                direction,
-                              })
-                            }
-                          />
-                        </div>
-                      )
-                    }
-                    if (row.type === 'hunk-header') {
-                      const selectionKey = makeHunkSelectionKey(
-                        singleFileSelectionKey,
-                        row.hunk.id,
-                      )
-                      const selectedIndices = singleLineSelectionEnabled
-                        ? getValidHunkSelection(singleLineSelections, selectionKey, row.hunk)
-                        : null
-                      const stats =
-                        singleLineSelectionEnabled && selectedIndices
-                          ? getHunkSelectionStats(row.hunk, selectedIndices)
-                          : null
-                      return (
-                        <div
-                          key={row.key}
-                          style={{
-                            position: 'absolute',
-                            top: 0,
-                            left: 0,
-                            width: '100%',
-                            height: `${vItem.size}px`,
-                            transform: `translateY(${vItem.start}px)`,
-                          }}
-                        >
-                          <WorkingHunkHeaderRow
-                            diff={readyDiff}
-                            hunk={row.hunk}
-                            file={activeFile}
-                            patchLocked={singlePatchLockedByWhitespace}
-                            mutating={mutating}
-                            borderTop={vItem.index > 0}
-                            lineSelection={
-                              stats && stats.total > 0
-                                ? {
-                                    stats,
-                                    onSelectAll: () =>
-                                      setSingleLineSelections((prev) =>
-                                        selectAllLinesInHunk(prev, selectionKey, row.hunk),
-                                      ),
-                                    onClear: () =>
-                                      setSingleLineSelections((prev) =>
-                                        clearHunkLineSelection(prev, selectionKey),
-                                      ),
-                                    onStageSelected: () =>
-                                      handleApplySingleSelectedLines(row.hunk, 'stage'),
-                                    onUnstageSelected: () =>
-                                      handleApplySingleSelectedLines(row.hunk, 'unstage'),
-                                    onRequestDiscardSelected: () =>
-                                      handleApplySingleSelectedLines(row.hunk, 'discard'),
-                                  }
-                                : null
-                            }
-                            onStageFilePath={(path) => onStagePaths([path])}
-                            onStageHunk={onStageHunk}
-                            onUnstageHunk={onUnstageHunk}
-                            onRequestDiscardFile={onRequestDiscardFile}
-                            onRequestDiscardHunk={onRequestDiscardHunk}
-                          />
-                        </div>
-                      )
-                    }
-
-                    const splitHunk = singleHunksById.get(row.hunkId)
-                    const splitSelectionKey = makeHunkSelectionKey(
-                      singleFileSelectionKey,
-                      row.hunkId,
-                    )
-                    const splitSelected =
-                      singleLineSelectionEnabled && splitHunk
-                        ? getValidHunkSelection(singleLineSelections, splitSelectionKey, splitHunk)
-                        : null
-
-                    return (
-                      <div
-                        key={row.key}
-                        ref={wordWrap ? singleVirtualizer.measureElement : undefined}
-                        data-index={wordWrap ? vItem.index : undefined}
-                        onWheel={
-                          wordWrap
-                            ? undefined
-                            : (event) => handleCodeWheel(splitScrollKey, true, event)
-                        }
-                        style={{
-                          position: 'absolute',
-                          top: 0,
-                          left: 0,
-                          width: '100%',
-                          height: wordWrap ? undefined : `${vItem.size}px`,
-                          minHeight: wordWrap ? `${lineHeight}px` : undefined,
-                          transform: `translateY(${vItem.start}px)`,
-                        }}
+            <SingleFileDiffCanvas
+              repoPath={repoPath}
+              diff={readyDiff}
+              diffMode={diffMode}
+              wordWrap={wordWrap}
+              language={language}
+              contextResetKey={workingContextKey(singleExpandResetKey, activeFile)}
+              contextFileKey={singleFileSelectionKey}
+              contextSource={singleContextSource}
+              scrollResetKey={`${repoPath}\0${activeKey}\0${mode}`}
+              syncScrollResetKey={splitScrollKey}
+              codeScrollKey={splitScrollKey}
+              shortcutsEnabled={isVisible && mode === 'single'}
+              findResetKey={singleExpandResetKey}
+              findRequest={singleFindRequest}
+              onFindOpenChange={setSingleFindOpen}
+              closeFindRef={singleFindCloseRef}
+              hunkHeaderHeight={34}
+              renderHunkHeader={renderSingleHunkHeader}
+              getUnifiedLineSelection={getSingleUnifiedLineSelection}
+              getSplitLineSelection={getSingleSplitLineSelection}
+              topBanner={
+                singlePatchLockedByWhitespace && !showConflictBlockResolver && !showImage ? (
+                  <IgnoreWhitespaceLockBanner
+                    onDisable={() => handleIgnoreWhitespaceChange(false)}
+                  />
+                ) : undefined
+              }
+              subBanner={
+                isConflicted &&
+                !showConflictBlockResolver &&
+                !(loadingConflict && !conflictData) &&
+                onResolveConflict ? (
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <Eyebrow className="text-[var(--warning)]">CONFLICT</Eyebrow>
+                      <p className="type-compact text-[var(--text-primary)]">
+                        {t('workspace.diff.conflictBanner')}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={mutating}
+                        onClick={() => onResolveConflict(activeFile.path, 'ours')}
                       >
-                        <SplitLineRow
-                          row={row}
-                          language={language}
-                          wordWrap={wordWrap}
-                          leftFindHighlight={singleFind.getSplitHighlight(vItem.index, 'left')}
-                          rightFindHighlight={singleFind.getSplitHighlight(vItem.index, 'right')}
-                          leftSelection={
-                            singleLineSelectionEnabled && splitSelected
-                              ? {
-                                  enabled: true,
-                                  selected: Boolean(
-                                    row.left && splitSelected.has(row.left.lineIndex),
-                                  ),
-                                  hunkHasSelection: splitSelected.size > 0,
-                                  disabled: mutating,
-                                  onToggle: row.left
-                                    ? (shiftKey) =>
-                                        handleToggleSingleLine(
-                                          row.left!.hunkId,
-                                          row.left!.lineIndex,
-                                          shiftKey,
-                                        )
-                                    : undefined,
-                                }
-                              : undefined
-                          }
-                          rightSelection={
-                            singleLineSelectionEnabled && splitSelected
-                              ? {
-                                  enabled: true,
-                                  selected: Boolean(
-                                    row.right && splitSelected.has(row.right.lineIndex),
-                                  ),
-                                  hunkHasSelection: splitSelected.size > 0,
-                                  disabled: mutating,
-                                  onToggle: row.right
-                                    ? (shiftKey) =>
-                                        handleToggleSingleLine(
-                                          row.right!.hunkId,
-                                          row.right!.lineIndex,
-                                          shiftKey,
-                                        )
-                                    : undefined,
-                                }
-                              : undefined
-                          }
-                          scrollInsideCell={!wordWrap}
-                          codeScrollKey={splitScrollKey}
-                          initialScrollLeft={getInitialScrollLeft(`${splitScrollKey}:L`)}
-                          initialScrollLeftRight={getInitialScrollLeft(`${splitScrollKey}:R`)}
-                          onCodeScroll={handleCodeScroll}
-                        />
-                      </div>
-                    )
-                  })}
+                        {t('workspace.diff.resolveOurs')}
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={mutating}
+                        onClick={() => onResolveConflict(activeFile.path, 'theirs')}
+                      >
+                        {t('workspace.diff.resolveTheirs')}
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={mutating}
+                        leftIcon={<Check className="h-3.5 w-3.5" strokeWidth={1.85} />}
+                        onClick={() => onResolveConflict(activeFile.path, 'mark-resolved')}
+                      >
+                        {t('workspace.diff.markResolved')}
+                      </Button>
+                    </div>
+                  </div>
+                ) : undefined
+              }
+              overrideContent={
+                showConflictBlockResolver && conflictData && onSaveResolvedConflict ? (
+                  <ConflictResolverCanvas
+                    repoPath={repoPath}
+                    filePath={activeFile.path}
+                    conflictData={conflictData}
+                    externalEditDetected={externalEditDetected}
+                    mutating={mutating}
+                    onSaveResolved={onSaveResolvedConflict}
+                    onMarkResolved={(path) => onResolveConflict?.(path, 'mark-resolved')}
+                    onOpenInEditor={(targetPath, line, toolId) =>
+                      onOpenInEditor?.(targetPath, line, toolId)
+                    }
+                    onOpenInTerminal={(dirPath) => onOpenInTerminal?.(dirPath)}
+                  />
+                ) : isConflicted && loadingConflict && !conflictData ? (
+                  <div className="flex flex-1 items-center justify-center p-6">
+                    <span className="type-compact text-[var(--text-tertiary)]">
+                      {t('workspace.conflict.loading')}
+                    </span>
+                  </div>
+                ) : showImage && imageSources ? (
+                  <ImageCompareCanvas
+                    repoPath={repoPath}
+                    filePath={activeFile.path}
+                    sources={imageSources}
+                    mode={compareMode}
+                  />
+                ) : !diffState || diffState.status === 'loading' ? (
+                  <div className="flex flex-1 items-center justify-center p-6">
+                    <span className="type-compact text-[var(--text-tertiary)]">
+                      {t('review.loading')}
+                    </span>
+                  </div>
+                ) : diffState.status === 'error' ? (
+                  <div className="flex flex-1 items-center justify-center p-6">
+                    <EmptyState
+                      variant="embedded"
+                      eyebrow="ERROR"
+                      title={t('review.loadFailed')}
+                      description={diffState.message}
+                      action={
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => retryFile(activeFile)}
+                        >
+                          {t('review.retry')}
+                        </Button>
+                      }
+                      className="max-w-[440px]"
+                    />
+                  </div>
+                ) : diffState.diff.isBinary ? (
+                  <div className="flex flex-1 items-center justify-center p-6">
+                    <EmptyState
+                      variant="embedded"
+                      eyebrow="BINARY"
+                      title={t('workspace.diff.binaryTitle')}
+                      description={t('workspace.diff.binaryDesc')}
+                      className="max-w-[440px]"
+                    />
+                  </div>
+                ) : diffState.diff.tooLarge ? (
+                  <div className="flex flex-1 items-center justify-center p-6">
+                    <EmptyState
+                      variant="embedded"
+                      eyebrow="LARGE DIFF"
+                      title={t('workspace.diff.tooLargeTitle', {
+                        size: formatFileByteSize(diffState.diff.byteSize),
+                      })}
+                      description={t('workspace.diff.tooLargeDesc')}
+                      className="max-w-[460px]"
+                    />
+                  </div>
+                ) : undefined
+              }
+              emptyDiffContent={
+                <div className="flex flex-1 items-center justify-center p-6">
+                  <EmptyState
+                    variant="embedded"
+                    eyebrow={isConflicted ? 'CONFLICT' : 'NO DIFF'}
+                    title={
+                      isConflicted
+                        ? t('workspace.diff.conflictEmptyTitle')
+                        : t('workspace.diff.emptyTitle')
+                    }
+                    description={
+                      isConflicted
+                        ? t('workspace.diff.conflictEmptyDesc')
+                        : t('workspace.diff.emptyDesc')
+                    }
+                    className="max-w-[440px]"
+                  />
                 </div>
-              </div>
-            )}
-            </div>
+              }
+            />
           </div>
         </div>
       </div>
@@ -1652,13 +1288,13 @@ export function ChangesDedicatedReviewView({
   }
 
   const scopeOptions: ReadonlyArray<{
-    id: ChangesReviewScope
+    value: ChangesReviewScope
     label: string
     count: number
   }> = [
-    { id: 'all', label: t('changesReview.scopeAll'), count: totalCount },
-    { id: 'unstaged', label: t('changesReview.scopeUnstaged'), count: unstagedCount },
-    { id: 'staged', label: t('changesReview.scopeStaged'), count: stagedCount },
+    { value: 'all', label: t('changesReview.scopeAll'), count: totalCount },
+    { value: 'unstaged', label: t('changesReview.scopeUnstaged'), count: unstagedCount },
+    { value: 'staged', label: t('changesReview.scopeStaged'), count: stagedCount },
   ]
 
   const showQuickUnstageAll = scope === 'staged' && stagedCount > 0
@@ -1743,151 +1379,58 @@ export function ChangesDedicatedReviewView({
 
         <div className="flex shrink-0 items-center gap-2">
           {/* 全部 / 更改 / 已暂存 范围切换 */}
-          <div
-            role="group"
-            aria-label={t('changesReview.scopeAria')}
-            className="inline-flex h-7 items-center gap-0.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
-          >
-            {scopeOptions.map((option) => {
-              const active = scope === option.id
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onScopeChange(option.id)}
-                  className={cn(
-                    'type-meta focus-ring inline-flex h-[22px] items-center gap-1 rounded-[var(--radius-xs)] border px-2 cursor-pointer transition-[color,background-color,border-color] duration-150',
-                    active
-                      ? 'border-[var(--border)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                  )}
-                >
-                  <span>{option.label}</span>
-                  <span className="font-mono tabular-nums text-[var(--text-tertiary)]">
-                    {option.count}
-                  </span>
-                </button>
-              )
-            })}
-          </div>
+          <SegmentedControl
+            size="sm"
+            variant="rect"
+            ariaLabel={t('changesReview.scopeAria')}
+            value={scope}
+            onChange={onScopeChange}
+            options={scopeOptions}
+          />
 
           {/* 单文件 / 全部文件 矩形切换 */}
-          <div
-            role="group"
-            aria-label={t('review.modeAria')}
-            className="inline-flex h-7 items-center gap-0.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
-          >
-            {(['single', 'all'] as const).map((option) => {
-              const active = mode === option
-              return (
-                <button
-                  key={option}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onModeChange(option)}
-                  className={cn(
-                    'type-meta focus-ring inline-flex h-[22px] items-center rounded-[var(--radius-xs)] border px-2 cursor-pointer transition-[color,background-color,border-color] duration-150',
-                    active
-                      ? 'border-[var(--border)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                  )}
-                >
-                  {option === 'single' ? t('review.modeSingle') : t('review.modeAll')}
-                </button>
-              )
-            })}
-          </div>
+          <SegmentedControl
+            size="sm"
+            variant="rect"
+            ariaLabel={t('review.modeAria')}
+            value={mode}
+            onChange={onModeChange}
+            options={[
+              { value: 'single', label: t('review.modeSingle') },
+              { value: 'all', label: t('review.modeAll') },
+            ]}
+          />
 
           {/* 统一 / 分栏 矩形切换 */}
-          <div
-            role="group"
-            aria-label={t('workspace.diff.viewModeAria')}
-            className="inline-flex h-7 items-center gap-0.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
-          >
-            {(['unified', 'split'] as const).map((option) => {
-              const active = diffMode === option
-              return (
-                <button
-                  key={option}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onDiffModeChange(option)}
-                  className={cn(
-                    'type-meta focus-ring inline-flex h-[22px] items-center rounded-[var(--radius-xs)] border px-2 cursor-pointer transition-[color,background-color,border-color] duration-150',
-                    active
-                      ? 'border-[var(--border)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                      : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                  )}
-                >
-                  {option === 'unified'
-                    ? t('workspace.diff.unified')
-                    : t('workspace.diff.split')}
-                </button>
-              )
-            })}
-          </div>
+          <SegmentedControl
+            size="sm"
+            variant="rect"
+            ariaLabel={t('workspace.diff.viewModeAria')}
+            value={diffMode}
+            onChange={onDiffModeChange}
+            options={[
+              { value: 'unified', label: t('workspace.diff.unified') },
+              { value: 'split', label: t('workspace.diff.split') },
+            ]}
+          />
 
-          <Tooltip content={t('diff.displayOptions.ignoreWhitespace')} side="bottom">
-            <Button
-              variant={ignoreWhitespace ? 'secondary' : 'ghost'}
-              size="sm"
-              aria-pressed={ignoreWhitespace}
-              aria-label={t('diff.displayOptions.ignoreWhitespace')}
-              onClick={() => handleIgnoreWhitespaceChange(!ignoreWhitespace)}
-              className="type-meta-mono h-7 px-2"
-            >
-              -w
-            </Button>
-          </Tooltip>
-
-          <Tooltip content={t('diff.displayOptions.wordWrap')} side="bottom">
-            <Button
-              variant={wordWrap ? 'secondary' : 'ghost'}
-              size="icon-sm"
-              aria-pressed={wordWrap}
-              aria-label={t('diff.displayOptions.wordWrap')}
-              onClick={() => handleWordWrapChange(!wordWrap)}
-              className="h-7 w-7"
-            >
-              <WrapText className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          </Tooltip>
-
-          <Tooltip content={findTooltip} side="bottom">
-            <Button
-              variant={mode === 'single' && singleFind.open ? 'secondary' : 'ghost'}
-              size="icon-sm"
-              aria-label={findTooltip}
-              onClick={() => {
-                if (mode === 'single') {
-                  singleFind.openFind()
-                } else {
-                  findReqSeqRef.current += 1
-                  setAllFindRequest({ seq: findReqSeqRef.current })
-                }
-              }}
-              className="h-7 w-7"
-            >
-              <Search className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          </Tooltip>
-
-          <Tooltip content={toggleDrawerTooltip} side="bottom">
-            <Button
-              variant="secondary"
-              size="icon-sm"
-              className={cn(
-                'h-7 w-7',
-                !drawerOpen && 'border-[var(--border-hover)] bg-[var(--selected)]',
-              )}
-              aria-pressed={drawerOpen}
-              aria-label={toggleDrawerTooltip}
-              onClick={() => setDrawerOpen((prev) => !prev)}
-            >
-              <PanelLeft className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          </Tooltip>
+          <DiffToolbarActions
+            ignoreWhitespace={ignoreWhitespace}
+            onToggleIgnoreWhitespace={() => handleIgnoreWhitespaceChange(!ignoreWhitespace)}
+            wordWrap={wordWrap}
+            onToggleWordWrap={() => handleWordWrapChange(!wordWrap)}
+            findActive={mode === 'single' && singleFindOpen}
+            onOpenFind={() => {
+              findReqSeqRef.current += 1
+              if (mode === 'single') {
+                setSingleFindRequest({ seq: findReqSeqRef.current })
+              } else {
+                setAllFindRequest({ seq: findReqSeqRef.current })
+              }
+            }}
+            drawerOpen={drawerOpen}
+            onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
+          />
 
           <Tooltip content={refreshTooltip} side="bottom">
             <Button
@@ -2294,7 +1837,6 @@ export function ChangesDedicatedReviewView({
           <ChangesReviewPane
             repoPath={repoPath}
             branchLabel={branchLabel}
-            isMerging={isMerging}
             inProgressKind={inProgressOp?.kind ?? null}
             scope={scope}
             files={scopedFiles}

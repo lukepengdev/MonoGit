@@ -3,12 +3,12 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::branch::validate_git_ref;
-use super::diff::{parse_unified_diff_with_options, FileDiff, MAX_DIFF_BYTES};
+use super::diff::FileDiff;
 use super::log::{
     merge_numstat, parse_commit_files_z, parse_log_output, parse_numstat_z, CommitFileChange,
     CommitSummary,
 };
-use super::{BoundedGitStdout, GitService, GIT_IO_TIMEOUT, GIT_PROBE_TIMEOUT};
+use super::{GitService, GIT_IO_TIMEOUT, GIT_PROBE_TIMEOUT};
 use crate::i18n::pick;
 
 /// 单次对比摘要最多加载的提交数（防止大跨度对比一次性返回过重 JSON）
@@ -333,28 +333,8 @@ impl GitService {
         args.extend(orig_path);
         args.push(file_path);
 
-        let raw_bytes = match self
-            .run_git_raw_bounded(
-                Some(repo_path),
-                true,
-                &args,
-                GIT_IO_TIMEOUT,
-                MAX_DIFF_BYTES,
-            )
-            .await?
-        {
-            BoundedGitStdout::Complete(bytes) => bytes,
-            BoundedGitStdout::ExceededLimit(bytes) => {
-                return Ok(FileDiff {
-                    too_large: true,
-                    ..super::diff::empty_diff(file_path, false, false, bytes)
-                });
-            }
-        };
-        let raw_text = String::from_utf8_lossy(&raw_bytes);
-        Ok(parse_unified_diff_with_options(
-            &raw_text, file_path, false, false,
-        ))
+        self.run_bounded_diff(repo_path, true, &args, file_path, false, false)
+            .await
     }
 }
 

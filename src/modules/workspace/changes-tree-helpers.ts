@@ -234,7 +234,7 @@ export function buildCompressedDirTree(files: readonly StatusFile[]): ChangesDir
 }
 
 /** 递归收集目录节点下的全部变更文件 */
-export function collectDirFiles(node: ChangesDirNode): StatusFile[] {
+function collectDirFiles(node: ChangesDirNode): StatusFile[] {
   const out: StatusFile[] = []
   const visit = (cur: ChangesDirNode) => {
     for (const sub of cur.subDirs) visit(sub)

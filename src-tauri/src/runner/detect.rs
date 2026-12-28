@@ -504,6 +504,22 @@ pub(crate) fn has_signing_env_vars_in_process() -> bool {
     has_store && has_profile
 }
 
+pub(crate) fn profile_has_signing_configs(profile: &Value) -> bool {
+    profile
+        .get("app")
+        .and_then(|app| app.get("signingConfigs"))
+        .and_then(|sc| sc.as_array())
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+pub(crate) fn has_harmony_profile_signing(worktree: &Path) -> bool {
+    std::fs::read_to_string(worktree.join("build-profile.json5"))
+        .ok()
+        .and_then(|s| parse_json5_value(&s))
+        .as_ref()
+        .is_some_and(profile_has_signing_configs)
+}
+
 fn detect_harmony_profile(main_repo: &Path, worktree: &Path) -> Option<RunProfile> {
     let app_json5 = worktree.join("AppScope/app.json5");
     if !app_json5.is_file()
@@ -550,8 +566,7 @@ fn detect_harmony_profile(main_repo: &Path, worktree: &Path) -> Option<RunProfil
 
     let has_profile_signing = parsed_profile
         .as_ref()
-        .and_then(|v| v.get("app")?.get("signingConfigs")?.as_array())
-        .is_some_and(|arr| !arr.is_empty());
+        .is_some_and(profile_has_signing_configs);
     let has_env_signing_file =
         worktree.join(".env.signing").is_file() || main_repo.join(".env.signing").is_file();
     let has_env_signing_vars = has_signing_env_vars_in_process();
@@ -638,6 +653,19 @@ pub fn parse_port_from_url(url: &str) -> Option<u16> {
     port_str.parse::<u16>().ok()
 }
 
+pub(crate) fn parse_tauri_dev_port(worktree: &Path) -> Option<u16> {
+    let tauri_conf_path = worktree.join("src-tauri/tauri.conf.json");
+    std::fs::read_to_string(tauri_conf_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| {
+            v.get("build")?
+                .get("devUrl")?
+                .as_str()
+                .and_then(parse_port_from_url)
+        })
+}
+
 fn detect_js_profiles(main_repo: &Path, worktree: &Path) -> Option<RunProfile> {
     let pkg_path = worktree.join("package.json");
     if !pkg_path.is_file() {
@@ -651,15 +679,7 @@ fn detect_js_profiles(main_repo: &Path, worktree: &Path) -> Option<RunProfile> {
     let tauri_conf_path = worktree.join("src-tauri/tauri.conf.json");
     let is_tauri = tauri_conf_path.is_file();
     let dev_port = if is_tauri {
-        std::fs::read_to_string(&tauri_conf_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| {
-                v.get("build")?
-                    .get("devUrl")?
-                    .as_str()
-                    .and_then(parse_port_from_url)
-            })
+        parse_tauri_dev_port(worktree)
     } else {
         None
     };

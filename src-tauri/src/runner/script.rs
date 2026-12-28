@@ -4,8 +4,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::i18n::{pick, AppLocale};
-use crate::runner::bootstrap::sync_worktree_ignored_files;
-use crate::runner::detect::{detect_package_manager, parse_port_from_url};
+use crate::runner::detect::{detect_package_manager, parse_tauri_dev_port};
 use crate::runner::{
     cache_key_for_path, find_program_in_path, resolve_toolchain_env, ProjectKind, RunContext,
     RunPhase, RunRequest, SpawnCommandSpec,
@@ -19,27 +18,6 @@ pub async fn run_script(ctx: &mut RunContext, req: &RunRequest) {
     let main_repo = Path::new(&req.main_repo_path);
     let wt = Path::new(&req.worktree_path);
     let locale = ctx.locale;
-
-    ctx.update_phase(RunPhase::Bootstrapping, None);
-    if !req.sync_files.is_empty() {
-        match sync_worktree_ignored_files(main_repo, wt, &req.sync_files, false) {
-            Ok(report) if !report.copied.is_empty() => {
-                ctx.append_system_log(
-                    "info",
-                    format!(
-                        "{}: {}",
-                        pick(locale, "已同步本地配置文件", "Synced local config files"),
-                        report.copied.join(", ")
-                    ),
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                ctx.finish_error(err, None);
-                return;
-            }
-        }
-    }
 
     let toolchain = resolve_toolchain_env(wt, main_repo);
     let mut envs = vec![("PATH".to_string(), toolchain.path_var.clone())];
@@ -70,7 +48,6 @@ pub async fn run_script(ctx: &mut RunContext, req: &RunRequest) {
                 args: vec!["-c".to_string(), cmd_str.to_string()],
                 cwd: wt.to_path_buf(),
                 envs,
-                env_removals: Vec::new(),
                 detect_url: true,
                 use_process_group: true,
             })
@@ -123,7 +100,6 @@ pub async fn run_script(ctx: &mut RunContext, req: &RunRequest) {
                 args: vec!["install".to_string()],
                 cwd: wt.to_path_buf(),
                 envs: envs.clone(),
-                env_removals: Vec::new(),
                 detect_url: false,
                 use_process_group: true,
             })
@@ -149,17 +125,7 @@ pub async fn run_script(ctx: &mut RunContext, req: &RunRequest) {
     }
 
     if req.project_kind == ProjectKind::Tauri {
-        let tauri_conf = wt.join("src-tauri/tauri.conf.json");
-        if let Some(port) = std::fs::read_to_string(&tauri_conf)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| {
-                v.get("build")?
-                    .get("devUrl")?
-                    .as_str()
-                    .and_then(parse_port_from_url)
-            })
-        {
+        if let Some(port) = parse_tauri_dev_port(wt) {
             if is_local_port_busy(port) {
                 ctx.finish_error(
                     match locale {
@@ -215,7 +181,6 @@ pub async fn run_script(ctx: &mut RunContext, req: &RunRequest) {
             args: vec!["run".to_string(), script_name.clone()],
             cwd: wt.to_path_buf(),
             envs,
-            env_removals: Vec::new(),
             detect_url: true,
             use_process_group: true,
         })

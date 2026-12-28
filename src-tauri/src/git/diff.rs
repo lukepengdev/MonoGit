@@ -1,6 +1,9 @@
+use std::path::Path;
+
 use serde::Serialize;
 
-use super::HunkAction;
+use super::{GitService, HunkAction, GIT_IO_TIMEOUT};
+use crate::i18n::{pick, AppLocale};
 
 pub const MAX_DIFF_BYTES: usize = 1_048_576;
 pub const MAX_DIFF_LINES: usize = 15_000;
@@ -411,9 +414,116 @@ pub fn build_hunk_patch(file_header: &str, hunk_raw_patch: &str) -> String {
     patch
 }
 
+impl GitService {
+    pub async fn diff_file(
+        &self,
+        repo_path: &Path,
+        file_path: &str,
+        staged: bool,
+        is_untracked: bool,
+    ) -> Result<FileDiff, String> {
+        self.diff_file_with_options(repo_path, file_path, staged, is_untracked, false)
+            .await
+    }
+
+    pub async fn diff_file_with_options(
+        &self,
+        repo_path: &Path,
+        file_path: &str,
+        staged: bool,
+        is_untracked: bool,
+        ignore_whitespace: bool,
+    ) -> Result<FileDiff, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+
+        if !staged && is_untracked {
+            let target = self.resolve_safe_repo_subpath(repo_path, file_path)?;
+            let meta = std::fs::metadata(&target).map_err(|err| match locale {
+                AppLocale::ZhCn => format!("读取未跟踪文件信息失败: {err}"),
+                AppLocale::En => format!("Failed to inspect untracked file: {err}"),
+            })?;
+            let byte_size = meta.len() as usize;
+            if byte_size > MAX_DIFF_BYTES {
+                return Ok(FileDiff {
+                    too_large: true,
+                    ..empty_diff(file_path, false, true, byte_size)
+                });
+            }
+            let bytes = std::fs::read(&target).map_err(|err| match locale {
+                AppLocale::ZhCn => format!("读取文件内容失败: {err}"),
+                AppLocale::En => format!("Failed to read file contents: {err}"),
+            })?;
+            return Ok(build_untracked_file_diff(&bytes, file_path));
+        }
+
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--unified=3",
+        ];
+        if ignore_whitespace {
+            args.push("-w");
+        }
+        if staged {
+            args.push("--cached");
+        }
+        args.push("--");
+        args.push(file_path);
+
+        self.run_bounded_diff(repo_path, false, &args, file_path, staged, true)
+            .await
+    }
+
+    pub async fn apply_hunk(
+        &self,
+        repo_path: &Path,
+        file_header: &str,
+        hunk_raw_patch: &str,
+        action: HunkAction,
+    ) -> Result<(), String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        if file_header.trim().is_empty() || hunk_raw_patch.trim().is_empty() {
+            return Err(pick(
+                locale,
+                "变更块补丁数据不完整，请刷新后重试",
+                "Incomplete hunk patch data; please refresh and retry",
+            )
+            .to_string());
+        }
+
+        let aligned = align_hunk_for_apply(hunk_raw_patch, action);
+        let patch = build_hunk_patch(file_header, aligned.as_deref().unwrap_or(hunk_raw_patch));
+        let args: &[&str] = match action {
+            HunkAction::Stage => &["apply", "--cached", "--recount", "--whitespace=nowarn", "-"],
+            HunkAction::Unstage => &[
+                "apply",
+                "--cached",
+                "--reverse",
+                "--recount",
+                "--whitespace=nowarn",
+                "-",
+            ],
+            HunkAction::Discard => &["apply", "--reverse", "--recount", "--whitespace=nowarn", "-"],
+        };
+
+        self.run_git_raw(Some(repo_path), args, Some(patch.as_bytes()), GIT_IO_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::git::blob::BlobSource;
+    use crate::git::tests::init_temp_repo;
+    use crate::i18n::LocaleState;
 
     #[test]
     fn decodes_git_quoted_rename_source() {
@@ -632,5 +742,628 @@ index 0000000..2222222
         let mixed = "diff --git a/a.txt b/a.txt\nindex 111..222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n-a\r\n-b\n+a\n+b\n";
         let diff_mixed = parse_unified_diff(mixed, "a.txt", false);
         assert_eq!(diff_mixed.eol_change, None);
+    }
+
+    #[tokio::test]
+    async fn non_utf8_changes_cannot_be_applied_as_lossy_text_hunks() {
+        let dir = init_temp_repo();
+        let root = dir.path();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let path = "legacy.txt";
+        std::fs::write(root.join(path), b"base\n").unwrap();
+        git.stage_paths(root, &[]).await.unwrap();
+        git.commit(root, "initial").await.unwrap();
+
+        let bytes = b"base\n\xd6\xd0\xce\xc4\n";
+        std::fs::write(root.join(path), bytes).unwrap();
+        for staged in [false, true] {
+            let diff = git.diff_file(root, path, staged, false).await.unwrap();
+            assert!(!diff.is_binary && !diff.hunks.is_empty());
+            assert!(diff.file_header.is_empty());
+            let action = if staged { HunkAction::Unstage } else { HunkAction::Stage };
+            assert!(git.apply_hunk(root, &diff.file_header, &diff.hunks[0].raw_patch, action).await.is_err());
+            if !staged {
+                git.stage_paths(root, &[path.into()]).await.unwrap();
+                assert_eq!(git.read_blob(root, path, &BlobSource::Index).await.unwrap(), bytes);
+            }
+        }
+        git.unstage_paths(root, &[path.into()]).await.unwrap();
+        std::fs::write(root.join(path), "base\n\u{fffd}\n").unwrap();
+        assert_eq!(git.diff_file(root, path, false, false).await.unwrap().hunks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn multi_hunk_stage_unstage_discard_and_traversal_guard() {
+        let dir = init_temp_repo();
+        let file_rel = "code.txt";
+        let file_abs = dir.path().join(file_rel);
+
+        let initial_lines: Vec<String> = (1..=30).map(|n| format!("line-{n}")).collect();
+        std::fs::write(&file_abs, format!("{}\n", initial_lines.join("\n"))).unwrap();
+
+        let locale = Arc::new(LocaleState::new(AppLocale::En));
+        let git = GitService::with_locale(locale);
+        git.stage_paths(dir.path(), &[file_rel.to_string()])
+            .await
+            .unwrap();
+        git.commit(dir.path(), "chore: initial").await.unwrap();
+
+        let mut modified = initial_lines;
+        modified[1] = "line-2-edited".to_string();
+        modified[27] = "line-28-edited".to_string();
+        std::fs::write(&file_abs, format!("{}\n", modified.join("\n"))).unwrap();
+
+        let unstaged_diff = git.diff_file(dir.path(), file_rel, false, false).await.unwrap();
+        assert_eq!(unstaged_diff.hunks.len(), 2);
+
+        git.apply_hunk(
+            dir.path(),
+            &unstaged_diff.file_header,
+            &unstaged_diff.hunks[0].raw_patch,
+            HunkAction::Stage,
+        )
+        .await
+        .unwrap();
+
+        let staged_diff = git.diff_file(dir.path(), file_rel, true, false).await.unwrap();
+        assert_eq!(staged_diff.hunks.len(), 1);
+        assert_eq!(staged_diff.additions, 1);
+
+        let remaining_unstaged = git.diff_file(dir.path(), file_rel, false, false).await.unwrap();
+        assert_eq!(remaining_unstaged.hunks.len(), 1);
+        assert_eq!(remaining_unstaged.hunks[0].old_start, 25);
+
+        git.apply_hunk(
+            dir.path(),
+            &staged_diff.file_header,
+            &staged_diff.hunks[0].raw_patch,
+            HunkAction::Unstage,
+        )
+        .await
+        .unwrap();
+        let both_unstaged = git.diff_file(dir.path(), file_rel, false, false).await.unwrap();
+        assert_eq!(both_unstaged.hunks.len(), 2);
+
+        git.apply_hunk(
+            dir.path(),
+            &both_unstaged.file_header,
+            &both_unstaged.hunks[1].raw_patch,
+            HunkAction::Discard,
+        )
+        .await
+        .unwrap();
+        let after_discard = std::fs::read_to_string(&file_abs).unwrap();
+        assert!(after_discard.contains("line-2-edited"));
+        assert!(!after_discard.contains("line-28-edited"));
+
+        let untracked_file = dir.path().join("temp.txt");
+        std::fs::write(&untracked_file, "tmp").unwrap();
+        git.discard_paths(dir.path(), &[], &["temp.txt".to_string()])
+            .await
+            .unwrap();
+        assert!(!untracked_file.exists());
+
+        assert!(git
+            .discard_paths(dir.path(), &[], &["../escape.txt".to_string()])
+            .await
+            .is_err());
+        assert!(git
+            .discard_paths(dir.path(), &[], &[".git/HEAD".to_string()])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn single_hunk_ignores_earlier_edits_when_matching_repeated_context() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let repo = dir.path();
+        let file = repo.join("repeat.txt");
+        let paths = ["repeat.txt".to_string()];
+
+        // 第一个 Hunk 增减的行数恰好等于一个重复块的长度。
+        let base = format!(
+            "{}{}end\n",
+            "prefix\n".repeat(10),
+            "A\nB\nC\nold\nD\nE\nF\n".repeat(3)
+        );
+        let edited = base.replacen("old", "new", 1);
+        let shifted = format!("{}{edited}", "extra\n".repeat(7));
+        std::fs::write(&file, &shifted).unwrap();
+        git.stage_paths(repo, &paths).await.unwrap();
+        git.commit(repo, "chore: seed shifted text").await.unwrap();
+
+        for action in [HunkAction::Stage, HunkAction::Unstage, HunkAction::Discard] {
+            let (index, worktree) = match action {
+                HunkAction::Stage => (&base, &shifted),
+                HunkAction::Unstage => (&base, &base),
+                HunkAction::Discard => (&shifted, &base),
+            };
+            std::fs::write(&file, index).unwrap();
+            git.stage_paths(repo, &paths).await.unwrap();
+            std::fs::write(&file, worktree).unwrap();
+            let diff = git
+                .diff_file(repo, &paths[0], action == HunkAction::Unstage, false)
+                .await
+                .unwrap();
+            let hunk = &diff.hunks[1];
+            assert_eq!(hunk.old_start.abs_diff(hunk.new_start), 7);
+            git.apply_hunk(repo, &diff.file_header, &hunk.raw_patch, action)
+                .await
+                .unwrap();
+
+            let actual = if action == HunkAction::Discard {
+                std::fs::read_to_string(&file).unwrap()
+            } else {
+                git.run_git(Some(repo), &["show", ":repeat.txt"], GIT_IO_TIMEOUT)
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(actual, edited, "{action:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_line_stage_unstage_and_discard_within_single_hunk() {
+        let dir = init_temp_repo();
+        let file_rel = "sync.ts";
+        let file_abs = dir.path().join(file_rel);
+
+        let initial = "\
+export function build(items: Item[]) {
+  const active = items.filter((i) => i.enabled)
+  return active.map((item) => item.label)
+}
+";
+        std::fs::write(&file_abs, initial).unwrap();
+
+        let locale = Arc::new(LocaleState::new(AppLocale::En));
+        let git = GitService::with_locale(locale);
+        git.stage_paths(dir.path(), &[file_rel.to_string()])
+            .await
+            .unwrap();
+        git.commit(dir.path(), "chore: initial").await.unwrap();
+
+        let edited = "\
+export function build(items: Item[]) {
+  const active = items.filter((item) => item.enabled && !item.skipped)
+  console.log('[debug]', active.length)
+  // TODO remove
+  return active.map((item) => item.label)
+    .filter(Boolean)
+}
+";
+        std::fs::write(&file_abs, edited).unwrap();
+
+        let diff = git.diff_file(dir.path(), file_rel, false, false).await.unwrap();
+        assert_eq!(diff.hunks.len(), 1);
+
+        // 1. Stage only the filter replacement (-old +new), leaving debug lines and .filter(Boolean) unstaged
+        let stage_filter_patch = "\
+@@ -1,4 +1,4 @@
+ export function build(items: Item[]) {
+-  const active = items.filter((i) => i.enabled)
++  const active = items.filter((item) => item.enabled && !item.skipped)
+   return active.map((item) => item.label)
+ }
+";
+        git.apply_hunk(
+            dir.path(),
+            &diff.file_header,
+            stage_filter_patch,
+            HunkAction::Stage,
+        )
+        .await
+        .unwrap();
+
+        let staged_content = git
+            .run_git(Some(dir.path()), &["show", ":sync.ts"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged_content,
+            "\
+export function build(items: Item[]) {
+  const active = items.filter((item) => item.enabled && !item.skipped)
+  return active.map((item) => item.label)
+}
+"
+        );
+
+        // 2. Stage only `.filter(Boolean)` from remaining unstaged diff
+        let diff_after_first = git.diff_file(dir.path(), file_rel, false, false).await.unwrap();
+        let stage_tail_patch = "\
+@@ -1,4 +1,5 @@
+ export function build(items: Item[]) {
+   const active = items.filter((item) => item.enabled && !item.skipped)
+   return active.map((item) => item.label)
++    .filter(Boolean)
+ }
+";
+        git.apply_hunk(
+            dir.path(),
+            &diff_after_first.file_header,
+            stage_tail_patch,
+            HunkAction::Stage,
+        )
+        .await
+        .unwrap();
+
+        let staged_after_second = git
+            .run_git(Some(dir.path()), &["show", ":sync.ts"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(staged_after_second.contains(".filter(Boolean)"));
+        assert!(!staged_after_second.contains("console.log"));
+
+        // 3. Unstage only `.filter(Boolean)` while keeping the filter replacement staged
+        let staged_diff = git.diff_file(dir.path(), file_rel, true, false).await.unwrap();
+        let unstage_tail_patch = "\
+@@ -1,4 +1,5 @@
+ export function build(items: Item[]) {
+   const active = items.filter((item) => item.enabled && !item.skipped)
+   return active.map((item) => item.label)
++    .filter(Boolean)
+ }
+";
+        git.apply_hunk(
+            dir.path(),
+            &staged_diff.file_header,
+            unstage_tail_patch,
+            HunkAction::Unstage,
+        )
+        .await
+        .unwrap();
+
+        let staged_after_unstage = git
+            .run_git(Some(dir.path()), &["show", ":sync.ts"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(staged_after_unstage.contains("!item.skipped"));
+        assert!(!staged_after_unstage.contains(".filter(Boolean)"));
+
+        // 4. Discard only the two debug lines from working tree, keeping `.filter(Boolean)` untouched
+        let unstaged_for_discard = git.diff_file(dir.path(), file_rel, false, false).await.unwrap();
+        let discard_debug_patch = "\
+@@ -1,5 +1,7 @@
+ export function build(items: Item[]) {
+   const active = items.filter((item) => item.enabled && !item.skipped)
++  console.log('[debug]', active.length)
++  // TODO remove
+   return active.map((item) => item.label)
+     .filter(Boolean)
+ }
+";
+        git.apply_hunk(
+            dir.path(),
+            &unstaged_for_discard.file_header,
+            discard_debug_patch,
+            HunkAction::Discard,
+        )
+        .await
+        .unwrap();
+
+        let disk_after_discard = std::fs::read_to_string(&file_abs).unwrap();
+        assert!(!disk_after_discard.contains("console.log"));
+        assert!(!disk_after_discard.contains("TODO remove"));
+        assert!(disk_after_discard.contains("!item.skipped"));
+        assert!(disk_after_discard.contains(".filter(Boolean)"));
+    }
+
+    #[tokio::test]
+    async fn partial_line_apply_handles_no_newline_eof_crlf_new_and_deleted_files() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::En));
+        let git = GitService::with_locale(locale);
+
+        // Seed files: no-newline EOF, LF->no-newline EOF, CRLF, deleted file, single-line file
+        std::fs::write(dir.path().join("no_eol.txt"), "first\nlast-old").unwrap();
+        std::fs::write(dir.path().join("no_eol_add.txt"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("win.txt"), "line1\r\nold\r\n").unwrap();
+        std::fs::write(dir.path().join("gone.txt"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.path().join("single.txt"), "only\n").unwrap();
+
+        git.stage_paths(
+            dir.path(),
+            &[
+                "no_eol.txt".to_string(),
+                "no_eol_add.txt".to_string(),
+                "win.txt".to_string(),
+                "gone.txt".to_string(),
+                "single.txt".to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+        git.commit(dir.path(), "chore: seed edge cases").await.unwrap();
+
+        // 1. No-newline old EOF + selected add in forward stage
+        std::fs::write(dir.path().join("no_eol.txt"), "first\nlast-new\nextra\n").unwrap();
+        let no_eol_diff = git.diff_file(dir.path(), "no_eol.txt", false, false).await.unwrap();
+        let stage_extra_on_no_eol = "\
+@@ -1,2 +1,3 @@
+ first
+-last-old
+\\ No newline at end of file
++last-old
++extra
+";
+        git.apply_hunk(
+            dir.path(),
+            &no_eol_diff.file_header,
+            stage_extra_on_no_eol,
+            HunkAction::Stage,
+        )
+        .await
+        .unwrap();
+        let no_eol_index = git
+            .run_git(Some(dir.path()), &["show", ":no_eol.txt"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(no_eol_index, "first\nlast-old\nextra\n");
+
+        // 2. Added lines ending without trailing newline: partial discard first, partial stage second
+        std::fs::write(dir.path().join("no_eol_add.txt"), "keep\nadded1\nadded2").unwrap();
+        let no_eol_add_diff = git
+            .diff_file(dir.path(), "no_eol_add.txt", false, false)
+            .await
+            .unwrap();
+        let discard_added1 = "\
+@@ -1,2 +1,3 @@
+ keep
++added1
+ added2
+\\ No newline at end of file
+";
+        git.apply_hunk(
+            dir.path(),
+            &no_eol_add_diff.file_header,
+            discard_added1,
+            HunkAction::Discard,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("no_eol_add.txt")).unwrap(),
+            "keep\nadded2"
+        );
+
+        let no_eol_add_diff2 = git
+            .diff_file(dir.path(), "no_eol_add.txt", false, false)
+            .await
+            .unwrap();
+        let stage_added2 = "\
+@@ -1,1 +1,2 @@
+ keep
++added2
+\\ No newline at end of file
+";
+        git.apply_hunk(
+            dir.path(),
+            &no_eol_add_diff2.file_header,
+            stage_added2,
+            HunkAction::Stage,
+        )
+        .await
+        .unwrap();
+        let no_eol_add_index = git
+            .run_git(Some(dir.path()), &["show", ":no_eol_add.txt"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(no_eol_add_index, "keep\nadded2");
+
+        // 3. Newly staged file: partial unstage keeps file with remaining lines, full unstage removes from index
+        std::fs::write(dir.path().join("brand_new.txt"), "a\nb\nc\n").unwrap();
+        git.stage_paths(dir.path(), &["brand_new.txt".to_string()])
+            .await
+            .unwrap();
+        let normalized_new_header =
+            "diff --git a/brand_new.txt b/brand_new.txt\n--- a/brand_new.txt\n+++ b/brand_new.txt\n";
+        git.apply_hunk(
+            dir.path(),
+            normalized_new_header,
+            "@@ -1,2 +1,3 @@\n a\n+b\n c\n",
+            HunkAction::Unstage,
+        )
+        .await
+        .unwrap();
+        let new_index = git
+            .run_git(Some(dir.path()), &["show", ":brand_new.txt"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(new_index, "a\nc\n");
+
+        let remaining_new_staged = git
+            .diff_file(dir.path(), "brand_new.txt", true, false)
+            .await
+            .unwrap();
+        git.apply_hunk(
+            dir.path(),
+            &remaining_new_staged.file_header,
+            "@@ -0,0 +1,2 @@\n+a\n+c\n",
+            HunkAction::Unstage,
+        )
+        .await
+        .unwrap();
+        let status_after_full_unstage = git.status(dir.path()).await.unwrap();
+        assert!(!status_after_full_unstage
+            .staged
+            .iter()
+            .any(|f| f.path == "brand_new.txt"));
+
+        // 4. Deleted working-tree file: partial stage removes only selected line from index;
+        //    partial discard recreates working-tree file with only the selected restored line
+        std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
+        let normalized_deleted_header =
+            "diff --git a/gone.txt b/gone.txt\n--- a/gone.txt\n+++ b/gone.txt\n";
+        git.apply_hunk(
+            dir.path(),
+            normalized_deleted_header,
+            "@@ -1,3 +1,2 @@\n a\n-b\n c\n",
+            HunkAction::Stage,
+        )
+        .await
+        .unwrap();
+        let gone_index = git
+            .run_git(Some(dir.path()), &["show", ":gone.txt"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(gone_index, "a\nc\n");
+
+        let gone_unstaged = git.diff_file(dir.path(), "gone.txt", false, false).await.unwrap();
+        git.apply_hunk(
+            dir.path(),
+            &gone_unstaged.file_header,
+            "@@ -1,1 +0,0 @@\n-c\n",
+            HunkAction::Discard,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("gone.txt")).unwrap(),
+            "c\n"
+        );
+
+        // 5. CRLF file partial stage & discard
+        std::fs::write(dir.path().join("win.txt"), "line1\r\nnew1\r\nnew2\r\n").unwrap();
+        let win_diff = git.diff_file(dir.path(), "win.txt", false, false).await.unwrap();
+        git.apply_hunk(
+            dir.path(),
+            &win_diff.file_header,
+            "@@ -1,2 +1,2 @@\n line1\r\n-old\r\n+new1\r\n",
+            HunkAction::Stage,
+        )
+        .await
+        .unwrap();
+        let win_index = git
+            .run_git(Some(dir.path()), &["show", ":win.txt"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(win_index, "line1\r\nnew1\r\n");
+
+        let win_unstaged = git.diff_file(dir.path(), "win.txt", false, false).await.unwrap();
+        git.apply_hunk(
+            dir.path(),
+            &win_unstaged.file_header,
+            "@@ -1,2 +1,3 @@\n line1\r\n new1\r\n+new2\r\n",
+            HunkAction::Discard,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("win.txt")).unwrap(),
+            "line1\r\nnew1\r\n"
+        );
+
+        // 6. Single-line file (0 context) partial stage of pure deletion
+        std::fs::write(dir.path().join("single.txt"), "next1\nnext2\n").unwrap();
+        let single_diff = git.diff_file(dir.path(), "single.txt", false, false).await.unwrap();
+        git.apply_hunk(
+            dir.path(),
+            &single_diff.file_header,
+            "@@ -1,1 +0,0 @@\n-only\n",
+            HunkAction::Stage,
+        )
+        .await
+        .unwrap();
+        let single_index = git
+            .run_git(Some(dir.path()), &["show", ":single.txt"], GIT_IO_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(single_index, "");
+    }
+
+    #[tokio::test]
+    async fn ignore_whitespace_diff_and_read_file_lines_range_work_together() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        let lines_content = (1..=30)
+            .map(|i| format!("let v_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(dir.path().join("code.rs"), &lines_content).unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let c1 = git.commit(dir.path(), "init code").await.unwrap();
+
+        let indented = lines_content.replace("let v_15 = 15;", "  let v_15 = 15;  ");
+        std::fs::write(dir.path().join("code.rs"), &indented).unwrap();
+
+        let full_diff = git
+            .diff_file_with_options(dir.path(), "code.rs", false, false, false)
+            .await
+            .unwrap();
+        assert_eq!(full_diff.hunks.len(), 1);
+
+        let no_ws_diff = git
+            .diff_file_with_options(dir.path(), "code.rs", false, false, true)
+            .await
+            .unwrap();
+        assert!(no_ws_diff.hunks.is_empty());
+
+        let range = git
+            .read_file_lines_range(
+                dir.path(),
+                "code.rs",
+                &BlobSource::Commit(c1.hash.clone()),
+                5,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(range.total_lines, 30);
+        assert_eq!(range.start_line, 5);
+        assert_eq!(range.end_line, 10);
+        assert_eq!(range.lines[0], "let v_5 = 5;");
+        assert_eq!(range.lines[5], "let v_10 = 10;");
+
+        let head_range = git
+            .read_file_lines_range(
+                dir.path(),
+                "code.rs",
+                &BlobSource::Ref("HEAD".to_string()),
+                1,
+                3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_range.lines.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn large_diff_is_truncated_via_bounded_stdout_for_working_tree_and_commit() {
+        let dir = init_temp_repo();
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let file_path = dir.path().join("large.txt");
+
+        std::fs::write(&file_path, "seed\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let first_commit = git.commit(dir.path(), "init").await.unwrap();
+        assert!(!first_commit.hash.is_empty());
+
+        // 构造约 1.3 MB 变更文本，触发 MAX_DIFF_BYTES (1 MB) 流式截断保护。
+        let large_body = "0123456789abcdef0123456789abcdef\n".repeat(42_000);
+        std::fs::write(&file_path, &large_body).unwrap();
+
+        let working_diff = git
+            .diff_file(dir.path(), "large.txt", false, false)
+            .await
+            .unwrap();
+        assert!(working_diff.too_large);
+        assert!(working_diff.hunks.is_empty());
+        assert!(working_diff.byte_size > MAX_DIFF_BYTES);
+
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let large_commit = git.commit(dir.path(), "large change").await.unwrap();
+
+        let commit_diff = git
+            .commit_diff_file(dir.path(), &large_commit.hash, "large.txt")
+            .await
+            .unwrap();
+        assert!(commit_diff.too_large);
+        assert!(commit_diff.hunks.is_empty());
+        assert!(commit_diff.byte_size > MAX_DIFF_BYTES);
     }
 }

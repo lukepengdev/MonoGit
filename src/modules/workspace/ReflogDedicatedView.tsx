@@ -35,7 +35,7 @@ import {
   type CommitSummary,
   type ReflogEntry,
 } from '@/lib/tauri'
-import { cn } from '@/lib/utils'
+import { cn, isEditableTarget } from '@/lib/utils'
 import type { CreateBranchDialogRequest } from './BranchDialogs'
 import { CommitSignatureBadge } from './CommitSignatureBadge'
 import { formatCompactCommitDate, formatRelativeTime } from './commit-graph'
@@ -66,15 +66,6 @@ export interface ReflogDedicatedViewProps {
   onResetBranchToCommit: (commit: CommitSummary) => void
   onInspectCommitDiff: (commit: CommitSummary, fileIndex: number) => void
   onCopyHash: (hash: string) => void
-}
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  if (target.isContentEditable) return true
-  return (
-    ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
-    target.closest('[role="menu"]') !== null
-  )
 }
 
 function buildFallbackCommitSummary(entry: ReflogEntry): CommitSummary {

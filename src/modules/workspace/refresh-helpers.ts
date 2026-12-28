@@ -1,7 +1,7 @@
 import type { RepoChangeScope, RepoChangedEvent } from '@/lib/tauri'
 
 export const AUTO_FETCH_INTERVAL_KV_KEY = 'monogit.git.autoFetchIntervalMinutes'
-export const AUTO_FETCH_INTERVAL_STORAGE_KEY = 'monogit.git.autoFetchIntervalMinutes'
+const AUTO_FETCH_INTERVAL_STORAGE_KEY = 'monogit.git.autoFetchIntervalMinutes'
 export const AUTO_FETCH_INTERVAL_OPTIONS = [0, 1, 3, 5, 10] as const
 export const DEFAULT_AUTO_FETCH_INTERVAL_MINS = 3
 

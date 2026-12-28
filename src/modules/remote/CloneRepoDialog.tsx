@@ -33,12 +33,14 @@ import {
 import { cn } from '@/lib/utils'
 import {
   extractRemoteHostForAuth,
+  getRemoteUrlValidationErrorKey,
   looksLikeGitRemoteUrl,
   normalizeRemoteUrlInput,
   parseRemoteUrl,
   validateFolderNameClient,
   validateRemoteUrlClient,
 } from './remote-helpers'
+import { RemoteProbeErrorHints } from './RemoteProbeErrorHints'
 
 const DEFAULT_BRANCH_VALUE = '__DEFAULT__'
 const UNGROUPED_GROUP_VALUE = '__UNGROUPED__'
@@ -48,7 +50,6 @@ export interface CloneRepoDialogProps {
   onOpenChange: (open: boolean) => void
   groups: readonly RepoGroupRecord[]
   initialGroupId?: string | null
-  initialUrl?: string | null
   onCloned: (repo: RepoRecord, openImmediately: boolean) => void
   onOpenExistingRepo: (repoId: string) => void
   onRequestAuth: (
@@ -71,7 +72,6 @@ export function CloneRepoDialog({
   onOpenChange,
   groups,
   initialGroupId = null,
-  initialUrl = null,
   onCloned,
   onOpenExistingRepo,
   onRequestAuth,
@@ -148,11 +148,9 @@ export function CloneRepoDialog({
     }
 
     let cancelled = false
-    const cleanInitial = initialUrl ? normalizeRemoteUrlInput(initialUrl) : ''
-    const initialParsed = parseRemoteUrl(cleanInitial)
 
-    setUrlInput(cleanInitial)
-    setFolderName(initialParsed.repoName ?? '')
+    setUrlInput('')
+    setFolderName('')
     setFolderTouched(false)
     setClipboardUrl(null)
     setPathCheck(null)
@@ -181,19 +179,17 @@ export function CloneRepoDialog({
       }
     })
 
-    if (!cleanInitial) {
-      void readClipboardText().then((clip) => {
-        if (cancelled || !clip) return
-        if (looksLikeGitRemoteUrl(clip)) {
-          setClipboardUrl(normalizeRemoteUrlInput(clip))
-        }
-      })
-    }
+    void readClipboardText().then((clip) => {
+      if (cancelled || !clip) return
+      if (looksLikeGitRemoteUrl(clip)) {
+        setClipboardUrl(normalizeRemoteUrlInput(clip))
+      }
+    })
 
     return () => {
       cancelled = true
     }
-  }, [initialGroupId, initialUrl, open])
+  }, [initialGroupId, open])
 
   // 防抖路径预检
   useEffect(() => {
@@ -481,12 +477,8 @@ export function CloneRepoDialog({
     return parsedUrl.protocol.toUpperCase()
   })()
 
-  const urlErrorText = (() => {
-    if (!urlInput.trim() || urlValidation.valid) return null
-    if (urlValidation.reason === 'unsafe') return t('remote.validation.urlUnsafe')
-    if (urlValidation.reason === 'invalid') return t('remote.validation.urlInvalid')
-    return t('remote.validation.urlEmpty')
-  })()
+  const urlErrorKey = getRemoteUrlValidationErrorKey(urlValidation, urlInput)
+  const urlErrorText = urlErrorKey ? t(urlErrorKey) : null
 
   const folderErrorText = (() => {
     if (!folderName.trim() || folderValidation.valid) return null
@@ -910,16 +902,7 @@ export function CloneRepoDialog({
               <p className="type-compact break-words text-[var(--text-primary)]">
                 {cloneError.message}
               </p>
-              {cloneError.kind === 'host-key-unverified' && (
-                <p className="type-meta text-[var(--text-secondary)]">
-                  {t('remote.error.hostKeyHint')}
-                </p>
-              )}
-              {cloneError.kind === 'ssh-key-rejected' && (
-                <p className="type-meta text-[var(--text-secondary)]">
-                  {t('remote.error.sshKeyHint')}
-                </p>
-              )}
+              <RemoteProbeErrorHints errorKind={cloneError.kind} />
             </div>
           )}
         </div>

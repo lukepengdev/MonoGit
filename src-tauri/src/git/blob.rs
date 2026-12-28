@@ -1,8 +1,12 @@
+use std::path::Path;
+
 use serde::Serialize;
 
 use super::branch::validate_git_ref;
 use super::log::validate_commit_hash;
 use super::stash::validate_stash_ref;
+use super::GitService;
+use crate::i18n::pick;
 
 /// 单个文件预览读取上限（32 MB），超过后拒绝读取以守住低内存红线。
 pub const MAX_BLOB_BYTES: u64 = 32 * 1024 * 1024;
@@ -121,9 +125,75 @@ pub fn slice_text_lines_range(
     })
 }
 
+impl GitService {
+    /// 按 1-indexed 闭区间读取只读上下文行（1 MB 与 200 行安全护栏）。
+    pub async fn read_file_lines_range(
+        &self,
+        repo_path: &Path,
+        file_path: &str,
+        source: &BlobSource,
+        start_line: u32,
+        end_line: u32,
+    ) -> Result<FileLinesRangeResult, String> {
+        let locale = self.locale.current();
+        let too_large_msg = pick(
+            locale,
+            "文件超过 1 MB，已跳过展开上下文",
+            "File exceeds 1 MB; context expansion skipped",
+        );
+        let bytes = self
+            .read_source_bytes_bounded(
+                repo_path,
+                file_path,
+                source,
+                MAX_CONTEXT_FILE_BYTES as u64,
+                true,
+                too_large_msg,
+            )
+            .await?;
+
+        slice_text_lines_range(&bytes, start_line, end_line).map_err(|err| match err {
+            ContextSliceError::TooLarge => too_large_msg.to_string(),
+            ContextSliceError::Binary => pick(
+                locale,
+                "二进制文件不支持展开上下文",
+                "Binary files do not support context expansion",
+            )
+            .to_string(),
+        })
+    }
+
+    /// 读取指定来源的文件原始字节（供图片预览），超过 32 MB 时拒绝读取。
+    pub async fn read_blob(
+        &self,
+        repo_path: &Path,
+        file_path: &str,
+        source: &BlobSource,
+    ) -> Result<Vec<u8>, String> {
+        let too_large_msg = pick(
+            self.locale.current(),
+            "文件超过 32 MB，已跳过预览",
+            "File exceeds 32 MB; preview skipped",
+        );
+        self.read_source_bytes_bounded(
+            repo_path,
+            file_path,
+            source,
+            MAX_BLOB_BYTES,
+            false,
+            too_large_msg,
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::git::tests::init_temp_repo;
+    use crate::i18n::{AppLocale, LocaleState};
 
     #[test]
     fn parses_sources_and_rejects_invalid_hashes() {
@@ -253,5 +323,49 @@ mod tests {
             slice_text_lines_range(&oversized, 1, 10),
             Err(ContextSliceError::TooLarge)
         );
+    }
+
+    #[tokio::test]
+    async fn read_blob_covers_every_source_and_status_exposes_content_keys() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+        let rel = "assets/图标.png";
+        std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+
+        let v1: &[u8] = b"\x89PNG\r\n\x1a\nv1\x00\xff";
+        std::fs::write(dir.path().join(rel), v1).unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let c1 = git.commit(dir.path(), "feat: add icon").await.unwrap();
+
+        let v2: &[u8] = b"\x89PNG\r\n\x1a\nv2-staged\x00";
+        std::fs::write(dir.path().join(rel), v2).unwrap();
+        git.stage_paths(dir.path(), &[rel.to_string()]).await.unwrap();
+        let v3: &[u8] = b"\x89PNG\r\n\x1a\nv3-worktree";
+        std::fs::write(dir.path().join(rel), v3).unwrap();
+
+        let read = |source: BlobSource| {
+            let git = &git;
+            let path = dir.path().to_path_buf();
+            async move { git.read_blob(&path, rel, &source).await }
+        };
+        assert_eq!(read(BlobSource::Head).await.unwrap(), v1);
+        assert_eq!(read(BlobSource::Index).await.unwrap(), v2);
+        assert_eq!(read(BlobSource::Worktree).await.unwrap(), v3);
+        assert_eq!(read(BlobSource::Commit(c1.hash.clone())).await.unwrap(), v1);
+        assert!(read(BlobSource::Parent(c1.hash.clone())).await.is_err());
+        assert!(git
+            .read_blob(dir.path(), "../outside.png", &BlobSource::Worktree)
+            .await
+            .is_err());
+
+        let status = git.status(dir.path()).await.unwrap();
+        let staged = status.staged.iter().find(|f| f.path == rel).unwrap();
+        let unstaged = status.unstaged.iter().find(|f| f.path == rel).unwrap();
+        assert!(staged.head_oid.is_some());
+        assert_eq!(staged.index_oid, unstaged.index_oid);
+        assert_ne!(staged.head_oid, staged.index_oid);
+        assert!(staged.worktree_stamp.is_none());
+        assert!(unstaged.worktree_stamp.as_deref().unwrap().ends_with(&format!("-{}", v3.len())));
     }
 }

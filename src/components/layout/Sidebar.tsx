@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
@@ -29,6 +29,7 @@ import {
   type PopoverAlign,
   type PopoverSide,
 } from '@/components/ui'
+import { useMenuKeyboardNav } from '@/components/ui/use-menu-keyboard-nav'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import { appendShortcutHint, useShortcuts, type ShortcutId } from '@/lib/shortcuts'
@@ -121,46 +122,6 @@ export interface SidebarProps {
 
 const MENU_ITEM_CLASS =
   'type-compact focus-ring flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 text-left text-[var(--text-primary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-40'
-
-function useMenuKeyboardNav(open: boolean, panelRef: React.RefObject<HTMLDivElement | null>) {
-  useEffect(() => {
-    if (!open) return
-    const timer = window.setTimeout(() => {
-      panelRef.current
-        ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')
-        ?.focus()
-    }, 0)
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      const panel = panelRef.current
-      if (!panel) return
-      const items = Array.from(
-        panel.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'),
-      )
-      if (items.length === 0) return
-      const idx = items.indexOf(document.activeElement as HTMLButtonElement)
-      if (event.key === 'ArrowDown') {
-        event.preventDefault()
-        items[(idx + 1) % items.length]?.focus()
-      } else if (event.key === 'ArrowUp') {
-        event.preventDefault()
-        items[(idx - 1 + items.length) % items.length]?.focus()
-      } else if (event.key === 'Home') {
-        event.preventDefault()
-        items[0]?.focus()
-      } else if (event.key === 'End') {
-        event.preventDefault()
-        items[items.length - 1]?.focus()
-      }
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => {
-      window.clearTimeout(timer)
-      window.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [open, panelRef])
-}
 
 interface SidebarSectionHeaderProps {
   title: string

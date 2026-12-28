@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import {
   AlertCircle,
-  Check,
   FileCode2,
   FolderOpen,
   FolderSearch,
   GitBranch,
   Loader2,
-  Minus,
   RefreshCw,
   Search,
   X,
@@ -43,6 +41,7 @@ import {
   type ImportGroupTarget,
   type ImportSourceTab,
 } from './import-repos-helpers'
+import { MonoCheckbox } from './MonoCheckbox'
 
 const UNGROUPED_GROUP_VALUE = '__UNGROUPED__'
 const NEW_GROUP_VALUE = '__NEW_GROUP__'
@@ -52,35 +51,6 @@ export interface ImportReposDialogProps {
   onOpenChange: (open: boolean) => void
   groups: readonly RepoGroupRecord[]
   onImported: (result: BatchImportResult) => Promise<void> | void
-}
-
-function MonoCheckbox({
-  state,
-  disabled = false,
-}: {
-  state: 'none' | 'partial' | 'all'
-  disabled?: boolean
-}) {
-  const checked = state !== 'none'
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border transition-[background-color,border-color,color,opacity] duration-150',
-        disabled
-          ? 'border-[var(--border)] bg-[var(--surface-raised)] text-[var(--text-quaternary)] opacity-60'
-          : checked
-            ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]'
-            : 'border-[var(--border-hover)] bg-[var(--surface)] text-transparent',
-      )}
-    >
-      {state === 'all' ? (
-        <Check className="h-3 w-3" strokeWidth={2.25} />
-      ) : state === 'partial' ? (
-        <Minus className="h-3 w-3" strokeWidth={2.25} />
-      ) : null}
-    </span>
-  )
 }
 
 /**
@@ -387,10 +357,7 @@ export function ImportReposDialog({
         )}
       >
         <span className="flex min-w-0 flex-1 items-center gap-2.5">
-          <MonoCheckbox
-            state={!isAvailable ? 'none' : isSelected ? 'all' : 'none'}
-            disabled={!isAvailable}
-          />
+          <MonoCheckbox checked={isSelected} disabled={!isAvailable} />
           <span className="min-w-0 flex-1">
             <span className="flex min-w-0 items-center gap-2">
               <span className="type-compact-medium truncate text-[var(--text-primary)]">
@@ -820,25 +787,18 @@ export function ImportReposDialog({
 
             {visibleAvailablePaths.length > 0 && (
               <div className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)] px-3 py-2">
-                <button
-                  type="button"
-                  role="checkbox"
-                  aria-checked={
-                    selectAllState === 'all'
-                      ? true
-                      : selectAllState === 'partial'
-                        ? 'mixed'
-                        : false
-                  }
+                <MonoCheckbox
+                  checked={selectAllState === 'all'}
+                  indeterminate={selectAllState === 'partial'}
                   disabled={importing}
-                  onClick={handleToggleAll}
-                  className="focus-ring flex cursor-pointer items-center gap-2.5 rounded-[var(--radius-xs)] text-left"
+                  indicatorDisabled={false}
+                  onToggle={handleToggleAll}
+                  className="flex items-center gap-2.5 text-left"
                 >
-                  <MonoCheckbox state={selectAllState} />
                   <span className="type-compact-medium text-[var(--text-primary)]">
                     {t('overview.import.selectAll')}
                   </span>
-                </button>
+                </MonoCheckbox>
                 <span className="type-meta-mono tabular-nums text-[var(--text-tertiary)]">
                   {t('overview.import.selectedCount', {
                     selected: payloadItems.length,
@@ -870,25 +830,18 @@ export function ImportReposDialog({
                       >
                         <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3 py-1.5">
                           {bucketAvailablePaths.length > 0 ? (
-                            <button
-                              type="button"
-                              role="checkbox"
-                              aria-checked={
-                                bucketState === 'all'
-                                  ? true
-                                  : bucketState === 'partial'
-                                    ? 'mixed'
-                                    : false
-                              }
+                            <MonoCheckbox
+                              checked={bucketState === 'all'}
+                              indeterminate={bucketState === 'partial'}
                               disabled={importing}
-                              onClick={() => handleToggleBucket(bucketAvailablePaths)}
-                              className="focus-ring flex cursor-pointer items-center gap-2 rounded-[var(--radius-xs)] text-left"
+                              indicatorDisabled={false}
+                              onToggle={() => handleToggleBucket(bucketAvailablePaths)}
+                              className="flex items-center gap-2 text-left"
                             >
-                              <MonoCheckbox state={bucketState} />
                               <span className="type-meta font-medium text-[var(--text-secondary)]">
                                 {bucket.label}
                               </span>
-                            </button>
+                            </MonoCheckbox>
                           ) : (
                             <span className="type-meta font-medium text-[var(--text-secondary)]">
                               {bucket.label}

@@ -60,7 +60,7 @@ import {
 import { InsightsView } from './InsightsView'
 import { WorktreesView } from './WorktreesView'
 
-export type { DiscardConfirmOptions, DiscardFilesScope, PendingDiscard }
+export type { DiscardConfirmOptions, PendingDiscard }
 
 export interface WorkspaceViewProps {
   activeRepo: RepoRecord | null

@@ -5,6 +5,7 @@ import type {
   GitignoreTemplateId,
   InitPathCheck,
 } from '@/lib/tauri'
+import { validateGitRefName } from './ref-validation'
 
 export const GITIGNORE_TEMPLATE_IDS: readonly GitignoreTemplateId[] = [
   'none',
@@ -26,44 +27,14 @@ export interface BranchValidationResult {
 
 /** 校验初始化默认分支名（与后端 `validate_branch_name` 规则对齐） */
 export function validateInitBranchName(raw: string): BranchValidationResult {
-  const trimmed = raw.trim()
-  if (!trimmed) {
-    return { valid: false, reason: 'empty' }
+  const res = validateGitRefName(raw)
+  if (res.valid) {
+    return { valid: true }
   }
-  if (
-    trimmed === '@' ||
-    trimmed.startsWith('-') ||
-    trimmed.startsWith('/') ||
-    trimmed.endsWith('/') ||
-    trimmed.endsWith('.') ||
-    trimmed.endsWith('.lock') ||
-    trimmed.includes('..') ||
-    trimmed.includes('@{') ||
-    trimmed.includes('//')
-  ) {
-    return { valid: false, reason: 'invalid' }
+  return {
+    valid: false,
+    reason: res.reason === 'empty' ? 'empty' : 'invalid',
   }
-
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i)
-    const ch = trimmed[i]
-    if (
-      code < 0x20 ||
-      code === 0x7f ||
-      /\s/.test(ch) ||
-      ch === '~' ||
-      ch === '^' ||
-      ch === ':' ||
-      ch === '?' ||
-      ch === '*' ||
-      ch === '[' ||
-      ch === '\\'
-    ) {
-      return { valid: false, reason: 'invalid' }
-    }
-  }
-
-  return { valid: true }
 }
 
 /** 判断初始化仓库弹窗是否满足提交条件 */

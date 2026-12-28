@@ -6,7 +6,9 @@ import { useI18n } from '@/lib/i18n'
 import type { StatusFile } from '@/lib/tauri'
 import { useTheme, type UiFontSize } from '@/lib/theme'
 import { cn } from '@/lib/utils'
+import { changeFileKey } from './changes-review-helpers'
 import { formatFileDir } from './diff-helpers'
+import { STATUS_BADGE_CLASSES } from './diff-rows'
 import {
   formatDimensionChange,
   formatImageBytes,
@@ -38,17 +40,6 @@ const GRID_GAP = 12
 const HEADER_ROW_HEIGHT = 36
 const MAX_THUMB_UPSCALE = 4
 const UI_FONT_SCALE: Record<UiFontSize, number> = { small: 0.93, default: 1, large: 1.07 }
-
-const STATUS_BADGE_CLASSES: Record<string, string> = {
-  M: 'text-[var(--warning)]',
-  A: 'text-[var(--success)]',
-  D: 'text-[var(--danger)]',
-  R: 'text-[var(--info)]',
-  C: 'text-[var(--info)]',
-  '?': 'text-[var(--text-tertiary)]',
-}
-
-const fileKey = (file: StatusFile) => `${file.staged ? 'staged' : 'unstaged'}:${file.path}`
 
 export interface ImageGalleryPaneProps {
   repoPath: string
@@ -133,7 +124,7 @@ export function ImageGalleryPane({
     virtualizer.measure()
   }, [cardRowHeight, columns, virtualizer])
 
-  const activeKey = activeFile ? fileKey(activeFile) : null
+  const activeKey = activeFile ? changeFileKey(activeFile) : null
 
   return (
     <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--bg)]">
@@ -239,11 +230,11 @@ export function ImageGalleryPane({
                       >
                         {row.files.map((file) => (
                           <GalleryCard
-                            key={fileKey(file)}
+                            key={changeFileKey(file)}
                             repoPath={repoPath}
                             file={file}
                             background={background}
-                            active={activeKey === fileKey(file)}
+                            active={activeKey === changeFileKey(file)}
                             mutating={mutating}
                             onOpen={() => onOpenFile(file)}
                             onStage={() => onStagePaths([file.path])}

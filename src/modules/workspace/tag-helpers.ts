@@ -1,52 +1,10 @@
 import type { TagInfo } from '@/lib/tauri'
 import type { BranchValidationResult } from './branch-helpers'
+import { validateGitRefName } from './ref-validation'
 
 /** 校验标签名是否符合 Git check-ref-format 安全规则（与 Rust 后端 `validate_tag_name` 对齐）。 */
 export function validateTagNameClient(name: string): BranchValidationResult {
-  const trimmed = name.trim()
-  if (!trimmed) {
-    return { valid: false, reason: 'empty' }
-  }
-  if (
-    trimmed === '@' ||
-    trimmed.startsWith('-') ||
-    trimmed.startsWith('/') ||
-    trimmed.endsWith('/') ||
-    trimmed.startsWith('.') ||
-    trimmed.endsWith('.') ||
-    trimmed.includes('/.') ||
-    trimmed.includes('..') ||
-    trimmed.includes('@{') ||
-    trimmed.includes('//')
-  ) {
-    return { valid: false, reason: 'syntax' }
-  }
-
-  const segments = trimmed.split('/')
-  if (segments.some((seg) => !seg || seg.startsWith('.') || seg.endsWith('.lock'))) {
-    return { valid: false, reason: 'syntax' }
-  }
-
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i)
-    const ch = trimmed[i]
-    if (
-      code <= 0x1f ||
-      code === 0x7f ||
-      /\s/.test(ch) ||
-      ch === '~' ||
-      ch === '^' ||
-      ch === ':' ||
-      ch === '?' ||
-      ch === '*' ||
-      ch === '[' ||
-      ch === '\\'
-    ) {
-      return { valid: false, reason: 'chars' }
-    }
-  }
-
-  return { valid: true, reason: null }
+  return validateGitRefName(name, { strictSegments: true })
 }
 
 /** 按名称、短哈希或附注说明不区分大小写筛选标签列表。 */

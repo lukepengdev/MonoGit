@@ -9,7 +9,7 @@ export type OverviewViewMode = 'large' | 'compact' | 'list'
 export const OVERVIEW_VIEW_MODES: readonly OverviewViewMode[] = ['large', 'compact', 'list']
 
 export const OVERVIEW_VIEW_MODE_KV_KEY = 'overview.viewMode'
-export const OVERVIEW_VIEW_MODE_STORAGE_KEY = 'monogit.overviewViewMode'
+const OVERVIEW_VIEW_MODE_STORAGE_KEY = 'monogit.overviewViewMode'
 export const OVERVIEW_SUMMARIES_STORAGE_KEY = 'monogit.repoSummaries.v1'
 const MAX_CACHED_SUMMARIES = 200
 

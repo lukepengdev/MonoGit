@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react'
+import { useMemo, useState } from 'react'
 import { useReducedMotion } from 'framer-motion'
 import { useI18n } from '@/lib/i18n'
 import type {
@@ -28,13 +28,9 @@ export interface ActivityHeatmapProps {
   onPaletteChange?: (palette: HeatmapPalette) => void
   selectedDate?: string | null
   onSelectDate?: (day: ActivityHeatmapDay) => void
-  compact?: boolean
   totalDays?: number
   referenceEndDate?: string
   hoverHintText?: string
-  showPaletteToggle?: boolean
-  showLegend?: boolean
-  headerMeta?: ReactNode
   className?: string
 }
 
@@ -49,13 +45,9 @@ export function ActivityHeatmap({
   onPaletteChange,
   selectedDate = null,
   onSelectDate,
-  compact = false,
   totalDays,
   referenceEndDate,
   hoverHintText,
-  showPaletteToggle = true,
-  showLegend = true,
-  headerMeta,
   className,
 }: ActivityHeatmapProps) {
   const { locale, t } = useI18n()
@@ -80,11 +72,11 @@ export function ActivityHeatmap({
     return map
   }, [grid.cells])
 
-  const cellSize = compact ? 10 : 11
-  const gap = compact ? 3 : 3.5
+  const cellSize = 11
+  const gap = 3.5
   const step = cellSize + gap
-  const leftPad = compact ? 0 : 28
-  const topPad = compact ? 4 : 20
+  const leftPad = 28
+  const topPad = 20
   const svgWidth = leftPad + grid.cols * step + 4
   const svgHeight = topPad + 7 * step + 4
 
@@ -114,82 +106,70 @@ export function ActivityHeatmap({
 
   return (
     <div className={cn('min-w-0 space-y-2.5', className)}>
-      {(showPaletteToggle || showLegend || headerMeta) && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">{headerMeta}</div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            {showLegend && (
-              <div
-                aria-hidden="true"
-                className="flex items-center gap-1.5 text-[var(--text-tertiary)]"
-              >
-                <span className="type-meta">{t('insights.heatmap.legendLess')}</span>
-                <span className="flex items-center gap-1">
-                  {HEATMAP_LEVELS.map((level) => (
-                    <span
-                      key={level}
-                      className={cn(
-                        'inline-block h-2.5 w-2.5 rounded-[2px]',
-                        level === 0 && 'border border-[var(--border-subtle)]',
-                      )}
-                      style={{ backgroundColor: heatmapFillVar(palette, level) }}
-                    />
-                  ))}
-                </span>
-                <span className="type-meta">{t('insights.heatmap.legendMore')}</span>
-              </div>
-            )}
-
-            {showPaletteToggle && onPaletteChange && (
-              <div
-                role="group"
-                aria-label={t('insights.paletteAria')}
-                className="inline-flex h-8 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-[3px]"
-              >
-                {(['mono', 'emerald'] as const).map((option) => {
-                  const active = palette === option
-                  const label =
-                    option === 'mono'
-                      ? t('insights.palette.mono')
-                      : t('insights.palette.emerald')
-                  return (
-                    <button
-                      key={option}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => onPaletteChange(option)}
-                      className={cn(
-                        'focus-ring inline-flex h-6 items-center rounded-[var(--radius-pill)] border px-2.5 cursor-pointer',
-                        reducedMotion
-                          ? 'transition-none'
-                          : 'transition-[color,background-color,border-color] duration-150',
-                        active
-                          ? 'type-meta font-medium border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                          : 'type-meta border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                      )}
-                    >
-                      {label}
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-          </div>
+      <div className="flex flex-wrap items-center justify-end gap-3">
+        <div
+          aria-hidden="true"
+          className="flex items-center gap-1.5 text-[var(--text-tertiary)]"
+        >
+          <span className="type-meta">{t('insights.heatmap.legendLess')}</span>
+          <span className="flex items-center gap-1">
+            {HEATMAP_LEVELS.map((level) => (
+              <span
+                key={level}
+                className={cn(
+                  'inline-block h-2.5 w-2.5 rounded-[2px]',
+                  level === 0 && 'border border-[var(--border-subtle)]',
+                )}
+                style={{ backgroundColor: heatmapFillVar(palette, level) }}
+              />
+            ))}
+          </span>
+          <span className="type-meta">{t('insights.heatmap.legendMore')}</span>
         </div>
-      )}
+
+        {onPaletteChange && (
+          <div
+            role="group"
+            aria-label={t('insights.paletteAria')}
+            className="inline-flex h-8 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-[3px]"
+          >
+            {(['mono', 'emerald'] as const).map((option) => {
+              const active = palette === option
+              const label =
+                option === 'mono'
+                  ? t('insights.palette.mono')
+                  : t('insights.palette.emerald')
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onPaletteChange(option)}
+                  className={cn(
+                    'focus-ring inline-flex h-6 items-center rounded-[var(--radius-pill)] border px-2.5 cursor-pointer',
+                    reducedMotion
+                      ? 'transition-none'
+                      : 'transition-[color,background-color,border-color] duration-150',
+                    active
+                      ? 'type-meta font-medium border-[var(--border)] bg-[var(--surface)] text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                      : 'type-meta border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  {label}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
 
       <div className="overflow-x-auto pb-1">
         <div
           data-heatmap-canvas="true"
-          style={
-            compact
-              ? undefined
-              : {
-                  minWidth: `${minInteractiveWidth}px`,
-                  maxWidth: `${maxInteractiveWidth}px`,
-                }
-          }
+          style={{
+            minWidth: `${minInteractiveWidth}px`,
+            maxWidth: `${maxInteractiveWidth}px`,
+          }}
         >
           <svg
             viewBox={`0 0 ${svgWidth} ${svgHeight}`}
@@ -197,40 +177,38 @@ export function ActivityHeatmap({
             role="img"
             aria-label={t('insights.heatmap.ariaLabel')}
           >
-            {!compact &&
-              weekdayLabels.map((item) => (
-                <text
-                  key={item.row}
-                  x={0}
-                  y={topPad + item.row * step + cellSize - 1}
-                  fontSize={12}
-                  fill="var(--text-tertiary)"
-                  fontFamily="var(--font-sans)"
-                >
-                  {item.text}
-                </text>
-              ))}
+            {weekdayLabels.map((item) => (
+              <text
+                key={item.row}
+                x={0}
+                y={topPad + item.row * step + cellSize - 1}
+                fontSize={12}
+                fill="var(--text-tertiary)"
+                fontFamily="var(--font-sans)"
+              >
+                {item.text}
+              </text>
+            ))}
 
-            {!compact &&
-              grid.monthTicks.map((tick) => (
-                <text
-                  key={`${tick.col}-${tick.label}`}
-                  x={leftPad + tick.col * step}
-                  y={13}
-                  fontSize={12}
-                  fill="var(--text-tertiary)"
-                  fontFamily="var(--font-mono)"
-                >
-                  {tick.label}
-                </text>
-              ))}
+            {grid.monthTicks.map((tick) => (
+              <text
+                key={`${tick.col}-${tick.label}`}
+                x={leftPad + tick.col * step}
+                y={13}
+                fontSize={12}
+                fill="var(--text-tertiary)"
+                fontFamily="var(--font-mono)"
+              >
+                {tick.label}
+              </text>
+            ))}
 
             {grid.cells.map((cell) => {
               const x = leftPad + cell.col * step
               const y = topPad + cell.row * step
               const isSelected = selectedDate === cell.date
               const isHovered = hoveredDate === cell.date
-              const isInteractive = Boolean(onSelectDate && cell.day.commits > 0 && !compact)
+              const isInteractive = Boolean(onSelectDate && cell.day.commits > 0)
 
               const stroke = isSelected
                 ? 'var(--info)'
@@ -302,21 +280,18 @@ export function ActivityHeatmap({
         </div>
       </div>
 
-      {!compact && (
-        <div
-          aria-live="polite"
-          className="type-meta-mono truncate text-[var(--text-tertiary)]"
-        >
-          {readoutText}
-        </div>
-      )}
+      <div
+        aria-live="polite"
+        className="type-meta-mono truncate text-[var(--text-tertiary)]"
+      >
+        {readoutText}
+      </div>
     </div>
   )
 }
 
 export interface CodingRhythmChartProps {
   hourlyCounts: readonly number[]
-  windowSize?: number
   className?: string
 }
 
@@ -327,7 +302,6 @@ export interface CodingRhythmChartProps {
  */
 export function CodingRhythmChart({
   hourlyCounts,
-  windowSize = 3,
   className,
 }: CodingRhythmChartProps) {
   const { t } = useI18n()
@@ -335,8 +309,8 @@ export function CodingRhythmChart({
   const [hoveredHour, setHoveredHour] = useState<number | null>(null)
 
   const summary = useMemo(
-    () => computeCodingRhythmSummary(hourlyCounts, windowSize),
-    [hourlyCounts, windowSize],
+    () => computeCodingRhythmSummary(hourlyCounts),
+    [hourlyCounts],
   )
 
   const colStep = 24

@@ -17,7 +17,9 @@ export interface SegmentedOption<T extends string> {
   count?: number
 }
 
-/** 胶囊分段开关（与 Diff 视图 Unified / Split 开关同款样式） */
+export type SegmentedVariant = 'pill' | 'rect'
+
+/** 分段开关（支持胶囊 pill 与紧凑矩形 rect 两种形态） */
 export function SegmentedControl<T extends string>({
   options,
   value,
@@ -25,6 +27,8 @@ export function SegmentedControl<T extends string>({
   ariaLabel,
   iconOnly = false,
   size = 'md',
+  variant = 'pill',
+  className,
 }: {
   options: readonly SegmentedOption<T>[]
   value: T
@@ -32,15 +36,20 @@ export function SegmentedControl<T extends string>({
   ariaLabel: string
   iconOnly?: boolean
   size?: 'sm' | 'md'
+  variant?: SegmentedVariant
+  className?: string
 }) {
   const isSm = size === 'sm'
+  const isRect = variant === 'rect'
   return (
     <div
       role="group"
       aria-label={ariaLabel}
       className={cn(
-        'inline-flex shrink-0 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5',
+        'inline-flex shrink-0 items-center gap-0.5 border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5',
+        isRect ? 'rounded-[var(--radius-sm)]' : 'rounded-[var(--radius-pill)]',
         isSm ? 'h-7' : 'h-8',
+        className,
       )}
     >
       {options.map((option) => {
@@ -53,13 +62,20 @@ export function SegmentedControl<T extends string>({
             aria-label={option.tooltip}
             onClick={() => onChange(option.value)}
             className={cn(
-              'type-meta focus-ring inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-[var(--radius-pill)] cursor-pointer',
+              'type-meta focus-ring inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer',
               'transition-[color,background-color,border-color] duration-150',
-              isSm ? 'h-5' : 'h-6',
+              isRect ? 'rounded-[var(--radius-xs)]' : 'rounded-[var(--radius-pill)]',
+              isSm ? (isRect ? 'h-[22px]' : 'h-5') : 'h-6',
               iconOnly ? (isSm ? 'w-6' : 'w-7') : isSm ? 'px-2' : 'px-2.5',
               active
-                ? 'border border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                : 'border border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
+                ? cn(
+                    'border bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]',
+                    isRect ? 'border-[var(--border)]' : 'border-[var(--border-hover)]',
+                  )
+                : cn(
+                    'border border-transparent hover:text-[var(--text-primary)]',
+                    isRect ? 'text-[var(--text-secondary)]' : 'text-[var(--text-tertiary)]',
+                  ),
             )}
           >
             {option.label}
@@ -67,7 +83,11 @@ export function SegmentedControl<T extends string>({
               <span
                 className={cn(
                   'type-meta-mono tabular-nums',
-                  active ? 'text-[var(--text-tertiary)]' : 'text-[var(--text-quaternary)]',
+                  isRect
+                    ? 'text-[var(--text-tertiary)]'
+                    : active
+                      ? 'text-[var(--text-tertiary)]'
+                      : 'text-[var(--text-quaternary)]',
                 )}
               >
                 {option.count}
@@ -84,6 +104,38 @@ export function SegmentedControl<T extends string>({
         )
       })}
     </div>
+  )
+}
+
+/** 增删行数比例条（用于全文件审阅顶卡与文件头统计） */
+export function ChangeRatioBar({
+  additions,
+  deletions,
+  widthClass,
+}: {
+  additions: number
+  deletions: number
+  widthClass: string
+}) {
+  const total = additions + deletions
+  if (total <= 0) return null
+  const addPct = (additions / total) * 100
+  const delPct = (deletions / total) * 100
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        'flex h-1 shrink-0 overflow-hidden rounded-[var(--radius-pill)] bg-[var(--surface-raised)]',
+        widthClass,
+      )}
+    >
+      {additions > 0 && (
+        <span style={{ width: `${addPct}%` }} className="h-full bg-[var(--success)]" />
+      )}
+      {deletions > 0 && (
+        <span style={{ width: `${delPct}%` }} className="h-full bg-[var(--danger)]" />
+      )}
+    </span>
   )
 }
 

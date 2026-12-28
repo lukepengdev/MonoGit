@@ -1,6 +1,11 @@
+use std::collections::HashSet;
+use std::path::Path;
+
 use serde::Serialize;
 
 use crate::git::branch::validate_branch_name;
+use crate::git::{GitService, GIT_IO_TIMEOUT, GIT_PROBE_TIMEOUT};
+use crate::i18n::{pick, AppLocale};
 
 pub const MAX_REFLOG_LIMIT: u32 = 200;
 
@@ -157,9 +162,160 @@ pub fn parse_name_rev_orphans(hashes: &[String], output: &str) -> std::collectio
     orphaned
 }
 
+impl GitService {
+    /// 分页查询 Reflog 指针移动历史并探测孤立提交（`isOrphaned`）。
+    pub async fn list_reflog(
+        &self,
+        repo_path: &Path,
+        target_ref: Option<&str>,
+        skip: u32,
+        limit: u32,
+    ) -> Result<ReflogPage, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let target = target_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("HEAD");
+        if !validate_reflog_target(target) {
+            return Err(pick(locale, "非法的 Reflog 目标引用", "Invalid reflog target").to_string());
+        }
+
+        let log_ref = if target == "HEAD" {
+            target.to_string()
+        } else {
+            let full_ref = format!("refs/heads/{target}");
+            if self
+                .run_git_raw_no_locks(
+                    Some(repo_path),
+                    &["show-ref", "--verify", "--quiet", &full_ref],
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await
+                .is_err()
+            {
+                return Err(match locale {
+                    AppLocale::ZhCn => format!("未找到本地分支 “{target}”"),
+                    AppLocale::En => format!("Local branch '{target}' not found"),
+                });
+            }
+            full_ref
+        };
+
+        let head_hash = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let clamped_limit = limit.clamp(1, MAX_REFLOG_LIMIT);
+        let fetch_limit = clamped_limit + 1;
+        let skip_arg = format!("--skip={skip}");
+        let max_arg = format!("--max-count={fetch_limit}");
+
+        let output = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &[
+                    "log",
+                    "-g",
+                    "--date=unix",
+                    &skip_arg,
+                    &max_arg,
+                    "--format=%gd%x1f%H%x1f%h%x1f%gs%x1f%s%x1f%an%x1f%ae%x1f%at%x1e",
+                    &log_ref,
+                    "--",
+                ],
+                GIT_IO_TIMEOUT,
+            )
+            .await;
+
+        let raw = match output {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(err) => {
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("does not have any commits yet")
+                    || lower.contains("bad default revision")
+                    || lower.contains("does not have a reflog")
+                    || lower.contains("no reflog")
+                    || lower.contains("unknown revision")
+                {
+                    return Ok(ReflogPage {
+                        target_ref: target.to_string(),
+                        entries: Vec::new(),
+                        has_more: false,
+                        next_skip: skip,
+                    });
+                }
+                return Err(err);
+            }
+        };
+
+        let mut entries = parse_reflog_output(&raw, target, skip, head_hash.as_deref());
+        let has_more = entries.len() > clamped_limit as usize;
+        if has_more {
+            entries.truncate(clamped_limit as usize);
+        }
+        let next_skip = skip.saturating_add(entries.len() as u32);
+
+        if !entries.is_empty() {
+            let mut seen = HashSet::new();
+            let mut unique_hashes = Vec::with_capacity(entries.len());
+            for entry in &entries {
+                if seen.insert(entry.hash.clone()) {
+                    unique_hashes.push(entry.hash.clone());
+                }
+            }
+            let stdin_payload = format!("{}\n", unique_hashes.join("\n"));
+            if let Ok(out) = self
+                .run_git_output_inner(
+                    Some(repo_path),
+                    true,
+                    &[
+                        "name-rev",
+                        "--name-only",
+                        "--refs=refs/heads/*",
+                        "--refs=refs/remotes/*",
+                        "--refs=refs/tags/*",
+                        "--annotate-stdin",
+                    ],
+                    Some(stdin_payload.as_bytes()),
+                    GIT_PROBE_TIMEOUT,
+                )
+                .await
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let orphaned = parse_name_rev_orphans(&unique_hashes, &stdout);
+                    for entry in &mut entries {
+                        entry.is_orphaned = orphaned.contains(&entry.hash);
+                    }
+                }
+            }
+        }
+
+        Ok(ReflogPage {
+            target_ref: target.to_string(),
+            entries,
+            has_more,
+            next_skip,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::process::Command as StdCommand;
+    use std::sync::Arc;
+
     use super::*;
+    use crate::git::tests::init_temp_repo;
+    use crate::i18n::LocaleState;
 
     #[test]
     fn validates_reflog_targets() {
@@ -253,5 +409,70 @@ mod tests {
         assert!(!orphaned.contains(&hashes[0]));
         assert!(orphaned.contains(&hashes[1]));
         assert!(orphaned.contains(&hashes[2]));
+    }
+
+    #[tokio::test]
+    async fn reflog_tracks_reset_amend_and_orphaned_commits() {
+        let dir = init_temp_repo();
+
+        std::fs::write(dir.path().join("a.txt"), "v1\n").unwrap();
+        assert!(StdCommand::new("git")
+            .args(["add", "-A"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["commit", "-m", "c1"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        std::fs::write(dir.path().join("a.txt"), "v2\n").unwrap();
+        assert!(StdCommand::new("git")
+            .args(["add", "-A"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["commit", "-m", "c2-will-be-orphaned"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let out = StdCommand::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let orphaned_hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+        assert!(StdCommand::new("git")
+            .args(["reset", "--hard", "HEAD~1"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let page = git
+            .list_reflog(dir.path(), Some("HEAD"), 0, 20)
+            .await
+            .unwrap();
+        assert_eq!(page.target_ref, "HEAD");
+        assert!(page.entries.len() >= 3);
+        assert_eq!(page.entries[0].action, "reset");
+        assert!(page.entries[0].is_current_head);
+        assert!(!page.entries[0].is_orphaned);
+
+        let lost = page
+            .entries
+            .iter()
+            .find(|e| e.hash == orphaned_hash)
+            .expect("orphaned commit should remain in reflog");
+        assert!(lost.is_orphaned);
+        assert!(!lost.is_current_head);
     }
 }

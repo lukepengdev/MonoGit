@@ -31,9 +31,9 @@ export interface TooltipPositionResult {
 }
 
 export const TOOLTIP_SIDE_OFFSET = 6
-export const TOOLTIP_VIEWPORT_MARGIN = 8
+const TOOLTIP_VIEWPORT_MARGIN = 8
 export const TOOLTIP_OPEN_DELAY_MS = 380
-export const TOOLTIP_SKIP_DELAY_WINDOW_MS = 350
+const TOOLTIP_SKIP_DELAY_WINDOW_MS = 350
 
 function clamp(value: number, min: number, max: number): number {
   if (max < min) return min

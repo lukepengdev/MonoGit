@@ -22,7 +22,7 @@ import {
   Square,
 } from 'lucide-react'
 import { Button, CapsuleBadge, Tooltip, useFloatingPopover } from '@/components/ui'
-import { useI18n } from '@/lib/i18n'
+import { useI18n, type MessageKey } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import type {
   ProjectKind,
@@ -47,6 +47,25 @@ interface PickerOption {
   label: string
   description?: string
   statusDot?: 'success' | 'warning' | 'neutral'
+}
+
+const DEVICE_KIND_LABEL_KEYS: Record<string, MessageKey> = {
+  physical: 'runner.popover.devicePhysical',
+  avd: 'runner.popover.deviceAvd',
+  hvd: 'runner.popover.deviceHvd',
+}
+
+const DEVICE_STATE_LABEL_KEYS: Record<string, MessageKey> = {
+  connected: 'runner.popover.deviceConnected',
+  booted: 'runner.popover.deviceBooted',
+  unauthorized: 'runner.popover.deviceUnauthorized',
+  shutdown: 'runner.popover.deviceShutdown',
+}
+
+const DEVICE_STATE_DOT: Record<string, PickerOption['statusDot']> = {
+  connected: 'success',
+  booted: 'success',
+  unauthorized: 'warning',
 }
 
 export interface RunConfigPopoverProps {
@@ -162,31 +181,14 @@ export function RunConfigPopover({
 
   const deviceOptions: PickerOption[] = useMemo(() => {
     return devices.map((d) => {
-      const kindLabel =
-        d.kind === 'physical'
-          ? t('runner.popover.devicePhysical')
-          : d.kind === 'avd'
-            ? t('runner.popover.deviceAvd')
-            : d.kind === 'hvd'
-              ? t('runner.popover.deviceHvd')
-              : t('runner.popover.deviceSimulator')
-      const stateLabel =
-        d.state === 'connected'
-          ? t('runner.popover.deviceConnected')
-          : d.state === 'booted'
-            ? t('runner.popover.deviceBooted')
-            : d.state === 'unauthorized'
-              ? t('runner.popover.deviceUnauthorized')
-              : d.state === 'shutdown'
-                ? t('runner.popover.deviceShutdown')
-                : t('runner.popover.deviceDisconnected')
+      const kindLabel = t(
+        DEVICE_KIND_LABEL_KEYS[d.kind] ?? 'runner.popover.deviceSimulator',
+      )
+      const stateLabel = t(
+        DEVICE_STATE_LABEL_KEYS[d.state] ?? 'runner.popover.deviceDisconnected',
+      )
       const osTag = d.osVersion ? ` · ${d.osVersion}` : ''
-      const dot: PickerOption['statusDot'] =
-        d.state === 'connected' || d.state === 'booted'
-          ? 'success'
-          : d.state === 'unauthorized'
-            ? 'warning'
-            : 'neutral'
+      const dot: PickerOption['statusDot'] = DEVICE_STATE_DOT[d.state] ?? 'neutral'
 
       return {
         value: d.id,

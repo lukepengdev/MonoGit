@@ -78,6 +78,55 @@ export interface OverviewInsightsViewProps {
   leadingToolbarSlot?: ReactNode
 }
 
+interface FilterCheckboxRowProps {
+  checked: boolean
+  onChange: (checked: boolean) => void
+  labelClassName?: string
+  contentClassName?: string
+  trailing?: ReactNode
+  children: ReactNode
+}
+
+function FilterCheckboxRow({
+  checked,
+  onChange,
+  labelClassName,
+  contentClassName,
+  trailing,
+  children,
+}: FilterCheckboxRowProps) {
+  return (
+    <label
+      className={cn(
+        'has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-[var(--focus-ring)] flex cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-sm)]',
+        labelClassName,
+      )}
+    >
+      <span className={cn('inline-flex min-w-0 items-center gap-2', contentClassName)}>
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(event) => onChange(event.target.checked)}
+          className="sr-only"
+        />
+        <span
+          aria-hidden="true"
+          className={cn(
+            'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-2xs)] border',
+            checked
+              ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]'
+              : 'border-[var(--border)] bg-[var(--surface)] text-transparent',
+          )}
+        >
+          <Check className="h-3 w-3" strokeWidth={2.25} />
+        </span>
+        {children}
+      </span>
+      {trailing}
+    </label>
+  )
+}
+
 /**
  * 总览台全局「统计」视图（方案 A）：
  * - 顶部工具栏：时间范围切换、作者邮箱识别合并浮层、SQLite 缓存状态提示与强制刷新
@@ -167,14 +216,19 @@ export function OverviewInsightsView({
     writeHeatmapPalette(next)
   }, [])
 
-  // 筛选条件或主快照切换时关闭并作废旧的当日展开请求
-  useEffect(() => {
+  const clearSelectedDay = useCallback(() => {
     dayCommitsReqSeq.current += 1
     setSelectedDate(null)
     setDayCommits([])
     setDayCommitsLoading(false)
     setDayCommitsError(null)
+  }, [])
+
+  // 筛选条件或主快照切换时关闭并作废旧的当日展开请求
+  useEffect(() => {
+    clearSelectedDay()
   }, [
+    clearSelectedDay,
     timeRange,
     authorFilter.mode,
     authorFilter.includeAllAuthors,
@@ -186,11 +240,7 @@ export function OverviewInsightsView({
   const handleSelectDay = useCallback(
     async (day: ActivityHeatmapDay) => {
       if (selectedDate === day.date) {
-        dayCommitsReqSeq.current += 1
-        setSelectedDate(null)
-        setDayCommits([])
-        setDayCommitsLoading(false)
-        setDayCommitsError(null)
+        clearSelectedDay()
         return
       }
 
@@ -217,16 +267,8 @@ export function OverviewInsightsView({
         }
       }
     },
-    [authorFilter, repoPaths, selectedDate],
+    [authorFilter, clearSelectedDay, repoPaths, selectedDate],
   )
-
-  const clearSelectedDay = useCallback(() => {
-    dayCommitsReqSeq.current += 1
-    setSelectedDate(null)
-    setDayCommits([])
-    setDayCommitsLoading(false)
-    setDayCommitsError(null)
-  }, [])
 
   const authorSummaryLabel = useMemo(() => {
     if (authorFilter.includeAllAuthors) {
@@ -905,37 +947,19 @@ export function OverviewInsightsView({
                   {t('overview.insights.authorPopoverHint')}
                 </p>
 
-                <label className="has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-[var(--focus-ring)] mt-3 flex cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-2.5 py-2">
-                  <span className="inline-flex min-w-0 items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={authorFilter.includeAllAuthors}
-                      onChange={(event) =>
-                        onAuthorFilterChange(
-                          setIncludeAllAuthorsPref(
-                            authorFilter,
-                            event.target.checked,
-                          ),
-                        )
-                      }
-                      className="sr-only"
-                    />
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-2xs)] border',
-                        authorFilter.includeAllAuthors
-                          ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]'
-                          : 'border-[var(--border)] bg-[var(--surface)] text-transparent',
-                      )}
-                    >
-                      <Check className="h-3 w-3" strokeWidth={2.25} />
-                    </span>
-                    <span className="type-compact-medium truncate text-[var(--text-primary)]">
-                      {t('overview.insights.authorIncludeAllLabel')}
-                    </span>
+                <FilterCheckboxRow
+                  checked={authorFilter.includeAllAuthors}
+                  onChange={(checked) =>
+                    onAuthorFilterChange(
+                      setIncludeAllAuthorsPref(authorFilter, checked),
+                    )
+                  }
+                  labelClassName="mt-3 border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-2.5 py-2"
+                >
+                  <span className="type-compact-medium truncate text-[var(--text-primary)]">
+                    {t('overview.insights.authorIncludeAllLabel')}
                   </span>
-                </label>
+                </FilterCheckboxRow>
 
                 <div className="my-2.5 border-t border-[var(--border-subtle)]" />
 
@@ -960,48 +984,36 @@ export function OverviewInsightsView({
                       )
                       return (
                         <li key={entry.email}>
-                          <label className="has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-[var(--focus-ring)] flex cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]">
-                            <span className="inline-flex min-w-0 flex-1 items-center gap-2">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() =>
-                                  onAuthorFilterChange(
-                                    toggleAuthorEmailPref(
-                                      detectedEmails,
-                                      authorFilter,
-                                      entry.email,
-                                    ),
-                                  )
-                                }
-                                className="sr-only"
-                              />
-                              <span
-                                aria-hidden="true"
-                                className={cn(
-                                  'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[var(--radius-2xs)] border',
-                                  checked
-                                    ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]'
-                                    : 'border-[var(--border)] bg-[var(--surface)] text-transparent',
-                                )}
-                              >
-                                <Check className="h-3 w-3" strokeWidth={2.25} />
+                          <FilterCheckboxRow
+                            checked={checked}
+                            onChange={() =>
+                              onAuthorFilterChange(
+                                toggleAuthorEmailPref(
+                                  detectedEmails,
+                                  authorFilter,
+                                  entry.email,
+                                ),
+                              )
+                            }
+                            labelClassName="px-2 py-1.5 transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]"
+                            contentClassName="flex-1"
+                            trailing={
+                              <span className="type-meta-mono shrink-0 text-[var(--text-tertiary)]">
+                                {t('overview.insights.authorCommitsCount', {
+                                  count: formatInsightsNumber(entry.commits),
+                                })}
                               </span>
-                              <span className="type-meta-mono truncate text-[var(--text-primary)]">
-                                {entry.email}
-                              </span>
-                              {entry.isConfigured && (
-                                <CapsuleBadge variant="subtle" className="shrink-0">
-                                  {t('overview.insights.authorConfiguredBadge')}
-                                </CapsuleBadge>
-                              )}
+                            }
+                          >
+                            <span className="type-meta-mono truncate text-[var(--text-primary)]">
+                              {entry.email}
                             </span>
-                            <span className="type-meta-mono shrink-0 text-[var(--text-tertiary)]">
-                              {t('overview.insights.authorCommitsCount', {
-                                count: formatInsightsNumber(entry.commits),
-                              })}
-                            </span>
-                          </label>
+                            {entry.isConfigured && (
+                              <CapsuleBadge variant="subtle" className="shrink-0">
+                                {t('overview.insights.authorConfiguredBadge')}
+                              </CapsuleBadge>
+                            )}
+                          </FilterCheckboxRow>
                         </li>
                       )
                     })}

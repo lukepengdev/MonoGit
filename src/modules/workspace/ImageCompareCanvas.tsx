@@ -13,7 +13,7 @@ import { EmptyState, Tooltip, hasOpenDialog } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
 import { useShortcuts } from '@/lib/shortcuts'
 import type { FileBlobSource } from '@/lib/tauri'
-import { cn } from '@/lib/utils'
+import { cn, isEditableTarget } from '@/lib/utils'
 import {
   computeFitScale,
   formatDimensions,
@@ -61,12 +61,6 @@ const SOURCE_LABELS: Record<FileBlobSource, string> = {
   stash: 'STASH',
   'stash-parent': 'PARENT',
   'stash-untracked': 'UNTRACKED',
-}
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  if (target.isContentEditable) return true
-  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.closest('[role="menu"]') !== null
 }
 
 export interface ImageCompareCanvasProps {

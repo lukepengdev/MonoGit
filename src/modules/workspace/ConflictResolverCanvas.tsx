@@ -25,6 +25,7 @@ import {
   Tooltip,
   useFloatingPopover,
 } from '@/components/ui'
+import { handleMenuRovingKeyDown } from '@/components/ui/use-menu-keyboard-nav'
 import {
   resolvePreferredEditor,
   resolvePreferredTerminal,
@@ -76,7 +77,7 @@ export function markConflictFileOpenedExternally(repoPath: string, filePath: str
   sessionTrackedConflictFiles.add(conflictSessionKey(repoPath, filePath))
 }
 
-export function clearTrackedConflictFile(repoPath: string, filePath: string): void {
+function clearTrackedConflictFile(repoPath: string, filePath: string): void {
   sessionTrackedConflictFiles.delete(conflictSessionKey(repoPath, filePath))
 }
 
@@ -207,6 +208,42 @@ function HighlightedCodeLine({
     )
   }
   return <span className="whitespace-pre">{text || ' '}</span>
+}
+
+function ConflictSideLines({
+  lines,
+  language,
+  emptyLabel,
+  emptyClassName,
+  lineClassName,
+  keyPrefix,
+}: {
+  lines: readonly string[]
+  language: string | null
+  emptyLabel: string
+  emptyClassName?: string
+  lineClassName?: string
+  keyPrefix?: string
+}) {
+  if (lines.length === 0) {
+    return (
+      <div className={cn('type-meta font-sans text-[var(--text-tertiary)]', emptyClassName)}>
+        {emptyLabel}
+      </div>
+    )
+  }
+  return (
+    <>
+      {lines.map((line, idx) => (
+        <div
+          key={keyPrefix ? `${keyPrefix}:${idx}` : idx}
+          className={lineClassName}
+        >
+          <HighlightedCodeLine text={line} language={language} />
+        </div>
+      ))}
+    </>
+  )
 }
 
 export interface ConflictResolverCanvasProps {
@@ -446,27 +483,7 @@ export function ConflictResolverCanvas({
   }, [allResolved, conflictData, decisions, filePath, mutating, onSaveResolved, repoPath, saving])
 
   const handleEditorMenuKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (!editorMenuRef.current) return
-    const items = Array.from(
-      editorMenuRef.current.querySelectorAll<HTMLButtonElement>(
-        '[role="menuitem"]:not([disabled])',
-      ),
-    )
-    if (items.length === 0) return
-    const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
-    if (event.key === 'ArrowDown') {
-      event.preventDefault()
-      items[(currentIdx + 1) % items.length]?.focus()
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault()
-      items[(currentIdx - 1 + items.length) % items.length]?.focus()
-    } else if (event.key === 'Home') {
-      event.preventDefault()
-      items[0]?.focus()
-    } else if (event.key === 'End') {
-      event.preventDefault()
-      items[items.length - 1]?.focus()
-    }
+    handleMenuRovingKeyDown(event, editorMenuRef.current)
   }, [])
 
   const renderEditorSplitButton = () => (
@@ -1036,34 +1053,22 @@ export function ConflictResolverCanvas({
                       <div className="type-badge mb-1.5 font-mono text-[var(--success)]">
                         {oursTitle}
                       </div>
-                      {segment.oursLines.length === 0 ? (
-                        <div className="type-meta font-sans text-[var(--text-tertiary)]">
-                          {t('workspace.conflict.emptySide')}
-                        </div>
-                      ) : (
-                        segment.oursLines.map((line, idx) => (
-                          <div key={idx}>
-                            <HighlightedCodeLine text={line} language={language} />
-                          </div>
-                        ))
-                      )}
+                      <ConflictSideLines
+                        lines={segment.oursLines}
+                        language={language}
+                        emptyLabel={t('workspace.conflict.emptySide')}
+                      />
                     </div>
 
                     <div className="min-w-0 overflow-x-auto bg-[var(--info-soft)] p-2.5">
                       <div className="type-badge mb-1.5 font-mono text-[var(--info)]">
                         {theirsTitle}
                       </div>
-                      {segment.theirsLines.length === 0 ? (
-                        <div className="type-meta font-sans text-[var(--text-tertiary)]">
-                          {t('workspace.conflict.emptySide')}
-                        </div>
-                      ) : (
-                        segment.theirsLines.map((line, idx) => (
-                          <div key={idx}>
-                            <HighlightedCodeLine text={line} language={language} />
-                          </div>
-                        ))
-                      )}
+                      <ConflictSideLines
+                        lines={segment.theirsLines}
+                        language={language}
+                        emptyLabel={t('workspace.conflict.emptySide')}
+                      />
                     </div>
                   </div>
 
@@ -1078,17 +1083,12 @@ export function ConflictResolverCanvas({
                       <div className="type-badge mb-1 font-mono text-[var(--text-tertiary)]">
                         {baseTitle}
                       </div>
-                      {segment.baseLines.length === 0 ? (
-                        <div className="type-meta font-sans text-[var(--text-tertiary)]">
-                          {t('workspace.conflict.emptySide')}
-                        </div>
-                      ) : (
-                        segment.baseLines.map((line, idx) => (
-                          <div key={idx} className="text-[var(--text-secondary)]">
-                            <HighlightedCodeLine text={line} language={language} />
-                          </div>
-                        ))
-                      )}
+                      <ConflictSideLines
+                        lines={segment.baseLines}
+                        language={language}
+                        emptyLabel={t('workspace.conflict.emptySide')}
+                        lineClassName="text-[var(--text-secondary)]"
+                      />
                     </div>
                   )}
                 </div>
@@ -1104,17 +1104,14 @@ export function ConflictResolverCanvas({
                     {'<<<<<<< '}
                     {oursTitle}
                   </div>
-                  {segment.oursLines.length === 0 ? (
-                    <div className="type-meta px-2 font-sans text-[var(--text-tertiary)]">
-                      {t('workspace.conflict.emptySide')}
-                    </div>
-                  ) : (
-                    segment.oursLines.map((line, idx) => (
-                      <div key={`o:${idx}`} className="bg-[var(--diff-add-line)] px-2">
-                        <HighlightedCodeLine text={line} language={language} />
-                      </div>
-                    ))
-                  )}
+                  <ConflictSideLines
+                    lines={segment.oursLines}
+                    language={language}
+                    emptyLabel={t('workspace.conflict.emptySide')}
+                    emptyClassName="px-2"
+                    lineClassName="bg-[var(--diff-add-line)] px-2"
+                    keyPrefix="o"
+                  />
 
                   {segment.baseLines && baseTitle && (
                     <>
@@ -1122,14 +1119,14 @@ export function ConflictResolverCanvas({
                         {'||||||| '}
                         {baseTitle}
                       </div>
-                      {segment.baseLines.map((line, idx) => (
-                        <div
-                          key={`b:${idx}`}
-                          className="bg-[var(--surface-raised)] px-2 text-[var(--text-secondary)]"
-                        >
-                          <HighlightedCodeLine text={line} language={language} />
-                        </div>
-                      ))}
+                      <ConflictSideLines
+                        lines={segment.baseLines}
+                        language={language}
+                        emptyLabel={t('workspace.conflict.emptySide')}
+                        emptyClassName="px-2"
+                        lineClassName="bg-[var(--surface-raised)] px-2 text-[var(--text-secondary)]"
+                        keyPrefix="b"
+                      />
                     </>
                   )}
 
@@ -1137,17 +1134,14 @@ export function ConflictResolverCanvas({
                     =======
                   </div>
 
-                  {segment.theirsLines.length === 0 ? (
-                    <div className="type-meta px-2 font-sans text-[var(--text-tertiary)]">
-                      {t('workspace.conflict.emptySide')}
-                    </div>
-                  ) : (
-                    segment.theirsLines.map((line, idx) => (
-                      <div key={`t:${idx}`} className="bg-[var(--info-soft)] px-2">
-                        <HighlightedCodeLine text={line} language={language} />
-                      </div>
-                    ))
-                  )}
+                  <ConflictSideLines
+                    lines={segment.theirsLines}
+                    language={language}
+                    emptyLabel={t('workspace.conflict.emptySide')}
+                    emptyClassName="px-2"
+                    lineClassName="bg-[var(--info-soft)] px-2"
+                    keyPrefix="t"
+                  />
                   <div className="type-badge rounded-[var(--radius-2xs)] bg-[var(--info-soft)] px-2 py-0.5 font-mono text-[var(--info)]">
                     {'>>>>>>> '}
                     {theirsTitle}

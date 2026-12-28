@@ -19,7 +19,7 @@ import { useI18n } from '@/lib/i18n'
 import { useShortcuts } from '@/lib/shortcuts'
 import type { CompareSummary } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
-import { cn } from '@/lib/utils'
+import { cn, isEditableTarget } from '@/lib/utils'
 import {
   autoCollapseReason,
   buildReviewRows,
@@ -45,6 +45,7 @@ import {
   useSyncedCodeScroll,
 } from './diff-rows'
 import type { DiffViewMode } from './DiffViewerPane'
+import { formatFileByteSize } from './file-history-helpers'
 import {
   imageFormatLabel,
   isImagePath,
@@ -81,22 +82,6 @@ export interface CompareReviewPaneProps {
   onFocusSingleFile?: (fileIndex: number) => void
   onCopyPath: (path: string) => void
   onRevealPath: (path: string) => void
-}
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  if (target.isContentEditable) return true
-  return (
-    ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
-    target.closest('[role="menu"]') !== null
-  )
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  }
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`
 }
 
 /**
@@ -1023,7 +1008,7 @@ export function CompareReviewPane({
                               ? t('review.binary')
                               : row.notice === 'too-large'
                                 ? t('review.tooLarge', {
-                                    size: formatByteSize(row.byteSize ?? 0),
+                                    size: formatFileByteSize(row.byteSize ?? 0),
                                   })
                                 : row.notice === 'error'
                                   ? row.errorMessage || t('review.loadFailed')

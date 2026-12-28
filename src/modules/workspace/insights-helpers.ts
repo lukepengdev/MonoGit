@@ -14,8 +14,8 @@ export type HeatmapLevel = 0 | 1 | 2 | 3 | 4
 
 export const HEATMAP_PALETTE_STORAGE_KEY = 'monogit.insights.heatmapPalette'
 export const INSIGHTS_SCOPE_STORAGE_KEY = 'monogit.insights.scope'
-export const LARGE_FILE_LINE_THRESHOLD = 2000
-export const DEFAULT_HEATMAP_DAYS = 365
+const LARGE_FILE_LINE_THRESHOLD = 2000
+const DEFAULT_HEATMAP_DAYS = 365
 
 const CHART_PALETTE_VARS = [
   'var(--chart-1)',
@@ -225,7 +225,7 @@ export function buildOversizedFileRows(
   })
 }
 
-export function parseYmdUtc(ymd: string): Date | null {
+function parseYmdUtc(ymd: string): Date | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd.trim())
   if (!match) return null
   const year = Number(match[1])
@@ -242,7 +242,7 @@ export function parseYmdUtc(ymd: string): Date | null {
   return date
 }
 
-export function formatYmdUtc(date: Date): string {
+function formatYmdUtc(date: Date): string {
   const year = date.getUTCFullYear()
   const month = String(date.getUTCMonth() + 1).padStart(2, '0')
   const day = String(date.getUTCDate()).padStart(2, '0')
@@ -255,7 +255,7 @@ function addDaysUtc(date: Date, deltaDays: number): Date {
   return copy
 }
 
-export function formatMonthLabel(monthZeroIndexed: number, locale: Locale): string {
+function formatMonthLabel(monthZeroIndexed: number, locale: Locale): string {
   const safe = ((monthZeroIndexed % 12) + 12) % 12
   if (locale === 'zh-CN') {
     return `${safe + 1}月`

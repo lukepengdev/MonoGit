@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Check, Minus, Search, X } from 'lucide-react'
 import { Button, CapsuleBadge, Dialog, Eyebrow } from '@/components/ui'
@@ -71,6 +71,582 @@ function MonoCheckbox({ state }: { state: 'none' | 'partial' | 'all' }) {
         <Minus className="h-3 w-3" strokeWidth={2.25} />
       ) : null}
     </span>
+  )
+}
+
+function ForcePushGuardSection({
+  showForceOption,
+  forceWithLease,
+  onForceWithLeaseChange,
+  blockedByProtected,
+  protectedBranchListText,
+}: {
+  showForceOption: boolean
+  forceWithLease: boolean
+  onForceWithLeaseChange: (next: boolean) => void
+  blockedByProtected: boolean
+  protectedBranchListText: string
+}) {
+  const { t } = useI18n()
+
+  return (
+    <>
+      {showForceOption && (
+        <label className="flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+          <input
+            type="checkbox"
+            checked={forceWithLease}
+            onChange={(event) => onForceWithLeaseChange(event.target.checked)}
+            className="focus-ring mt-0.5 h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--danger)]"
+          />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="type-compact-medium text-[var(--text-primary)]">
+              {t('sync.push.forceWithLeaseTitle')}
+            </div>
+            <p className="type-meta text-[var(--text-secondary)]">
+              {t('sync.push.forceWithLeaseDesc')}
+            </p>
+          </div>
+        </label>
+      )}
+
+      {blockedByProtected && (
+        <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5">
+          <Eyebrow className="text-[var(--danger)]">PROTECTED BRANCH</Eyebrow>
+          <p className="type-compact text-[var(--text-primary)]">
+            {t('sync.push.protectedBlockedDesc', {
+              branches: protectedBranchListText,
+            })}
+          </p>
+        </div>
+      )}
+    </>
+  )
+}
+
+interface MultiPushConfirmBodyProps {
+  remoteSelectorSection: ReactNode
+  sortedLocalBranches: readonly BranchInfo[]
+  filteredBranches: readonly BranchInfo[]
+  query: string
+  onQueryChange: (next: string) => void
+  searchInputRef: RefObject<HTMLInputElement>
+  listScrollRef: RefObject<HTMLDivElement>
+  selectAllState: 'none' | 'partial' | 'all'
+  selectedNames: ReadonlySet<string>
+  visibleSelectedCount: number
+  selectedBranchInfos: readonly BranchInfo[]
+  isDetached: boolean
+  hasMultipleRemotes: boolean
+  showRemoteSelector: boolean
+  selectedRemoteNames: readonly string[]
+  canPushTags: boolean
+  tagsCount: number
+  pushTags: boolean
+  onTogglePushTags: () => void
+  effectivePushTags: boolean
+  selectionSummary: ReturnType<typeof buildPushSelectionSummary>
+  showForceOption: boolean
+  forceWithLease: boolean
+  onForceWithLeaseChange: (next: boolean) => void
+  effectiveForceWithLease: boolean
+  blockedByProtected: boolean
+  protectedBranchListText: string
+  virtualizer: ReturnType<typeof useVirtualizer<HTMLDivElement, Element>>
+  onToggleBranch: (index: number, shiftKey: boolean) => void
+  onToggleSelectAll: () => void
+  onClearSelection: () => void
+}
+
+function MultiPushConfirmBody({
+  remoteSelectorSection,
+  sortedLocalBranches,
+  filteredBranches,
+  query,
+  onQueryChange,
+  searchInputRef,
+  listScrollRef,
+  selectAllState,
+  selectedNames,
+  visibleSelectedCount,
+  selectedBranchInfos,
+  isDetached,
+  hasMultipleRemotes,
+  showRemoteSelector,
+  selectedRemoteNames,
+  canPushTags,
+  tagsCount,
+  pushTags,
+  onTogglePushTags,
+  effectivePushTags,
+  selectionSummary,
+  showForceOption,
+  forceWithLease,
+  onForceWithLeaseChange,
+  effectiveForceWithLease,
+  blockedByProtected,
+  protectedBranchListText,
+  virtualizer,
+  onToggleBranch,
+  onToggleSelectAll,
+  onClearSelection,
+}: MultiPushConfirmBodyProps) {
+  const { t } = useI18n()
+
+  return (
+    <div className="space-y-3">
+      {remoteSelectorSection}
+      <div className="overflow-hidden rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)]">
+        {sortedLocalBranches.length > 1 && (
+          <div className="flex h-9 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface)] px-3">
+            <Search
+              aria-hidden="true"
+              className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+              strokeWidth={1.65}
+            />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={query}
+              onChange={(event) => onQueryChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && query.length > 0) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  onQueryChange('')
+                }
+              }}
+              placeholder={t('sync.push.searchPlaceholder')}
+              aria-label={t('sync.push.searchPlaceholder')}
+              className="type-compact min-w-0 flex-1 bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] outline-none"
+            />
+            {query.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  onQueryChange('')
+                  searchInputRef.current?.focus()
+                }}
+                aria-label={t('sync.push.clearSearch')}
+                className="focus-ring inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="flex h-9 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={
+              selectAllState === 'all'
+                ? true
+                : selectAllState === 'partial'
+                  ? 'mixed'
+                  : false
+            }
+            disabled={filteredBranches.length === 0}
+            onClick={onToggleSelectAll}
+            className="focus-ring inline-flex min-w-0 items-center gap-2.5 rounded-[var(--radius-xs)] py-0.5 text-left text-[var(--text-primary)] transition-opacity duration-150 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+          >
+            <MonoCheckbox state={selectAllState} />
+            <span className="type-compact-medium truncate">
+              {query.trim() ? t('sync.push.selectFiltered') : t('sync.push.selectAll')}
+            </span>
+          </button>
+
+          <div className="flex shrink-0 items-center gap-2">
+            {selectedNames.size > 0 && visibleSelectedCount === 0 && (
+              <button
+                type="button"
+                onClick={onClearSelection}
+                className="focus-ring type-meta rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                {t('sync.push.clearSelection')}
+              </button>
+            )}
+            <span className="type-meta-mono tabular-nums text-[var(--text-tertiary)]">
+              {t('sync.push.selectedCount', {
+                selected: selectedNames.size,
+                total: sortedLocalBranches.length,
+              })}
+            </span>
+          </div>
+        </div>
+
+        {filteredBranches.length === 0 ? (
+          <div className="flex h-[104px] items-center justify-center bg-[var(--surface)] px-4 text-center">
+            <span className="type-compact text-[var(--text-tertiary)]">
+              {t('branch.empty')}
+            </span>
+          </div>
+        ) : (
+          <div
+            ref={listScrollRef}
+            role="group"
+            aria-label={t('sync.confirm.pushBranchesTitle')}
+            style={{
+              height: Math.min(
+                filteredBranches.length * BRANCH_ROW_HEIGHT + 8,
+                BRANCH_LIST_MAX_HEIGHT,
+              ),
+            }}
+            className="overflow-y-auto overscroll-contain bg-[var(--surface)]"
+          >
+            <div
+              className="relative w-full"
+              style={{ height: `${virtualizer.getTotalSize()}px` }}
+            >
+              {virtualizer.getVirtualItems().map((vItem) => {
+                const branch = filteredBranches[vItem.index]
+                if (!branch) return null
+                const checked = selectedNames.has(branch.name)
+                const isCurrent = branch.isCurrent && !isDetached
+                const showUpstream = hasNonDefaultUpstreamDisplay(
+                  branch,
+                  hasMultipleRemotes,
+                )
+                const isUnpublished = !branch.upstream
+                const isDiverged = isBranchDiverged(branch)
+                const isProtected = isProtectedPushBranch(branch)
+
+                return (
+                  <div
+                    key={branch.name}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      height: `${vItem.size}px`,
+                      transform: `translateY(${vItem.start}px)`,
+                    }}
+                    className="flex items-center px-1.5"
+                  >
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={checked}
+                      onClick={(event) =>
+                        onToggleBranch(vItem.index, event.shiftKey)
+                      }
+                      className={cn(
+                        'focus-ring flex h-[34px] w-full items-center justify-between gap-2.5 rounded-[var(--radius-sm)] px-2 text-left cursor-pointer',
+                        'transition-[background-color,color] duration-150',
+                        checked
+                          ? 'bg-[var(--selected)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <MonoCheckbox state={checked ? 'all' : 'none'} />
+                        <span
+                          className={cn(
+                            'type-compact truncate font-mono',
+                            checked && 'font-medium text-[var(--text-primary)]',
+                          )}
+                        >
+                          {branch.name}
+                        </span>
+                        {isCurrent && (
+                          <CapsuleBadge variant="subtle" className="shrink-0">
+                            {t('branch.currentBadge')}
+                          </CapsuleBadge>
+                        )}
+                        {isProtected && showForceOption && (
+                          <CapsuleBadge variant="subtle" className="shrink-0">
+                            {t('sync.push.protectedBadge')}
+                          </CapsuleBadge>
+                        )}
+                      </span>
+
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        {showUpstream && branch.upstream && (
+                          <span className="type-meta-mono max-w-[140px] truncate text-[var(--text-tertiary)]">
+                            → {branch.upstream}
+                          </span>
+                        )}
+                        {isUnpublished && (
+                          <CapsuleBadge variant="dashed" className="shrink-0">
+                            {t('sync.push.unpublishedBadge')}
+                          </CapsuleBadge>
+                        )}
+                        {isDiverged ? (
+                          <CapsuleBadge variant="warning" mono className="shrink-0">
+                            {t('sync.push.divergedBadge', {
+                              ahead: branch.ahead,
+                              behind: branch.behind,
+                            })}
+                          </CapsuleBadge>
+                        ) : (
+                          <>
+                            {branch.ahead > 0 && (
+                              <span className="type-meta-mono tabular-nums text-[var(--info)]">
+                                ↑{branch.ahead}
+                              </span>
+                            )}
+                            {branch.behind > 0 && (
+                              <span className="type-meta-mono tabular-nums text-[var(--warning)]">
+                                ↓{branch.behind}
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </span>
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {canPushTags && (
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={pushTags}
+          onClick={onTogglePushTags}
+          className={cn(
+            'focus-ring flex h-9 w-full items-center gap-2.5 rounded-[var(--radius-control)] border px-3 text-left cursor-pointer',
+            'transition-[background-color,border-color,color] duration-150',
+            pushTags
+              ? 'border-[var(--border-hover)] bg-[var(--selected)] text-[var(--text-primary)]'
+              : 'border-[var(--border)] bg-[var(--surface-raised)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+          )}
+        >
+          <MonoCheckbox state={pushTags ? 'all' : 'none'} />
+          <span className="type-compact-medium truncate">
+            {showRemoteSelector && selectedRemoteNames.length > 1
+              ? t('sync.push.alsoPushTagsToSelected', { count: tagsCount })
+              : t('sync.push.alsoPushTags', { count: tagsCount })}
+          </span>
+        </button>
+      )}
+
+      {selectedBranchInfos.length === 0 ? (
+        effectivePushTags ? (
+          <div className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3.5 py-2.5">
+            <span className="type-compact-medium min-w-0 truncate text-[var(--text-primary)]">
+              {showRemoteSelector && selectedRemoteNames.length > 0
+                ? t('sync.push.tagsOnlyToRemotes', {
+                    count: tagsCount,
+                    remotes: selectedRemoteNames.join(' · '),
+                  })
+                : t('sync.push.tagsOnlySummary', { count: tagsCount })}
+            </span>
+          </div>
+        ) : (
+          <p className="type-compact px-1 text-[var(--text-tertiary)]">
+            {selectionSummary.primaryText}
+          </p>
+        )
+      ) : (
+        <div className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3.5 py-2.5">
+          <span
+            className={cn(
+              'min-w-0 truncate text-[var(--text-primary)]',
+              selectedBranchInfos.length === 1
+                ? 'type-meta-mono'
+                : 'type-compact-medium',
+            )}
+          >
+            {selectionSummary.primaryText}
+          </span>
+          {selectionSummary.secondaryText && (
+            <span className="type-meta shrink-0 text-[var(--text-tertiary)]">
+              {selectionSummary.secondaryText}
+            </span>
+          )}
+        </div>
+      )}
+
+      <ForcePushGuardSection
+        showForceOption={showForceOption}
+        forceWithLease={forceWithLease}
+        onForceWithLeaseChange={onForceWithLeaseChange}
+        blockedByProtected={blockedByProtected}
+        protectedBranchListText={protectedBranchListText}
+      />
+
+      {selectionSummary.warning && !effectiveForceWithLease && (
+        <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+          <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
+          <p className="type-compact text-[var(--text-primary)]">
+            {selectionSummary.warning}
+          </p>
+        </div>
+      )}
+    </div>
+  )
+}
+
+interface SingleSyncConfirmBodyProps {
+  remoteSelectorSection: ReactNode
+  content: SyncConfirmContent
+  displayAction: SyncAction | null
+  repoName: string
+  isPullMode: boolean
+  pullStrategy: PullStrategy
+  onPullStrategyChange: (next: PullStrategy) => void
+  pullStrategyOptions: readonly { id: PullStrategy; label: string; desc: string }[]
+  activePullStrategyMeta: { id: PullStrategy; label: string; desc: string }
+  pullAutostash: boolean
+  onPullAutostashChange: (next: boolean) => void
+  rememberPullStrategy: boolean
+  onRememberPullStrategyChange: (next: boolean) => void
+  showForceOption: boolean
+  forceWithLease: boolean
+  onForceWithLeaseChange: (next: boolean) => void
+  effectiveForceWithLease: boolean
+  blockedByProtected: boolean
+  protectedBranchListText: string
+}
+
+function SingleSyncConfirmBody({
+  remoteSelectorSection,
+  content,
+  displayAction,
+  repoName,
+  isPullMode,
+  pullStrategy,
+  onPullStrategyChange,
+  pullStrategyOptions,
+  activePullStrategyMeta,
+  pullAutostash,
+  onPullAutostashChange,
+  rememberPullStrategy,
+  onRememberPullStrategyChange,
+  showForceOption,
+  forceWithLease,
+  onForceWithLeaseChange,
+  effectiveForceWithLease,
+  blockedByProtected,
+  protectedBranchListText,
+}: SingleSyncConfirmBodyProps) {
+  const { t } = useI18n()
+
+  return (
+    <div className="space-y-3.5">
+      {remoteSelectorSection}
+      <dl className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
+        {content.rows.map((row) => (
+          <div
+            key={row.label}
+            className="flex items-start justify-between gap-4 px-3.5 py-2.5"
+          >
+            <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
+              {row.label}
+            </dt>
+            <dd
+              className={cn(
+                'min-w-0 break-words text-right text-[var(--text-primary)]',
+                row.mono ? 'type-meta-mono tabular-nums' : 'type-compact-medium',
+              )}
+            >
+              {row.value}
+            </dd>
+          </div>
+        ))}
+      </dl>
+
+      {isPullMode && (
+        <>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="type-compact-medium text-[var(--text-secondary)]">
+                {t('sync.pull.strategyLabel')}
+              </span>
+              <span className="type-meta-mono truncate text-[var(--text-tertiary)]">
+                {buildPullCommandPreview(pullStrategy, pullAutostash)}
+              </span>
+            </div>
+
+            <div
+              role="radiogroup"
+              aria-label={t('sync.pull.strategyLabel')}
+              className="grid grid-cols-3 gap-1 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-1"
+            >
+              {pullStrategyOptions.map((option) => {
+                const active = pullStrategy === option.id
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => onPullStrategyChange(option.id)}
+                    className={cn(
+                      'focus-ring type-meta h-7 cursor-pointer truncate rounded-[var(--radius-pill)] px-2 transition-[background-color,color,border-color] duration-150',
+                      active
+                        ? 'border border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
+                        : 'border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            <p className="type-meta text-[var(--text-secondary)]">
+              {activePullStrategyMeta.desc}
+            </p>
+          </div>
+
+          <div className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
+            <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5">
+              <span className="type-compact text-[var(--text-primary)]">
+                {t('sync.pull.autostashLabel')}
+              </span>
+              <input
+                type="checkbox"
+                checked={pullAutostash}
+                onChange={(event) => onPullAutostashChange(event.target.checked)}
+                className="focus-ring h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5">
+              <span className="type-compact text-[var(--text-primary)]">
+                {t('sync.pull.rememberStrategyLabel', {
+                  repo: repoName,
+                })}
+              </span>
+              <input
+                type="checkbox"
+                checked={rememberPullStrategy}
+                onChange={(event) =>
+                  onRememberPullStrategyChange(event.target.checked)
+                }
+                className="focus-ring h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
+              />
+            </label>
+          </div>
+        </>
+      )}
+
+      {displayAction === 'push' && (
+        <ForcePushGuardSection
+          showForceOption={showForceOption}
+          forceWithLease={forceWithLease}
+          onForceWithLeaseChange={onForceWithLeaseChange}
+          blockedByProtected={blockedByProtected}
+          protectedBranchListText={protectedBranchListText}
+        />
+      )}
+
+      {content.warning &&
+        !(isPullMode && pullAutostash) &&
+        !(displayAction === 'push' && effectiveForceWithLease) && (
+          <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
+            <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
+            <p className="type-compact text-[var(--text-primary)]">{content.warning}</p>
+          </div>
+        )}
+    </div>
   )
 }
 
@@ -570,7 +1146,7 @@ export function SyncConfirmDialog({
                   effectiveForceWithLease ? { forceWithLease: true } : undefined,
                 )
               } else {
-                onConfirm(action, undefined, undefined, targetRemotesArg)
+                onConfirm(action)
               }
             }}
           >
@@ -587,454 +1163,62 @@ export function SyncConfirmDialog({
           </p>
         </div>
       ) : isMultiPushMode ? (
-        <div className="space-y-3">
-          {remoteSelectorSection}
-          <div className="overflow-hidden rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface-raised)]">
-            {sortedLocalBranches.length > 1 && (
-              <div className="flex h-9 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--surface)] px-3">
-                <Search
-                  aria-hidden="true"
-                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
-                  strokeWidth={1.65}
-                />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Escape' && query.length > 0) {
-                      event.preventDefault()
-                      event.stopPropagation()
-                      setQuery('')
-                    }
-                  }}
-                  placeholder={t('sync.push.searchPlaceholder')}
-                  aria-label={t('sync.push.searchPlaceholder')}
-                  className="type-compact min-w-0 flex-1 bg-transparent text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] outline-none"
-                />
-                {query.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQuery('')
-                      searchInputRef.current?.focus()
-                    }}
-                    aria-label={t('sync.push.clearSearch')}
-                    className="focus-ring inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <X className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  </button>
-                )}
-              </div>
-            )}
-
-            <div className="flex h-9 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3">
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={
-                  selectAllState === 'all'
-                    ? true
-                    : selectAllState === 'partial'
-                      ? 'mixed'
-                      : false
-                }
-                disabled={filteredBranches.length === 0}
-                onClick={handleToggleSelectAll}
-                className="focus-ring inline-flex min-w-0 items-center gap-2.5 rounded-[var(--radius-xs)] py-0.5 text-left text-[var(--text-primary)] transition-opacity duration-150 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
-              >
-                <MonoCheckbox state={selectAllState} />
-                <span className="type-compact-medium truncate">
-                  {query.trim() ? t('sync.push.selectFiltered') : t('sync.push.selectAll')}
-                </span>
-              </button>
-
-              <div className="flex shrink-0 items-center gap-2">
-                {selectedNames.size > 0 && visibleSelectedCount === 0 && (
-                  <button
-                    type="button"
-                    onClick={handleClearSelection}
-                    className="focus-ring type-meta rounded-[var(--radius-xs)] px-1.5 py-0.5 text-[var(--text-secondary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    {t('sync.push.clearSelection')}
-                  </button>
-                )}
-                <span className="type-meta-mono tabular-nums text-[var(--text-tertiary)]">
-                  {t('sync.push.selectedCount', {
-                    selected: selectedNames.size,
-                    total: sortedLocalBranches.length,
-                  })}
-                </span>
-              </div>
-            </div>
-
-            {filteredBranches.length === 0 ? (
-              <div className="flex h-[104px] items-center justify-center bg-[var(--surface)] px-4 text-center">
-                <span className="type-compact text-[var(--text-tertiary)]">
-                  {t('branch.empty')}
-                </span>
-              </div>
-            ) : (
-              <div
-                ref={listScrollRef}
-                role="group"
-                aria-label={t('sync.confirm.pushBranchesTitle')}
-                style={{
-                  height: Math.min(
-                    filteredBranches.length * BRANCH_ROW_HEIGHT + 8,
-                    BRANCH_LIST_MAX_HEIGHT,
-                  ),
-                }}
-                className="overflow-y-auto overscroll-contain bg-[var(--surface)]"
-              >
-                <div
-                  className="relative w-full"
-                  style={{ height: `${virtualizer.getTotalSize()}px` }}
-                >
-                  {virtualizer.getVirtualItems().map((vItem) => {
-                    const branch = filteredBranches[vItem.index]
-                    if (!branch) return null
-                    const checked = selectedNames.has(branch.name)
-                    const isCurrent = branch.isCurrent && !displayContext?.isDetached
-                    const showUpstream = hasNonDefaultUpstreamDisplay(
-                      branch,
-                      hasMultipleRemotes,
-                    )
-                    const isUnpublished = !branch.upstream
-                    const isDiverged = isBranchDiverged(branch)
-                    const isProtected = isProtectedPushBranch(branch)
-
-                    return (
-                      <div
-                        key={branch.name}
-                        style={{
-                          position: 'absolute',
-                          top: 0,
-                          left: 0,
-                          width: '100%',
-                          height: `${vItem.size}px`,
-                          transform: `translateY(${vItem.start}px)`,
-                        }}
-                        className="flex items-center px-1.5"
-                      >
-                        <button
-                          type="button"
-                          role="checkbox"
-                          aria-checked={checked}
-                          onClick={(event) =>
-                            handleToggleBranch(vItem.index, event.shiftKey)
-                          }
-                          className={cn(
-                            'focus-ring flex h-[34px] w-full items-center justify-between gap-2.5 rounded-[var(--radius-sm)] px-2 text-left cursor-pointer',
-                            'transition-[background-color,color] duration-150',
-                            checked
-                              ? 'bg-[var(--selected)] text-[var(--text-primary)]'
-                              : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
-                          )}
-                        >
-                          <span className="flex min-w-0 items-center gap-2.5">
-                            <MonoCheckbox state={checked ? 'all' : 'none'} />
-                            <span
-                              className={cn(
-                                'type-compact truncate font-mono',
-                                checked && 'font-medium text-[var(--text-primary)]',
-                              )}
-                            >
-                              {branch.name}
-                            </span>
-                            {isCurrent && (
-                              <CapsuleBadge variant="subtle" className="shrink-0">
-                                {t('branch.currentBadge')}
-                              </CapsuleBadge>
-                            )}
-                            {isProtected && showForceOption && (
-                              <CapsuleBadge variant="subtle" className="shrink-0">
-                                {t('sync.push.protectedBadge')}
-                              </CapsuleBadge>
-                            )}
-                          </span>
-
-                          <span className="flex shrink-0 items-center gap-1.5">
-                            {showUpstream && branch.upstream && (
-                              <span className="type-meta-mono max-w-[140px] truncate text-[var(--text-tertiary)]">
-                                → {branch.upstream}
-                              </span>
-                            )}
-                            {isUnpublished && (
-                              <CapsuleBadge variant="dashed" className="shrink-0">
-                                {t('sync.push.unpublishedBadge')}
-                              </CapsuleBadge>
-                            )}
-                            {isDiverged ? (
-                              <CapsuleBadge variant="warning" mono className="shrink-0">
-                                {t('sync.push.divergedBadge', {
-                                  ahead: branch.ahead,
-                                  behind: branch.behind,
-                                })}
-                              </CapsuleBadge>
-                            ) : (
-                              <>
-                                {branch.ahead > 0 && (
-                                  <span className="type-meta-mono tabular-nums text-[var(--info)]">
-                                    ↑{branch.ahead}
-                                  </span>
-                                )}
-                                {branch.behind > 0 && (
-                                  <span className="type-meta-mono tabular-nums text-[var(--warning)]">
-                                    ↓{branch.behind}
-                                  </span>
-                                )}
-                              </>
-                            )}
-                          </span>
-                        </button>
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {canPushTags && (
-            <button
-              type="button"
-              role="checkbox"
-              aria-checked={pushTags}
-              onClick={() => setPushTags((prev) => !prev)}
-              className={cn(
-                'focus-ring flex h-9 w-full items-center gap-2.5 rounded-[var(--radius-control)] border px-3 text-left cursor-pointer',
-                'transition-[background-color,border-color,color] duration-150',
-                pushTags
-                  ? 'border-[var(--border-hover)] bg-[var(--selected)] text-[var(--text-primary)]'
-                  : 'border-[var(--border)] bg-[var(--surface-raised)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
-              )}
-            >
-              <MonoCheckbox state={pushTags ? 'all' : 'none'} />
-              <span className="type-compact-medium truncate">
-                {showRemoteSelector && selectedRemoteNames.length > 1
-                  ? t('sync.push.alsoPushTagsToSelected', { count: tags.length })
-                  : t('sync.push.alsoPushTags', { count: tags.length })}
-              </span>
-            </button>
-          )}
-
-          {selectedBranchInfos.length === 0 ? (
-            effectivePushTags ? (
-              <div className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3.5 py-2.5">
-                <span className="type-compact-medium min-w-0 truncate text-[var(--text-primary)]">
-                  {showRemoteSelector && selectedRemoteNames.length > 0
-                    ? t('sync.push.tagsOnlyToRemotes', {
-                        count: tags.length,
-                        remotes: selectedRemoteNames.join(' · '),
-                      })
-                    : t('sync.push.tagsOnlySummary', { count: tags.length })}
-                </span>
-              </div>
-            ) : (
-              <p className="type-compact px-1 text-[var(--text-tertiary)]">
-                {selectionSummary.primaryText}
-              </p>
-            )
-          ) : (
-            <div className="flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] px-3.5 py-2.5">
-              <span
-                className={cn(
-                  'min-w-0 truncate text-[var(--text-primary)]',
-                  selectedBranchInfos.length === 1
-                    ? 'type-meta-mono'
-                    : 'type-compact-medium',
-                )}
-              >
-                {selectionSummary.primaryText}
-              </span>
-              {selectionSummary.secondaryText && (
-                <span className="type-meta shrink-0 text-[var(--text-tertiary)]">
-                  {selectionSummary.secondaryText}
-                </span>
-              )}
-            </div>
-          )}
-
-          {showForceOption && (
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
-              <input
-                type="checkbox"
-                checked={forceWithLease}
-                onChange={(event) => setForceWithLease(event.target.checked)}
-                className="focus-ring mt-0.5 h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--danger)]"
-              />
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="type-compact-medium text-[var(--text-primary)]">
-                  {t('sync.push.forceWithLeaseTitle')}
-                </div>
-                <p className="type-meta text-[var(--text-secondary)]">
-                  {t('sync.push.forceWithLeaseDesc')}
-                </p>
-              </div>
-            </label>
-          )}
-
-          {blockedByProtected && (
-            <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5">
-              <Eyebrow className="text-[var(--danger)]">PROTECTED BRANCH</Eyebrow>
-              <p className="type-compact text-[var(--text-primary)]">
-                {t('sync.push.protectedBlockedDesc', {
-                  branches: protectedBranchListText,
-                })}
-              </p>
-            </div>
-          )}
-
-          {selectionSummary.warning && !effectiveForceWithLease && (
-            <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
-              <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
-              <p className="type-compact text-[var(--text-primary)]">
-                {selectionSummary.warning}
-              </p>
-            </div>
-          )}
-        </div>
+        <MultiPushConfirmBody
+          remoteSelectorSection={remoteSelectorSection}
+          sortedLocalBranches={sortedLocalBranches}
+          filteredBranches={filteredBranches}
+          query={query}
+          onQueryChange={setQuery}
+          searchInputRef={searchInputRef}
+          listScrollRef={listScrollRef}
+          selectAllState={selectAllState}
+          selectedNames={selectedNames}
+          visibleSelectedCount={visibleSelectedCount}
+          selectedBranchInfos={selectedBranchInfos}
+          isDetached={Boolean(displayContext?.isDetached)}
+          hasMultipleRemotes={hasMultipleRemotes}
+          showRemoteSelector={showRemoteSelector}
+          selectedRemoteNames={selectedRemoteNames}
+          canPushTags={canPushTags}
+          tagsCount={tags.length}
+          pushTags={pushTags}
+          onTogglePushTags={() => setPushTags((prev) => !prev)}
+          effectivePushTags={effectivePushTags}
+          selectionSummary={selectionSummary}
+          showForceOption={showForceOption}
+          forceWithLease={forceWithLease}
+          onForceWithLeaseChange={setForceWithLease}
+          effectiveForceWithLease={effectiveForceWithLease}
+          blockedByProtected={blockedByProtected}
+          protectedBranchListText={protectedBranchListText}
+          virtualizer={virtualizer}
+          onToggleBranch={handleToggleBranch}
+          onToggleSelectAll={handleToggleSelectAll}
+          onClearSelection={handleClearSelection}
+        />
       ) : (
         content && (
-          <div className="space-y-3.5">
-            {remoteSelectorSection}
-            <dl className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
-              {content.rows.map((row) => (
-                <div
-                  key={row.label}
-                  className="flex items-start justify-between gap-4 px-3.5 py-2.5"
-                >
-                  <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
-                    {row.label}
-                  </dt>
-                  <dd
-                    className={cn(
-                      'min-w-0 break-words text-right text-[var(--text-primary)]',
-                      row.mono ? 'type-meta-mono tabular-nums' : 'type-compact-medium',
-                    )}
-                  >
-                    {row.value}
-                  </dd>
-                </div>
-              ))}
-            </dl>
-
-            {isPullMode && (
-              <>
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="type-compact-medium text-[var(--text-secondary)]">
-                      {t('sync.pull.strategyLabel')}
-                    </span>
-                    <span className="type-meta-mono truncate text-[var(--text-tertiary)]">
-                      {buildPullCommandPreview(pullStrategy, pullAutostash)}
-                    </span>
-                  </div>
-
-                  <div
-                    role="radiogroup"
-                    aria-label={t('sync.pull.strategyLabel')}
-                    className="grid grid-cols-3 gap-1 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-1"
-                  >
-                    {pullStrategyOptions.map((option) => {
-                      const active = pullStrategy === option.id
-                      return (
-                        <button
-                          key={option.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={active}
-                          onClick={() => setPullStrategy(option.id)}
-                          className={cn(
-                            'focus-ring type-meta h-7 cursor-pointer truncate rounded-[var(--radius-pill)] px-2 transition-[background-color,color,border-color] duration-150',
-                            active
-                              ? 'border border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                              : 'border border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                          )}
-                        >
-                          {option.label}
-                        </button>
-                      )
-                    })}
-                  </div>
-
-                  <p className="type-meta text-[var(--text-secondary)]">
-                    {activePullStrategyMeta.desc}
-                  </p>
-                </div>
-
-                <div className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
-                  <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5">
-                    <span className="type-compact text-[var(--text-primary)]">
-                      {t('sync.pull.autostashLabel')}
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={pullAutostash}
-                      onChange={(event) => setPullAutostash(event.target.checked)}
-                      className="focus-ring h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
-                    />
-                  </label>
-                  <label className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5">
-                    <span className="type-compact text-[var(--text-primary)]">
-                      {t('sync.pull.rememberStrategyLabel', {
-                        repo: displayContext?.repoName ?? '',
-                      })}
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={rememberPullStrategy}
-                      onChange={(event) =>
-                        setRememberPullStrategy(event.target.checked)
-                      }
-                      className="focus-ring h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
-                    />
-                  </label>
-                </div>
-              </>
-            )}
-
-            {displayAction === 'push' && showForceOption && (
-              <label className="flex cursor-pointer items-start gap-2.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
-                <input
-                  type="checkbox"
-                  checked={forceWithLease}
-                  onChange={(event) => setForceWithLease(event.target.checked)}
-                  className="focus-ring mt-0.5 h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--danger)]"
-                />
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="type-compact-medium text-[var(--text-primary)]">
-                    {t('sync.push.forceWithLeaseTitle')}
-                  </div>
-                  <p className="type-meta text-[var(--text-secondary)]">
-                    {t('sync.push.forceWithLeaseDesc')}
-                  </p>
-                </div>
-              </label>
-            )}
-
-            {displayAction === 'push' && blockedByProtected && (
-              <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3.5 py-2.5">
-                <Eyebrow className="text-[var(--danger)]">PROTECTED BRANCH</Eyebrow>
-                <p className="type-compact text-[var(--text-primary)]">
-                  {t('sync.push.protectedBlockedDesc', {
-                    branches: protectedBranchListText,
-                  })}
-                </p>
-              </div>
-            )}
-
-            {content.warning &&
-              !(isPullMode && pullAutostash) &&
-              !(displayAction === 'push' && effectiveForceWithLease) && (
-                <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-3.5 py-2.5">
-                  <Eyebrow className="text-[var(--warning)]">NOTE</Eyebrow>
-                  <p className="type-compact text-[var(--text-primary)]">{content.warning}</p>
-                </div>
-              )}
-          </div>
+          <SingleSyncConfirmBody
+            remoteSelectorSection={remoteSelectorSection}
+            content={content}
+            displayAction={displayAction}
+            repoName={displayContext?.repoName ?? ''}
+            isPullMode={isPullMode}
+            pullStrategy={pullStrategy}
+            onPullStrategyChange={setPullStrategy}
+            pullStrategyOptions={pullStrategyOptions}
+            activePullStrategyMeta={activePullStrategyMeta}
+            pullAutostash={pullAutostash}
+            onPullAutostashChange={setPullAutostash}
+            rememberPullStrategy={rememberPullStrategy}
+            onRememberPullStrategyChange={setRememberPullStrategy}
+            showForceOption={showForceOption}
+            forceWithLease={forceWithLease}
+            onForceWithLeaseChange={setForceWithLease}
+            effectiveForceWithLease={effectiveForceWithLease}
+            blockedByProtected={blockedByProtected}
+            protectedBranchListText={protectedBranchListText}
+          />
         )
       )}
     </Dialog>

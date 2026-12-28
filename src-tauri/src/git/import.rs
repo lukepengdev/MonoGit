@@ -190,7 +190,6 @@ pub fn classify_dropped_paths(
 pub struct RawSourceTreeBookmark {
     pub name: String,
     pub path: String,
-    pub repository_type: Option<i64>,
     pub source_group: Option<String>,
 }
 
@@ -227,14 +226,20 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
 }
 
 /// 解析仓库的 `(git_dir, common_dir)`；支持常规 `.git` 目录与 `.git` 文件（worktree / submodule）。
-pub fn resolve_git_dirs(repo_path: &Path) -> Option<(PathBuf, PathBuf)> {
-    let dot_git = repo_path.join(".git");
+/// `require_head = true` 时校验 `HEAD` 文件存在（用于仓库导入/发现门控）；
+/// `require_head = false` 时放宽门控并对 `.git` 目录做规范化，以保障监听与 `auto_fetch` 去重。
+pub(super) fn resolve_git_pointer_dirs(
+    root: &Path,
+    require_head: bool,
+) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = root.join(".git");
     let meta = fs::symlink_metadata(&dot_git).ok()?;
     if meta.file_type().is_dir() {
-        if dot_git.join("HEAD").is_file() {
-            return Some((dot_git.clone(), dot_git));
+        if require_head && !dot_git.join("HEAD").is_file() {
+            return None;
         }
-        return None;
+        let canonical = fs::canonicalize(&dot_git).unwrap_or(dot_git);
+        return Some((canonical.clone(), canonical));
     }
 
     if !meta.file_type().is_file() {
@@ -242,20 +247,22 @@ pub fn resolve_git_dirs(repo_path: &Path) -> Option<(PathBuf, PathBuf)> {
     }
 
     let content = read_bounded_utf8(&dot_git, MAX_GITDIR_FILE_BYTES)?;
-    let first_line = content.lines().next()?.trim();
-    let raw_gitdir = first_line.strip_prefix("gitdir:")?.trim();
-    if raw_gitdir.is_empty() {
-        return None;
-    }
+    let raw_gitdir = content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|path| !path.is_empty())?;
 
     let raw_path = PathBuf::from(raw_gitdir);
     let joined = if raw_path.is_absolute() {
         raw_path
     } else {
-        repo_path.join(raw_path)
+        root.join(raw_path)
     };
     let git_dir = fs::canonicalize(&joined).unwrap_or(joined);
-    if !git_dir.join("HEAD").is_file() {
+    if require_head && !git_dir.join("HEAD").is_file() {
         return None;
     }
 
@@ -273,6 +280,11 @@ pub fn resolve_git_dirs(repo_path: &Path) -> Option<(PathBuf, PathBuf)> {
         .unwrap_or_else(|| git_dir.clone());
 
     Some((git_dir, common_dir))
+}
+
+/// 解析仓库的 `(git_dir, common_dir)`；支持常规 `.git` 目录与 `.git` 文件（worktree / submodule）。
+pub fn resolve_git_dirs(repo_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    resolve_git_pointer_dirs(repo_path, true)
 }
 
 pub fn read_head_label_from_git_dir(git_dir: &Path) -> Option<String> {
@@ -713,7 +725,6 @@ fn walk_sourcetree_node(
         out.push(RawSourceTreeBookmark {
             name: display_name,
             path: repo_path,
-            repository_type,
             source_group,
         });
     }
@@ -1249,5 +1260,31 @@ mod tests {
         assert_eq!(classified.non_git_dirs[0].name, "plain-folder");
 
         assert_eq!(classified.ignored_files.len(), 2);
+    }
+
+    #[test]
+    fn resolve_git_pointer_dirs_enforces_head_gate_when_required() {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("wt");
+        let wt_git = repo.join(".git/worktrees/wt");
+        fs::create_dir_all(&wt_git).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+
+        // Missing HEAD: strict import gate rejects, relaxed watcher mode succeeds with canonical dir
+        assert_eq!(resolve_git_dirs(&repo), None);
+        assert_eq!(resolve_git_dirs(&wt), None);
+        let canon_repo_git = fs::canonicalize(repo.join(".git")).unwrap();
+        assert_eq!(
+            resolve_git_pointer_dirs(&repo, false),
+            Some((canon_repo_git.clone(), canon_repo_git.clone()))
+        );
+
+        // Once HEAD exists, linked worktree resolves own git_dir and shared common_dir
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat\n").unwrap();
+        let canon_wt_git = fs::canonicalize(&wt_git).unwrap();
+        assert_eq!(resolve_git_dirs(&wt), Some((canon_wt_git, canon_repo_git)));
     }
 }

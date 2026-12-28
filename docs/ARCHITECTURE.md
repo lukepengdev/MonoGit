@@ -17,8 +17,8 @@ flowchart LR
   end
 
   subgraph Backend["Backend (Tauri 2 + Rust)"]
-    Commands["commands/mod.rs\n159 个 IPC Commands"]
-    Git["git/{mod,auto_fetch,blame,blob,branch,commit_ops,compare,config,conflict,diff,import,init_ignore,log,patch,rebase,reflog,remote,stash,stats,status,tag,watcher,worktree}.rs\nGitService (tokio::process)"]
+    Commands["commands/mod.rs\n158 个 IPC Commands"]
+    Git["git/{mod,auto_fetch,blame,blob,branch,commit_ops,compare,config,conflict,diff,import,init_ignore,log,patch,rebase,reflog,remote,stash,status,tag,watcher,worktree}.rs & git/stats/\nGitService (tokio::process)"]
     Runner["runner/{mod,detect,devices,bootstrap,xcode,android,harmony,script}.rs\nWorktree 全端运行与设备/缓存管理"]
     ExtToolsBE["external_tools.rs\nIDE 与终端安全探测/参数数组拉起"]
     CliUpdater["cli.rs / updater.rs\n单实例 CLI 与双轨更新引擎"]
@@ -77,7 +77,7 @@ flowchart LR
 2. **后端分页、容量上限与有界缓存**：
    - 提交历史与全仓检索按页拉取（默认每页 `100` 条；`repo_log_search` `all` 模式后端抓取上限 `5,000` 条；`repo_reflog` 单页上限 `200` 条）；
    - 单文件读取与 Diff 严格执行流式内存与行数保护：`MAX_DIFF_BYTES = 1 MB`（4 处 Diff 读取均接入 `1 MB` 流式截断保护，只读/未跟踪 Diff 省略冗余 `raw_patch`） / `MAX_DIFF_LINES = 15,000`、`MAX_CONTEXT_FILE_BYTES = 1 MB` / `MAX_CONTEXT_RANGE_LINES = 200`、`MAX_SNAPSHOT_BYTES = 1 MB`、`MAX_BLAME_BYTES = 1 MB` / `MAX_BLAME_LINES = 20,000`、`MAX_COMPARE_COMMITS = 200`、`MAX_CONFLICT_FILE_BYTES = 2 MB`、`MAX_PATCH_BYTES = 4 MB`、`MAX_IMPORT_PATCH_BYTES = 10 MB`、`MAX_BLOB_BYTES = 32 MB`；工作区未跟踪文件行数统计上限 `256` 个文件或总计 `16 MB`；
-   - 代码统计与膨胀雷达（`git/stats.rs`）单文件统计上限 `MAX_STATS_FILE_BYTES = 5 MB`、`LARGEST_FILES_LIMIT = 30`、`BLOAT_RADAR_TOP_LIMIT = 15`、`STALE_CANDIDATES_LIMIT = 60`、`MAX_HEATMAP_DAYS = 3650`、`MAX_GROWTH_WEEKS = 104`，跨仓聚合并发上限 `OVERVIEW_CONCURRENCY_LIMIT = 4`，并经 `repo_stats_cache` SQLite 指纹缓存免除重复扫描；
+   - 代码统计与膨胀雷达（`git/stats/`）单文件统计上限 `MAX_STATS_FILE_BYTES = 5 MB`、`LARGEST_FILES_LIMIT = 30`、`BLOAT_RADAR_TOP_LIMIT = 15`、`STALE_CANDIDATES_LIMIT = 60`、`MAX_HEATMAP_DAYS = 3650`、`MAX_GROWTH_WEEKS = 104`，跨仓聚合并发上限 `OVERVIEW_CONCURRENCY_LIMIT = 4`，并经 `repo_stats_cache` SQLite 指纹缓存免除重复扫描；
    - 工作区变更 / 历史提交 / 储藏 / 区间对比四类全幅文档流审阅共享视口内按文件懒加载（并发上限 `3`），并对锁文件/生成产物、单文件超过 `300` 行及超过 `15` 个文件的提交自动折叠，仅在展开且进入视口时请求单文件 Diff；
    - 前端对 Diff 行构建使用 `WeakMap` 缓存、语法高亮使用 `2,000` 条有界 LRU 缓存（单行超 `600` 字符跳过）并对代码行启用 `memo`、`WorkspaceSnapshot` 采用有界 LRU（`MAX_CACHED_WORKSPACES = 16`、`MAX_CACHED_COMMITS_PER_WORKSPACE = 200`、`MAX_CACHED_DIFF_BYTES = 256 KB`）、单文件历史缓存上限 `16` 份 Diff / `6` 份快照、提交详情缓存上限 `200` 条、图片空闲缓存上限 `MAX_IDLE_FULL = 2` / `MAX_IDLE_THUMBS = 80`，窗口隐藏退居后台时自动清理非活跃仓库重型 Diff 与空闲缓存。
 3. **非阻塞异步调度与运行时约束**：限制 Tokio 多线程运行时为 `worker_threads(4)`、`max_blocking_threads(16)`（Release 配置启用 `lto = "thin"`、`codegen-units = 1`、`strip = true`）；所有仓库探测与 Git 命令均在 `async` 命令中异步执行，避免卡死主线程或 WebView 渲染帧。
@@ -106,7 +106,7 @@ flowchart LR
 
 ## 5. IPC 契约清单
 
-### 5.1 已注册 IPC Commands（共 159 个，参数为前端 invoke camelCase 键名）
+### 5.1 已注册 IPC Commands（共 158 个，参数为前端 invoke camelCase 键名）
 
 #### 应用、托盘、命令行、更新与键值配置（15 个）
 
@@ -187,7 +187,7 @@ flowchart LR
 | `repo_apply_patch_preview` | `path, patchPath` | `PatchPreviewResult` | 预检补丁受影响文件与增删行数、`format-patch` 邮件格式识别及干跑冲突检测 |
 | `repo_apply_patch` | `path, patchPath, threeWay?, reverse?` | `PatchApplyResult` | 应用本地 `.patch`/`.diff` 补丁文件（支持 `--3way` 与 `--reverse`） |
 
-#### 变基、分支、合并与冲突裁决（25 个）
+#### 变基、分支、合并与冲突裁决（24 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -212,7 +212,6 @@ flowchart LR
 | `repo_merge_preview` | `path, target` | `MergePreview` | 预检待合入提交数、是否支持快进及工作区脏状态 |
 | `repo_merge_candidates` | `path, sourceRef?, skip, limit` | `CommitLogPage` | 分页返回可合并候选提交列表 |
 | `repo_merge_abort` | `path` | `()` | 中止进行中的合并并回退至合并前状态 |
-| `repo_merge_branch` | `path, branch` | `SyncResult` | 快捷执行 `git merge --no-edit <branch>` 合并本地分支 |
 | `repo_resolve_conflict` | `path, filePath, resolution` | `()` | 按整文件策略（`ours` / `theirs` / `mark-resolved`）裁决冲突并暂存 |
 | `repo_read_conflict_blocks` | `path, filePath` | `ConflictFileData` | 安全校验路径并结构化解析两路/diff3 冲突块（含 2 MB 与二进制保护） |
 | `repo_write_resolved_file` | `path, filePath, content, stageAfter` | `()` | 拦截路径穿越、悬空符号链接与残留冲突标记，写回净文本并按需暂存 |
@@ -340,4 +339,4 @@ flowchart LR
 | **M0** | `tauri`、`tauri-plugin-{dialog,clipboard-manager,opener}`、`rusqlite`、`tokio`、`serde`、`serde_json`、`uuid` | `react`、`react-dom`、`framer-motion`、`lucide-react`、`clsx`、`tailwind-merge`、`tailwindcss` | 基础壳层、SQLite 持久化、托盘与仓库管理 |
 | **M1** | 启用 `tokio` `io-util`（标准输入管道，零新增 crate） | `@tanstack/react-virtual`、`highlight.js`（按需注册 18 种常用语言） | 变更文件列表、Unified/Split 虚拟化 Diff 与 Hunk 级操作 |
 | **M2** | `notify`（`tokio` 启用 `sync` 特性支持克隆即时取消） | 复用 `@tanstack/react-virtual` | 工作区自动刷新（M3 升级为原生 `notify` v9 分级作用域实时监听）、提交历史图与远程仓库克隆/配置闭环 |
-| **M3（当前）** | 新增 `tauri-plugin-{single-instance,updater,process}`、`plist` 与 `tokio` `macros`/`time` | 复用 `@tanstack/react-virtual` 与 `@tauri-apps/api/webview` | 多 Agent Worktree 协同、收口与全端一键运行（`lock/unlock`、合入主分支清理、设备枚举与构建缓存管理）、SourceTree/本地目录批量导入、失效仓库重定位、交互式变基（`Pick / Reword / Squash / Fixup / Drop`）、全局拖放文件夹归类与 `monogit .` 命令行工具、应用内双轨检查更新、后台静默自动获取、单仓/跨仓代码统计与膨胀雷达（`repo_stats_cache`）、Diff 流式截断与渲染缓存优化、块级冲突裁决画布、行级暂存/取消/丢弃、全仓历史检索与单文件历史/Blame、变更目录树/多选/草稿持久化与安全批量丢弃、Diff 查找/上下文展开/`-w`/软换行、区间对比审阅、Reflog 恢复中心、仓库/全局 Git 配置、补丁导入/导出、GPG/SSH 签名徽章、托管平台直达、统一命令面板（`⌘K`）、提交补救与变基闭环、外部编辑器/终端/原生 IDE 联动及 27 项快捷键自定义 |
+| **M3（当前）** | 新增 `tauri-plugin-{single-instance,updater}`、`plist` 与 `tokio` `macros`/`time` | 复用 `@tanstack/react-virtual` 与 `@tauri-apps/api/webview` | 多 Agent Worktree 协同、收口与全端一键运行（`lock/unlock`、合入主分支清理、设备枚举与构建缓存管理）、SourceTree/本地目录批量导入、失效仓库重定位、交互式变基（`Pick / Reword / Squash / Fixup / Drop`）、全局拖放文件夹归类与 `monogit .` 命令行工具、应用内双轨检查更新、后台静默自动获取、单仓/跨仓代码统计与膨胀雷达（`repo_stats_cache`）、Diff 流式截断与渲染缓存优化、块级冲突裁决画布、行级暂存/取消/丢弃、全仓历史检索与单文件历史/Blame、变更目录树/多选/草稿持久化与安全批量丢弃、Diff 查找/上下文展开/`-w`/软换行、区间对比审阅、Reflog 恢复中心、仓库/全局 Git 配置、补丁导入/导出、GPG/SSH 签名徽章、托管平台直达、统一命令面板（`⌘K`）、提交补救与变基闭环、外部编辑器/终端/原生 IDE 联动及 27 项快捷键自定义 |

@@ -81,7 +81,6 @@ export interface RepoTabStripProps {
   onOpenSettings: () => void
   updateBadge?: {
     version: string
-    phase: 'available' | 'downloading' | 'ready'
     onClick: () => void
   } | null
   onOpenRepoGitConfig?: (repo: RepoRecord) => void

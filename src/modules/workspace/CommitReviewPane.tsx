@@ -1,12 +1,10 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react'
-import { useVirtualizer } from '@tanstack/react-virtual'
 import {
   Check,
   ChevronDown,
@@ -14,27 +12,24 @@ import {
   Copy,
   FolderOpen,
 } from 'lucide-react'
-import { Button, CapsuleBadge, Tooltip, hasOpenDialog } from '@/components/ui'
+import { Button, CapsuleBadge, Tooltip } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
-import { useShortcuts } from '@/lib/shortcuts'
 import type { CommitFileChange, CommitSummary } from '@/lib/tauri'
-import { codeRowHeight, useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 import { formatCommitDate } from './commit-graph'
 import { CommitSignatureBadge } from './CommitSignatureBadge'
 import {
-  activeFileIndexAt,
   autoCollapseReason,
   buildReviewRows,
   computeDefaultExpandedPaths,
   formatCommitFileDisplay,
   isBinaryCommitFile,
   parseCommitBodyBlocks,
-  resolveReviewFileStep,
   type CollapseReason,
 } from './commit-review-helpers'
 import { resolveCommitContextSource } from './diff-context-expand'
 import { DiffFileMetaBadges } from './DiffDisplayOptions'
+import type { DiffSearchRow } from './diff-search'
 import { DiffFindBar } from './DiffFindBar'
 import {
   ContextExpandRow,
@@ -45,6 +40,7 @@ import {
   useSyncedCodeScroll,
 } from './diff-rows'
 import type { DiffViewMode } from './DiffViewerPane'
+import { formatFileByteSize } from './file-history-helpers'
 import {
   imageFormatLabel,
   isImagePath,
@@ -52,9 +48,10 @@ import {
   resolveCommitImageSources,
 } from './image-helpers'
 import { ImageCompareCanvas, useImageCompareMode } from './ImageCompareCanvas'
-import { SegmentedControl } from './ImagePreviewParts'
+import { ChangeRatioBar, SegmentedControl } from './ImagePreviewParts'
 import { ReviewOutline } from './ReviewOutline'
 import { detectLanguage } from './syntax'
+import { useAllFilesReviewOverlay } from './useAllFilesReviewOverlay'
 import { useCommitFileDiffs } from './useCommitFileDiffs'
 import { useDiffContextExpand, useDiffFindController } from './useDiffEnhancements'
 
@@ -86,53 +83,6 @@ export interface CommitReviewPaneProps {
   onCopyEmail?: (email: string) => void
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  if (target.isContentEditable) return true
-  return (
-    ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
-    target.closest('[role="menu"]') !== null
-  )
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  }
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`
-}
-
-function ChangeRatioBar({
-  additions,
-  deletions,
-  widthClass,
-}: {
-  additions: number
-  deletions: number
-  widthClass: string
-}) {
-  const total = additions + deletions
-  if (total <= 0) return null
-  const addPct = (additions / total) * 100
-  const delPct = (deletions / total) * 100
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        'flex h-1 shrink-0 overflow-hidden rounded-[var(--radius-pill)] bg-[var(--surface-raised)]',
-        widthClass,
-      )}
-    >
-      {additions > 0 && (
-        <span style={{ width: `${addPct}%` }} className="h-full bg-[var(--success)]" />
-      )}
-      {deletions > 0 && (
-        <span style={{ width: `${delPct}%` }} className="h-full bg-[var(--danger)]" />
-      )}
-    </span>
-  )
-}
-
 /**
  * 专职审阅「全部文件」连续文档流画布：
  * - 紧凑提交摘要卡 + `scrollMargin` 虚拟滚动文件 Diff 卡片，全宽自适应
@@ -159,33 +109,8 @@ export function CommitReviewPane({
   onCopyEmail,
 }: CommitReviewPaneProps) {
   const { locale, t } = useI18n()
-  const shortcuts = useShortcuts()
-  const { uiFontSize, codeFontSize } = useTheme()
-  const lineHeight = codeRowHeight(codeFontSize)
 
-  const paneRootRef = useRef<HTMLDivElement>(null)
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const headerRef = useRef<HTMLDivElement>(null)
-  const pinnedHeaderRef = useRef<HTMLDivElement>(null)
-  const { getInitialScrollLeft, handleCodeScroll, handleCodeWheel } = useSyncedCodeScroll(
-    scrollRef,
-    commit.hash,
-  )
-  const pendingJumpFileIndexRef = useRef<number | null>(null)
   const handledJumpSeqRef = useRef<number>(0)
-  const lockedActiveRef = useRef<{ fileIndex: number; scrollTop: number } | null>(null)
-  const focusHeaderRafRef = useRef<number | null>(null)
-  const suppressAnchorRef = useRef(false)
-  const anchorRef = useRef<{
-    commitHash: string
-    diffMode: DiffViewMode
-    fileIndex: number
-    fileStart: number
-  } | null>(null)
-  const syncOverlayRef = useRef<() => void>(() => {})
-
-  const [headerHeight, setHeaderHeight] = useState(0)
-  const [scrollbarWidth, setScrollbarWidth] = useState(0)
   const [copiedEmail, setCopiedEmail] = useState(false)
   const copiedEmailTimerRef = useRef<number | null>(null)
 
@@ -225,14 +150,6 @@ export function CommitReviewPane({
     hash: string
     paths: Set<string>
   }>(() => ({ hash: commit.hash, paths: new Set() }))
-
-  const [overlay, setOverlay] = useState<{
-    activeFileIndex: number
-    pinnedFileIndex: number | null
-  }>({
-    activeFileIndex: -1,
-    pinnedFileIndex: null,
-  })
 
   const defaultExpanded = useMemo(
     () => computeDefaultExpandedPaths(commitFiles),
@@ -282,14 +199,49 @@ export function CommitReviewPane({
     [commitFiles],
   )
 
-  const virtualizer = useVirtualizer({
-    count: rows.length,
-    scrollMargin: headerHeight,
-    getScrollElement: () => scrollRef.current,
-    getItemKey: (index) => rows[index]?.key ?? index,
-    estimateSize: (index) => {
+  const getCommitFileIdentity = useCallback(
+    (_file: CommitFileChange, index: number) => index,
+    [],
+  )
+
+  const {
+    lineHeight,
+    paneRootRef,
+    scrollRef,
+    headerRef,
+    pinnedHeaderRef,
+    headerHeight,
+    scrollbarWidth,
+    virtualizer,
+    virtualItems,
+    totalListSize,
+    activeFileIndex,
+    pinnedFileIndex,
+    handleScroll,
+    handleJumpToTop,
+    handleJumpToFile,
+    collapseScrollGuard,
+    suppressNextAnchor,
+    clearLockedActive,
+  } = useAllFilesReviewOverlay<CommitFileChange, (typeof rows)[number], number>({
+    sessionKey: commit.hash,
+    diffMode,
+    wordWrap,
+    isVisible,
+    files: commitFiles,
+    getFileIdentity: getCommitFileIdentity,
+    isFileExpanded: (file) => expanded.has(file.path),
+    onExpandFile: (file) => {
+      const next = new Set(expanded)
+      next.add(file.path)
+      setExpandedOverride({ hash: commit.hash, files: commitFiles, paths: next })
+    },
+    rows,
+    fileHeaderIndexes,
+    fileEndIndexes,
+    estimateRowSize: (index, rowLineHeight) => {
       const row = rows[index]
-      if (!row) return lineHeight
+      if (!row) return rowLineHeight
       switch (row.type) {
         case 'file-header':
           return FILE_HEADER_HEIGHT
@@ -307,20 +259,27 @@ export function CommitReviewPane({
           return END_ROW_HEIGHT
         case 'line':
         case 'split-line':
-          return lineHeight
+          return rowLineHeight
       }
     },
-    overscan: 16,
+    headerMeasureKey: commit,
+    fileHeaderHeight: FILE_HEADER_HEIGHT,
+    defaultSummaryHeaderHeight: 160,
   })
+
+  const { getInitialScrollLeft, handleCodeScroll, handleCodeWheel } = useSyncedCodeScroll(
+    scrollRef,
+    commit.hash,
+  )
 
   const allFind = useDiffFindController({
     diffMode,
-    unifiedRows: diffMode === 'unified' ? rows : [],
-    splitRows: diffMode === 'split' ? rows : [],
+    unifiedRows: diffMode === 'unified' ? (rows as readonly DiffSearchRow[]) : [],
+    splitRows: diffMode === 'split' ? (rows as readonly DiffSearchRow[]) : [],
     resetKey: expandResetKey,
     enabled: isVisible && rows.length > 0,
     scrollToRow: (rowIndex) => {
-      lockedActiveRef.current = null
+      clearLockedActive()
       virtualizer.scrollToIndex(rowIndex, { align: 'center' })
     },
   })
@@ -331,72 +290,6 @@ export function CommitReviewPane({
     handledFindSeqRef.current = findRequest.seq
     allFind.openFind()
   }, [allFind, findRequest])
-
-  const virtualItems = virtualizer.getVirtualItems()
-  const totalListSize = virtualizer.getTotalSize()
-
-  // 仅当行高或分栏模式或软换行变更时重算虚拟行缓存，容器缩放不触发 measure()
-  useLayoutEffect(() => {
-    virtualizer.measure()
-    virtualizer.getTotalSize()
-  }, [virtualizer, codeFontSize, diffMode, wordWrap, rows.length])
-
-  // 切换提交时在首帧前清空位置状态
-  useLayoutEffect(() => {
-    pendingJumpFileIndexRef.current = null
-    lockedActiveRef.current = null
-    suppressAnchorRef.current = false
-    anchorRef.current = null
-    if (focusHeaderRafRef.current !== null) {
-      window.cancelAnimationFrame(focusHeaderRafRef.current)
-      focusHeaderRafRef.current = null
-    }
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = 0
-    }
-    setOverlay({ activeFileIndex: -1, pinnedFileIndex: null })
-  }, [commit.hash])
-
-  useEffect(
-    () => () => {
-      if (focusHeaderRafRef.current !== null) {
-        window.cancelAnimationFrame(focusHeaderRafRef.current)
-        focusHeaderRafRef.current = null
-      }
-    },
-    [],
-  )
-
-  const measureHeaderAndScrollbar = useCallback(() => {
-    const headerEl = headerRef.current
-    const scroller = scrollRef.current
-    if (headerEl) {
-      const nextHeight = headerEl.offsetHeight
-      setHeaderHeight((prev) => (prev === nextHeight ? prev : nextHeight))
-    }
-    if (scroller) {
-      const nextScrollbar = Math.max(0, scroller.offsetWidth - scroller.clientWidth)
-      setScrollbarWidth((prev) => (prev === nextScrollbar ? prev : nextScrollbar))
-    }
-  }, [])
-
-  useLayoutEffect(() => {
-    measureHeaderAndScrollbar()
-  }, [measureHeaderAndScrollbar, commit, commitFiles.length, uiFontSize, diffMode, rows.length])
-
-  useEffect(() => {
-    const headerEl = headerRef.current
-    const scroller = scrollRef.current
-    if (!headerEl && !scroller) return
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(() => {
-      measureHeaderAndScrollbar()
-      syncOverlayRef.current()
-    })
-    if (headerEl) observer.observe(headerEl)
-    if (scroller) observer.observe(scroller)
-    return () => observer.disconnect()
-  }, [measureHeaderAndScrollbar])
 
   // 视口内可见且已展开的文本文件按需懒加载
   useEffect(() => {
@@ -433,265 +326,9 @@ export function CommitReviewPane({
     virtualItems,
   ])
 
-  const recordAnchor = useCallback(() => {
-    const scroller = scrollRef.current
-    if (!scroller || scroller.scrollTop <= 0 || fileHeaderIndexes.length === 0) {
-      anchorRef.current = null
-      return
-    }
-    virtualizer.getTotalSize()
-    const cache = virtualizer.measurementsCache
-    const stickyTop = scroller.scrollTop
-    let anchorFile = 0
-    for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
-      const start = cache[fileHeaderIndexes[i]]?.start ?? 0
-      if (start <= stickyTop) {
-        anchorFile = i
-      } else {
-        break
-      }
-    }
-    const rowIndex = fileHeaderIndexes[anchorFile]
-    const fileStart = rowIndex !== undefined ? (cache[rowIndex]?.start ?? 0) : 0
-    anchorRef.current = {
-      commitHash: commit.hash,
-      diffMode,
-      fileIndex: anchorFile,
-      fileStart,
-    }
-  }, [commit.hash, diffMode, fileHeaderIndexes, virtualizer])
-
-  const syncOverlayFromScroll = useCallback(() => {
-    const scroller = scrollRef.current
-    if (!scroller) return
-    virtualizer.getTotalSize()
-    const cache = virtualizer.measurementsCache
-    const scrollTop = scroller.scrollTop
-    const commitHeaderEnd = headerHeight || (cache[0]?.start ?? 160)
-
-    const stickyTop = scrollTop
-    let nextActiveFileIndex = -1
-    if (lockedActiveRef.current !== null) {
-      nextActiveFileIndex = lockedActiveRef.current.fileIndex
-    } else if (fileHeaderIndexes.length > 0) {
-      const atBottom =
-        scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8
-      if (atBottom) {
-        nextActiveFileIndex = fileHeaderIndexes.length - 1
-      } else {
-        const firstFileStart = cache[fileHeaderIndexes[0]]?.start ?? commitHeaderEnd
-        if (stickyTop + 24 >= firstFileStart) {
-          let candidateRowIdx = fileHeaderIndexes[0]
-          for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
-            const rowIdx = fileHeaderIndexes[i]
-            const start = cache[rowIdx]?.start ?? 0
-            if (start <= stickyTop + 16) {
-              candidateRowIdx = rowIdx
-            } else {
-              break
-            }
-          }
-          nextActiveFileIndex = activeFileIndexAt(fileHeaderIndexes, candidateRowIdx)
-        }
-      }
-    }
-
-    let nextPinnedFileIndex: number | null = null
-    let pinnedTransformY = 0
-    if (fileHeaderIndexes.length > 0) {
-      let candidateFile = -1
-      for (let i = 0; i < fileHeaderIndexes.length; i += 1) {
-        const start = cache[fileHeaderIndexes[i]]?.start ?? 0
-        if (start <= stickyTop) {
-          candidateFile = i
-        } else {
-          break
-        }
-      }
-      if (candidateFile >= 0) {
-        const file = commitFiles[candidateFile]
-        const start = cache[fileHeaderIndexes[candidateFile]]?.start ?? 0
-        const endIdx = fileEndIndexes[candidateFile] ?? fileHeaderIndexes[candidateFile]
-        const endBottom = cache[endIdx]?.end ?? start + FILE_HEADER_HEIGHT
-        if (file && expanded.has(file.path) && stickyTop < endBottom) {
-          nextPinnedFileIndex = candidateFile
-          const delta = endBottom - FILE_HEADER_HEIGHT - stickyTop
-          pinnedTransformY = delta < 0 ? Math.max(-FILE_HEADER_HEIGHT, delta) : 0
-        }
-      }
-    }
-
-    if (pinnedHeaderRef.current) {
-      pinnedHeaderRef.current.style.transform = `translateY(${pinnedTransformY}px)`
-    }
-
-    setOverlay((prev) =>
-      prev.activeFileIndex === nextActiveFileIndex &&
-      prev.pinnedFileIndex === nextPinnedFileIndex
-        ? prev
-        : {
-            activeFileIndex: nextActiveFileIndex,
-            pinnedFileIndex: nextPinnedFileIndex,
-          },
-    )
-  }, [
-    commitFiles,
-    expanded,
-    fileEndIndexes,
-    fileHeaderIndexes,
-    headerHeight,
-    virtualizer,
-  ])
-
-  syncOverlayRef.current = syncOverlayFromScroll
-
   useEffect(() => {
-    onActiveFileChange?.(overlay.activeFileIndex)
-  }, [onActiveFileChange, overlay.activeFileIndex])
-
-  // 处理大纲跳转待定目标、懒加载完成后的滚动锚点补偿，以及覆盖层状态同步
-  useLayoutEffect(() => {
-    const scroller = scrollRef.current
-    virtualizer.getTotalSize()
-    const cache = virtualizer.measurementsCache
-
-    const pendingIdx = pendingJumpFileIndexRef.current
-    if (pendingIdx !== null) {
-      const rowIndex = fileHeaderIndexes[pendingIdx]
-      const start = rowIndex !== undefined ? cache[rowIndex]?.start : undefined
-      if (start !== undefined) {
-        pendingJumpFileIndexRef.current = null
-        suppressAnchorRef.current = false
-        virtualizer.scrollToOffset(Math.max(0, start))
-        lockedActiveRef.current = {
-          fileIndex: pendingIdx,
-          scrollTop: scroller?.scrollTop ?? Math.max(0, start),
-        }
-        syncOverlayFromScroll()
-        recordAnchor()
-        return
-      }
-    }
-
-    const anchor = anchorRef.current
-    if (
-      !suppressAnchorRef.current &&
-      scroller &&
-      scroller.scrollTop > 0 &&
-      anchor &&
-      anchor.commitHash === commit.hash &&
-      anchor.diffMode === diffMode
-    ) {
-      const rowIndex = fileHeaderIndexes[anchor.fileIndex]
-      const nextStart = rowIndex !== undefined ? cache[rowIndex]?.start : undefined
-      if (nextStart !== undefined && Math.abs(nextStart - anchor.fileStart) >= 1) {
-        const delta = nextStart - anchor.fileStart
-        virtualizer.scrollToOffset(Math.max(0, scroller.scrollTop + delta))
-        if (lockedActiveRef.current) {
-          lockedActiveRef.current.scrollTop = scroller.scrollTop
-        }
-      }
-    }
-
-    suppressAnchorRef.current = false
-    syncOverlayFromScroll()
-    recordAnchor()
-  }, [
-    commit.hash,
-    diffMode,
-    fileHeaderIndexes,
-    headerHeight,
-    lineHeight,
-    overlay.pinnedFileIndex,
-    recordAnchor,
-    rows,
-    syncOverlayFromScroll,
-    virtualizer,
-  ])
-
-  const handleScroll = useCallback(() => {
-    const scroller = scrollRef.current
-    if (
-      lockedActiveRef.current &&
-      scroller &&
-      Math.abs(scroller.scrollTop - lockedActiveRef.current.scrollTop) > 2
-    ) {
-      lockedActiveRef.current = null
-    }
-    syncOverlayFromScroll()
-    recordAnchor()
-  }, [recordAnchor, syncOverlayFromScroll])
-
-  const focusFileHeaderToggle = useCallback((fileIndex: number) => {
-    if (focusHeaderRafRef.current !== null) {
-      window.cancelAnimationFrame(focusHeaderRafRef.current)
-    }
-    focusHeaderRafRef.current = window.requestAnimationFrame(() => {
-      focusHeaderRafRef.current = null
-      const target = paneRootRef.current?.querySelector<HTMLElement>(
-        `[data-review-file-toggle="${fileIndex}"]`,
-      )
-      target?.focus({ preventScroll: true })
-    })
-  }, [])
-
-  const blurFileHeaderToggleIfFocused = useCallback(() => {
-    const active = document.activeElement
-    if (
-      active instanceof HTMLElement &&
-      paneRootRef.current?.contains(active) &&
-      active.matches('[data-review-file-toggle]')
-    ) {
-      active.blur()
-    }
-  }, [])
-
-  const scrollToFileStart = useCallback(
-    (fileIndex: number) => {
-      const rowIndex = fileHeaderIndexes[fileIndex]
-      if (rowIndex === undefined) return
-      virtualizer.getTotalSize()
-      const start = virtualizer.measurementsCache[rowIndex]?.start
-      if (start !== undefined) {
-        virtualizer.scrollToOffset(Math.max(0, start))
-      } else {
-        virtualizer.scrollToIndex(rowIndex, { align: 'start' })
-      }
-      lockedActiveRef.current = {
-        fileIndex,
-        scrollTop: scrollRef.current?.scrollTop ?? Math.max(0, start ?? 0),
-      }
-      syncOverlayFromScroll()
-      recordAnchor()
-    },
-    [fileHeaderIndexes, recordAnchor, syncOverlayFromScroll, virtualizer],
-  )
-
-  const handleJumpToTop = useCallback(() => {
-    pendingJumpFileIndexRef.current = null
-    lockedActiveRef.current = null
-    suppressAnchorRef.current = true
-    virtualizer.scrollToOffset(0)
-    syncOverlayFromScroll()
-  }, [syncOverlayFromScroll, virtualizer])
-
-  const handleJumpToFile = useCallback(
-    (fileIndex: number) => {
-      const file = commitFiles[fileIndex]
-      if (!file) return
-      suppressAnchorRef.current = true
-      if (!expanded.has(file.path)) {
-        pendingJumpFileIndexRef.current = fileIndex
-        const next = new Set(expanded)
-        next.add(file.path)
-        setExpandedOverride({ hash: commit.hash, files: commitFiles, paths: next })
-        return
-      }
-      pendingJumpFileIndexRef.current = null
-      scrollToFileStart(fileIndex)
-    },
-    [commit.hash, commitFiles, expanded, scrollToFileStart],
-  )
+    onActiveFileChange?.(activeFileIndex)
+  }, [activeFileIndex, onActiveFileChange])
 
   useEffect(() => {
     if (!jumpFileRequest || handledJumpSeqRef.current === jumpFileRequest.seq) {
@@ -705,7 +342,7 @@ export function CommitReviewPane({
     (fileIndex: number) => {
       const file = commitFiles[fileIndex]
       if (!file) return
-      suppressAnchorRef.current = true
+      suppressNextAnchor()
       const isExpanded = expanded.has(file.path)
       const next = new Set(expanded)
       if (isExpanded) {
@@ -716,26 +353,20 @@ export function CommitReviewPane({
       setExpandedOverride({ hash: commit.hash, files: commitFiles, paths: next })
 
       // 若在吸顶状态折叠已滚过头部的文件，将滚动位置拉回该文件头，避免直接跳入下一文件
-      if (isExpanded && scrollRef.current) {
-        virtualizer.getTotalSize()
-        const rowIndex = fileHeaderIndexes[fileIndex]
-        const start =
-          rowIndex !== undefined ? (virtualizer.measurementsCache[rowIndex]?.start ?? 0) : 0
-        if (start < scrollRef.current.scrollTop) {
-          virtualizer.scrollToOffset(Math.max(0, start))
-        }
+      if (isExpanded) {
+        collapseScrollGuard(fileIndex)
       }
     },
-    [commit.hash, commitFiles, expanded, fileHeaderIndexes, virtualizer],
+    [collapseScrollGuard, commit.hash, commitFiles, expanded, suppressNextAnchor],
   )
 
   const toggleExpandAll = useCallback(() => {
-    suppressAnchorRef.current = true
+    suppressNextAnchor()
     const next = allExpanded
       ? new Set<string>()
       : new Set(commitFiles.map((file) => file.path))
     setExpandedOverride({ hash: commit.hash, files: commitFiles, paths: next })
-  }, [allExpanded, commit.hash, commitFiles])
+  }, [allExpanded, commit.hash, commitFiles, suppressNextAnchor])
 
   const toggleSvgSource = useCallback(
     (filePath: string, showSource: boolean) => {
@@ -752,57 +383,6 @@ export function CommitReviewPane({
     },
     [commit.hash],
   )
-
-  // ⌥↑ / ⌥↓（或自定义文件跳转快捷键）跳转上/下一个文件
-  useEffect(() => {
-    if (!isVisible) return
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return
-      if (hasOpenDialog() || isEditableTarget(event.target)) return
-      const delta = shortcuts.matches('reviewNextFile', event)
-        ? 1
-        : shortcuts.matches('reviewPrevFile', event)
-          ? -1
-          : 0
-      if (delta === 0) return
-      if (fileHeaderIndexes.length === 0) return
-
-      const scroller = scrollRef.current
-      if (!scroller) return
-      virtualizer.getTotalSize()
-      const cache = virtualizer.measurementsCache
-      const fileStarts = fileHeaderIndexes.map((rowIdx) => cache[rowIdx]?.start ?? 0)
-      const target = resolveReviewFileStep({
-        fileStarts,
-        scrollTop: scroller.scrollTop,
-        lockedFileIndex: lockedActiveRef.current?.fileIndex ?? null,
-        delta,
-      })
-
-      if (!target) return
-      event.preventDefault()
-      if (target.kind === 'top') {
-        handleJumpToTop()
-        blurFileHeaderToggleIfFocused()
-        return
-      }
-      scrollToFileStart(target.fileIndex)
-      focusFileHeaderToggle(target.fileIndex)
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [
-    blurFileHeaderToggleIfFocused,
-    fileHeaderIndexes,
-    focusFileHeaderToggle,
-    handleJumpToTop,
-    isVisible,
-    scrollToFileStart,
-    shortcuts,
-    virtualizer,
-  ])
 
   const formatCollapseLabel = (file: CommitFileChange, reason: CollapseReason): string | null => {
     switch (reason) {
@@ -1106,7 +686,7 @@ export function CommitReviewPane({
         : notice === 'binary'
           ? t('review.binary')
           : notice === 'too-large'
-            ? t('review.tooLarge', { size: formatByteSize(byteSize ?? 0) })
+            ? t('review.tooLarge', { size: formatFileByteSize(byteSize ?? 0) })
             : t('review.empty')
 
     return (
@@ -1117,7 +697,7 @@ export function CommitReviewPane({
   }
 
   const pinnedFile =
-    overlay.pinnedFileIndex !== null ? commitFiles[overlay.pinnedFileIndex] : null
+    pinnedFileIndex !== null ? commitFiles[pinnedFileIndex] : null
   const pinnedCollapseReason = pinnedFile
     ? autoCollapseReason(pinnedFile, commitFiles.length)
     : null
@@ -1147,14 +727,14 @@ export function CommitReviewPane({
           className="pointer-events-none absolute left-0 top-0 z-20"
         >
           {/* 吸顶文件头（对齐卡片宽度，随滚动位置无缝顶推） */}
-          {overlay.pinnedFileIndex !== null && pinnedFile && (
+          {pinnedFileIndex !== null && pinnedFile && (
             <div className="h-11 overflow-hidden">
               <div
                 ref={pinnedHeaderRef}
                 className="pointer-events-auto h-11 w-full px-4 sm:px-6"
               >
                 {renderFileHeader(
-                  overlay.pinnedFileIndex,
+                  pinnedFileIndex,
                   true,
                   pinnedCollapseReason,
                   false,
@@ -1225,7 +805,7 @@ export function CommitReviewPane({
                 const cardWrapClass = 'h-full w-full px-4 sm:px-6'
 
                 if (row.type === 'file-header') {
-                  const isPinnedRow = overlay.pinnedFileIndex === row.fileIndex
+                  const isPinnedRow = pinnedFileIndex === row.fileIndex
                   return (
                     <div
                       key={row.key}
@@ -1489,7 +1069,7 @@ export function CommitReviewPane({
       {!hideOutline && (
         <ReviewOutline
           files={commitFiles}
-          activeFileIndex={overlay.activeFileIndex}
+          activeFileIndex={activeFileIndex}
           onJumpToTop={handleJumpToTop}
           onJumpToFile={handleJumpToFile}
         />

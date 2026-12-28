@@ -8,10 +8,10 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::i18n::pick;
-use crate::runner::bootstrap::sync_worktree_ignored_files;
 use crate::runner::devices::{list_devices, parse_adb_devices_output};
 use crate::runner::{
-    resolve_toolchain_env, ProjectKind, RunContext, RunPhase, RunRequest, SpawnCommandSpec,
+    resolve_toolchain_env, terminate_process_group, ProjectKind, RunContext, RunPhase, RunRequest,
+    SpawnCommandSpec,
 };
 
 fn parse_gradle_task_parts(task: &str) -> (String, String) {
@@ -105,27 +105,6 @@ pub async fn run_android(ctx: &mut RunContext, req: &RunRequest) {
     let main_repo = Path::new(&req.main_repo_path);
     let wt = Path::new(&req.worktree_path);
     let locale = ctx.locale;
-
-    ctx.update_phase(RunPhase::Bootstrapping, None);
-    if !req.sync_files.is_empty() {
-        match sync_worktree_ignored_files(main_repo, wt, &req.sync_files, false) {
-            Ok(report) if !report.copied.is_empty() => {
-                ctx.append_system_log(
-                    "info",
-                    format!(
-                        "{}: {}",
-                        pick(locale, "已同步本地配置文件", "Synced local config files"),
-                        report.copied.join(", ")
-                    ),
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                ctx.finish_error(err, None);
-                return;
-            }
-        }
-    }
 
     let toolchain = resolve_toolchain_env(wt, main_repo);
     let Some(android) = toolchain.android else {
@@ -250,17 +229,7 @@ pub async fn run_android(ctx: &mut RunContext, req: &RunRequest) {
         let mut booted_serial: Option<String> = None;
         while Instant::now() < deadline {
             if !ctx.sleep_cancellable(Duration::from_millis(1500)).await {
-                #[cfg(unix)]
-                if emu_pgid > 0 {
-                    let neg = format!("-{emu_pgid}");
-                    let _ = Command::new("/bin/kill")
-                        .args(["-TERM", "--", &neg])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                        .await;
-                }
+                terminate_process_group(emu_pgid).await;
                 let _ = emu_child.kill().await;
                 if let Ok(out) = Command::new(&adb).arg("devices").output().await {
                     let parsed = parse_adb_devices_output(&String::from_utf8_lossy(&out.stdout));
@@ -333,17 +302,7 @@ pub async fn run_android(ctx: &mut RunContext, req: &RunRequest) {
         }
 
         let Some(new_serial) = booted_serial else {
-            #[cfg(unix)]
-            if emu_pgid > 0 {
-                let neg = format!("-{emu_pgid}");
-                let _ = Command::new("/bin/kill")
-                    .args(["-TERM", "--", &neg])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-            }
+            terminate_process_group(emu_pgid).await;
             let _ = emu_child.kill().await;
             ctx.finish_error(
                 pick(
@@ -423,7 +382,6 @@ pub async fn run_android(ctx: &mut RunContext, req: &RunRequest) {
             args: vec![gradlew_str, task.clone()],
             cwd: wt.to_path_buf(),
             envs,
-            env_removals: Vec::new(),
             detect_url: false,
             use_process_group: true,
         })
@@ -523,7 +481,6 @@ pub async fn run_android(ctx: &mut RunContext, req: &RunRequest) {
             args: launch_args,
             cwd: wt.to_path_buf(),
             envs: Vec::new(),
-            env_removals: Vec::new(),
             detect_url: false,
             use_process_group: true,
         })

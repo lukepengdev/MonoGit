@@ -5,19 +5,21 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::i18n::{pick, AppLocale};
-use crate::runner::bootstrap::{parse_dotenv_file_for_child_env, sync_worktree_ignored_files};
-use crate::runner::detect::parse_json5_value;
+use crate::runner::bootstrap::parse_dotenv_file_for_child_env;
+use crate::runner::detect::{
+    has_harmony_profile_signing, has_signing_env_vars_in_process, parse_json5_value,
+};
 use crate::runner::devices::{
     discover_harmony_emulators, list_devices, parse_hdc_targets_output,
+    resolve_fallback_harmony_emulator_name,
 };
 use crate::runner::{
-    resolve_toolchain_env, sanitize_terminal_line, ProjectKind, RunContext, RunPhase, RunRequest,
-    SpawnCommandSpec,
+    resolve_toolchain_env, sanitize_terminal_line, spawn_child_output_readers, ProjectKind,
+    RunContext, RunPhase, RunRequest, SpawnCommandSpec,
 };
 
 const HARMONY_EMU_BOOT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -319,27 +321,6 @@ pub async fn run_harmony(ctx: &mut RunContext, req: &RunRequest) {
     let wt = Path::new(&req.worktree_path);
     let locale = ctx.locale;
 
-    ctx.update_phase(RunPhase::Bootstrapping, None);
-    if !req.sync_files.is_empty() {
-        match sync_worktree_ignored_files(main_repo, wt, &req.sync_files, false) {
-            Ok(report) if !report.copied.is_empty() => {
-                ctx.append_system_log(
-                    "info",
-                    format!(
-                        "{}: {}",
-                        pick(locale, "已同步本地配置文件", "Synced local config files"),
-                        report.copied.join(", ")
-                    ),
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                ctx.finish_error(err, None);
-                return;
-            }
-        }
-    }
-
     let toolchain = resolve_toolchain_env(wt, main_repo);
     let Some(deveco) = toolchain.deveco else {
         ctx.finish_error(
@@ -520,30 +501,7 @@ pub async fn run_harmony(ctx: &mut RunContext, req: &RunRequest) {
             }
         };
 
-        let (emu_line_tx, mut emu_line_rx) = mpsc::channel::<(String, String)>(128);
-        if let Some(stdout) = emu_child.stdout.take() {
-            let tx = emu_line_tx.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if tx.send(("stdout".to_string(), line)).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        if let Some(stderr) = emu_child.stderr.take() {
-            let tx = emu_line_tx.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if tx.send(("stderr".to_string(), line)).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(emu_line_tx);
+        let mut emu_line_rx = spawn_child_output_readers(&mut emu_child, 128);
 
         let boot_start = Instant::now();
         let deadline = boot_start + HARMONY_EMU_BOOT_TIMEOUT;
@@ -820,12 +778,8 @@ pub async fn run_harmony(ctx: &mut RunContext, req: &RunRequest) {
         };
         target_dev = booted;
     } else if target_dev.starts_with("127.0.0.1:") && emulator_name.is_none() {
-        let emus = discover_harmony_emulators(deveco.emulator_path.as_deref()).await;
-        emulator_name = emus
-            .iter()
-            .find(|e| e.is_running)
-            .or_else(|| if emus.len() == 1 { emus.first() } else { None })
-            .map(|e| e.name.clone());
+        emulator_name =
+            resolve_fallback_harmony_emulator_name(deveco.emulator_path.as_deref()).await;
     }
 
     let is_emulator = target_dev.starts_with("127.0.0.1:");
@@ -863,7 +817,6 @@ pub async fn run_harmony(ctx: &mut RunContext, req: &RunRequest) {
                 args: vec!["install".to_string()],
                 cwd: wt.to_path_buf(),
                 envs: base_envs.clone(),
-                env_removals: Vec::new(),
                 detect_url: false,
                 use_process_group: true,
             })
@@ -889,16 +842,7 @@ pub async fn run_harmony(ctx: &mut RunContext, req: &RunRequest) {
     }
 
     // 签名模式双兼容：build-profile.json5 signingConfigs 或内存安全加载 .env.signing / 环境变量
-    let has_profile_signing = std::fs::read_to_string(wt.join("build-profile.json5"))
-        .ok()
-        .and_then(|s| parse_json5_value(&s))
-        .and_then(|v| {
-            v.get("app")?
-                .get("signingConfigs")?
-                .as_array()
-                .map(|arr| !arr.is_empty())
-        })
-        .unwrap_or(false);
+    let has_profile_signing = has_harmony_profile_signing(wt);
 
     let env_signing_file = if wt.join(".env.signing").is_file() {
         Some(wt.join(".env.signing"))
@@ -934,8 +878,7 @@ pub async fn run_harmony(ctx: &mut RunContext, req: &RunRequest) {
         }
     }
 
-    let has_env_signing =
-        !signing_envs.is_empty() || crate::runner::detect::has_signing_env_vars_in_process();
+    let has_env_signing = !signing_envs.is_empty() || has_signing_env_vars_in_process();
 
     if !has_profile_signing && !has_env_signing {
         if is_emulator {
@@ -991,7 +934,6 @@ pub async fn run_harmony(ctx: &mut RunContext, req: &RunRequest) {
             args: hvigor_args,
             cwd: wt.to_path_buf(),
             envs: build_envs,
-            env_removals: Vec::new(),
             detect_url: false,
             use_process_group: true,
         })
@@ -1051,7 +993,6 @@ pub async fn run_harmony(ctx: &mut RunContext, req: &RunRequest) {
             ],
             cwd: wt.to_path_buf(),
             envs: Vec::new(),
-            env_removals: Vec::new(),
             detect_url: false,
             use_process_group: true,
         })
@@ -1133,7 +1074,6 @@ pub async fn run_harmony(ctx: &mut RunContext, req: &RunRequest) {
             ],
             cwd: wt.to_path_buf(),
             envs: Vec::new(),
-            env_removals: Vec::new(),
             detect_url: false,
             use_process_group: true,
         })

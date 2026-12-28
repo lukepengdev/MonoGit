@@ -1,6 +1,14 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use serde::Serialize;
+
+use super::diff::FileDiff;
+use super::status::{encode_repo_error, RepoErrorKind};
+use super::{
+    is_unborn_or_missing_head_error, GitService, GIT_IO_TIMEOUT, GIT_PROBE_TIMEOUT,
+};
+use crate::i18n::pick;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -435,9 +443,206 @@ pub fn merge_numstat(
     }
 }
 
+impl GitService {
+    pub async fn log_page(
+        &self,
+        repo_path: &Path,
+        skip: u32,
+        limit: u32,
+        current_only: bool,
+    ) -> Result<CommitLogPage, String> {
+        self.ensure_repo_root(repo_path)?;
+        let clamped_limit = limit.clamp(1, 200);
+        let fetch_limit = clamped_limit + 1;
+        let skip_arg = format!("--skip={skip}");
+        let max_arg = format!("--max-count={fetch_limit}");
+
+        let run_page = |include_all: bool, include_head: bool| {
+            let mut args = vec!["log"];
+            if include_all {
+                args.push("--all");
+            }
+            if include_head {
+                args.push("HEAD");
+            }
+            args.extend([
+                "--topo-order",
+                "--date-order",
+                "--decorate=full",
+                &skip_arg,
+                &max_arg,
+                "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1f%b%x1e",
+                "--",
+            ]);
+            async move {
+                self.run_git_raw_no_locks(Some(repo_path), &args, GIT_IO_TIMEOUT)
+                    .await
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        let output = match run_page(!current_only, true).await {
+            Ok(text) => Ok(text),
+            Err(err) if is_unborn_or_missing_head_error(&err) => {
+                if current_only {
+                    return Ok(CommitLogPage {
+                        commits: Vec::new(),
+                        has_more: false,
+                        next_skip: skip,
+                    });
+                }
+                // `--all HEAD` 在孤儿分支（HEAD 尚无提交但其他分支已有提交）下会报错，回退到 `--all`。
+                run_page(true, false).await
+            }
+            Err(err) => Err(err),
+        };
+
+        let raw = match output {
+            Ok(text) => text,
+            Err(err) => {
+                if is_unborn_or_missing_head_error(&err) {
+                    return Ok(CommitLogPage {
+                        commits: Vec::new(),
+                        has_more: false,
+                        next_skip: skip,
+                    });
+                }
+                let (kind, msg) = self.classify_repo_git_error(repo_path, err);
+                if matches!(kind, RepoErrorKind::Missing | RepoErrorKind::NotGit) {
+                    return Err(encode_repo_error(kind, &msg));
+                }
+                return Err(msg);
+            }
+        };
+
+        let mut commits = parse_log_output(&raw);
+        let has_more = commits.len() > clamped_limit as usize;
+        if has_more {
+            commits.truncate(clamped_limit as usize);
+        }
+        let next_skip = skip.saturating_add(commits.len() as u32);
+
+        Ok(CommitLogPage {
+            commits,
+            has_more,
+            next_skip,
+        })
+    }
+
+    pub async fn commit_files(
+        &self,
+        repo_path: &Path,
+        hash: &str,
+    ) -> Result<Vec<CommitFileChange>, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = hash.trim();
+        if !validate_commit_hash(trimmed) {
+            return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
+        }
+
+        // diff-tree -m 会列出所有父提交的差异，清单和统计应与单文件审阅使用相同基准。
+        let args = |format| [
+            "-c", "log.diffMerges=separate", "show", "-m", "--first-parent", "--format=",
+            "--root", format, "-r", "-M", "-z", trimmed, "--",
+        ];
+        let name_status_args = args("--name-status");
+        let numstat_args = args("--numstat");
+        let (bytes, stat_bytes) = tokio::try_join!(
+            self.run_git_raw(Some(repo_path), &name_status_args, None, GIT_IO_TIMEOUT),
+            self.run_git_raw(Some(repo_path), &numstat_args, None, GIT_IO_TIMEOUT),
+        )?;
+        let mut files = parse_commit_files_z(&bytes);
+        merge_numstat(&mut files, &parse_numstat_z(&stat_bytes));
+        Ok(files)
+    }
+
+    pub async fn commit_diff_file(
+        &self,
+        repo_path: &Path,
+        hash: &str,
+        file_path: &str,
+    ) -> Result<FileDiff, String> {
+        self.commit_diff_file_with_options(repo_path, hash, file_path, false)
+            .await
+    }
+
+    pub async fn commit_diff_file_with_options(
+        &self,
+        repo_path: &Path,
+        hash: &str,
+        file_path: &str,
+        ignore_whitespace: bool,
+    ) -> Result<FileDiff, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed_hash = hash.trim();
+        if !validate_commit_hash(trimmed_hash) {
+            return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
+        }
+        if file_path.is_empty() {
+            return Err(pick(locale, "文件路径不能为空", "File path cannot be empty").to_string());
+        }
+
+        let mut args = vec![
+            "--literal-pathspecs",
+            "-c",
+            "log.diffMerges=separate",
+            "show",
+            "-m",
+            "--first-parent",
+            "--format=",
+            "--no-ext-diff",
+            "--no-color",
+            "--unified=3",
+        ];
+        if ignore_whitespace {
+            args.push("-w");
+        }
+        args.push(trimmed_hash);
+        args.push("--");
+        args.push(file_path);
+
+        self.run_bounded_diff(repo_path, true, &args, file_path, false, false)
+            .await
+    }
+
+    pub async fn commit_detail(
+        &self,
+        repo_path: &Path,
+        hash: &str,
+    ) -> Result<Option<CommitSummary>, String> {
+        let locale = self.locale.current();
+        self.ensure_repo_dir(repo_path)?;
+        let trimmed = hash.trim();
+        if !validate_commit_hash(trimmed) {
+            return Err(pick(locale, "无效的提交哈希", "Invalid commit hash").to_string());
+        }
+        let bytes = self
+            .run_git_raw_no_locks(
+                Some(repo_path),
+                &[
+                    "log",
+                    "-1",
+                    "--decorate=full",
+                    "--format=%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%G?%x1f%GS%x1f%GK%x1f%s%x1f%b%x1e",
+                    trimmed,
+                ],
+                GIT_PROBE_TIMEOUT,
+            )
+            .await?;
+        let raw = String::from_utf8_lossy(&bytes);
+        Ok(parse_log_output_with_signature(&raw).into_iter().next())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::git::tests::{fixture_git, init_temp_repo};
+    use crate::i18n::{AppLocale, LocaleState};
 
     #[test]
     fn decodes_only_git_quoted_paths() {
@@ -664,5 +869,94 @@ mod tests {
         assert_eq!(parsed[1].signature_status, None);
         assert_eq!(parsed[1].signature_signer, None);
         assert_eq!(parsed[1].signature_key, None);
+    }
+
+    #[tokio::test]
+    async fn log_page_commit_files_diff_and_unborn_history() {
+        let dir = init_temp_repo();
+        let locale = Arc::new(LocaleState::new(AppLocale::ZhCn));
+        let git = GitService::with_locale(locale);
+
+        let unborn_page = git.log_page(dir.path(), 0, 100, false).await.unwrap();
+        assert!(unborn_page.commits.is_empty());
+        assert!(!unborn_page.has_more);
+
+        std::fs::write(dir.path().join("alpha.txt"), "one\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let c1 = git.commit(dir.path(), "feat: first root commit").await.unwrap();
+
+        std::fs::write(dir.path().join("beta.txt"), "two\n").unwrap();
+        git.stage_paths(dir.path(), &[]).await.unwrap();
+        let c2 = git.commit(dir.path(), "feat: second commit").await.unwrap();
+
+        let page1 = git.log_page(dir.path(), 0, 1, false).await.unwrap();
+        assert_eq!(page1.commits.len(), 1);
+        assert!(page1.has_more);
+        assert_eq!(page1.next_skip, 1);
+        assert_eq!(page1.commits[0].short_hash, c2.hash);
+
+        let page2 = git.log_page(dir.path(), 1, 1, false).await.unwrap();
+        assert_eq!(page2.commits.len(), 1);
+        assert!(!page2.has_more);
+        assert_eq!(page2.commits[0].short_hash, c1.hash);
+
+        // 验证初始 commit（root commit）的文件清单与 Diff
+        let root_files = git.commit_files(dir.path(), &c1.hash).await.unwrap();
+        assert_eq!(root_files.len(), 1);
+        assert_eq!(root_files[0].path, "alpha.txt");
+        assert_eq!(root_files[0].status, "A");
+        assert_eq!(root_files[0].additions, Some(1));
+        assert_eq!(root_files[0].deletions, Some(0));
+
+        let root_diff = git
+            .commit_diff_file(dir.path(), &c1.hash, "alpha.txt")
+            .await
+            .unwrap();
+        assert_eq!(root_diff.additions, 1);
+        assert_eq!(root_diff.hunks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn log_page_handles_empty_orphan_detached_and_normal_repos() {
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let empty_dir = init_temp_repo();
+
+        let p_empty_all = git.log_page(empty_dir.path(), 0, 20, false).await.unwrap();
+        assert!(p_empty_all.commits.is_empty());
+        assert!(!p_empty_all.has_more);
+
+        let p_empty_cur = git.log_page(empty_dir.path(), 0, 20, true).await.unwrap();
+        assert!(p_empty_cur.commits.is_empty());
+
+        std::fs::write(empty_dir.path().join("a.txt"), "one\n").unwrap();
+        git.stage_paths(empty_dir.path(), &[]).await.unwrap();
+        let c1 = git.commit(empty_dir.path(), "first").await.unwrap();
+
+        let p_normal = git.log_page(empty_dir.path(), 0, 20, false).await.unwrap();
+        assert_eq!(p_normal.commits.len(), 1);
+        assert_eq!(p_normal.commits[0].subject, "first");
+
+        // Detached HEAD with a commit not on any named branch still appears in `--all` log
+        fixture_git(empty_dir.path(), &["checkout", "--detach", &c1.hash]);
+        std::fs::write(empty_dir.path().join("b.txt"), "two\n").unwrap();
+        git.stage_paths(empty_dir.path(), &[]).await.unwrap();
+        let c2 = git.commit(empty_dir.path(), "detached commit").await.unwrap();
+
+        let p_detached = git.log_page(empty_dir.path(), 0, 20, false).await.unwrap();
+        assert!(p_detached
+            .commits
+            .iter()
+            .any(|c| c.short_hash == c2.hash || c.hash.starts_with(&c2.hash)));
+        assert!(p_detached
+            .commits
+            .iter()
+            .any(|c| c.short_hash == c1.hash || c.hash.starts_with(&c1.hash)));
+
+        // Orphan branch with unborn HEAD still falls back to `--all` cleanly
+        fixture_git(empty_dir.path(), &["checkout", "--orphan", "unborn"]);
+        let p_orphan_all = git.log_page(empty_dir.path(), 0, 20, false).await.unwrap();
+        assert_eq!(p_orphan_all.commits.len(), 1);
+        let p_orphan_cur = git.log_page(empty_dir.path(), 0, 20, true).await.unwrap();
+        assert!(p_orphan_cur.commits.is_empty());
     }
 }

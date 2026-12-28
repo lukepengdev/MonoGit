@@ -18,18 +18,13 @@ import {
   type PatchApplyResult,
   type PatchPreviewResult,
 } from '@/lib/tauri'
+import { formatFileByteSize } from './file-history-helpers'
 
 export interface ApplyPatchDialogProps {
   open: boolean
   repoPath: string | null
-  initialPatchPath?: string | null
   onOpenChange: (open: boolean) => void
   onApplied: (result: PatchApplyResult) => Promise<void> | void
-}
-
-function formatPatchBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`
 }
 
 /**
@@ -39,7 +34,6 @@ function formatPatchBytes(bytes: number): string {
 export function ApplyPatchDialog({
   open,
   repoPath,
-  initialPatchPath = null,
   onOpenChange,
   onApplied,
 }: ApplyPatchDialogProps) {
@@ -92,12 +86,8 @@ export function ApplyPatchDialog({
     setReverse(false)
     setPreview(null)
     setPreviewError(null)
-    if (initialPatchPath) {
-      void loadPreview(initialPatchPath)
-    } else {
-      setPatchPath(null)
-    }
-  }, [initialPatchPath, loadPreview, open])
+    setPatchPath(null)
+  }, [open])
 
   const handleChooseFile = async () => {
     const picked = await openPatchFileDialog()
@@ -175,7 +165,7 @@ export function ApplyPatchDialog({
             {preview && (
               <div className="mt-1 flex flex-wrap items-center gap-1.5">
                 <span className="type-meta-mono text-[var(--text-tertiary)]">
-                  {formatPatchBytes(preview.byteSize)}
+                  {formatFileByteSize(preview.byteSize)}
                 </span>
                 {preview.isMailboxPatch && (
                   <CapsuleBadge variant="subtle">{t('patch.mailboxBadge')}</CapsuleBadge>

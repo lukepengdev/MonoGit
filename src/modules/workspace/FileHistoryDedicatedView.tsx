@@ -40,7 +40,7 @@ import {
   type FileSnapshotResult,
 } from '@/lib/tauri'
 import { codeRowHeight, useTheme } from '@/lib/theme'
-import { cn } from '@/lib/utils'
+import { cn, isEditableTarget } from '@/lib/utils'
 import {
   blameAgeTierColorVar,
   buildBlameRows,
@@ -71,6 +71,7 @@ import {
   type FileHistoryRightMode,
 } from './file-history-helpers'
 import { detectLanguage } from './syntax'
+import { SegmentedControl } from './ImagePreviewParts'
 
 const FILE_HISTORY_PAGE_SIZE = 100
 const BLAME_LEGEND_TIERS: readonly BlameAgeTier[] = [0, 1, 2, 3]
@@ -121,15 +122,6 @@ type SnapshotCacheEntry =
   | { status: 'loading' }
   | { status: 'ready'; snapshot: FileSnapshotResult }
   | { status: 'error'; message: string }
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  if (target.isContentEditable) return true
-  return (
-    ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) ||
-    target.closest('[role="menu"]') !== null
-  )
-}
 
 /**
  * 单文件历史（--follow 重命名轨迹）与逐行追溯（Blame）全幅专职审阅视图：
@@ -842,68 +834,47 @@ export function FileHistoryDedicatedView({
 
         <div className="flex shrink-0 items-center gap-2">
           {/* 历史变更 | 逐行追溯 Blame 分段互切 */}
-          <div
-            role="group"
-            aria-label={t('fileHistory.modeAria')}
-            className="inline-flex h-7 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
-          >
-            {(
-              [
-                { value: 'history', label: t('fileHistory.modeHistory'), icon: History },
-                { value: 'blame', label: t('fileHistory.modeBlame'), icon: UserCheck },
-              ] as const
-            ).map((opt) => {
-              const active = displayMode === opt.value
-              const Icon = opt.icon
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setDisplayMode(opt.value)}
-                  className={cn(
-                    'type-meta focus-ring inline-flex h-[22px] items-center gap-1.5 rounded-[var(--radius-pill)] border px-2.5 cursor-pointer transition-[color,background-color,border-color] duration-150',
-                    active
-                      ? 'border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                      : 'border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
-                  )}
-                >
-                  <Icon aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.65} />
-                  <span>{opt.label}</span>
-                </button>
-              )
-            })}
-          </div>
+          <SegmentedControl
+            size="sm"
+            variant="pill"
+            ariaLabel={t('fileHistory.modeAria')}
+            value={displayMode}
+            onChange={setDisplayMode}
+            options={[
+              {
+                value: 'history',
+                label: (
+                  <>
+                    <History aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.65} />
+                    <span>{t('fileHistory.modeHistory')}</span>
+                  </>
+                ),
+              },
+              {
+                value: 'blame',
+                label: (
+                  <>
+                    <UserCheck aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.65} />
+                    <span>{t('fileHistory.modeBlame')}</span>
+                  </>
+                ),
+              },
+            ]}
+          />
 
           {/* 历史 Diff 时提供 统一 | 分栏 切换 */}
           {displayMode === 'history' && rightMode === 'diff' && (
-            <div
-              role="group"
-              aria-label={t('workspace.diff.viewModeAria')}
-              className="inline-flex h-7 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
-            >
-              {(['unified', 'split'] as const).map((modeOption) => {
-                const active = diffMode === modeOption
-                return (
-                  <button
-                    key={modeOption}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => onDiffModeChange(modeOption)}
-                    className={cn(
-                      'type-meta focus-ring inline-flex h-[22px] items-center rounded-[var(--radius-pill)] border px-2.5 cursor-pointer transition-[color,background-color,border-color] duration-150',
-                      active
-                        ? 'border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                        : 'border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
-                    )}
-                  >
-                    {modeOption === 'unified'
-                      ? t('workspace.diff.unified')
-                      : t('workspace.diff.split')}
-                  </button>
-                )
-              })}
-            </div>
+            <SegmentedControl
+              size="sm"
+              variant="pill"
+              ariaLabel={t('workspace.diff.viewModeAria')}
+              value={diffMode}
+              onChange={onDiffModeChange}
+              options={[
+                { value: 'unified', label: t('workspace.diff.unified') },
+                { value: 'split', label: t('workspace.diff.split') },
+              ]}
+            />
           )}
 
           <Tooltip content={t('topbar.copyPath')} side="bottom">
@@ -1160,36 +1131,17 @@ export function FileHistoryDedicatedView({
 
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
                       {/* 本次变更 Diff | 当时完整快照 */}
-                      <div
-                        role="group"
-                        aria-label={t('fileHistory.rightModeAria')}
-                        className="inline-flex h-7 items-center gap-0.5 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-raised)] p-0.5"
-                      >
-                        {(
-                          [
-                            { value: 'diff', label: t('fileHistory.rightModeDiff') },
-                            { value: 'snapshot', label: t('fileHistory.rightModeSnapshot') },
-                          ] as const
-                        ).map((opt) => {
-                          const active = rightMode === opt.value
-                          return (
-                            <button
-                              key={opt.value}
-                              type="button"
-                              aria-pressed={active}
-                              onClick={() => setRightMode(opt.value)}
-                              className={cn(
-                                'type-meta focus-ring inline-flex h-[22px] items-center rounded-[var(--radius-pill)] border px-2.5 cursor-pointer transition-[color,background-color,border-color] duration-150',
-                                active
-                                  ? 'border-[var(--border-hover)] bg-[var(--surface)] font-medium text-[var(--text-primary)] shadow-[var(--shadow-subtle)]'
-                                  : 'border-transparent text-[var(--text-tertiary)] hover:text-[var(--text-primary)]',
-                              )}
-                            >
-                              {opt.label}
-                            </button>
-                          )
-                        })}
-                      </div>
+                      <SegmentedControl
+                        size="sm"
+                        variant="pill"
+                        ariaLabel={t('fileHistory.rightModeAria')}
+                        value={rightMode}
+                        onChange={setRightMode}
+                        options={[
+                          { value: 'diff', label: t('fileHistory.rightModeDiff') },
+                          { value: 'snapshot', label: t('fileHistory.rightModeSnapshot') },
+                        ]}
+                      />
 
                       <Button
                         variant="secondary"

@@ -305,6 +305,24 @@ export function validateRemoteUrlClient(rawUrl: string): RemoteUrlValidation {
   return { valid: true }
 }
 
+export type RemoteUrlValidationErrorKey =
+  | 'remote.validation.urlEmpty'
+  | 'remote.validation.urlUnsafe'
+  | 'remote.validation.urlInvalid'
+
+/** 将远程 URL 校验结果映射为对应的国际化错误文案 key */
+export function getRemoteUrlValidationErrorKey(
+  validation: RemoteUrlValidation,
+  rawInput?: string,
+): RemoteUrlValidationErrorKey | null {
+  if ((rawInput !== undefined && !rawInput.trim()) || validation.valid) {
+    return null
+  }
+  if (validation.reason === 'unsafe') return 'remote.validation.urlUnsafe'
+  if (validation.reason === 'invalid') return 'remote.validation.urlInvalid'
+  return 'remote.validation.urlEmpty'
+}
+
 /** 校验克隆目标文件夹名 */
 export function validateFolderNameClient(name: string): FolderNameValidation {
   const trimmed = name.trim()

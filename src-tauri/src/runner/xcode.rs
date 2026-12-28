@@ -6,13 +6,14 @@ use serde_json::Value;
 use tokio::process::Command;
 use uuid::Uuid;
 
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
+use crate::external_tools::resolve_xcode_project_target;
+use crate::i18n::{pick, AppLocale};
+use crate::runner::detect::inspect_repo_run_profiles;
+use crate::runner::devices::list_devices;
+use crate::runner::{
+    cache_key_for_path, resolve_toolchain_env, ProjectKind, RunContext, RunPhase, RunRequest,
+    SpawnCommandSpec, TempFileGuard,
+};
 
 pub fn parse_devicectl_launch_pid(raw_json: &str) -> Option<u32> {
     let root = serde_json::from_str::<Value>(raw_json).ok()?;
@@ -23,16 +24,6 @@ pub fn parse_devicectl_launch_pid(raw_json: &str) -> Option<u32> {
         .as_u64()?;
     u32::try_from(pid).ok()
 }
-
-use crate::external_tools::resolve_xcode_project_target;
-use crate::i18n::{pick, AppLocale};
-use crate::runner::bootstrap::sync_worktree_ignored_files;
-use crate::runner::detect::inspect_repo_run_profiles;
-use crate::runner::devices::list_devices;
-use crate::runner::{
-    cache_key_for_path, resolve_toolchain_env, ProjectKind, RunContext, RunPhase, RunRequest,
-    SpawnCommandSpec,
-};
 
 fn build_xcode_error_hint(lines: &[String], locale: AppLocale) -> Option<String> {
     let joined = lines.join("\n").to_ascii_lowercase();
@@ -132,27 +123,6 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
     let main_repo = Path::new(&req.main_repo_path);
     let wt = Path::new(&req.worktree_path);
     let locale = ctx.locale;
-
-    ctx.update_phase(RunPhase::Bootstrapping, None);
-    if !req.sync_files.is_empty() {
-        match sync_worktree_ignored_files(main_repo, wt, &req.sync_files, false) {
-            Ok(report) if !report.copied.is_empty() => {
-                ctx.append_system_log(
-                    "info",
-                    format!(
-                        "{}: {}",
-                        pick(locale, "已同步本地配置文件", "Synced local config files"),
-                        report.copied.join(", ")
-                    ),
-                );
-            }
-            Ok(_) => {}
-            Err(err) => {
-                ctx.finish_error(err, None);
-                return;
-            }
-        }
-    }
 
     let Some(entry_path) = resolve_xcode_project_target(wt) else {
         ctx.finish_error(
@@ -359,7 +329,6 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
             args,
             cwd: wt.to_path_buf(),
             envs: vec![("PATH".to_string(), toolchain.path_var.clone())],
-            env_removals: Vec::new(),
             detect_url: false,
             use_process_group: true,
         })
@@ -430,7 +399,6 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
                 args: vec!["-n".to_string(), app_str],
                 cwd: wt.to_path_buf(),
                 envs: Vec::new(),
-                env_removals: Vec::new(),
                 detect_url: false,
                 use_process_group: false,
             })
@@ -471,7 +439,6 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
                 args: vec!["simctl".to_string(), "install".to_string(), target_dev.clone(), app_str],
                 cwd: wt.to_path_buf(),
                 envs: Vec::new(),
-                env_removals: Vec::new(),
                 detect_url: false,
                 use_process_group: true,
             })
@@ -509,7 +476,6 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
                 ],
                 cwd: wt.to_path_buf(),
                 envs: Vec::new(),
-                env_removals: Vec::new(),
                 detect_url: false,
                 use_process_group: true,
             })
@@ -549,7 +515,6 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
                 ],
                 cwd: wt.to_path_buf(),
                 envs: Vec::new(),
-                env_removals: Vec::new(),
                 detect_url: false,
                 use_process_group: true,
             })
@@ -597,7 +562,6 @@ pub async fn run_xcode(ctx: &mut RunContext, req: &RunRequest) {
                 ],
                 cwd: wt.to_path_buf(),
                 envs: Vec::new(),
-                env_removals: Vec::new(),
                 detect_url: false,
                 use_process_group: true,
             })

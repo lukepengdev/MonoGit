@@ -7,7 +7,6 @@ import type { RemoteAuthInput } from '@/lib/tauri'
 export interface CredentialPromptRequest {
   host: string
   reason?: string | null
-  suggestedUsername?: string
 }
 
 export interface CredentialPromptDialogProps {
@@ -28,7 +27,6 @@ export function CredentialPromptDialog({
 }: CredentialPromptDialogProps) {
   const { t } = useI18n()
   const usernameRef = useRef<HTMLInputElement>(null)
-  const secretRef = useRef<HTMLInputElement>(null)
 
   const [username, setUsername] = useState('')
   const [secret, setSecret] = useState('')
@@ -37,7 +35,7 @@ export function CredentialPromptDialog({
 
   useEffect(() => {
     if (request) {
-      setUsername(request.suggestedUsername ?? '')
+      setUsername('')
       setSecret('')
       setShowSecret(false)
       setSaveToKeychain(true)
@@ -77,7 +75,7 @@ export function CredentialPromptDialog({
       title={t('remote.auth.title')}
       description={t('remote.auth.desc')}
       size="sm"
-      initialFocusRef={request?.suggestedUsername ? secretRef : usernameRef}
+      initialFocusRef={usernameRef}
       footer={
         <>
           <Button variant="secondary" size="md" onClick={handleClose}>
@@ -143,7 +141,6 @@ export function CredentialPromptDialog({
           </label>
           <div className="relative flex items-center">
             <input
-              ref={secretRef}
               id="remote-auth-secret"
               type={showSecret ? 'text' : 'password'}
               value={secret}

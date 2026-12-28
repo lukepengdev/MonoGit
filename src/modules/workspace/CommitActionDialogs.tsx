@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Archive, ArrowRight, Check, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { Button, CapsuleBadge, Dialog, Eyebrow } from '@/components/ui'
 import { useI18n } from '@/lib/i18n'
@@ -307,7 +307,7 @@ function MainlineSelector({
   )
 }
 
-export interface RevertCommitDialogProps {
+interface CommitTransferDialogProps {
   open: boolean
   repoPath: string | null
   commit: CommitSummary | null
@@ -316,19 +316,24 @@ export interface RevertCommitDialogProps {
   hasInProgressOp: boolean
   dirtyCount: number
   mutating: boolean
+  title: string
+  description: string
+  confirmCommitLabel: string
+  confirmStageOnlyLabel: string
+  confirmLeftIcon?: ReactNode
+  noCommitLabel: string
+  noCommitDesc: string
+  showAppendOrigin?: boolean
+  footerNotice?: ReactNode
   onClose: () => void
   onGoStash: () => void
   onSubmit: (
     commit: CommitSummary,
-    options: { mainline: number | null; noCommit: boolean },
+    options: { mainline: number | null; noCommit: boolean; appendOrigin: boolean },
   ) => Promise<boolean>
 }
 
-/**
- * 安全还原提交（git revert）确认弹窗：
- * 自动处理合并提交 `-m` 主线选择，严格拦截脏工作区与进行中操作。
- */
-export function RevertCommitDialog({
+function CommitTransferDialog({
   open,
   repoPath,
   commit,
@@ -337,10 +342,19 @@ export function RevertCommitDialog({
   hasInProgressOp,
   dirtyCount,
   mutating,
+  title,
+  description,
+  confirmCommitLabel,
+  confirmStageOnlyLabel,
+  confirmLeftIcon,
+  noCommitLabel,
+  noCommitDesc,
+  showAppendOrigin = false,
+  footerNotice,
   onClose,
   onGoStash,
   onSubmit,
-}: RevertCommitDialogProps) {
+}: CommitTransferDialogProps) {
   const { t } = useI18n()
   const cancelRef = useRef<HTMLButtonElement>(null)
   const lastCommitRef = useRef<CommitSummary | null>(null)
@@ -351,11 +365,13 @@ export function RevertCommitDialog({
 
   const [mainline, setMainline] = useState(1)
   const [noCommit, setNoCommit] = useState(false)
+  const [appendOrigin, setAppendOrigin] = useState(true)
 
   useEffect(() => {
     if (!open) return
     setMainline(1)
     setNoCommit(false)
+    setAppendOrigin(true)
   }, [open, commit?.hash])
 
   const parentDetails = useMergeCommitParents(open, repoPath, displayCommit)
@@ -372,14 +388,34 @@ export function RevertCommitDialog({
       mainline: isMergeCommit ? mainline : null,
     })
 
+  const noCommitToggle = (
+    <label className="flex cursor-pointer items-start justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 transition-[background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:bg-[var(--surface-hover)]">
+      <div className="min-w-0">
+        <div className="type-compact-medium text-[var(--text-primary)]">
+          {noCommitLabel}
+        </div>
+        <p className="type-meta mt-0.5 text-[var(--text-tertiary)]">
+          {noCommitDesc}
+        </p>
+      </div>
+      <input
+        type="checkbox"
+        checked={noCommit}
+        disabled={mutating}
+        onChange={(event) => setNoCommit(event.target.checked)}
+        className="focus-ring mt-0.5 h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
+      />
+    </label>
+  )
+
   return (
     <Dialog
       open={open && displayCommit !== null}
       onOpenChange={(next) => {
         if (!next && !mutating) onClose()
       }}
-      title={t('commitOp.revert.title')}
-      description={t('commitOp.revert.subtitle')}
+      title={title}
+      description={description}
       size="md"
       initialFocusRef={cancelRef}
       footer={
@@ -398,19 +434,19 @@ export function RevertCommitDialog({
             size="md"
             isLoading={mutating}
             disabled={!canSubmit}
+            leftIcon={confirmLeftIcon}
             onClick={() => {
               if (!commit) return
               void onSubmit(commit, {
                 mainline: isMergeCommit ? mainline : null,
                 noCommit,
+                appendOrigin: noCommit ? false : appendOrigin,
               }).then((ok) => {
                 if (ok) onClose()
               })
             }}
           >
-            {noCommit
-              ? t('commitOp.revert.confirmStageOnly')
-              : t('commitOp.revert.confirmCommit')}
+            {noCommit ? confirmStageOnlyLabel : confirmCommitLabel}
           </Button>
         </>
       }
@@ -468,40 +504,101 @@ export function RevertCommitDialog({
             />
           )}
 
-          <label className="flex cursor-pointer items-start justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 transition-[background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:bg-[var(--surface-hover)]">
-            <div className="min-w-0">
-              <div className="type-compact-medium text-[var(--text-primary)]">
-                {t('commitOp.revert.noCommitLabel')}
-              </div>
-              <p className="type-meta mt-0.5 text-[var(--text-tertiary)]">
-                {t('commitOp.revert.noCommitDesc')}
-              </p>
+          {showAppendOrigin ? (
+            <div className="space-y-2">
+              {noCommitToggle}
+              <label
+                className={cn(
+                  'flex cursor-pointer items-start justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 transition-[background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:bg-[var(--surface-hover)]',
+                  noCommit && 'pointer-events-none opacity-40',
+                )}
+              >
+                <div className="min-w-0">
+                  <div className="type-compact-medium text-[var(--text-primary)]">
+                    {t('commitOp.cherryPick.appendOriginLabel')}
+                  </div>
+                  <p className="type-meta mt-0.5 text-[var(--text-tertiary)]">
+                    {t('commitOp.cherryPick.appendOriginDesc')}
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={appendOrigin}
+                  disabled={mutating || noCommit}
+                  onChange={(event) => setAppendOrigin(event.target.checked)}
+                  className="focus-ring mt-0.5 h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
+                />
+              </label>
             </div>
-            <input
-              type="checkbox"
-              checked={noCommit}
-              disabled={mutating}
-              onChange={(event) => setNoCommit(event.target.checked)}
-              className="focus-ring mt-0.5 h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
-            />
-          </label>
+          ) : (
+            noCommitToggle
+          )}
 
-          <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--success-border)] bg-[var(--success-soft)] px-3.5 py-2.5">
-            <div className="flex items-center gap-1.5">
-              <ShieldCheck
-                aria-hidden="true"
-                className="h-3.5 w-3.5 text-[var(--success)]"
-                strokeWidth={1.75}
-              />
-              <Eyebrow className="text-[var(--success)]">SAFE FOR SHARED BRANCHES</Eyebrow>
-            </div>
-            <p className="type-compact text-[var(--text-primary)]">
-              {t('commitOp.revert.safeNote')}
-            </p>
-          </div>
+          {footerNotice}
         </div>
       )}
     </Dialog>
+  )
+}
+
+export interface RevertCommitDialogProps {
+  open: boolean
+  repoPath: string | null
+  commit: CommitSummary | null
+  targetBranchLabel: string
+  isDetached: boolean
+  hasInProgressOp: boolean
+  dirtyCount: number
+  mutating: boolean
+  onClose: () => void
+  onGoStash: () => void
+  onSubmit: (
+    commit: CommitSummary,
+    options: { mainline: number | null; noCommit: boolean },
+  ) => Promise<boolean>
+}
+
+/**
+ * 安全还原提交（git revert）确认弹窗：
+ * 自动处理合并提交 `-m` 主线选择，严格拦截脏工作区与进行中操作。
+ */
+export function RevertCommitDialog({
+  onSubmit,
+  ...rest
+}: RevertCommitDialogProps) {
+  const { t } = useI18n()
+
+  return (
+    <CommitTransferDialog
+      {...rest}
+      title={t('commitOp.revert.title')}
+      description={t('commitOp.revert.subtitle')}
+      confirmCommitLabel={t('commitOp.revert.confirmCommit')}
+      confirmStageOnlyLabel={t('commitOp.revert.confirmStageOnly')}
+      noCommitLabel={t('commitOp.revert.noCommitLabel')}
+      noCommitDesc={t('commitOp.revert.noCommitDesc')}
+      footerNotice={
+        <div className="space-y-0.5 rounded-[var(--radius-control)] border border-[var(--success-border)] bg-[var(--success-soft)] px-3.5 py-2.5">
+          <div className="flex items-center gap-1.5">
+            <ShieldCheck
+              aria-hidden="true"
+              className="h-3.5 w-3.5 text-[var(--success)]"
+              strokeWidth={1.75}
+            />
+            <Eyebrow className="text-[var(--success)]">SAFE FOR SHARED BRANCHES</Eyebrow>
+          </div>
+          <p className="type-compact text-[var(--text-primary)]">
+            {t('commitOp.revert.safeNote')}
+          </p>
+        </div>
+      }
+      onSubmit={(target, options) =>
+        onSubmit(target, {
+          mainline: options.mainline,
+          noCommit: options.noCommit,
+        })
+      }
+    />
   )
 }
 
@@ -899,194 +996,20 @@ export interface CherryPickDialogProps {
  * 拣选提交（git cherry-pick）确认弹窗：
  * 支持单摘其他分支或 Worktree 的指定提交到当前分支，内置脏工作区拦截与合并提交 `-m` 选择。
  */
-export function CherryPickDialog({
-  open,
-  repoPath,
-  commit,
-  targetBranchLabel,
-  isDetached,
-  hasInProgressOp,
-  dirtyCount,
-  mutating,
-  onClose,
-  onGoStash,
-  onSubmit,
-}: CherryPickDialogProps) {
+export function CherryPickDialog(props: CherryPickDialogProps) {
   const { t } = useI18n()
-  const cancelRef = useRef<HTMLButtonElement>(null)
-  const lastCommitRef = useRef<CommitSummary | null>(null)
-  if (commit) {
-    lastCommitRef.current = commit
-  }
-  const displayCommit = commit ?? lastCommitRef.current
-
-  const [mainline, setMainline] = useState(1)
-  const [noCommit, setNoCommit] = useState(false)
-  const [appendOrigin, setAppendOrigin] = useState(true)
-
-  useEffect(() => {
-    if (!open) return
-    setMainline(1)
-    setNoCommit(false)
-    setAppendOrigin(true)
-  }, [open, commit?.hash])
-
-  const parentDetails = useMergeCommitParents(open, repoPath, displayCommit)
-  const isMergeCommit = Boolean(displayCommit && displayCommit.parents.length > 1)
-
-  const canSubmit =
-    Boolean(commit) &&
-    !mutating &&
-    canRunCommitTransferOp({
-      dirtyCount,
-      isDetached,
-      hasInProgressOp,
-      isMergeCommit,
-      mainline: isMergeCommit ? mainline : null,
-    })
 
   return (
-    <Dialog
-      open={open && displayCommit !== null}
-      onOpenChange={(next) => {
-        if (!next && !mutating) onClose()
-      }}
+    <CommitTransferDialog
+      {...props}
       title={t('commitOp.cherryPick.title')}
       description={t('commitOp.cherryPick.subtitle')}
-      size="md"
-      initialFocusRef={cancelRef}
-      footer={
-        <>
-          <Button
-            ref={cancelRef}
-            variant="secondary"
-            size="md"
-            disabled={mutating}
-            onClick={onClose}
-          >
-            {t('ui.cancel')}
-          </Button>
-          <Button
-            variant="primary"
-            size="md"
-            isLoading={mutating}
-            disabled={!canSubmit}
-            leftIcon={<Check className="h-3.5 w-3.5" strokeWidth={1.85} />}
-            onClick={() => {
-              if (!commit) return
-              void onSubmit(commit, {
-                mainline: isMergeCommit ? mainline : null,
-                noCommit,
-                appendOrigin: noCommit ? false : appendOrigin,
-              }).then((ok) => {
-                if (ok) onClose()
-              })
-            }}
-          >
-            {noCommit
-              ? t('commitOp.cherryPick.confirmStageOnly')
-              : t('commitOp.cherryPick.confirmCommit')}
-          </Button>
-        </>
-      }
-    >
-      {displayCommit && (
-        <div className="space-y-4">
-          <dl className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-raised)]">
-            <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
-              <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
-                {t('commitOp.common.targetCommit')}
-              </dt>
-              <dd className="type-meta-mono min-w-0 text-right font-medium text-[var(--text-primary)]">
-                {displayCommit.shortHash}
-                {isMergeCommit
-                  ? ` · ${t('commitOp.common.mergeCommitSuffix')}`
-                  : ''}
-              </dd>
-            </div>
-            <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
-              <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
-                {t('commitOp.common.commitSubject')}
-              </dt>
-              <dd className="type-compact min-w-0 break-words text-right text-[var(--text-primary)]">
-                {displayCommit.subject}
-              </dd>
-            </div>
-            <div className="flex items-start justify-between gap-4 px-3.5 py-2.5">
-              <dt className="type-compact shrink-0 text-[var(--text-tertiary)]">
-                {t('commitOp.common.currentBranch')}
-              </dt>
-              <dd className="type-meta-mono min-w-0 truncate text-right font-medium text-[var(--text-primary)]">
-                {targetBranchLabel || 'HEAD'}
-              </dd>
-            </div>
-          </dl>
-
-          <GuardrailNotice
-            isDetached={isDetached}
-            hasInProgressOp={hasInProgressOp}
-            dirtyCount={dirtyCount}
-            mutating={mutating}
-            onGoStash={() => {
-              onClose()
-              onGoStash()
-            }}
-          />
-
-          {isMergeCommit && (
-            <MainlineSelector
-              parents={displayCommit.parents}
-              parentDetails={parentDetails}
-              mainline={mainline}
-              disabled={mutating}
-              onChange={setMainline}
-            />
-          )}
-
-          <div className="space-y-2">
-            <label className="flex cursor-pointer items-start justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 transition-[background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:bg-[var(--surface-hover)]">
-              <div className="min-w-0">
-                <div className="type-compact-medium text-[var(--text-primary)]">
-                  {t('commitOp.cherryPick.noCommitLabel')}
-                </div>
-                <p className="type-meta mt-0.5 text-[var(--text-tertiary)]">
-                  {t('commitOp.cherryPick.noCommitDesc')}
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={noCommit}
-                disabled={mutating}
-                onChange={(event) => setNoCommit(event.target.checked)}
-                className="focus-ring mt-0.5 h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
-              />
-            </label>
-
-            <label
-              className={cn(
-                'flex cursor-pointer items-start justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 transition-[background-color,border-color] duration-150 hover:border-[var(--border-hover)] hover:bg-[var(--surface-hover)]',
-                noCommit && 'pointer-events-none opacity-40',
-              )}
-            >
-              <div className="min-w-0">
-                <div className="type-compact-medium text-[var(--text-primary)]">
-                  {t('commitOp.cherryPick.appendOriginLabel')}
-                </div>
-                <p className="type-meta mt-0.5 text-[var(--text-tertiary)]">
-                  {t('commitOp.cherryPick.appendOriginDesc')}
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={appendOrigin}
-                disabled={mutating || noCommit}
-                onChange={(event) => setAppendOrigin(event.target.checked)}
-                className="focus-ring mt-0.5 h-4 w-4 shrink-0 rounded-[var(--radius-2xs)] accent-[var(--accent)]"
-              />
-            </label>
-          </div>
-        </div>
-      )}
-    </Dialog>
+      confirmCommitLabel={t('commitOp.cherryPick.confirmCommit')}
+      confirmStageOnlyLabel={t('commitOp.cherryPick.confirmStageOnly')}
+      confirmLeftIcon={<Check className="h-3.5 w-3.5" strokeWidth={1.85} />}
+      noCommitLabel={t('commitOp.cherryPick.noCommitLabel')}
+      noCommitDesc={t('commitOp.cherryPick.noCommitDesc')}
+      showAppendOrigin
+    />
   )
 }

@@ -63,7 +63,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   const locale = resolveLocale(preference, systemLocale)
 
-  syncActiveLocale(preference, locale)
+  syncActiveLocale(locale)
 
   useEffect(() => {
     applyDocumentLang(locale)
