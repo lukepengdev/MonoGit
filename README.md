@@ -12,17 +12,18 @@
 
 ## 核心能力
 
-- **多仓库标签与总览台**：顶部自适应仓库标签栏支持拖拽重排、溢出菜单与 `⌘P / ⌘K` 快速切换器；总览台支持分组、置顶、拖拽排序、按变更/待推送/待拉取筛选与批量「全部获取」。
-- **高信噪比变更审阅**：支持 Unified / Split 虚拟化 Diff、18 种语言按需子集离线语法高亮、词级差异高亮、文件 / Hunk / 单行（含 Shift 连选）级暂存/取消暂存/丢弃、工作区全幅专职审阅，以及图片对比画布（并排 / 滑动 / 叠加、棋盘与固定浅深底色、SVG 源码切换）与图片画廊。
-- **冲突块裁决与外部工具联动**：内联/双栏块级冲突裁决画布支持两路与 diff3 冲突标记，提供逐块 Ours / Theirs / Both / 自定义编辑与批量裁决；自动探测 Cursor、VS Code、Zed、Antigravity、Winc、Xcode、Sublime Text 等编辑器（含自定义命令模板）及 iTerm2、Terminal.app、Warp、Ghostty 等终端，支持定位行号打开并在保存后借 400ms 文件监听自动回流复检。
-- **分支、历史检索与代码追溯**：提供多泳道 Commit Graph、5 模式全仓库历史检索（综合 / 提交说明 / 作者 / 路径 / 代码变更 `-S`，支持时间范围、隐藏合并与仅当前分支过滤）、单文件历史（`--follow` 追踪重命名、快照查看与恢复）与逐行 Blame 穿透追溯；覆盖分支与标签完整管理、主动选节点合并与预检、变基工作流、提交补救（Amend / Undo / Reset / Revert / Cherry-pick）以及精细储藏与全幅储藏审阅。
-- **远端同步、克隆与初始化**：支持多远端配置与并行推送（主远端 upstream 保护与目标记忆）、Pull 策略选择（`merge` / `rebase` / `ff-only` 与 `--autostash`）、受保护主分支（`main` / `master`）`--force-with-lease` 后端硬拦截、一次性 `GIT_ASKPASS` HTTPS 凭据窗（支持可选交由系统钥匙串托管）、可取消流式克隆、本地仓库初始化（含多语言 `.gitignore` 模板）与快捷忽略规则闭环。
-- **多 Agent Worktree 协同**：自动识别主工作树与 Codex / Antigravity / Claude / Cursor 等外部 Agent 工作树，支持无冲突切换工作区上下文、新建、移除与失效元数据清理。
-- **原生桌面体验**：支持跟随系统 / 浅色 / 深色主题与界面/代码字号调节、22 项全应用快捷键自定义与冲突检测、关闭窗口后台驻留与 400ms 防抖/失焦降频监听。
+- **多仓库标签、总览台与批量纳管**：顶部自适应仓库标签栏支持物理拖拽排序、溢出菜单与窗口快捷切换；`⌘P` 快速切换仓库，`⌘K` 打开统一命令面板（支持 `>` 操作、`@` 分支、`#` 仓库前缀过滤）；总览台支持「大卡片 / 紧凑卡片 / 高密度列表」三档视图、分组与置顶排序、状态筛选、批量「全部获取」与「批量推送」；支持从 SourceTree 书签与本地目录批量扫描导入、全局拖放文件夹自动归类、终端 `monogit .` 单实例唤起以及失效仓库目录重新定位恢复。
+- **高信噪比变更审阅与精细操作**：支持 Unified / Split 虚拟化 Diff、18 种语言按需子集离线语法高亮、词级差异高亮、页内查找（`⌘F`）、上下文按需展开、`-w` 忽略空白、软换行与 `chmod`/EOL 标识；支持变更搜索/筛选/压缩目录树/`⌘⇧` 多选与分仓库草稿持久化，提供文件 / Hunk / 单行（含 Shift 连选）级暂存/取消暂存、安全批量丢弃（核对文件清单、可选保留未跟踪文件或改为储藏）与工作区全幅专职审阅；内置图片对比画布（并排 / 滑动 / 叠加、棋盘与固定浅深底色、SVG 源码切换）与图片画廊，支持 `.patch` 补丁预检导入（含 `--3way`/`--reverse`）与导出。
+- **块级冲突裁决与外部工具联动**：内联/双栏块级冲突裁决画布支持两路与 diff3 冲突标记，提供逐块 Ours / Theirs / Both / 自定义编辑与批量裁决；自动探测 Cursor、VS Code、Zed、Antigravity、Winc、Xcode、Sublime Text、Android Studio、DevEco Studio（含系统默认与自定义命令模板）及 iTerm2、Terminal.app、Warp、Ghostty 终端，支持定位行号打开并在保存后借实时文件监听自动回流复检。
+- **分支、历史图谱、区间对比与恢复中心**：提供多泳道 Commit Graph、5 模式全仓库历史检索（综合 / 提交说明 / 作者 / 路径 / 代码变更 `-S`，支持时间范围、按日期定位、隐藏合并与仅当前分支过滤）、单文件历史（`--follow` 追踪重命名、快照查看与恢复）与逐行 Blame 穿透追溯；支持分支/工作树/双提交区间对比全幅审阅（`...` / `..`）；覆盖分支与标签完整管理、主动选节点合并与预检、变基与交互式变基（`Pick / Reword / Squash / Fixup / Drop`）、提交补救（Amend / Undo / Reset / Revert / Cherry-pick）、Reflog 恢复中心（标出可抢救孤立提交）、GPG/SSH 签名徽章与精细储藏/全幅储藏审阅。
+- **代码统计与 AI 代码膨胀雷达**：单仓「统计」视图（`⌘4`）提供核心代码体量与近 30 天净增删、五色语言构成、52 周提交热力图（Zinc 墨灰/翠绿双色阶，点击按日跳转历史）、12 周净规模曲线，以及「超大文件 Top 20 / 高频震荡 / 沉睡大文件」三维度膨胀雷达与一键复制 AI 瘦身诊断 Markdown 摘要；总览台「统计」子视图聚合跨仓去重贡献热力图、24 小时编码节律与多作者邮箱筛选，由 SQLite 指纹缓存加速。
+- **多 Agent Worktree 协同与全端一键运行**：自动识别主工作树与 Codex / Antigravity / Claude / Cursor 等外部 Agent 工作树，支持无冲突切换上下文、新建、锁定/解锁、合并回主分支并一键清理及失效目录自动回退；无需切分支即可直接运行任意工作树中的 Xcode（iOS / macOS）、Android、HarmonyOS、Tauri、Web 或自定义命令项目，支持真机与模拟器选择/启停、忽略文件白名单同步、右侧流式日志抽屉（支持复制报错给 AI）、原生 IDE 直达与隔离构建缓存管理。
+- **远端同步、克隆、初始化与 Git 配置**：支持多远端配置与并行推送（主远端 upstream 保护与目标记忆）、Pull 策略选择（`merge` / `rebase` / `ff-only` 与 `--autostash`）、后台定时静默自动获取（默认 3 分钟，可在设置中配置周期）、受保护主分支（`main` / `master`）`--force-with-lease` 后端硬拦截、一次性 `GIT_ASKPASS` HTTPS 凭据窗（可选交由系统钥匙串托管）、可取消流式克隆、本地仓库初始化（多语言 `.gitignore` 模板）、快捷忽略规则闭环、托管平台直达以及仓库/全局 Git 配置管理。
+- **原生桌面体验与轻量常驻**：支持跟随系统 / 浅色 / 深色主题与界面/代码字号调节、5 组共 27 项全应用快捷键自定义与冲突检测、关闭窗口后台驻留、基于原生 `notify` 的分级作用域实时监听（含分屏降频与隐藏挂起），以及应用内双轨更新检查与安装包下载。
 
 ## 技术栈
 
-- **桌面宿主与后端**：Tauri 2、Rust（`tokio` 异步进程调度、`rusqlite` WAL 持久化、`notify` / `notify-debouncer-mini` 400ms 防抖文件监听、`tray-icon` 系统托盘）
+- **桌面宿主与后端**：Tauri 2、Rust（`tokio` 异步进程调度、`rusqlite` WAL 持久化、`notify` 分级作用域文件监听、`plist` SourceTree 书签解析、`tray-icon` 系统托盘、`tauri-plugin-updater` 双轨更新与 `tauri-plugin-single-instance` 单实例）
 - **前端界面**：React 18、TypeScript（strict）、Vite 6（开发端口 `1421`）、Tailwind CSS 4、Framer Motion、`@tanstack/react-virtual`（虚拟滚动）、`highlight.js`（按需子集离线语法高亮）、`lucide-react`
 - **字体与离线能力**：本地打包 `JetBrains Mono` 字体，零外网 CDN、零本地 Node 桥接服务
 
@@ -31,18 +32,19 @@
 ```text
 MonoGit/
   index.html / vite.config.ts / vitest.config.ts        前端入口（零 CDN + 首帧防闪烁）、Vite 端口 1421 与 Vitest
-  tsconfig*.json / package.json                         TypeScript 严格配置与脚本（含 npm run verify）
+  tsconfig*.json / package.json / clean-cache.command   TypeScript 严格配置、脚本（verify/clean）与构建缓存清理
   docs/
     PRODUCT_DESIGN.md                                   产品定位、标签式工作台与三栏规范、Mono 2.0 适配细则与路线图
-    ARCHITECTURE.md                                     Git CLI 引擎、低内存红线、SQLite 结构、109 个 IPC 契约与事件清单
+    ARCHITECTURE.md                                     Git CLI 引擎、低内存红线、SQLite 结构、159 个 IPC 契约与事件清单
   src/
-    styles/tokens.css & index.css                       Mono 2.0 桌面端令牌（含 7 项例外登记）与 14 档字阶
-    components/{layout,ui}/                             标签式多仓库壳层（标签栏/快速切换器/侧栏/顶栏）与 Mono 2.0 组件库
+    styles/tokens.css & index.css                       Mono 2.0 桌面端令牌（含 8 项例外登记）与 14 档字阶
+    components/{layout,ui}/                             标签式多仓库壳层（标签栏/命令面板/侧栏/顶栏）与 Mono 2.0 组件库
     lib/ & lib/{i18n,shortcuts}/                        Tauri IPC、主题与字号、快捷键自定义、外部工具、桌面驻留与双语体系
-    modules/{overview,remote,workspace,settings}/       总览台、克隆/初始化/远端配置、三栏工作台与 4 类专职审阅、设置弹窗
+    modules/{overview,remote,runner,workspace,settings}/
+                                                        总览台与跨仓统计、克隆/初始化/远端配置、Worktree 全端运行、三栏工作台与统计/审阅/恢复视图、设置与更新弹窗
   src-tauri/
-    src/{lib.rs,commands/,db/,git/,external_tools.rs,i18n.rs,tray.rs}
-                                                        Tauri 2 插件、109 个 IPC Commands、SQLite、Git CLI、外部工具与托盘
+    src/{lib.rs,commands/,db/,git/,runner/,cli.rs,updater.rs,external_tools.rs,i18n.rs,tray.rs}
+                                                        Tauri 2 插件、159 个 IPC Commands、SQLite、Git CLI、全端运行、CLI 工具、更新器、外部工具与托盘
     tauri.conf.json, capabilities/default.json & locales/
                                                         macOS 14.0+ Overlay 窗口配置、最小权限集与原生中英本地化
 ```
@@ -71,6 +73,9 @@ npm run tauri:dev
 
 # 5. 打包桌面安装包
 npm run tauri:build
+
+# 6. 清理本地构建缓存（支持 --debug 仅清理调试产物）
+npm run clean
 ```
 
 ## 项目文档
