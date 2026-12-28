@@ -15,6 +15,7 @@ pub mod rebase;
 pub mod reflog;
 pub mod remote;
 pub mod stash;
+pub mod stats;
 pub mod status;
 pub mod tag;
 pub mod watcher;

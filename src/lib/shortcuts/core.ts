@@ -28,6 +28,7 @@ export type ShortcutId =
   | 'viewChanges'
   | 'viewHistory'
   | 'viewWorktrees'
+  | 'viewInsights'
   | 'nextTab'
   | 'prevTab'
   | 'commitStaged'
@@ -182,6 +183,14 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
     requireModifier: true,
     defaultBinding: { mod: true, key: '3' },
     labelKey: 'shortcuts.action.viewWorktrees',
+  },
+  {
+    id: 'viewInsights',
+    group: 'navigation',
+    scope: 'global',
+    requireModifier: true,
+    defaultBinding: { mod: true, key: '4' },
+    labelKey: 'shortcuts.action.viewInsights',
   },
   {
     id: 'nextTab',

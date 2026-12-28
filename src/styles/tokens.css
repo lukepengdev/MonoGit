@@ -43,6 +43,11 @@
               变更数以 5–6px var(--warning) 圆点提示
       理由：同时打开的仓库数量由用户决定，矩形标签贴合桌面标签栏秩序且名称必须完整显示；总览台在多仓库规模下需兼顾大卡片与高密度扫读
       底线：标签、筛选与视图控件仅使用已登记中性令牌与语义色，大卡片仍为 20px 圆角、列表面板为 16px 圆角、全站零静态阴影
+   8. 场景：代码提交热力图 5 档阶梯色（--heatmap-mono-0..4 / --heatmap-emerald-0..4）
+      偏离项：在浅/深两套主题下新增 5 档中性墨灰阶（--heatmap-mono-0..4）与可选翠绿阶（--heatmap-emerald-0..4）热力图方格填色令牌；
+              零提交空格使用 var(--surface-raised) 辅以 var(--border-subtle) 细描边
+      理由：Git 52 周提交活跃度热力图需要连续可读的 5 档密度阶梯，兼顾极简黑白 Zinc 默认审美与传统翠绿贡献墙习惯
+      底线：色值仅登记于 tokens.css 浅/深主题区块，组件内严格通过 CSS 变量引用；外层卡片与图例容器仍遵守 MW-*（20px 圆角、零静态阴影）
    ============================================================================= */
 
 @font-face {
@@ -120,6 +125,18 @@
   --chart-3-soft: rgba(245, 158, 11, 0.14);
   --chart-4-soft: rgba(139, 92, 246, 0.13);
   --chart-5-soft: rgba(244, 63, 94, 0.12);
+
+  /* 提交热力图 5 档阶梯色（登记于例外 #8） */
+  --heatmap-mono-0: var(--surface-raised);
+  --heatmap-mono-1: #E4E4E7;
+  --heatmap-mono-2: #A1A1AA;
+  --heatmap-mono-3: #52525B;
+  --heatmap-mono-4: #0A0A0A;
+  --heatmap-emerald-0: var(--surface-raised);
+  --heatmap-emerald-1: rgba(16, 185, 129, 0.22);
+  --heatmap-emerald-2: rgba(16, 185, 129, 0.45);
+  --heatmap-emerald-3: rgba(5, 150, 105, 0.74);
+  --heatmap-emerald-4: #059669;
 
   /* Diff 词级高亮、查找命中与低饱和语法着色（登记于例外 #5） */
   --diff-add-line: rgba(16, 185, 129, 0.055);
@@ -219,6 +236,18 @@
   --chart-3-soft: rgba(251, 191, 36, 0.18);
   --chart-4-soft: rgba(167, 139, 250, 0.18);
   --chart-5-soft: rgba(251, 113, 133, 0.18);
+
+  /* 提交热力图 5 档阶梯色（登记于例外 #8） */
+  --heatmap-mono-0: var(--surface-raised);
+  --heatmap-mono-1: #2E2E33;
+  --heatmap-mono-2: #52525B;
+  --heatmap-mono-3: #A1A1AA;
+  --heatmap-mono-4: #F2F2F3;
+  --heatmap-emerald-0: var(--surface-raised);
+  --heatmap-emerald-1: rgba(52, 211, 153, 0.20);
+  --heatmap-emerald-2: rgba(52, 211, 153, 0.42);
+  --heatmap-emerald-3: rgba(52, 211, 153, 0.70);
+  --heatmap-emerald-4: #34D399;
 
   --focus-ring: rgba(96, 165, 250, 0.50);
   --overlay-backdrop: rgba(0, 0, 0, 0.68);

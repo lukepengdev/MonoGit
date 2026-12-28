@@ -907,4 +907,41 @@ describe('HistoryView virtualizer scroll behavior', () => {
     )
     expect(hashButtonsNoRefs).toHaveLength(1)
   })
+
+  it('displays removable dateYmd filter pill and clears dateYmd when clicked', () => {
+    const onSearchFiltersChange = vi.fn()
+
+    renderView(
+      buildProps({
+        searchFilters: {
+          query: '',
+          mode: 'all',
+          timeRange: 'all',
+          hideMerges: false,
+          dateYmd: '2026-12-24',
+        },
+        onSearchFiltersChange,
+      }),
+    )
+
+    expect(container.textContent).toContain('日期 2026-12-24')
+
+    const clearDateBtn = (Array.from(container.querySelectorAll('button')) as HTMLButtonElement[]).find(
+      (btn) => btn.getAttribute('aria-label') === '清除日期筛选',
+    )
+    expect(clearDateBtn).toBeDefined()
+
+    act(() => {
+      const props = getReactElementProps<{ onClick?: () => void }>(clearDateBtn!)
+      props.onClick?.()
+    })
+
+    expect(onSearchFiltersChange).toHaveBeenCalledWith({
+      query: '',
+      mode: 'all',
+      timeRange: 'all',
+      hideMerges: false,
+      dateYmd: null,
+    })
+  })
 })

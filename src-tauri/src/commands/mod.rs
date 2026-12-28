@@ -43,6 +43,7 @@ use crate::git::remote::{
     DEFAULT_CLONE_DIR_KV_KEY,
 };
 use crate::git::stash::{StashApplyResult, StashEntry, StashFileChange, StashPushMode};
+use crate::git::stats::{RepoActivityHeatmap, RepoCodeStats};
 use crate::git::status::{RepoStatus, RepoStatusSummary};
 use crate::git::tag::TagInfo;
 use crate::git::worktree::{
@@ -707,6 +708,7 @@ pub async fn repo_log_search(
     query: String,
     mode: String,
     since_days: Option<u32>,
+    date_ymd: Option<String>,
     hide_merges: Option<bool>,
     current_only: Option<bool>,
     skip: u32,
@@ -727,10 +729,45 @@ pub async fn repo_log_search(
             &query,
             parsed_mode,
             since_days,
+            date_ymd.as_deref(),
             hide_merges.unwrap_or(false),
             current_only.unwrap_or(false),
             skip,
             limit,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_code_stats(
+    state: State<'_, AppState>,
+    path: String,
+    include_untracked: Option<bool>,
+    force_refresh: Option<bool>,
+) -> Result<RepoCodeStats, String> {
+    state
+        .git
+        .repo_code_stats(Path::new(path.trim()), include_untracked, force_refresh)
+        .await
+}
+
+#[tauri::command]
+pub async fn repo_activity_heatmap(
+    state: State<'_, AppState>,
+    path: String,
+    days: Option<u32>,
+    include_merges: Option<bool>,
+    author_emails: Option<Vec<String>>,
+    force_refresh: Option<bool>,
+) -> Result<RepoActivityHeatmap, String> {
+    state
+        .git
+        .repo_activity_heatmap(
+            Path::new(path.trim()),
+            days,
+            include_merges,
+            author_emails,
+            force_refresh,
         )
         .await
 }

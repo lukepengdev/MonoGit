@@ -410,14 +410,15 @@ export function HistoryView({
       })
   }, [repoPath, selectedCommit?.hash, selectedCommit?.signatureStatus])
 
-  // 外部重置搜索条件（例如切换仓库）时同步输入框草稿
+  // 外部重置搜索条件（例如切换仓库或热力图按日期跳转）时同步输入框草稿
   useEffect(() => {
     if (!isBackendSearch) return
     if (
       activeFilters.query !== lastSubmittedFiltersRef.current.query ||
       activeFilters.mode !== lastSubmittedFiltersRef.current.mode ||
       activeFilters.timeRange !== lastSubmittedFiltersRef.current.timeRange ||
-      activeFilters.hideMerges !== lastSubmittedFiltersRef.current.hideMerges
+      activeFilters.hideMerges !== lastSubmittedFiltersRef.current.hideMerges ||
+      activeFilters.dateYmd !== lastSubmittedFiltersRef.current.dateYmd
     ) {
       lastSubmittedFiltersRef.current = activeFilters
       setSearchQuery(activeFilters.query)
@@ -1232,6 +1233,30 @@ export function HistoryView({
                     })
                   }
                   className="focus-ring inline-flex h-3.5 w-3.5 items-center justify-center rounded-full text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <X className="h-2.5 w-2.5" strokeWidth={2} />
+                </button>
+              </span>
+            )}
+
+            {activeFilters.dateYmd && (
+              <span className="type-badge inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--info-border)] bg-[var(--info-soft)] px-2 py-0.5 font-mono text-[var(--info)]">
+                <span>
+                  {t('workspace.history.activeChipDate', {
+                    date: activeFilters.dateYmd,
+                  })}
+                </span>
+                <button
+                  type="button"
+                  aria-label={t('workspace.history.clearDateFilter')}
+                  onClick={() =>
+                    commitFiltersImmediately({
+                      ...activeFilters,
+                      query: searchQuery,
+                      dateYmd: null,
+                    })
+                  }
+                  className="focus-ring inline-flex h-3.5 w-3.5 items-center justify-center rounded-full hover:bg-[var(--surface)]/60 cursor-pointer"
                 >
                   <X className="h-2.5 w-2.5" strokeWidth={2} />
                 </button>

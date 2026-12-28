@@ -395,6 +395,63 @@ export interface CommitLogPage {
   nextSkip: number
 }
 
+export type CodeStatCategory = 'code' | 'configDocs'
+
+export interface RepoLanguageStat {
+  key: string
+  name: string
+  category: CodeStatCategory
+  files: number
+  sloc: number
+  comments: number
+  blanks: number
+  totalLines: number
+}
+
+export interface RepoLargestFileStat {
+  path: string
+  languageKey: string
+  languageName: string
+  category: CodeStatCategory
+  sloc: number
+  comments: number
+  blanks: number
+  totalLines: number
+}
+
+export interface RepoCodeStats {
+  headShortHash: string | null
+  scannedAt: number
+  fromCache: boolean
+  elapsedMs: number
+  excludedCount: number
+  languages: RepoLanguageStat[]
+  largestFiles: RepoLargestFileStat[]
+  recent30dAdded: number
+  recent30dDeleted: number
+}
+
+export interface ActivityHeatmapDay {
+  date: string
+  commits: number
+  additions: number
+  deletions: number
+}
+
+export interface RepoActivityHeatmap {
+  headShortHash: string | null
+  scannedAt: number
+  fromCache: boolean
+  elapsedMs: number
+  totalCommits: number
+  currentStreakDays: number
+  longestStreakDays: number
+  activeDays: number
+  days: ActivityHeatmapDay[]
+  hourlyCounts: number[]
+  detectedEmails: string[]
+}
+
 export type LogSearchMode = 'all' | 'subject' | 'author' | 'path' | 'pickaxe'
 
 export interface FileHistoryEntry {
@@ -1831,6 +1888,7 @@ export interface RepoLogSearchOptions {
   sinceDays?: number | null
   hideMerges?: boolean
   currentOnly?: boolean
+  dateYmd?: string | null
   skip?: number
   limit?: number
 }
@@ -1851,8 +1909,73 @@ export async function repoLogSearch(
     sinceDays: options.sinceDays ?? null,
     hideMerges: options.hideMerges ?? false,
     currentOnly: options.currentOnly ?? false,
+    dateYmd: options.dateYmd ?? null,
     skip,
     limit,
+  })
+}
+
+export interface RepoCodeStatsOptions {
+  includeUntracked?: boolean
+  forceRefresh?: boolean
+}
+
+export async function repoCodeStats(
+  path: string,
+  options?: RepoCodeStatsOptions,
+): Promise<RepoCodeStats> {
+  if (!isTauriRuntime()) {
+    return {
+      headShortHash: null,
+      scannedAt: Date.now(),
+      fromCache: false,
+      elapsedMs: 0,
+      excludedCount: 0,
+      languages: [],
+      largestFiles: [],
+      recent30dAdded: 0,
+      recent30dDeleted: 0,
+    }
+  }
+  return invoke<RepoCodeStats>('repo_code_stats', {
+    path,
+    includeUntracked: options?.includeUntracked ?? true,
+    forceRefresh: options?.forceRefresh ?? false,
+  })
+}
+
+export interface RepoActivityHeatmapOptions {
+  days?: number
+  includeMerges?: boolean
+  authorEmails?: string[] | null
+  forceRefresh?: boolean
+}
+
+export async function repoActivityHeatmap(
+  path: string,
+  options?: RepoActivityHeatmapOptions,
+): Promise<RepoActivityHeatmap> {
+  if (!isTauriRuntime()) {
+    return {
+      headShortHash: null,
+      scannedAt: Date.now(),
+      fromCache: false,
+      elapsedMs: 0,
+      totalCommits: 0,
+      currentStreakDays: 0,
+      longestStreakDays: 0,
+      activeDays: 0,
+      days: [],
+      hourlyCounts: Array.from({ length: 24 }, () => 0),
+      detectedEmails: [],
+    }
+  }
+  return invoke<RepoActivityHeatmap>('repo_activity_heatmap', {
+    path,
+    days: options?.days ?? 365,
+    includeMerges: options?.includeMerges ?? true,
+    authorEmails: options?.authorEmails ?? null,
+    forceRefresh: options?.forceRefresh ?? false,
   })
 }
 

@@ -71,6 +71,20 @@ describe('file-history-helpers', () => {
         { ...DEFAULT_HISTORY_SEARCH_FILTERS, mode: 'pickaxe' },
       ),
     ).toBe(false)
+
+    const dateFiltered = {
+      ...DEFAULT_HISTORY_SEARCH_FILTERS,
+      dateYmd: '2026-12-24',
+    }
+    expect(hasActiveHistoryFilters(dateFiltered)).toBe(true)
+    expect(countAdvancedHistoryFilters(dateFiltered)).toBe(0)
+    expect(areHistoryFiltersEqual(dateFiltered, DEFAULT_HISTORY_SEARCH_FILTERS)).toBe(false)
+    expect(
+      areHistoryFiltersEqual(dateFiltered, {
+        ...DEFAULT_HISTORY_SEARCH_FILTERS,
+        dateYmd: '2026-12-24',
+      }),
+    ).toBe(true)
   })
 
   it('extracts rename source paths and detects rename history', () => {

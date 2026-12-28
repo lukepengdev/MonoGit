@@ -18,6 +18,8 @@ import type {
   MergeStrategy,
   NativeIdeInfo,
   RemoteInfo,
+  RepoActivityHeatmap,
+  RepoCodeStats,
   RepoRecord,
   RepoStatus,
   RunSessionSnapshot,
@@ -54,6 +56,7 @@ import {
   MergeAndCleanupWorktreeDialog,
   RemoveWorktreeDialog,
 } from './WorktreeActionDialogs'
+import { InsightsView } from './InsightsView'
 import { WorktreesView } from './WorktreesView'
 
 export type { DiscardConfirmOptions, DiscardFilesScope, PendingDiscard }
@@ -263,6 +266,13 @@ export interface WorkspaceViewProps {
   onOpenWorktreeRunLogs?: (runId: string) => void
   onOpenRunLogsDrawer?: () => void
   onOpenInNativeIde?: (path: string) => void
+  insightsCodeStats?: RepoCodeStats | null
+  insightsHeatmap?: RepoActivityHeatmap | null
+  loadingInsights?: boolean
+  insightsCodeStatsError?: string | null
+  insightsHeatmapError?: string | null
+  onRefreshInsights?: () => void
+  onJumpToHistoryByDate?: (dateYmd: string) => void
 }
 
 /**
@@ -416,6 +426,13 @@ export function WorkspaceView({
   onOpenWorktreeRunLogs,
   onOpenRunLogsDrawer,
   onOpenInNativeIde,
+  insightsCodeStats = null,
+  insightsHeatmap = null,
+  loadingInsights = false,
+  insightsCodeStatsError = null,
+  insightsHeatmapError = null,
+  onRefreshInsights,
+  onJumpToHistoryByDate,
 }: WorkspaceViewProps) {
   const { locale, t } = useI18n()
   const shortcuts = useShortcuts()
@@ -754,6 +771,21 @@ export function WorkspaceView({
           onOpenWorktreeRunLogs={onOpenWorktreeRunLogs}
           onOpenRunLogsDrawer={onOpenRunLogsDrawer}
           onOpenInNativeIde={onOpenInNativeIde}
+        />
+      ) : activeView === 'insights' ? (
+        <InsightsView
+          repoPath={effectiveRepoPath}
+          repoName={activeRepo.name}
+          branchLabel={currentBranchLabel}
+          codeStats={insightsCodeStats}
+          heatmap={insightsHeatmap}
+          loading={loadingInsights}
+          codeStatsError={insightsCodeStatsError}
+          heatmapError={insightsHeatmapError}
+          onRefresh={() => onRefreshInsights?.()}
+          onJumpToHistoryByDate={onJumpToHistoryByDate}
+          onOpenFileHistory={onOpenFileHistory}
+          onOpenInEditor={onOpenInEditor ? (absPath) => onOpenInEditor(absPath) : undefined}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">

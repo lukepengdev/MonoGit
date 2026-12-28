@@ -89,6 +89,8 @@ import {
   repoCherryPick,
   repoCherryPickAbort,
   repoClassifyPaths,
+  repoCodeStats,
+  repoActivityHeatmap,
   repoCommit,
   repoCommitAmend,
   repoCommitDetail,
@@ -194,6 +196,8 @@ import {
   type RemoteAuthInput,
   type RemoteInfo,
   type RemoteProbeResult,
+  type RepoActivityHeatmap,
+  type RepoCodeStats,
   type RepoGroupRecord,
   type RepoRecord,
   type RepoStatus,
@@ -757,6 +761,21 @@ function MonoGitWorkspace() {
   const [historySearchFilters, setHistorySearchFilters] = useState<HistorySearchFilters>(
     DEFAULT_HISTORY_SEARCH_FILTERS,
   )
+  const [insightsState, setInsightsState] = useState<{
+    repoPath: string | null
+    codeStats: RepoCodeStats | null
+    heatmap: RepoActivityHeatmap | null
+    loading: boolean
+    codeStatsError: string | null
+    heatmapError: string | null
+  }>({
+    repoPath: null,
+    codeStats: null,
+    heatmap: null,
+    loading: false,
+    codeStatsError: null,
+    heatmapError: null,
+  })
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [loadingMoreHistory, setLoadingMoreHistory] = useState(false)
   const [historyScrollRequest, setHistoryScrollRequest] =
@@ -810,6 +829,8 @@ function MonoGitWorkspace() {
   const historyReqSeq = useRef(0)
   const historyScrollSeqRef = useRef(0)
   const commitFilesReqSeq = useRef(0)
+  const insightsReqSeq = useRef(0)
+  const insightsDirtyRef = useRef(false)
 
   const reviewSeedRef = useRef<WorkingTreeSeedDiff | null>(null)
   const activeViewRef = useRef<WorkspaceViewId>(activeView)
@@ -1674,12 +1695,65 @@ function MonoGitWorkspace() {
           mode: filters.mode,
           sinceDays: timeRangeToSinceDays(filters.timeRange),
           hideMerges: filters.hideMerges,
+          dateYmd: filters.dateYmd,
           currentOnly,
           skip,
           limit,
         })
       }
       return repoLogPage(repoPath, skip, limit, currentOnly)
+    },
+    [],
+  )
+
+  const loadRepoInsights = useCallback(
+    async (targetPath: string | null, forceRefresh = false) => {
+      const seq = ++insightsReqSeq.current
+      if (!targetPath) {
+        setInsightsState({
+          repoPath: null,
+          codeStats: null,
+          heatmap: null,
+          loading: false,
+          codeStatsError: null,
+          heatmapError: null,
+        })
+        return
+      }
+      setInsightsState((prev) => ({
+        repoPath: targetPath,
+        codeStats: prev.repoPath === targetPath ? prev.codeStats : null,
+        heatmap: prev.repoPath === targetPath ? prev.heatmap : null,
+        loading: true,
+        codeStatsError: null,
+        heatmapError: null,
+      }))
+      const [statsRes, heatmapRes] = await Promise.allSettled([
+        repoCodeStats(targetPath, { includeUntracked: true, forceRefresh }),
+        repoActivityHeatmap(targetPath, { days: 365, includeMerges: true, forceRefresh }),
+      ])
+      if (insightsReqSeq.current !== seq) return
+      insightsDirtyRef.current = false
+      setInsightsState((prev) => ({
+        repoPath: targetPath,
+        codeStats:
+          statsRes.status === 'fulfilled'
+            ? statsRes.value
+            : prev.repoPath === targetPath
+              ? prev.codeStats
+              : null,
+        heatmap:
+          heatmapRes.status === 'fulfilled'
+            ? heatmapRes.value
+            : prev.repoPath === targetPath
+              ? prev.heatmap
+              : null,
+        loading: false,
+        codeStatsError:
+          statsRes.status === 'rejected' ? formatInvokeError(statsRes.reason) : null,
+        heatmapError:
+          heatmapRes.status === 'rejected' ? formatInvokeError(heatmapRes.reason) : null,
+      }))
     },
     [],
   )
@@ -1967,6 +2041,8 @@ function MonoGitWorkspace() {
     repoGitConfigReqSeq.current += 1
     historyReqSeq.current += 1
     commitFilesReqSeq.current += 1
+    insightsReqSeq.current += 1
+    insightsDirtyRef.current = false
     setLoadingStatus(false)
     setLoadingDiff(false)
     setLoadingBranches(false)
@@ -1975,6 +2051,14 @@ function MonoGitWorkspace() {
     setLoadingHistory(false)
     setLoadingCommitFiles(false)
     setLoadingMoreHistory(false)
+    setInsightsState({
+      repoPath: effectiveRepoPath,
+      codeStats: null,
+      heatmap: null,
+      loading: false,
+      codeStatsError: null,
+      heatmapError: null,
+    })
 
     setCreateStashRequest(null)
     setBranchFromStashTarget(null)
@@ -2089,6 +2173,16 @@ function MonoGitWorkspace() {
       setFileHistoryView(null)
       setCompareSession(null)
       setReflogOpen(false)
+      insightsReqSeq.current += 1
+      insightsDirtyRef.current = false
+      setInsightsState({
+        repoPath: null,
+        codeStats: null,
+        heatmap: null,
+        loading: false,
+        codeStatsError: null,
+        heatmapError: null,
+      })
       setActiveRepoUnavailable((prev) =>
         prev &&
         prev.repoId === activeRepo.id &&
@@ -2185,6 +2279,18 @@ function MonoGitWorkspace() {
             historyDirtyRef.current = true
           }
         }
+        if (plan.history || plan.status) {
+          if (
+            plan.history &&
+            activeViewRef.current === 'insights' &&
+            !showOverviewRef.current
+          ) {
+            insightsDirtyRef.current = false
+            void loadRepoInsights(effectiveRepoPath, false)
+          } else {
+            insightsDirtyRef.current = true
+          }
+        }
         if (plan.reflog && reflogOpenRef.current) {
           setReflogRefreshToken((prev) => prev + 1)
         }
@@ -2226,6 +2332,12 @@ function MonoGitWorkspace() {
         } else {
           historyDirtyRef.current = true
         }
+        if (activeViewRef.current === 'insights' && !showOverviewRef.current) {
+          insightsDirtyRef.current = false
+          void loadRepoInsights(effectiveRepoPath, false)
+        } else {
+          insightsDirtyRef.current = true
+        }
       }, 180)
     }
     window.addEventListener('focus', handleFocus)
@@ -2241,6 +2353,7 @@ function MonoGitWorkspace() {
     loadActiveRepoGitConfig,
     loadBranches,
     loadRemotes,
+    loadRepoInsights,
     loadStashes,
     loadTags,
     loadWorktrees,
@@ -2260,6 +2373,38 @@ function MonoGitWorkspace() {
       void loadWorktrees(effectiveRepoPath, true)
     }
   }, [activeView, effectiveRepoPath, isActiveRepoUnavailable, loadWorktrees, refreshHistory])
+
+  // 仅当处于统计视图且处于活跃仓库时按需加载统计（严禁后台轮询或切仓预扫全量仓库）
+  const insightsVisible = Boolean(
+    effectiveRepoPath &&
+      !isActiveRepoUnavailable &&
+      !showOverview &&
+      activeView === 'insights',
+  )
+  useEffect(() => {
+    if (!insightsVisible || !effectiveRepoPath) return
+    const needsInitialLoad =
+      insightsState.repoPath !== effectiveRepoPath ||
+      (insightsState.codeStats === null &&
+        insightsState.heatmap === null &&
+        !insightsState.loading &&
+        !insightsState.codeStatsError &&
+        !insightsState.heatmapError)
+    if (needsInitialLoad || insightsDirtyRef.current) {
+      insightsDirtyRef.current = false
+      void loadRepoInsights(effectiveRepoPath, false)
+    }
+  }, [
+    effectiveRepoPath,
+    insightsState.codeStats,
+    insightsState.codeStatsError,
+    insightsState.heatmap,
+    insightsState.heatmapError,
+    insightsState.loading,
+    insightsState.repoPath,
+    insightsVisible,
+    loadRepoInsights,
+  ])
 
   // 将当前激活仓库与打开的标签路径同步给 Rust 后台 AutoFetch 调度器
   useEffect(() => {
@@ -2301,6 +2446,12 @@ function MonoGitWorkspace() {
         } else {
           historyDirtyRef.current = true
         }
+        if (activeViewRef.current === 'insights' && !showOverviewRef.current) {
+          insightsDirtyRef.current = false
+          void loadRepoInsights(currentPath, false)
+        } else {
+          insightsDirtyRef.current = true
+        }
         if (reflogOpenRef.current) {
           setReflogRefreshToken((prev) => prev + 1)
         }
@@ -2323,6 +2474,7 @@ function MonoGitWorkspace() {
   }, [
     loadBranches,
     loadRemotes,
+    loadRepoInsights,
     loadTags,
     refreshHistory,
     refreshRepoStatus,
@@ -5887,6 +6039,37 @@ function MonoGitWorkspace() {
     [effectiveRepoPath, refreshHistory],
   )
 
+  const handleOpenHistoryByDate = useCallback(
+    (dateYmd: string) => {
+      if (!effectiveRepoPath) return
+      const nextFilters: HistorySearchFilters = {
+        ...DEFAULT_HISTORY_SEARCH_FILTERS,
+        dateYmd,
+      }
+      setReflogOpen(false)
+      setHistoryReview(null)
+      clearChangesReviewState()
+      setStashReview(null)
+      setFileHistoryView(null)
+      setCompareSession(null)
+      setHistorySearchFilters(nextFilters)
+      historySearchFiltersRef.current = nextFilters
+      setActiveView('history')
+      if (showOverview && activeRepoId) {
+        setTabs((prev) => openRepoTab(prev, activeRepoId))
+      }
+      historyDirtyRef.current = false
+      void refreshHistory(effectiveRepoPath, false, undefined, undefined, nextFilters)
+    },
+    [
+      activeRepoId,
+      clearChangesReviewState,
+      effectiveRepoPath,
+      refreshHistory,
+      showOverview,
+    ],
+  )
+
   const [pendingRemoveRemote, setPendingRemoveRemote] = useState<RemoteInfo | null>(null)
   const [removingQuickRemote, setRemovingQuickRemote] = useState(false)
 
@@ -7222,6 +7405,12 @@ function MonoGitWorkspace() {
     } else {
       historyDirtyRef.current = true
     }
+    if (activeViewRef.current === 'insights') {
+      insightsDirtyRef.current = false
+      void loadRepoInsights(effectiveRepoPath, true)
+    } else {
+      insightsDirtyRef.current = true
+    }
     if (reflogOpenRef.current) {
       setReflogRefreshToken((prev) => prev + 1)
     }
@@ -7240,6 +7429,7 @@ function MonoGitWorkspace() {
     loadActiveRepoGitConfig,
     loadBranches,
     loadRemotes,
+    loadRepoInsights,
     loadStashes,
     loadTags,
     loadWorktrees,
@@ -7322,6 +7512,8 @@ function MonoGitWorkspace() {
         selectView('history')
       } else if (shortcuts.matches('viewWorktrees', event)) {
         selectView('worktrees')
+      } else if (shortcuts.matches('viewInsights', event)) {
+        selectView('insights')
       } else if (
         shortcuts.matches('toggleSidebar', event) &&
         !showOverview &&
@@ -7496,7 +7688,9 @@ function MonoGitWorkspace() {
       ? t('shell.nav.changes')
       : activeView === 'history'
         ? t('shell.nav.history')
-        : t('shell.nav.worktrees')
+        : activeView === 'worktrees'
+          ? t('shell.nav.worktrees')
+          : t('shell.nav.insights')
 
   const branchLabel =
     status?.branch ?? effectiveMainSummary?.branch ?? activeRepo?.headLabel ?? null
@@ -8140,6 +8334,14 @@ function MonoGitWorkspace() {
         shortcut: shortcuts.format('viewWorktrees') ?? undefined,
         disabled: !repoReady,
         onExecute: () => switchRepoView('worktrees'),
+      },
+      {
+        id: 'view-insights',
+        title: t('commandPalette.action.viewInsights'),
+        keywords: ['insights', 'stats', 'statistics', 'sloc', 'heatmap', '统计', '热力图', '代码量'],
+        shortcut: shortcuts.format('viewInsights') ?? undefined,
+        disabled: !repoReady,
+        onExecute: () => switchRepoView('insights'),
       },
       {
         id: 'open-overview',
@@ -9027,6 +9229,25 @@ function MonoGitWorkspace() {
             void openRunLogsDrawer(activeWorktreeRunSession?.runId ?? null)
           }
           onOpenInNativeIde={(dirPath) => void handleOpenNativeIde(dirPath)}
+          insightsCodeStats={
+            insightsState.repoPath === effectiveRepoPath ? insightsState.codeStats : null
+          }
+          insightsHeatmap={
+            insightsState.repoPath === effectiveRepoPath ? insightsState.heatmap : null
+          }
+          loadingInsights={
+            insightsState.repoPath === effectiveRepoPath ? insightsState.loading : false
+          }
+          insightsCodeStatsError={
+            insightsState.repoPath === effectiveRepoPath ? insightsState.codeStatsError : null
+          }
+          insightsHeatmapError={
+            insightsState.repoPath === effectiveRepoPath ? insightsState.heatmapError : null
+          }
+          onRefreshInsights={() =>
+            effectiveRepoPath && void loadRepoInsights(effectiveRepoPath, true)
+          }
+          onJumpToHistoryByDate={handleOpenHistoryByDate}
         />
       </AppShell>
 

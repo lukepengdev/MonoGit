@@ -177,6 +177,7 @@ describe('Sidebar zero-hiding, flat branches, and collapsed rail', () => {
     )
 
     expect(html).toContain('>工作区<')
+    expect(html).toContain('统计')
     expect(html).toContain('暂无分支')
     expect(html).not.toContain('>储藏<')
     expect(html).not.toContain('>标签<')
@@ -219,6 +220,7 @@ describe('Sidebar zero-hiding, flat branches, and collapsed rail', () => {
     expect(html).toContain('变更')
     expect(html).toContain('历史')
     expect(html).toContain('工作树')
+    expect(html).toContain('统计')
     expect(html).toContain('分支')
     expect(html).toContain('aria-haspopup="dialog"')
     expect(html).toContain('储藏')

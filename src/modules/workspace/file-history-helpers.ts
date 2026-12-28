@@ -7,6 +7,7 @@ export interface HistorySearchFilters {
   mode: LogSearchMode
   timeRange: HistoryTimeRange
   hideMerges: boolean
+  dateYmd: string | null
 }
 
 export const DEFAULT_HISTORY_SEARCH_FILTERS: HistorySearchFilters = {
@@ -14,6 +15,7 @@ export const DEFAULT_HISTORY_SEARCH_FILTERS: HistorySearchFilters = {
   mode: 'all',
   timeRange: 'all',
   hideMerges: false,
+  dateYmd: null,
 }
 
 export const HISTORY_SEARCH_MODES: readonly LogSearchMode[] = [
@@ -41,7 +43,8 @@ export function hasActiveHistoryFilters(filters: HistorySearchFilters): boolean 
   return (
     filters.query.trim().length > 0 ||
     filters.timeRange !== 'all' ||
-    filters.hideMerges
+    filters.hideMerges ||
+    Boolean(filters.dateYmd && filters.dateYmd.trim().length > 0)
   )
 }
 
@@ -62,7 +65,8 @@ export function areHistoryFiltersEqual(
     a.query.trim() === b.query.trim() &&
     a.mode === b.mode &&
     a.timeRange === b.timeRange &&
-    a.hideMerges === b.hideMerges
+    a.hideMerges === b.hideMerges &&
+    (a.dateYmd?.trim() || null) === (b.dateYmd?.trim() || null)
   )
 }
 

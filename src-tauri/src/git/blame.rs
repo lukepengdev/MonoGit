@@ -8,7 +8,8 @@ use crate::i18n::{pick, AppLocale};
 
 use super::log::{
     build_path_search_spec, decode_git_path, normalize_commit_file_status, parse_log_output,
-    parse_log_record, validate_commit_hash, CommitLogPage, CommitRef, CommitSummary, LogSearchMode,
+    parse_log_record, validate_commit_hash, validate_date_ymd, CommitLogPage, CommitRef,
+    CommitSummary, LogSearchMode,
 };
 use super::{GitService, GIT_IO_TIMEOUT, GIT_PROBE_TIMEOUT};
 
@@ -333,7 +334,7 @@ fn compute_since_unix(since_days: Option<u32>) -> Option<i64> {
 }
 
 impl GitService {
-    /// 后端全仓库历史检索，支持 5 种检索维度、时间范围、隐藏合并提交与分页。
+    /// 后端全仓库历史检索，支持 5 种检索维度、时间范围、单日日期过滤、隐藏合并提交与分页。
     #[allow(clippy::too_many_arguments)]
     pub async fn log_search(
         &self,
@@ -341,6 +342,7 @@ impl GitService {
         query: &str,
         mode: LogSearchMode,
         since_days: Option<u32>,
+        date_ymd: Option<&str>,
         hide_merges: bool,
         current_only: bool,
         skip: u32,
@@ -350,6 +352,24 @@ impl GitService {
         self.ensure_repo_root(repo_path)?;
         let clamped_limit = limit.clamp(1, 200);
         let trimmed_query = query.trim();
+
+        let date_range_args: Option<(String, String)> = match date_ymd {
+            Some(raw) => {
+                let valid = validate_date_ymd(raw).ok_or_else(|| {
+                    pick(
+                        locale,
+                        "非法的日期筛选格式，应为 YYYY-MM-DD",
+                        "Invalid date filter format; expected YYYY-MM-DD",
+                    )
+                    .to_string()
+                })?;
+                Some((
+                    format!("--after={valid} 00:00:00"),
+                    format!("--before={valid} 23:59:59"),
+                ))
+            }
+            None => None,
+        };
 
         let has_head = self
             .run_git_raw_no_locks(
@@ -388,6 +408,10 @@ impl GitService {
             }
             if let Some(ref s) = since_arg {
                 args.push(s.clone());
+            }
+            if let Some((ref after_arg, ref before_arg)) = date_range_args {
+                args.push(after_arg.clone());
+                args.push(before_arg.clone());
             }
             if skip_val > 0 {
                 args.push(format!("--skip={skip_val}"));
@@ -474,17 +498,23 @@ impl GitService {
                         return None;
                     }
                 }
+                let mut detail_args = vec!["log", "--no-walk", "-1", "--decorate=full", format_arg];
+                if let Some((ref after_arg, ref before_arg)) = date_range_args {
+                    detail_args.push(after_arg.as_str());
+                    detail_args.push(before_arg.as_str());
+                }
+                detail_args.push(&full_hash);
+                detail_args.push("--");
                 let detail_bytes = self
-                    .run_git_raw_no_locks(
-                        Some(repo_path),
-                        &["log", "-1", "--decorate=full", format_arg, &full_hash, "--"],
-                        GIT_PROBE_TIMEOUT,
-                    )
+                    .run_git_raw_no_locks(Some(repo_path), &detail_args, GIT_PROBE_TIMEOUT)
                     .await
                     .ok()?;
                 let commit = parse_log_output(&String::from_utf8_lossy(&detail_bytes))
                     .into_iter()
                     .next()?;
+                if commit.hash != full_hash {
+                    return None;
+                }
                 if hide_merges && commit.parents.len() > 1 {
                     return None;
                 }
@@ -1213,7 +1243,7 @@ mod tests {
 
         // 1. Subject mode
         let subj = git
-            .log_search(dir.path(), "rendering", LogSearchMode::Subject, None, false, false, 0, 50)
+            .log_search(dir.path(), "rendering", LogSearchMode::Subject, None, None, false, false, 0, 50)
             .await
             .unwrap();
         assert_eq!(subj.commits.len(), 1);
@@ -1221,7 +1251,7 @@ mod tests {
 
         // 2. Author mode
         let auth = git
-            .log_search(dir.path(), "alice", LogSearchMode::Author, None, false, false, 0, 50)
+            .log_search(dir.path(), "alice", LogSearchMode::Author, None, None, false, false, 0, 50)
             .await
             .unwrap();
         assert_eq!(auth.commits.len(), 1);
@@ -1229,7 +1259,7 @@ mod tests {
 
         // 3. Path mode (partial filename + case-insensitive)
         let by_path = git
-            .log_search(dir.path(), "ENGINE.RS", LogSearchMode::Path, None, false, false, 0, 50)
+            .log_search(dir.path(), "ENGINE.RS", LogSearchMode::Path, None, None, false, false, 0, 50)
             .await
             .unwrap();
         assert_eq!(by_path.commits.len(), 1);
@@ -1241,6 +1271,7 @@ mod tests {
                 dir.path(),
                 "magic_pickaxe_token",
                 LogSearchMode::Pickaxe,
+                None,
                 None,
                 false,
                 false,
@@ -1259,6 +1290,7 @@ mod tests {
                 "--help",
                 LogSearchMode::Pickaxe,
                 None,
+                None,
                 false,
                 false,
                 0,
@@ -1271,14 +1303,14 @@ mod tests {
         // 5. All mode: hash direct lookup + union of grep and author
         let short_c1 = &c1[..7];
         let by_hash = git
-            .log_search(dir.path(), short_c1, LogSearchMode::All, None, false, false, 0, 50)
+            .log_search(dir.path(), short_c1, LogSearchMode::All, None, None, false, false, 0, 50)
             .await
             .unwrap();
         assert!(!by_hash.commits.is_empty());
         assert_eq!(by_hash.commits[0].hash, c1);
 
         let all_author = git
-            .log_search(dir.path(), "Bob", LogSearchMode::All, None, false, false, 0, 50)
+            .log_search(dir.path(), "Bob", LogSearchMode::All, None, None, false, false, 0, 50)
             .await
             .unwrap();
         assert_eq!(all_author.commits.len(), 1);
@@ -1286,18 +1318,89 @@ mod tests {
 
         // 6. hide_merges filter & since_days filter
         let no_merges = git
-            .log_search(dir.path(), "", LogSearchMode::All, None, true, true, 0, 50)
+            .log_search(dir.path(), "", LogSearchMode::All, None, None, true, true, 0, 50)
             .await
             .unwrap();
         assert!(no_merges.commits.iter().all(|c| c.parents.len() <= 1));
         assert_eq!(no_merges.commits.len(), 3);
 
         let recent_only = git
-            .log_search(dir.path(), "", LogSearchMode::All, Some(7), true, true, 0, 50)
+            .log_search(dir.path(), "", LogSearchMode::All, Some(7), None, true, true, 0, 50)
             .await
             .unwrap();
         assert!(recent_only.commits.iter().all(|c| c.hash != c1));
         assert_eq!(recent_only.commits.len(), 2);
+
+        // 7. date_ymd valid filtering & strict rejection
+        let by_date = git
+            .log_search(
+                dir.path(),
+                "",
+                LogSearchMode::All,
+                None,
+                Some("2020-01-10"),
+                false,
+                false,
+                0,
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_date.commits.len(), 1);
+        assert_eq!(by_date.commits[0].hash, c1);
+
+        let hash_outside_date = git
+            .log_search(
+                dir.path(),
+                short_c1,
+                LogSearchMode::All,
+                None,
+                Some("2020-01-11"),
+                false,
+                false,
+                0,
+                50,
+            )
+            .await
+            .unwrap();
+        assert!(hash_outside_date.commits.is_empty());
+
+        // 子提交短 hash 搭配父提交日期查询时，不得沿祖先链回溯命中父提交
+        let short_c2 = &c2[..7];
+        let child_hash_with_parent_date = git
+            .log_search(
+                dir.path(),
+                short_c2,
+                LogSearchMode::All,
+                None,
+                Some("2020-01-10"),
+                false,
+                false,
+                0,
+                50,
+            )
+            .await
+            .unwrap();
+        assert!(child_hash_with_parent_date.commits.is_empty());
+
+        for bad_date in ["2025-02-29", "2026-13-01", "2026-12-28 --exec", "bad"] {
+            assert!(
+                git.log_search(
+                    dir.path(),
+                    "",
+                    LogSearchMode::All,
+                    None,
+                    Some(bad_date),
+                    false,
+                    false,
+                    0,
+                    50,
+                )
+                .await
+                .is_err(),
+                "expected invalid date_ymd rejection for {bad_date}"
+            );
+        }
     }
 
     #[tokio::test]

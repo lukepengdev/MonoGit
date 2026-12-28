@@ -136,6 +136,54 @@ pub fn validate_commit_hash(hash: &str) -> bool {
         && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// 判断公历年份是否为闰年。
+pub fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// 返回指定公历年月对应的最大天数；月份非法时返回 `None`。
+pub fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap_year(year) { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+/// 严格校验 `YYYY-MM-DD` 日期字符串（10 位 ASCII、合法年月及闰年日、零注入字符）。
+pub fn parse_date_ymd(raw: &str) -> Option<(i64, u32, u32)> {
+    if raw.len() != 10 || !raw.is_ascii() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let year: i64 = raw[0..4].parse().ok()?;
+    let month: u32 = raw[5..7].parse().ok()?;
+    let day: u32 = raw[8..10].parse().ok()?;
+    if !(1900..=9999).contains(&year) {
+        return None;
+    }
+    let max_day = days_in_month(year, month)?;
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+/// 校验并返回合法的 `YYYY-MM-DD` 字符串切片。
+pub fn validate_date_ymd(raw: &str) -> Option<&str> {
+    parse_date_ymd(raw).map(|_| raw)
+}
+
 /// 解析 `git log --decorate=full` 的 `%D` 引用标签，完整保留含斜杠的分支名（如 `feat/m2`）。
 pub fn parse_decorate_refs(raw: &str) -> Vec<CommitRef> {
     let trimmed = raw.trim();
@@ -520,6 +568,27 @@ mod tests {
         assert!(!validate_commit_hash("--help"));
         assert!(!validate_commit_hash("abc"));
         assert!(!validate_commit_hash("zzzzzzz"));
+    }
+
+    #[test]
+    fn validates_date_ymd_strictly() {
+        assert_eq!(validate_date_ymd("2026-12-28"), Some("2026-12-28"));
+        assert_eq!(validate_date_ymd("2024-02-29"), Some("2024-02-29"));
+        assert_eq!(validate_date_ymd("2000-02-29"), Some("2000-02-29"));
+
+        assert_eq!(validate_date_ymd("1900-02-29"), None);
+        assert_eq!(validate_date_ymd("2025-02-29"), None);
+        assert_eq!(validate_date_ymd("2026-04-31"), None);
+        assert_eq!(validate_date_ymd("2026-00-10"), None);
+        assert_eq!(validate_date_ymd("2026-13-01"), None);
+        assert_eq!(validate_date_ymd("2026-12-00"), None);
+        assert_eq!(validate_date_ymd("2026-1-1"), None);
+        assert_eq!(validate_date_ymd("2026/12/28"), None);
+        assert_eq!(validate_date_ymd(" 2026-12-28"), None);
+        assert_eq!(validate_date_ymd("2026-12-28 "), None);
+        assert_eq!(validate_date_ymd("2026-12-28\n--exec"), None);
+        assert_eq!(validate_date_ymd("2026-12-28;ls"), None);
+        assert_eq!(validate_date_ymd(""), None);
     }
 
     #[test]

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
   Archive,
+  BarChart3,
   Check,
   ChevronDown,
   ChevronRight,
@@ -52,7 +53,7 @@ import {
   type BranchListTab,
 } from './sidebar-prefs'
 
-export type WorkspaceViewId = 'changes' | 'history' | 'worktrees'
+export type WorkspaceViewId = 'changes' | 'history' | 'worktrees' | 'insights'
 
 export interface SidebarProps {
   hasActiveRepo: boolean
@@ -677,6 +678,13 @@ function SidebarContent({
       shortcutId: 'viewWorktrees',
       icon: FolderTree,
       count: worktreeCount > 1 ? worktreeCount : undefined,
+    },
+    {
+      id: 'insights',
+      label: t('shell.nav.insights'),
+      railLabel: t('shell.sidebar.railInsights'),
+      shortcutId: 'viewInsights',
+      icon: BarChart3,
     },
   ]
 
