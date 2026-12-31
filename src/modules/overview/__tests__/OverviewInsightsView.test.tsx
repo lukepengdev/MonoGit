@@ -879,7 +879,8 @@ describe('OverviewInsightsView & OverviewView subview integration', () => {
     })
 
     expect(container.textContent).toContain('STORAGE OVERVIEW')
-    expect(container.textContent).toContain('GLOBAL CACHES')
+    expect(container.textContent).toContain('轻量存储清理概览')
+    expect(container.textContent).not.toContain('GLOBAL CACHES')
 
     const reposTabBtn = container.querySelector('button[data-overview-subview="repos"]')
     expect(reposTabBtn).not.toBeNull()

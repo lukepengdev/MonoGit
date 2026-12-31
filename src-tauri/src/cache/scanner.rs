@@ -15,12 +15,12 @@ use crate::i18n::{pick, AppLocale};
 use crate::runner::{cache_key_for_path, RunSessionSnapshot};
 
 use super::rules::{
-    build_global_cache_defs, collect_rules_for_dir, default_xcode_derived_data_dir,
-    should_skip_anchor_descent, CacheRuleCandidate, DirAnchors,
+    collect_rules_for_dir, default_xcode_derived_data_dir, should_skip_anchor_descent,
+    CacheRuleCandidate, DirAnchors,
 };
 use super::{
-    CacheEcosystem, CacheEntryItem, CacheScanManager, CacheTier, GlobalCacheItem,
-    GlobalCacheScanResult, OrphanDerivedDataItem, OverviewCacheScanResult, RepoCacheScanResult,
+    CacheEcosystem, CacheEntryItem, CacheScanManager, CacheTier, OrphanDerivedDataItem,
+    OrphanRunnerCacheItem, OverviewCacheScanResult, PrunableWorktreeItem, RepoCacheScanResult,
 };
 
 const MAX_PROBE_DEPTH: usize = 3;
@@ -489,6 +489,7 @@ pub(crate) async fn scan_repo_with_env(
             worktree_count: 0,
             has_active_run: false,
             items: Vec::new(),
+            prunable_worktrees: Vec::new(),
             scanned_at: now_unix_millis(),
             elapsed_ms: started.elapsed().as_millis() as u64,
             error: Some(
@@ -534,12 +535,28 @@ pub(crate) async fn scan_repo_with_env(
                 worktree_count: 0,
                 has_active_run: false,
                 items: Vec::new(),
+                prunable_worktrees: Vec::new(),
                 scanned_at: now_unix_millis(),
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 error: Some(err),
             };
         }
     };
+
+    let prunable_worktrees: Vec<PrunableWorktreeItem> = worktrees_all
+        .iter()
+        .filter(|wt| !wt.is_main && !wt.is_bare && !wt.is_locked && (wt.is_prunable || !wt.exists))
+        .map(|wt| PrunableWorktreeItem {
+            id: format!("prunable-wt::{}::{}", trimmed_repo, wt.raw_path),
+            repo_path: trimmed_repo.clone(),
+            repo_name: repo_name.clone(),
+            worktree_path: wt.raw_path.clone(),
+            worktree_label: wt.name.clone(),
+            branch: wt.branch.clone(),
+            agent: wt.agent.clone(),
+            prune_reason: wt.prune_reason.clone(),
+        })
+        .collect();
 
     let active_worktrees: Vec<WorktreeInfo> = worktrees_all
         .into_iter()
@@ -896,6 +913,7 @@ pub(crate) async fn scan_repo_with_env(
         worktree_count,
         has_active_run,
         items,
+        prunable_worktrees,
         scanned_at: now_unix_millis(),
         elapsed_ms: started.elapsed().as_millis() as u64,
         error: None,
@@ -1047,27 +1065,64 @@ pub(crate) async fn scan_overview_with_env(
 
     let cancelled = cancel.load(Ordering::Acquire);
 
-    // 收集所有已被扫描仓库归属的 DerivedData 绝对路径以及全部工作树路径前缀，避免将已知仓缓存误判为孤立缓存
+    // 收集所有已被扫描仓库归属的 DerivedData / Runner 绝对路径以及全部工作树路径前缀，避免将已知仓缓存误判为孤立缓存
     let mut attributed_dd_paths: HashSet<String> = HashSet::new();
+    let mut attributed_runner_paths: HashSet<String> = HashSet::new();
     let mut all_repo_prefixes: Vec<PathBuf> = Vec::new();
+    let mut prunable_worktrees: Vec<PrunableWorktreeItem> = Vec::new();
+    let mut seen_prunable: HashSet<(String, String)> = HashSet::new();
+    let mut protected_runner_keys: HashSet<String> = HashSet::new();
+
+    for session in sessions.iter().filter(|s| s.is_active) {
+        protected_runner_keys.insert(cache_key_for_path(Path::new(&session.worktree_path)));
+        protected_runner_keys.insert(cache_key_for_path(Path::new(&session.main_repo_path)));
+    }
+
     for repo in &repos {
         all_repo_prefixes.push(canonicalize_best_effort(Path::new(&repo.repo_path)));
+        if repo.error.is_some() && Path::new(&repo.repo_path).is_dir() {
+            protected_runner_keys.insert(cache_key_for_path(Path::new(&repo.repo_path)));
+        }
         for item in &repo.items {
             if item.rule_id == "xcode-derived-data" {
                 attributed_dd_paths.insert(item.abs_path.clone());
+            } else if item.rule_id.starts_with("monogit-runner-") {
+                attributed_runner_paths.insert(item.abs_path.clone());
             }
             if let Some(ref wt) = item.worktree_path {
                 all_repo_prefixes.push(canonicalize_best_effort(Path::new(wt)));
             }
         }
+        for wt in &repo.prunable_worktrees {
+            let repo_key = canonicalize_best_effort(Path::new(&wt.repo_path))
+                .to_string_lossy()
+                .into_owned();
+            if seen_prunable.insert((repo_key, wt.worktree_path.clone())) {
+                prunable_worktrees.push(wt.clone());
+            }
+        }
     }
+
+    prunable_worktrees.sort_by(|a, b| {
+        a.repo_name
+            .to_lowercase()
+            .cmp(&b.repo_name.to_lowercase())
+            .then_with(|| {
+                a.worktree_label
+                    .to_lowercase()
+                    .cmp(&b.worktree_label.to_lowercase())
+            })
+            .then_with(|| a.worktree_path.cmp(&b.worktree_path))
+    });
 
     let dd_for_orphan = Arc::clone(&dd_entries);
     let cancel_for_orphan = Arc::clone(&cancel);
-    let orphan_derived_data = if cancelled {
-        Vec::new()
+    let run_cache_for_orphan = run_cache_root.to_path_buf();
+    let cancel_for_runner = Arc::clone(&cancel);
+    let (orphan_derived_data, orphan_runner_caches) = if cancelled {
+        (Vec::new(), Vec::new())
     } else {
-        tokio::task::spawn_blocking(move || {
+        let dd_fut = tokio::task::spawn_blocking(move || {
             let mut orphans = Vec::new();
             let empty_skip = HashSet::new();
             for entry in dd_for_orphan.iter() {
@@ -1110,9 +1165,72 @@ pub(crate) async fn scan_overview_with_env(
                     .then_with(|| a.dir_name.cmp(&b.dir_name))
             });
             orphans
-        })
-        .await
-        .unwrap_or_default()
+        });
+
+        let runner_fut = tokio::task::spawn_blocking(move || {
+            let mut orphans = Vec::new();
+            let empty_skip = HashSet::new();
+            for category in ["derived-data", "spm", "cargo"] {
+                if cancel_for_runner.load(Ordering::Acquire) {
+                    break;
+                }
+                let bucket_dir = run_cache_for_orphan.join(category);
+                let Ok(entries) = fs::read_dir(&bucket_dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    if cancel_for_runner.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        continue;
+                    }
+                    let Some(dir_name) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+                        continue;
+                    };
+                    if dir_name.is_empty() || dir_name.starts_with(".monogit-clean-") {
+                        continue;
+                    }
+                    if protected_runner_keys.contains(&dir_name) {
+                        continue;
+                    }
+                    let canon = fs::canonicalize(&path).unwrap_or(path);
+                    let abs_str = canon.to_string_lossy().into_owned();
+                    if attributed_runner_paths.contains(&abs_str) {
+                        continue;
+                    }
+                    let last_modified_at = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .and_then(|d| i64::try_from(d.as_secs()).ok());
+                    let stats = measure_dir_stats(&canon, &empty_skip, Some(&cancel_for_runner));
+                    orphans.push(OrphanRunnerCacheItem {
+                        id: format!("orphan-runner-cache::{abs_str}"),
+                        abs_path: abs_str,
+                        dir_name,
+                        category: category.to_string(),
+                        disk_bytes: stats.disk_bytes,
+                        reclaimable_bytes: stats.reclaimable_bytes,
+                        file_count: stats.file_count,
+                        last_modified_at,
+                    });
+                }
+            }
+            orphans.sort_by(|a, b| {
+                b.reclaimable_bytes
+                    .cmp(&a.reclaimable_bytes)
+                    .then_with(|| a.dir_name.cmp(&b.dir_name))
+            });
+            orphans
+        });
+
+        let (dd_res, runner_res) = tokio::join!(dd_fut, runner_fut);
+        (dd_res.unwrap_or_default(), runner_res.unwrap_or_default())
     };
 
     repos.sort_by(|a, b| {
@@ -1138,11 +1256,14 @@ pub(crate) async fn scan_overview_with_env(
     let total_orphan_bytes: u64 = orphan_derived_data
         .iter()
         .map(|o| o.reclaimable_bytes)
+        .chain(orphan_runner_caches.iter().map(|o| o.reclaimable_bytes))
         .fold(0u64, u64::saturating_add);
 
     OverviewCacheScanResult {
         repos,
         orphan_derived_data,
+        orphan_runner_caches,
+        prunable_worktrees,
         total_build_reclaimable_bytes,
         total_external_reclaimable_bytes,
         total_dependency_reclaimable_bytes,
@@ -1177,68 +1298,6 @@ pub async fn scan_overview(
         },
     )
     .await
-}
-
-pub(crate) async fn scan_global_with_env(
-    home_dir: Option<&Path>,
-    run_cache_root: &Path,
-    locale: AppLocale,
-) -> GlobalCacheScanResult {
-    let started = Instant::now();
-    let defs = build_global_cache_defs(home_dir, run_cache_root, locale);
-
-    let items = tokio::task::spawn_blocking(move || {
-        let empty = HashSet::new();
-        let mut results = Vec::with_capacity(defs.len());
-        for def in defs {
-            let mut exists = false;
-            let mut disk_bytes = 0u64;
-            let mut file_count = 0u64;
-
-            for path in &def.clean_paths {
-                if let Ok(meta) = fs::symlink_metadata(path) {
-                    if !meta.file_type().is_symlink() && meta.is_dir() {
-                        exists = true;
-                        let stats = measure_dir_stats(path, &empty, None);
-                        disk_bytes = disk_bytes.saturating_add(stats.disk_bytes);
-                        file_count = file_count.saturating_add(stats.file_count);
-                    }
-                }
-            }
-
-            results.push(GlobalCacheItem {
-                id: def.id.to_string(),
-                name: def.name,
-                ecosystem: def.ecosystem.to_string(),
-                abs_path: def.primary_path.to_string_lossy().into_owned(),
-                exists,
-                disk_bytes,
-                file_count,
-                clean_method: def.clean_method.to_string(),
-                hint: def.hint,
-            });
-        }
-        results
-    })
-    .await
-    .unwrap_or_default();
-
-    let total_bytes: u64 = items
-        .iter()
-        .filter(|i| i.exists)
-        .map(|i| i.disk_bytes)
-        .fold(0u64, u64::saturating_add);
-
-    GlobalCacheScanResult {
-        items,
-        total_bytes,
-        scanned_at: now_unix_millis(),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    }
-}
-
-pub async fn scan_global(run_cache_root: &Path, locale: AppLocale) -> GlobalCacheScanResult {
-    scan_global_with_env(None, run_cache_root, locale).await
 }
 
 #[cfg(test)]
@@ -1652,5 +1711,182 @@ mod tests {
         .await;
         assert_eq!(cached.items.len(), res.items.len());
         assert_eq!(cached.elapsed_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn detects_prunable_worktrees_and_excludes_locked_or_existing_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main-repo");
+        let gone_wt = tmp.path().join("wt-gone");
+        let locked_gone_wt = tmp.path().join("wt-locked-gone");
+        let active_wt = tmp.path().join("wt-active");
+        fs::create_dir_all(&main_repo).unwrap();
+        init_repo_dir(&main_repo);
+
+        fs::write(main_repo.join("README.md"), "hello\n").unwrap();
+        assert!(StdCommand::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success());
+
+        for (wt, branch) in [
+            (&gone_wt, "feat/gone"),
+            (&locked_gone_wt, "feat/locked-gone"),
+            (&active_wt, "feat/active"),
+        ] {
+            assert!(StdCommand::new("git")
+                .args(["worktree", "add", "-b", branch, wt.to_str().unwrap()])
+                .current_dir(&main_repo)
+                .status()
+                .unwrap()
+                .success());
+        }
+
+        assert!(StdCommand::new("git")
+            .args(["worktree", "lock", locked_gone_wt.to_str().unwrap()])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success());
+
+        fs::remove_dir_all(&gone_wt).unwrap();
+        fs::remove_dir_all(&locked_gone_wt).unwrap();
+
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let mgr = CacheScanManager::new();
+        let repo_str = main_repo.to_string_lossy().into_owned();
+        let run_cache = tmp.path().join("run-cache");
+
+        let single = scan_repo(&git, &mgr, &run_cache, &[], &repo_str, true, AppLocale::En).await;
+        assert_eq!(single.prunable_worktrees.len(), 1);
+        assert_eq!(single.prunable_worktrees[0].worktree_label, "wt-gone");
+        assert_eq!(single.prunable_worktrees[0].branch.as_deref(), Some("feat/gone"));
+
+        let overview = scan_overview_with_env(
+            &[repo_str],
+            &OverviewScanEnv {
+                git: &git,
+                manager: &mgr,
+                run_cache_root: &run_cache,
+                derived_data_dir: None,
+                sessions: &[],
+                force_refresh: false,
+                locale: AppLocale::En,
+            },
+        )
+        .await;
+        assert_eq!(overview.prunable_worktrees.len(), 1);
+        assert_eq!(overview.prunable_worktrees[0].worktree_label, "wt-gone");
+    }
+
+    #[tokio::test]
+    async fn detects_orphan_runner_caches_excluding_attributed_and_active_sessions() {
+        use crate::runner::{ProjectKind, RunPhase};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main-repo");
+        let active_session_wt = tmp.path().join("session-wt");
+        let run_cache = tmp.path().join("run-cache");
+        fs::create_dir_all(&main_repo).unwrap();
+        fs::create_dir_all(&active_session_wt).unwrap();
+        init_repo_dir(&main_repo);
+
+        fs::write(main_repo.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        assert!(StdCommand::new("git")
+            .args(["add", "Cargo.toml"])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success());
+
+        // 归属到当前仓库的 runner 缓存（不应算作孤儿）
+        let attributed_spm = run_cache.join("spm").join(cache_key_for_path(&main_repo));
+        fs::create_dir_all(&attributed_spm).unwrap();
+        fs::write(attributed_spm.join("pkg.o"), vec![1u8; 4096]).unwrap();
+
+        // 正在运行会话对应的 runner 缓存（不应算作孤儿）
+        let session_dd = run_cache
+            .join("derived-data")
+            .join(cache_key_for_path(&active_session_wt));
+        fs::create_dir_all(&session_dd).unwrap();
+        fs::write(session_dd.join("active.o"), vec![2u8; 4096]).unwrap();
+
+        // 真正孤立的 runner 缓存
+        let orphan_dd = run_cache.join("derived-data").join("gone-wt-1234");
+        let orphan_cargo = run_cache.join("cargo").join("gone-repo-5678");
+        fs::create_dir_all(&orphan_dd).unwrap();
+        fs::create_dir_all(&orphan_cargo).unwrap();
+        fs::write(orphan_dd.join("stale.o"), vec![3u8; 8192]).unwrap();
+        fs::write(orphan_cargo.join("stale.rlib"), vec![4u8; 8192]).unwrap();
+
+        let active_session = RunSessionSnapshot {
+            run_id: "run-1".into(),
+            main_repo_path: main_repo.to_string_lossy().into_owned(),
+            worktree_path: active_session_wt.to_string_lossy().into_owned(),
+            worktree_label: "session-wt".into(),
+            branch: Some("main".into()),
+            project_kind: ProjectKind::XcodeIos,
+            target_name: None,
+            device_id: None,
+            device_label: None,
+            runtime_device_id: None,
+            runtime_device_kind: None,
+            emulator_name: None,
+            launched_bundle_id: None,
+            launched_pid: None,
+            emulator_running: false,
+            phase: RunPhase::Running,
+            detected_url: None,
+            error_message: None,
+            error_hint: None,
+            started_at_ms: 1,
+            ended_at_ms: None,
+            command_preview: "xcodebuild".into(),
+            is_active: true,
+        };
+
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
+        let mgr = CacheScanManager::new();
+        let overview = scan_overview_with_env(
+            &[main_repo.to_string_lossy().into_owned()],
+            &OverviewScanEnv {
+                git: &git,
+                manager: &mgr,
+                run_cache_root: &run_cache,
+                derived_data_dir: None,
+                sessions: &[active_session],
+                force_refresh: true,
+                locale: AppLocale::En,
+            },
+        )
+        .await;
+
+        let names: HashSet<&str> = overview
+            .orphan_runner_caches
+            .iter()
+            .map(|c| c.dir_name.as_str())
+            .collect();
+        assert_eq!(names, HashSet::from(["gone-wt-1234", "gone-repo-5678"]));
+        let expected_orphan_bytes: u64 = overview
+            .orphan_runner_caches
+            .iter()
+            .map(|c| c.reclaimable_bytes)
+            .sum();
+        assert!(expected_orphan_bytes > 0);
+        assert_eq!(overview.total_orphan_bytes, expected_orphan_bytes);
     }
 }

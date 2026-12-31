@@ -8,10 +8,10 @@ import {
 } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
-  Archive,
   ChevronDown,
   ChevronRight,
   FolderOpen,
+  GitBranch,
   RefreshCw,
   Search,
   Square,
@@ -30,32 +30,29 @@ import {
   useToast,
 } from '@/components/ui'
 import {
-  cacheCleanGlobal,
   cacheCleanItems,
-  cacheGitGc,
   cacheScanCancel,
-  cacheScanGlobal,
   cacheScanOverview,
   formatStorageBytes,
   type CacheCleanTarget,
   type CacheEntryItem,
-  type GlobalCacheItem,
-  type GlobalCacheScanResult,
-  type OrphanDerivedDataItem,
   type OverviewCacheScanResult,
   type RepoCacheScanResult,
 } from '@/lib/cache-api'
 import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import { resolveEffectivePlatform } from '@/lib/repo-platform'
-import { formatInvokeError, revealInFileManager, type RepoRecord } from '@/lib/tauri'
+import {
+  formatInvokeError,
+  repoWorktreePrune,
+  revealInFileManager,
+  type RepoRecord,
+} from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import { MonoCheckbox } from '@/modules/overview/MonoCheckbox'
 import { formatRelativeTime } from '@/modules/workspace/commit-graph'
 import {
   CleanProgressBanner,
-  StorageBarLegend,
-  StorageDistributionBar,
   WorktreeCacheItemsList,
   useCacheCleanProgress,
 } from './StorageSharedBlocks'
@@ -63,16 +60,20 @@ import {
   STORAGE_REPO_FILTERS,
   buildCleanConfirmDescription,
   buildCleanResultToast,
-  buildGitGcToast,
+  collectOverviewStaleItems,
   computeOverviewStorageStats,
   countStorageRepoFilters,
   filterAndSortRepoCaches,
-  getCacheEcosystemLabel,
+  getRepoBuildCacheBytes,
+  getRepoBuildCacheItems,
+  getRunnerCacheCategoryLabel,
+  isRepoCleanableInOverview,
   isRepoDormant,
   isSafeCleanItem,
-  selectDeepTargets,
   selectSafeTargets,
   summarizeCleanSelection,
+  summarizeStaleSelection,
+  type OverviewStaleItem,
   type StorageRepoFilter,
 } from './storage-helpers'
 
@@ -95,18 +96,12 @@ type PendingConfirmState =
       cleanedRepoPathKey?: string
     }
   | {
-      kind: 'orphan'
+      kind: 'stale'
       title: string
       description: string
       confirmText: string
-      targets: CacheCleanTarget[]
-    }
-  | {
-      kind: 'global'
-      title: string
-      description: string
-      confirmText: string
-      cacheIds: string[]
+      pruneRepoPaths: string[]
+      cacheTargets: CacheCleanTarget[]
     }
 
 const FILTER_LABEL_KEYS: Record<
@@ -139,9 +134,7 @@ export function OverviewStorageView({
   const reducedMotion = useReducedMotion()
 
   const [overview, setOverview] = useState<OverviewCacheScanResult | null>(null)
-  const [globalScan, setGlobalScan] = useState<GlobalCacheScanResult | null>(null)
   const [scanningOverview, setScanningOverview] = useState(false)
-  const [scanningGlobal, setScanningGlobal] = useState(false)
   const [overviewError, setOverviewError] = useState<string | null>(null)
 
   const [query, setQuery] = useState('')
@@ -149,16 +142,13 @@ export function OverviewStorageView({
   const [selectedRepoPaths, setSelectedRepoPaths] = useState<Set<string>>(() => new Set())
   const [expandedRepoPaths, setExpandedRepoPaths] = useState<Set<string>>(() => new Set())
   const [selectedItemsByRepo, setSelectedItemsByRepo] = useState<Record<string, Set<string>>>({})
-  const [selectedOrphanPaths, setSelectedOrphanPaths] = useState<Set<string>>(() => new Set())
-  const [selectedGlobalIds, setSelectedGlobalIds] = useState<Set<string>>(() => new Set())
+  const [selectedStaleIds, setSelectedStaleIds] = useState<Set<string>>(() => new Set())
 
   const [cleaning, setCleaning] = useState(false)
-  const [gcRepoPath, setGcRepoPath] = useState<string | null>(null)
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmState | null>(null)
 
   const searchRef = useRef<HTMLInputElement>(null)
   const overviewSeqRef = useRef(0)
-  const globalSeqRef = useRef(0)
   const { cleanProgress, startProgress, finishProgress } = useCacheCleanProgress(true)
 
   const repoPathsKey = useMemo(
@@ -196,20 +186,29 @@ export function OverviewStorageView({
         if (overviewSeqRef.current !== seq) return
         setOverview(res)
 
-        const validRepoSet = new Set(res.repos.map((r) => r.repoPath))
+        const cleanableRepoSet = new Set(
+          res.repos.filter(isRepoCleanableInOverview).map((r) => r.repoPath),
+        )
         setSelectedRepoPaths((prev) => {
           const next = new Set<string>()
           for (const p of prev) {
-            if (validRepoSet.has(p)) next.add(p)
+            if (cleanableRepoSet.has(p)) next.add(p)
+          }
+          return next
+        })
+        setExpandedRepoPaths((prev) => {
+          const next = new Set<string>()
+          for (const p of prev) {
+            if (cleanableRepoSet.has(p)) next.add(p)
           }
           return next
         })
 
-        const validOrphanSet = new Set(res.orphanDerivedData.map((o) => o.absPath))
-        setSelectedOrphanPaths((prev) => {
+        const validStaleIds = new Set(collectOverviewStaleItems(res).map((item) => item.id))
+        setSelectedStaleIds((prev) => {
           const next = new Set<string>()
-          for (const p of prev) {
-            if (validOrphanSet.has(p)) next.add(p)
+          for (const id of prev) {
+            if (validStaleIds.has(id)) next.add(id)
           }
           return next
         })
@@ -217,12 +216,15 @@ export function OverviewStorageView({
         setSelectedItemsByRepo((prev) => {
           const next: Record<string, Set<string>> = {}
           for (const repoRes of res.repos) {
+            if (!isRepoCleanableInOverview(repoRes)) continue
             const existingSelected = prev[repoRes.repoPath]
             if (!existingSelected) continue
-            const itemPaths = new Set(repoRes.items.map((item) => item.absPath))
+            const buildPaths = new Set(
+              getRepoBuildCacheItems(repoRes).map((item) => item.absPath),
+            )
             const kept = new Set<string>()
             for (const p of existingSelected) {
-              if (itemPaths.has(p)) kept.add(p)
+              if (buildPaths.has(p)) kept.add(p)
             }
             next[repoRes.repoPath] = kept
           }
@@ -240,45 +242,20 @@ export function OverviewStorageView({
     [],
   )
 
-  const runGlobalScan = useCallback(async () => {
-    const seq = ++globalSeqRef.current
-    setScanningGlobal(true)
-    try {
-      const res = await cacheScanGlobal()
-      if (globalSeqRef.current !== seq) return
-      setGlobalScan(res)
-      const validIds = new Set(
-        res.items.filter((i) => i.exists && i.diskBytes > 0).map((i) => i.id),
-      )
-      setSelectedGlobalIds((prev) => {
-        const next = new Set<string>()
-        for (const id of prev) {
-          if (validIds.has(id)) next.add(id)
-        }
-        return next
-      })
-    } catch {
-      // 全局缓存异常不阻断主项目存储面板
-    } finally {
-      if (globalSeqRef.current === seq) {
-        setScanningGlobal(false)
-      }
-    }
-  }, [])
-
   useEffect(() => {
     void runOverviewScan(repoPaths, false)
   }, [repoPaths, runOverviewScan])
 
-  useEffect(() => {
-    void runGlobalScan()
-  }, [runGlobalScan])
-
   const nowSec = Math.floor(Date.now() / 1000)
 
   const kpiStats = useMemo(
-    () => computeOverviewStorageStats(overview, globalScan, repoLastOpenedMap, nowSec),
-    [globalScan, nowSec, overview, repoLastOpenedMap],
+    () => computeOverviewStorageStats(overview, repoLastOpenedMap, nowSec),
+    [nowSec, overview, repoLastOpenedMap],
+  )
+
+  const cleanableRepos = useMemo(
+    () => (overview?.repos ?? []).filter(isRepoCleanableInOverview),
+    [overview?.repos],
   )
 
   const filterCounts = useMemo(
@@ -299,36 +276,30 @@ export function OverviewStorageView({
   )
 
   const dormantSelectablePaths = useMemo(() => {
-    if (!overview) return []
-    return overview.repos
+    return cleanableRepos
       .filter(
         (repo) =>
           !repo.hasActiveRun &&
-          repo.totalReclaimableBytes > 0 &&
+          selectSafeTargets([repo], [repo.repoPath]).length > 0 &&
           isRepoDormant(repo, nowSec, repoLastOpenedMap[repo.repoPath]),
       )
       .map((repo) => repo.repoPath)
-  }, [nowSec, overview, repoLastOpenedMap])
+  }, [cleanableRepos, nowSec, repoLastOpenedMap])
 
   const batchSafeTargets = useMemo(
-    () => selectSafeTargets(overview?.repos ?? [], selectedRepoPaths),
-    [overview?.repos, selectedRepoPaths],
-  )
-
-  const batchDeepTargets = useMemo(
-    () => selectDeepTargets(overview?.repos ?? [], selectedRepoPaths),
-    [overview?.repos, selectedRepoPaths],
+    () => selectSafeTargets(cleanableRepos, selectedRepoPaths),
+    [cleanableRepos, selectedRepoPaths],
   )
 
   const itemByAbsPath = useMemo(() => {
     const map = new Map<string, CacheEntryItem>()
-    for (const repo of overview?.repos ?? []) {
-      for (const item of repo.items) {
+    for (const repo of cleanableRepos) {
+      for (const item of getRepoBuildCacheItems(repo)) {
         map.set(item.absPath, item)
       }
     }
     return map
-  }, [overview?.repos])
+  }, [cleanableRepos])
 
   const batchSafeItems = useMemo(
     () =>
@@ -338,23 +309,20 @@ export function OverviewStorageView({
     [batchSafeTargets, itemByAbsPath],
   )
 
-  const batchDeepItems = useMemo(
-    () =>
-      batchDeepTargets
-        .map((tItem) => itemByAbsPath.get(tItem.absPath))
-        .filter((x): x is CacheEntryItem => Boolean(x)),
-    [batchDeepTargets, itemByAbsPath],
-  )
-
   const batchSafeSummary = useMemo(
     () => summarizeCleanSelection(batchSafeItems),
     [batchSafeItems],
   )
 
-  const batchDeepSummary = useMemo(
-    () => summarizeCleanSelection(batchDeepItems),
-    [batchDeepItems],
+  const staleItems = useMemo(() => collectOverviewStaleItems(overview), [overview])
+
+  const selectedStaleItems = useMemo(
+    () => staleItems.filter((item) => selectedStaleIds.has(item.id)),
+    [selectedStaleIds, staleItems],
   )
+
+  const allStaleSelected =
+    staleItems.length > 0 && selectedStaleItems.length === staleItems.length
 
   const handleReveal = (absPath: string) => {
     if (onRevealPath) {
@@ -383,7 +351,7 @@ export function OverviewStorageView({
         setSelectedItemsByRepo((prevItems) => {
           if (prevItems[repoRes.repoPath]) return prevItems
           const defaults = new Set<string>()
-          for (const item of repoRes.items) {
+          for (const item of getRepoBuildCacheItems(repoRes)) {
             if (isSafeCleanItem(item)) defaults.add(item.absPath)
           }
           return { ...prevItems, [repoRes.repoPath]: defaults }
@@ -404,10 +372,34 @@ export function OverviewStorageView({
 
   const selectSafeItemsForRepo = (repoRes: RepoCacheScanResult) => {
     const next = new Set<string>()
-    for (const item of repoRes.items) {
+    for (const item of getRepoBuildCacheItems(repoRes)) {
       if (isSafeCleanItem(item)) next.add(item.absPath)
     }
     setSelectedItemsByRepo((prev) => ({ ...prev, [repoRes.repoPath]: next }))
+  }
+
+  const toggleStaleItem = (targetItem: OverviewStaleItem) => {
+    setSelectedStaleIds((prev) => {
+      const next = new Set(prev)
+      if (targetItem.kind === 'prunable-worktree') {
+        const siblingIds = staleItems
+          .filter(
+            (item): item is Extract<OverviewStaleItem, { kind: 'prunable-worktree' }> =>
+              item.kind === 'prunable-worktree' &&
+              item.worktree.repoPath === targetItem.worktree.repoPath,
+          )
+          .map((item) => item.id)
+        const shouldAdd = !next.has(targetItem.id)
+        for (const id of siblingIds) {
+          if (shouldAdd) next.add(id)
+          else next.delete(id)
+        }
+      } else {
+        if (next.has(targetItem.id)) next.delete(targetItem.id)
+        else next.add(targetItem.id)
+      }
+      return next
+    })
   }
 
   const openCleanEntriesConfirm = (
@@ -433,78 +425,62 @@ export function OverviewStorageView({
     })
   }
 
-  const openOrphanCleanConfirm = (items: readonly OrphanDerivedDataItem[]) => {
+  const openStaleCleanConfirm = (items: readonly OverviewStaleItem[]) => {
     if (items.length === 0) return
-    const totalBytes = items.reduce((sum, item) => sum + Math.max(0, item.reclaimableBytes), 0)
-    const targets: CacheCleanTarget[] = items.map((item) => ({
-      absPath: item.absPath,
-      repoPath: null,
-      worktreePath: null,
-      tier: 'external-attributed',
-    }))
-    setPendingConfirm({
-      kind: 'orphan',
-      title: t('storage.confirm.orphanTitle'),
-      description: t('storage.confirm.orphanDesc', {
-        count: items.length,
-        size: formatStorageBytes(totalBytes),
-      }),
-      confirmText: t('storage.confirm.action', {
-        size: formatStorageBytes(totalBytes),
-      }),
-      targets,
-    })
-  }
+    const summary = summarizeStaleSelection(items, overview?.prunableWorktrees ?? [])
+    const hasPrune = summary.pruneRepoPaths.length > 0
+    const hasCaches = summary.cacheCount > 0
+    if (!hasPrune && !hasCaches) return
 
-  const openGlobalCleanConfirm = (items: readonly GlobalCacheItem[]) => {
-    if (items.length === 0) return
-    const totalBytes = items.reduce((sum, item) => sum + Math.max(0, item.diskBytes), 0)
+    const sizeText = formatStorageBytes(summary.estimatedFreedBytes)
+    const description =
+      hasPrune && hasCaches
+        ? t('storage.confirm.staleBoth', {
+            worktrees: summary.effectivePruneCount,
+            caches: summary.cacheCount,
+            size: sizeText,
+          })
+        : hasPrune
+          ? t('storage.confirm.staleWorktreesOnly', {
+              worktrees: summary.effectivePruneCount,
+            })
+          : t('storage.confirm.staleCachesOnly', {
+              caches: summary.cacheCount,
+              size: sizeText,
+            })
+
+    const confirmText =
+      hasCaches && summary.estimatedFreedBytes > 0
+        ? t('storage.confirm.action', { size: sizeText })
+        : t('storage.confirm.staleActionAll', {
+            count: summary.effectivePruneCount + summary.cacheCount,
+          })
+
     setPendingConfirm({
-      kind: 'global',
-      title: t('storage.confirm.globalTitle'),
-      description: t('storage.confirm.globalDesc', {
-        count: items.length,
-        size: formatStorageBytes(totalBytes),
-      }),
-      confirmText: t('storage.confirm.action', {
-        size: formatStorageBytes(totalBytes),
-      }),
-      cacheIds: items.map((item) => item.id),
+      kind: 'stale',
+      title: t('storage.confirm.staleTitle'),
+      description,
+      confirmText,
+      pruneRepoPaths: summary.pruneRepoPaths,
+      cacheTargets: summary.cacheTargets,
     })
   }
 
   const handleConfirmPending = async () => {
     if (!pendingConfirm) return
-    const totalCount =
-      pendingConfirm.kind === 'global'
-        ? pendingConfirm.cacheIds.length
-        : pendingConfirm.targets.length
 
-    const jobId = startProgress(totalCount)
-    setCleaning(true)
+    if (pendingConfirm.kind === 'entries') {
+      const jobId = startProgress(pendingConfirm.targets.length)
+      setCleaning(true)
+      try {
+        const res = await cacheCleanItems(pendingConfirm.targets, jobId)
+        toast(buildCleanResultToast(res, formatStorageBytes, t))
 
-    try {
-      const res =
-        pendingConfirm.kind === 'global'
-          ? await cacheCleanGlobal(pendingConfirm.cacheIds, jobId)
-          : await cacheCleanItems(pendingConfirm.targets, jobId)
+        const affected = pendingConfirm.affectedRepoPaths
+        const cleanedRepoKey = pendingConfirm.cleanedRepoPathKey
+        setPendingConfirm(null)
 
-      toast(buildCleanResultToast(res, formatStorageBytes, t))
-
-      const kind = pendingConfirm.kind
-      const affected =
-        pendingConfirm.kind === 'entries' ? pendingConfirm.affectedRepoPaths : []
-      const cleanedRepoKey =
-        pendingConfirm.kind === 'entries' ? pendingConfirm.cleanedRepoPathKey : undefined
-      setPendingConfirm(null)
-
-      if (kind === 'global') {
-        setSelectedGlobalIds(new Set())
-        await runGlobalScan()
-      } else {
-        if (kind === 'orphan') {
-          setSelectedOrphanPaths(new Set())
-        } else if (cleanedRepoKey) {
+        if (cleanedRepoKey) {
           setSelectedItemsByRepo((prev) => ({
             ...prev,
             [cleanedRepoKey]: new Set(),
@@ -516,12 +492,112 @@ export function OverviewStorageView({
         if (affected.length > 0) {
           onCacheCleaned?.(affected)
         }
+      } catch (err) {
+        toast({
+          title: t('storage.toast.cleanedFailed', { error: formatInvokeError(err) }),
+          variant: 'danger',
+        })
+      } finally {
+        finishProgress()
+        setCleaning(false)
       }
-    } catch (err) {
-      toast({
-        title: t('storage.toast.cleanedFailed', { error: formatInvokeError(err) }),
-        variant: 'danger',
-      })
+      return
+    }
+
+    const { pruneRepoPaths, cacheTargets } = pendingConfirm
+    const jobId =
+      cacheTargets.length > 0 ? startProgress(cacheTargets.length) : undefined
+    setCleaning(true)
+
+    try {
+      let prunedCount = 0
+      const prunedPaths: string[] = []
+      let failedCount = 0
+      let firstError: string | null = null
+
+      for (const repoPath of pruneRepoPaths) {
+        try {
+          await repoWorktreePrune(repoPath)
+          prunedCount += 1
+          prunedPaths.push(repoPath)
+        } catch (err) {
+          failedCount += 1
+          if (!firstError) firstError = formatInvokeError(err)
+        }
+      }
+
+      let cacheSucceeded = 0
+      let cacheFailed = 0
+      let freedBytes = 0
+
+      if (cacheTargets.length > 0) {
+        try {
+          const cacheRes = await cacheCleanItems(cacheTargets, jobId)
+          cacheSucceeded = cacheRes.succeededCount
+          cacheFailed = cacheRes.failedCount
+          freedBytes = cacheRes.freedBytes
+          if (cacheRes.failedCount > 0 && !firstError) {
+            firstError =
+              cacheRes.outcomes.find((o) => !o.ok && o.error)?.error ??
+              t('error.actionFailed')
+          }
+        } catch (err) {
+          cacheFailed = cacheTargets.length
+          if (!firstError) firstError = formatInvokeError(err)
+        }
+      }
+
+      const totalSucceeded = prunedCount + cacheSucceeded
+      const totalFailed = failedCount + cacheFailed
+
+      if (totalFailed === 0) {
+        if (prunedCount > 0 && cacheSucceeded > 0) {
+          toast({
+            title: t('storage.toast.staleCleanedBoth', {
+              pruned: prunedCount,
+              caches: cacheSucceeded,
+              size: formatStorageBytes(freedBytes),
+            }),
+            variant: 'success',
+          })
+        } else if (prunedCount > 0) {
+          toast({
+            title: t('storage.toast.prunedWorktrees', { count: prunedCount }),
+            variant: 'success',
+          })
+        } else {
+          toast({
+            title: t('storage.toast.cleanedAll', {
+              count: cacheSucceeded,
+              size: formatStorageBytes(freedBytes),
+            }),
+            variant: 'success',
+          })
+        }
+      } else if (totalSucceeded > 0) {
+        toast({
+          title: t('storage.toast.stalePartial', {
+            succeeded: totalSucceeded,
+            failed: totalFailed,
+            error: firstError ?? t('error.actionFailed'),
+          }),
+          variant: 'warning',
+        })
+      } else {
+        toast({
+          title: t('storage.toast.cleanedFailed', {
+            error: firstError ?? t('error.actionFailed'),
+          }),
+          variant: 'danger',
+        })
+      }
+
+      setPendingConfirm(null)
+      setSelectedStaleIds(new Set())
+      await runOverviewScan(repoPaths, true)
+      if (prunedPaths.length > 0) {
+        onCacheCleaned?.(prunedPaths)
+      }
     } finally {
       finishProgress()
       setCleaning(false)
@@ -541,39 +617,37 @@ export function OverviewStorageView({
     }
   }
 
-  const handleGitGc = async (repoPath: string) => {
-    setGcRepoPath(repoPath)
-    try {
-      const res = await cacheGitGc(repoPath)
-      toast(buildGitGcToast(res, formatStorageBytes, t))
-      if (res.freedBytes > 0) {
-        onCacheCleaned?.([repoPath])
-      }
-      await runOverviewScan(repoPaths, true)
-    } catch (err) {
-      toast({
-        title: t('error.actionFailed'),
-        description: formatInvokeError(err),
-        variant: 'danger',
-      })
-    } finally {
-      setGcRepoPath(null)
-    }
-  }
-
-  const orphanItems = overview?.orphanDerivedData ?? []
-  const selectedOrphanItems = useMemo(
-    () => orphanItems.filter((item) => selectedOrphanPaths.has(item.absPath)),
-    [orphanItems, selectedOrphanPaths],
-  )
-
-  const globalItems = globalScan?.items ?? []
-  const selectedGlobalItems = useMemo(
-    () => globalItems.filter((item) => selectedGlobalIds.has(item.id)),
-    [globalItems, selectedGlobalIds],
-  )
-
   const isInitialLoading = scanningOverview && !overview && repos.length > 0
+  const staleSubtitle =
+    kpiStats.prunableWorktreeCount > 0 && kpiStats.orphanCacheCount > 0
+      ? t('storage.kpi.staleSubBoth', {
+          worktrees: kpiStats.prunableWorktreeCount,
+          caches: kpiStats.orphanCacheCount,
+        })
+      : kpiStats.prunableWorktreeCount > 0
+        ? t('storage.kpi.staleSubWorktrees', {
+            worktrees: kpiStats.prunableWorktreeCount,
+          })
+        : kpiStats.orphanCacheCount > 0
+          ? t('storage.kpi.staleSubCaches', {
+              caches: kpiStats.orphanCacheCount,
+            })
+          : t('storage.kpi.staleSubEmpty')
+
+  const staleMetricText =
+    kpiStats.orphanCacheBytes > 0
+      ? formatStorageBytes(kpiStats.orphanCacheBytes)
+      : kpiStats.prunableWorktreeCount > 0
+        ? t('storage.kpi.staleCountOnly', {
+            count: kpiStats.prunableWorktreeCount,
+          })
+        : formatStorageBytes(0)
+
+  const nothingCleanable =
+    overview !== null &&
+    !isInitialLoading &&
+    cleanableRepos.length === 0 &&
+    staleItems.length === 0
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--bg)]">
@@ -615,10 +689,7 @@ export function OverviewStorageView({
                 size="sm"
                 disabled={cleaning}
                 leftIcon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                onClick={() => {
-                  void runOverviewScan(repoPaths, true)
-                  void runGlobalScan()
-                }}
+                onClick={() => void runOverviewScan(repoPaths, true)}
                 className="h-9 rounded-[var(--radius-control)] px-3"
               >
                 {t('storage.scan.rescan')}
@@ -642,22 +713,25 @@ export function OverviewStorageView({
             title={t('storage.kpi.title')}
             action={
               <span className="type-meta-mono text-[var(--text-tertiary)]">
-                {t('storage.kpi.repoCountHint', { count: repos.length })}
+                {t('storage.kpi.scannedSummary', {
+                  total: repos.length,
+                  cleanable: kpiStats.cleanableRepoCount,
+                })}
               </span>
             }
           >
             {isInitialLoading ? (
               <div
                 aria-busy="true"
-                className="grid gap-4 divide-y divide-[var(--border-subtle)] sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x"
+                className="grid gap-4 divide-y divide-[var(--border-subtle)] sm:grid-cols-3 sm:divide-x sm:divide-y-0"
               >
                 <div className="sr-only">{t('storage.scan.scanning')}</div>
-                {Array.from({ length: 4 }, (_, idx) => (
+                {Array.from({ length: 3 }, (_, idx) => (
                   <div
                     key={idx}
                     className={cn(
                       'space-y-2 pt-2 sm:pt-0',
-                      idx === 0 ? 'lg:pr-4' : idx === 3 ? 'lg:pl-4' : 'lg:px-4',
+                      idx === 0 ? 'sm:pr-4' : idx === 2 ? 'sm:pl-4' : 'sm:px-4',
                     )}
                   >
                     <div className="h-3.5 w-28 rounded-[var(--radius-2xs)] bg-[var(--border)] animate-pulse motion-reduce:animate-none" />
@@ -667,35 +741,22 @@ export function OverviewStorageView({
                 ))}
               </div>
             ) : (
-              <div className="grid gap-4 divide-y divide-[var(--border-subtle)] sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
-                <div className="pt-1 sm:pt-0 lg:pr-4">
+              <div className="grid gap-4 divide-y divide-[var(--border-subtle)] sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+                <div className="pt-1 sm:pt-0 sm:pr-4">
                   <div className="type-meta text-[var(--text-tertiary)]">
-                    {t('storage.kpi.safeLabel')}
+                    {t('storage.kpi.buildLabel')}
                   </div>
                   <div className="type-metric mt-1 tabular-nums text-[var(--text-primary)]">
-                    {formatStorageBytes(kpiStats.safeReclaimableBytes)}
+                    {formatStorageBytes(kpiStats.buildReclaimableBytes)}
                   </div>
                   <div className="type-meta-mono mt-1 tabular-nums text-[var(--text-secondary)]">
-                    {t('storage.kpi.safeSub', {
-                      build: formatStorageBytes(overview?.totalBuildReclaimableBytes ?? 0),
-                      external: formatStorageBytes(overview?.totalExternalReclaimableBytes ?? 0),
+                    {t('storage.kpi.buildSub', {
+                      count: kpiStats.cleanableRepoCount,
                     })}
                   </div>
                 </div>
 
-                <div className="pt-3 sm:pt-0 lg:px-4">
-                  <div className="type-meta text-[var(--text-tertiary)]">
-                    {t('storage.kpi.depsLabel')}
-                  </div>
-                  <div className="type-metric mt-1 tabular-nums text-[var(--text-primary)]">
-                    {formatStorageBytes(kpiStats.dependencyReclaimableBytes)}
-                  </div>
-                  <div className="type-meta mt-1 text-[var(--text-secondary)]">
-                    {t('storage.kpi.depsSub')}
-                  </div>
-                </div>
-
-                <div className="pt-3 sm:pt-0 lg:px-4">
+                <div className="pt-3 sm:px-4 sm:pt-0">
                   <div className="type-meta text-[var(--text-tertiary)]">
                     {t('storage.kpi.dormantLabel')}
                   </div>
@@ -707,18 +768,15 @@ export function OverviewStorageView({
                   </div>
                 </div>
 
-                <div className="pt-3 sm:pt-0 lg:pl-4">
+                <div className="pt-3 sm:pl-4 sm:pt-0">
                   <div className="type-meta text-[var(--text-tertiary)]">
-                    {t('storage.kpi.orphanGlobalLabel')}
+                    {t('storage.kpi.staleLabel')}
                   </div>
                   <div className="type-metric mt-1 tabular-nums text-[var(--text-primary)]">
-                    {formatStorageBytes(kpiStats.orphanAndGlobalBytes)}
+                    {staleMetricText}
                   </div>
                   <div className="type-meta-mono mt-1 tabular-nums text-[var(--text-secondary)]">
-                    {t('storage.kpi.orphanGlobalSub', {
-                      orphan: formatStorageBytes(kpiStats.orphanBytes),
-                      global: formatStorageBytes(kpiStats.globalBytes),
-                    })}
+                    {staleSubtitle}
                   </div>
                 </div>
               </div>
@@ -742,8 +800,8 @@ export function OverviewStorageView({
             </div>
           )}
 
-          {/* 筛选与批量操作工具栏 */}
-          {repos.length > 0 && (
+          {/* 筛选与批量操作工具栏（仅存在可清理项目时展示） */}
+          {cleanableRepos.length > 0 && (
             <div className="flex flex-wrap items-center gap-2.5">
               <label className="flex h-9 w-full items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] px-3 text-[var(--text-tertiary)] transition-[border-color] duration-150 focus-within:border-[var(--border-hover)] sm:w-[240px]">
                 <Search aria-hidden="true" className="h-4 w-4 shrink-0" strokeWidth={1.65} />
@@ -828,13 +886,12 @@ export function OverviewStorageView({
                   <span className="type-meta-mono tabular-nums text-[var(--text-secondary)]">
                     {t('storage.batch.selectedCount', {
                       count: selectedRepoPaths.size,
-                      safe: formatStorageBytes(batchSafeSummary.estimatedFreedBytes),
-                      deep: formatStorageBytes(batchDeepSummary.estimatedFreedBytes),
+                      size: formatStorageBytes(batchSafeSummary.estimatedFreedBytes),
                     })}
                   </span>
 
                   <Button
-                    variant="secondary"
+                    variant="destructive"
                     size="sm"
                     disabled={cleaning || batchSafeTargets.length === 0}
                     onClick={() =>
@@ -842,17 +899,6 @@ export function OverviewStorageView({
                     }
                   >
                     {t('storage.batch.cleanBuild')}
-                  </Button>
-
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    disabled={cleaning || batchDeepTargets.length === 0}
-                    onClick={() =>
-                      openCleanEntriesConfirm(batchDeepTargets, batchDeepItems)
-                    }
-                  >
-                    {t('storage.batch.deepClean')}
                   </Button>
 
                   <Button
@@ -868,29 +914,33 @@ export function OverviewStorageView({
             </div>
           )}
 
-          {/* 项目缓存列表 Panel */}
+          {/* 项目编译缓存列表 Panel */}
           {repos.length === 0 ? (
             <EmptyState
-              eyebrow="PROJECT CACHES"
+              eyebrow="BUILD CACHES"
               title={t('storage.repos.emptyTitle')}
               description={t('storage.repos.emptyDesc')}
             />
-          ) : (
-            <Panel
-              eyebrow="PROJECT CACHES"
-              title={t('storage.repos.title')}
-              action={<StorageBarLegend />}
-            >
-              {isInitialLoading ? (
-                <div className="space-y-2.5">
-                  {Array.from({ length: 4 }, (_, idx) => (
-                    <div
-                      key={idx}
-                      className="h-12 w-full rounded-[var(--radius-2xs)] bg-[var(--border)] animate-pulse motion-reduce:animate-none"
-                    />
-                  ))}
-                </div>
-              ) : visibleRepos.length === 0 ? (
+          ) : isInitialLoading ? (
+            <Panel eyebrow="BUILD CACHES" title={t('storage.repos.title')}>
+              <div className="space-y-2.5">
+                {Array.from({ length: 4 }, (_, idx) => (
+                  <div
+                    key={idx}
+                    className="h-12 w-full rounded-[var(--radius-2xs)] bg-[var(--border)] animate-pulse motion-reduce:animate-none"
+                  />
+                ))}
+              </div>
+            </Panel>
+          ) : nothingCleanable ? (
+            <EmptyState
+              eyebrow="BUILD CACHES"
+              title={t('storage.repos.allCleanTitle')}
+              description={t('storage.repos.allCleanDesc', { count: repos.length })}
+            />
+          ) : cleanableRepos.length > 0 ? (
+            <Panel eyebrow="BUILD CACHES" title={t('storage.repos.title')}>
+              {visibleRepos.length === 0 ? (
                 <p className="type-compact py-4 text-center text-[var(--text-tertiary)]">
                   {t('storage.repos.noMatches')}
                 </p>
@@ -908,15 +958,15 @@ export function OverviewStorageView({
                     )
                     const isSelected = selectedRepoPaths.has(repoRes.repoPath)
                     const isExpanded = expandedRepoPaths.has(repoRes.repoPath)
-                    const safeBytes =
-                      repoRes.buildReclaimableBytes + repoRes.externalReclaimableBytes
+                    const buildBytes = getRepoBuildCacheBytes(repoRes)
+                    const repoBuildItems = getRepoBuildCacheItems(repoRes)
                     const repoSafeTargets = selectSafeTargets([repoRes], [repoRes.repoPath])
                     const repoSafeItems = repoRes.hasActiveRun
                       ? []
-                      : repoRes.items.filter(isSafeCleanItem)
+                      : repoBuildItems.filter(isSafeCleanItem)
                     const expandedItemSelection =
                       selectedItemsByRepo[repoRes.repoPath] ?? new Set<string>()
-                    const expandedSelectedItems = repoRes.items.filter((item) =>
+                    const expandedSelectedItems = repoBuildItems.filter((item) =>
                       expandedItemSelection.has(item.absPath),
                     )
                     const expandedTargets: CacheCleanTarget[] = expandedSelectedItems.map(
@@ -941,12 +991,15 @@ export function OverviewStorageView({
                           })
                         : t('storage.repos.noActivity')
 
+                    const canBatchSelect =
+                      !cleaning && !repoRes.hasActiveRun && repoSafeTargets.length > 0
+
                     return (
                       <li key={repoRes.repoPath} className="bg-[var(--surface)]">
                         <div className="flex flex-wrap items-center gap-3 px-5 py-3 transition-[background-color] duration-150 hover:bg-[var(--surface-hover)] motion-reduce:transition-none sm:flex-nowrap sm:px-6">
                           <MonoCheckbox
                             checked={isSelected}
-                            disabled={cleaning}
+                            disabled={!canBatchSelect}
                             ariaLabel={t('storage.repos.selectRepoAria', {
                               name: repoRes.repoName,
                             })}
@@ -1011,61 +1064,37 @@ export function OverviewStorageView({
                                 )}
                               </div>
                               <div className="type-meta truncate text-[var(--text-tertiary)]">
-                                {repoRes.error ? (
-                                  <span className="text-[var(--danger)]">{repoRes.error}</span>
-                                ) : (
-                                  activityLabel
-                                )}
+                                {activityLabel}
                               </div>
                             </div>
                           </div>
 
-                          <div className="hidden w-[160px] shrink-0 lg:block xl:w-[200px]">
-                            <StorageDistributionBar repo={repoRes} />
-                          </div>
+                          <div className="flex shrink-0 items-center gap-3">
+                            <span className="type-meta-mono min-w-[72px] text-right font-medium tabular-nums text-[var(--text-primary)]">
+                              {formatStorageBytes(buildBytes)}
+                            </span>
 
-                          <div className="flex shrink-0 items-center gap-4">
-                            <div className="w-[72px] text-right">
-                              <div className="type-badge text-[var(--text-quaternary)]">
-                                {t('storage.repos.colSafe')}
-                              </div>
-                              <div className="type-meta-mono tabular-nums font-medium text-[var(--text-primary)]">
-                                {formatStorageBytes(safeBytes)}
-                              </div>
-                            </div>
-
-                            <div className="hidden w-[72px] text-right sm:block">
-                              <div className="type-badge text-[var(--text-quaternary)]">
-                                {t('storage.repos.colDeps')}
-                              </div>
-                              <div className="type-meta-mono tabular-nums text-[var(--text-secondary)]">
-                                {formatStorageBytes(repoRes.dependencyReclaimableBytes)}
-                              </div>
-                            </div>
-
-                            <div className="hidden w-[68px] text-right md:block">
-                              <div className="type-badge text-[var(--text-quaternary)]">
-                                {t('storage.repos.colGit')}
-                              </div>
-                              <div className="type-meta-mono tabular-nums text-[var(--text-tertiary)]">
-                                {formatStorageBytes(repoRes.gitDirBytes)}
-                              </div>
-                            </div>
-
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              disabled={
-                                cleaning ||
-                                repoRes.hasActiveRun ||
-                                repoSafeTargets.length === 0
-                              }
-                              onClick={() =>
-                                openCleanEntriesConfirm(repoSafeTargets, repoSafeItems)
-                              }
-                            >
-                              {t('storage.repos.quickCleanBuild')}
-                            </Button>
+                            {repoSafeTargets.length === 0 && !repoRes.hasActiveRun ? (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={cleaning}
+                                onClick={() => toggleRepoExpand(repoRes)}
+                              >
+                                {t('storage.repos.inspectDetails')}
+                              </Button>
+                            ) : (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={cleaning || repoRes.hasActiveRun}
+                                onClick={() =>
+                                  openCleanEntriesConfirm(repoSafeTargets, repoSafeItems)
+                                }
+                              >
+                                {t('storage.repos.quickCleanBuild')}
+                              </Button>
+                            )}
                           </div>
                         </div>
 
@@ -1082,111 +1111,92 @@ export function OverviewStorageView({
                               }
                               className="space-y-3 border-t border-[var(--border-subtle)] bg-[var(--surface-raised)] px-5 py-4 sm:px-6"
                             >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                                <span
-                                  title={repoRes.repoPath}
-                                  className="type-meta-mono truncate text-[var(--text-tertiary)]"
-                                >
-                                  {repoRes.repoPath}
-                                </span>
-                                {repoRes.hasActiveRun && (
-                                  <span className="type-meta text-[var(--warning)]">
-                                    {t('storage.repos.activeRunHint')}
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                                  <span
+                                    title={repoRes.repoPath}
+                                    className="type-meta-mono truncate text-[var(--text-tertiary)]"
+                                  >
+                                    {repoRes.repoPath}
                                   </span>
-                                )}
+                                  {repoRes.hasActiveRun && (
+                                    <span className="type-meta text-[var(--warning)]">
+                                      {t('storage.repos.activeRunHint')}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {repoRecord && onOpenRepo && (
+                                    <Button
+                                      variant="secondary"
+                                      size="sm"
+                                      onClick={() => onOpenRepo(repoRecord.id)}
+                                    >
+                                      {t('storage.repos.openRepo')}
+                                    </Button>
+                                  )}
+
+                                  <Tooltip content={t('storage.repos.revealFinder')} side="top">
+                                    <Button
+                                      variant="secondary"
+                                      size="icon-sm"
+                                      aria-label={t('storage.repos.revealFinder')}
+                                      onClick={() => handleReveal(repoRes.repoPath)}
+                                    >
+                                      <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
+                                    </Button>
+                                  </Tooltip>
+
+                                  {repoBuildItems.length > 0 && (
+                                    <>
+                                      <Button
+                                        variant="ghost"
+                                        size="sm"
+                                        disabled={cleaning || repoRes.hasActiveRun}
+                                        onClick={() => selectSafeItemsForRepo(repoRes)}
+                                      >
+                                        {t('storage.repos.selectSafeItems')}
+                                      </Button>
+
+                                      <Button
+                                        variant="destructive"
+                                        size="sm"
+                                        disabled={
+                                          cleaning ||
+                                          repoRes.hasActiveRun ||
+                                          expandedTargets.length === 0
+                                        }
+                                        leftIcon={
+                                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.65} />
+                                        }
+                                        onClick={() =>
+                                          openCleanEntriesConfirm(
+                                            expandedTargets,
+                                            expandedSelectedItems,
+                                            repoRes.repoPath,
+                                          )
+                                        }
+                                      >
+                                        {t('storage.repos.cleanSelectedItems', {
+                                          count: expandedTargets.length,
+                                        })}
+                                      </Button>
+                                    </>
+                                  )}
+                                </div>
                               </div>
 
-                              <div className="flex flex-wrap items-center gap-2">
-                                {repoRecord && onOpenRepo && (
-                                  <Button
-                                    variant="secondary"
-                                    size="sm"
-                                    onClick={() => onOpenRepo(repoRecord.id)}
-                                  >
-                                    {t('storage.repos.openRepo')}
-                                  </Button>
-                                )}
-
-                                <Tooltip content={t('storage.repos.revealFinder')} side="top">
-                                  <Button
-                                    variant="secondary"
-                                    size="icon-sm"
-                                    aria-label={t('storage.repos.revealFinder')}
-                                    onClick={() => handleReveal(repoRes.repoPath)}
-                                  >
-                                    <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
-                                  </Button>
-                                </Tooltip>
-
-                                <Tooltip content={t('storage.repos.gitGcTooltip')} side="top">
-                                  <Button
-                                    variant="secondary"
-                                    size="sm"
-                                    isLoading={gcRepoPath === repoRes.repoPath}
-                                    disabled={
-                                      cleaning ||
-                                      gcRepoPath !== null ||
-                                      repoRes.hasActiveRun
-                                    }
-                                    leftIcon={
-                                      <Archive className="h-3.5 w-3.5" strokeWidth={1.65} />
-                                    }
-                                    onClick={() => void handleGitGc(repoRes.repoPath)}
-                                  >
-                                    {t('storage.repos.gitGc')}
-                                  </Button>
-                                </Tooltip>
-
-                                {repoRes.items.length > 0 && (
-                                  <>
-                                    <Button
-                                      variant="ghost"
-                                      size="sm"
-                                      disabled={cleaning || repoRes.hasActiveRun}
-                                      onClick={() => selectSafeItemsForRepo(repoRes)}
-                                    >
-                                      {t('storage.repos.selectSafeItems')}
-                                    </Button>
-
-                                    <Button
-                                      variant="destructive"
-                                      size="sm"
-                                      disabled={
-                                        cleaning ||
-                                        repoRes.hasActiveRun ||
-                                        expandedTargets.length === 0
-                                      }
-                                      leftIcon={
-                                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.65} />
-                                      }
-                                      onClick={() =>
-                                        openCleanEntriesConfirm(
-                                          expandedTargets,
-                                          expandedSelectedItems,
-                                          repoRes.repoPath,
-                                        )
-                                      }
-                                    >
-                                      {t('storage.repos.cleanSelectedItems', {
-                                        count: expandedTargets.length,
-                                      })}
-                                    </Button>
-                                  </>
-                                )}
-                              </div>
-                            </div>
-
-                            <WorktreeCacheItemsList
-                              items={repoRes.items}
-                              selectedPaths={expandedItemSelection}
-                              disabled={cleaning || repoRes.hasActiveRun}
-                              bordered={false}
-                              onToggleItem={(absPath) =>
-                                toggleRepoItem(repoRes.repoPath, absPath)
-                              }
-                              onRevealPath={handleReveal}
-                            />
+                              <WorktreeCacheItemsList
+                                items={repoBuildItems}
+                                selectedPaths={expandedItemSelection}
+                                disabled={cleaning || repoRes.hasActiveRun}
+                                bordered={false}
+                                onToggleItem={(absPath) =>
+                                  toggleRepoItem(repoRes.repoPath, absPath)
+                                }
+                                onRevealPath={handleReveal}
+                              />
                             </motion.div>
                           )}
                         </AnimatePresence>
@@ -1196,36 +1206,42 @@ export function OverviewStorageView({
                 </ul>
               )}
             </Panel>
-          )}
+          ) : null}
 
-          {/* 孤儿 Xcode DerivedData Panel */}
-          {orphanItems.length > 0 && (
+          {/* 失效工作树与孤儿缓存 Panel（仅存在失效项时展示） */}
+          {staleItems.length > 0 && (
             <Panel
-              eyebrow="ORPHAN DERIVEDDATA"
-              title={t('storage.orphan.title')}
-              description={t('storage.orphan.description')}
+              eyebrow="STALE & ORPHAN"
+              title={t('storage.stale.title')}
+              description={t('storage.stale.description')}
               action={
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     variant="secondary"
                     size="sm"
                     disabled={cleaning}
-                    onClick={() =>
-                      setSelectedOrphanPaths(new Set(orphanItems.map((i) => i.absPath)))
-                    }
+                    onClick={() => {
+                      if (allStaleSelected) {
+                        setSelectedStaleIds(new Set())
+                      } else {
+                        setSelectedStaleIds(new Set(staleItems.map((i) => i.id)))
+                      }
+                    }}
                   >
-                    {t('storage.orphan.selectAll')}
+                    {allStaleSelected
+                      ? t('storage.stale.clearAll')
+                      : t('storage.stale.selectAll')}
                   </Button>
-                  {selectedOrphanItems.length > 0 ? (
+                  {selectedStaleItems.length > 0 ? (
                     <Button
                       variant="destructive"
                       size="sm"
                       disabled={cleaning}
                       leftIcon={<Trash2 className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                      onClick={() => openOrphanCleanConfirm(selectedOrphanItems)}
+                      onClick={() => openStaleCleanConfirm(selectedStaleItems)}
                     >
-                      {t('storage.orphan.cleanSelected', {
-                        count: selectedOrphanItems.length,
+                      {t('storage.stale.cleanSelected', {
+                        count: selectedStaleItems.length,
                       })}
                     </Button>
                   ) : (
@@ -1234,17 +1250,151 @@ export function OverviewStorageView({
                       size="sm"
                       disabled={cleaning}
                       leftIcon={<Trash2 className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                      onClick={() => openOrphanCleanConfirm(orphanItems)}
+                      onClick={() => openStaleCleanConfirm(staleItems)}
                     >
-                      {t('storage.orphan.cleanAll')}
+                      {t('storage.stale.cleanAll')}
                     </Button>
                   )}
                 </div>
               }
             >
               <ul role="list" className="-mx-5 divide-y divide-[var(--border-subtle)] sm:-mx-6">
-                {orphanItems.map((item) => {
-                  const checked = selectedOrphanPaths.has(item.absPath)
+                {staleItems.map((item) => {
+                  const checked = selectedStaleIds.has(item.id)
+
+                  if (item.kind === 'prunable-worktree') {
+                    const wt = item.worktree
+                    const repoRecord = repoByPath.get(wt.repoPath)
+                    return (
+                      <li
+                        key={item.id}
+                        className="flex items-center justify-between gap-3 px-5 py-2.5 transition-[background-color] duration-150 hover:bg-[var(--surface-hover)] motion-reduce:transition-none sm:px-6"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          <MonoCheckbox
+                            checked={checked}
+                            disabled={cleaning}
+                            ariaLabel={t('storage.stale.selectWorktreeAria', {
+                              name: wt.worktreeLabel,
+                            })}
+                            onToggle={() => toggleStaleItem(item)}
+                          />
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <GitBranch
+                                aria-hidden="true"
+                                className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                                strokeWidth={1.65}
+                              />
+                              <span className="type-compact-medium truncate text-[var(--text-primary)]">
+                                {wt.repoName} · {wt.worktreeLabel}
+                              </span>
+                              <CapsuleBadge variant="warning">
+                                {t('storage.stale.badgeWorktree')}
+                              </CapsuleBadge>
+                              {wt.branch && (
+                                <CapsuleBadge variant="subtle" mono>
+                                  {wt.branch}
+                                </CapsuleBadge>
+                              )}
+                            </div>
+
+                            <div
+                              title={wt.worktreePath}
+                              className="type-meta-mono mt-0.5 truncate text-[var(--text-tertiary)]"
+                            >
+                              {t('storage.stale.missingWorktreePath', {
+                                path: wt.worktreePath,
+                              })}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="type-meta text-[var(--text-quaternary)]">
+                            {t('storage.stale.staleRecord')}
+                          </span>
+                          {repoRecord && onOpenRepo && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => onOpenRepo(repoRecord.id)}
+                            >
+                              {t('storage.repos.openRepo')}
+                            </Button>
+                          )}
+                        </div>
+                      </li>
+                    )
+                  }
+
+                  if (item.kind === 'orphan-derived-data') {
+                    const dd = item.derivedData
+                    return (
+                      <li
+                        key={item.id}
+                        className="flex items-center justify-between gap-3 px-5 py-2.5 transition-[background-color] duration-150 hover:bg-[var(--surface-hover)] motion-reduce:transition-none sm:px-6"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          <MonoCheckbox
+                            checked={checked}
+                            disabled={cleaning}
+                            ariaLabel={t('storage.stale.selectCacheAria', {
+                              name: dd.dirName,
+                            })}
+                            onToggle={() => toggleStaleItem(item)}
+                          />
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="type-compact-medium truncate text-[var(--text-primary)]">
+                                {dd.dirName}
+                              </span>
+                              <CapsuleBadge variant="warning">
+                                {t('storage.stale.badgeDerivedData')}
+                              </CapsuleBadge>
+                              <span className="type-meta-mono tabular-nums text-[var(--text-quaternary)]">
+                                {t('storage.repos.fileCount', {
+                                  count: dd.fileCount.toLocaleString(),
+                                })}
+                              </span>
+                            </div>
+                            <div
+                              title={dd.workspacePath ?? dd.absPath}
+                              className="type-meta-mono mt-0.5 truncate text-[var(--text-tertiary)]"
+                            >
+                              {dd.workspacePath
+                                ? t('storage.stale.missingWorkspace', {
+                                    path: dd.workspacePath,
+                                  })
+                                : t('storage.stale.unknownWorkspace')}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="type-meta-mono tabular-nums font-medium text-[var(--text-primary)]">
+                            {formatStorageBytes(dd.reclaimableBytes)}
+                          </span>
+
+                          <Tooltip content={t('storage.repos.revealFinder')} side="top">
+                            <button
+                              type="button"
+                              aria-label={t('storage.repos.revealFinder')}
+                              onClick={() => handleReveal(dd.absPath)}
+                              className="focus-ring inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] motion-reduce:transition-none"
+                            >
+                              <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
+                            </button>
+                          </Tooltip>
+                        </div>
+                      </li>
+                    )
+                  }
+
+                  const runner = item.runnerCache
+                  const categoryLabel = getRunnerCacheCategoryLabel(runner.category)
                   return (
                     <li
                       key={item.id}
@@ -1254,48 +1404,48 @@ export function OverviewStorageView({
                         <MonoCheckbox
                           checked={checked}
                           disabled={cleaning}
-                          ariaLabel={t('storage.orphan.selectAria', { name: item.dirName })}
-                          onToggle={() => {
-                            setSelectedOrphanPaths((prev) => {
-                              const next = new Set(prev)
-                              if (next.has(item.absPath)) next.delete(item.absPath)
-                              else next.add(item.absPath)
-                              return next
-                            })
-                          }}
+                          ariaLabel={t('storage.stale.selectCacheAria', {
+                            name: runner.dirName,
+                          })}
+                          onToggle={() => toggleStaleItem(item)}
                         />
 
                         <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="type-compact-medium truncate text-[var(--text-primary)]">
-                              {item.dirName}
+                              {runner.dirName}
                             </span>
+                            <CapsuleBadge variant="warning">
+                              {t('storage.stale.badgeRunnerCache')}
+                            </CapsuleBadge>
+                            <CapsuleBadge variant="muted">{categoryLabel}</CapsuleBadge>
                             <span className="type-meta-mono tabular-nums text-[var(--text-quaternary)]">
                               {t('storage.repos.fileCount', {
-                                count: item.fileCount.toLocaleString(),
+                                count: runner.fileCount.toLocaleString(),
                               })}
                             </span>
                           </div>
-                          <div className="type-meta-mono truncate text-[var(--text-tertiary)]">
-                            {item.workspacePath
-                              ? t('storage.orphan.missingWorkspace', {
-                                  path: item.workspacePath,
-                                })
-                              : t('storage.orphan.unknownWorkspace')}
+                          <div
+                            title={runner.absPath}
+                            className="type-meta mt-0.5 truncate text-[var(--text-tertiary)]"
+                          >
+                            {t('storage.stale.runnerCacheDesc', {
+                              category: categoryLabel,
+                            })}
                           </div>
                         </div>
                       </div>
 
                       <div className="flex shrink-0 items-center gap-2">
                         <span className="type-meta-mono tabular-nums font-medium text-[var(--text-primary)]">
-                          {formatStorageBytes(item.reclaimableBytes)}
+                          {formatStorageBytes(runner.reclaimableBytes)}
                         </span>
 
                         <Tooltip content={t('storage.repos.revealFinder')} side="top">
                           <button
                             type="button"
                             aria-label={t('storage.repos.revealFinder')}
-                            onClick={() => handleReveal(item.absPath)}
+                            onClick={() => handleReveal(runner.absPath)}
                             className="focus-ring inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] motion-reduce:transition-none"
                           >
                             <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
@@ -1308,147 +1458,6 @@ export function OverviewStorageView({
               </ul>
             </Panel>
           )}
-
-          {/* 全局工具链共享缓存 Panel */}
-          <Panel
-            eyebrow="GLOBAL CACHES"
-            title={t('storage.global.title')}
-            description={t('storage.global.description')}
-            action={
-              <div className="flex flex-wrap items-center gap-2">
-                {globalScan && (
-                  <span className="type-meta-mono tabular-nums text-[var(--text-secondary)]">
-                    {formatStorageBytes(globalScan.totalBytes)}
-                  </span>
-                )}
-                <Tooltip content={t('storage.global.refresh')} side="top">
-                  <Button
-                    variant="secondary"
-                    size="icon-sm"
-                    isLoading={scanningGlobal}
-                    disabled={cleaning}
-                    aria-label={t('storage.global.refresh')}
-                    onClick={() => void runGlobalScan()}
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />
-                  </Button>
-                </Tooltip>
-                <Button
-                  variant="destructive"
-                  size="sm"
-                  disabled={cleaning || selectedGlobalItems.length === 0}
-                  leftIcon={<Trash2 className="h-3.5 w-3.5" strokeWidth={1.65} />}
-                  onClick={() => openGlobalCleanConfirm(selectedGlobalItems)}
-                >
-                  {t('storage.global.cleanSelected', {
-                    count: selectedGlobalItems.length,
-                  })}
-                </Button>
-              </div>
-            }
-          >
-            {globalItems.length === 0 ? (
-              <p className="type-compact py-2 text-[var(--text-tertiary)]">
-                {t('storage.global.empty')}
-              </p>
-            ) : (
-              <ul role="list" className="-mx-5 divide-y divide-[var(--border-subtle)] sm:-mx-6">
-                {globalItems.map((item) => {
-                  const selectable = item.exists && item.diskBytes > 0
-                  const checked = selectedGlobalIds.has(item.id)
-                  return (
-                    <li
-                      key={item.id}
-                      className={cn(
-                        'flex items-center justify-between gap-3 px-5 py-2.5 transition-[background-color] duration-150 hover:bg-[var(--surface-hover)] motion-reduce:transition-none sm:px-6',
-                        !item.exists && 'opacity-60',
-                      )}
-                    >
-                      <div className="flex min-w-0 flex-1 items-center gap-3">
-                        <MonoCheckbox
-                          checked={checked}
-                          disabled={cleaning || !selectable}
-                          ariaLabel={t('storage.global.selectItemAria', { name: item.name })}
-                          onToggle={() => {
-                            setSelectedGlobalIds((prev) => {
-                              const next = new Set(prev)
-                              if (next.has(item.id)) next.delete(item.id)
-                              else next.add(item.id)
-                              return next
-                            })
-                          }}
-                        />
-
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="type-compact-medium text-[var(--text-primary)]">
-                              {item.name}
-                            </span>
-                            <CapsuleBadge variant="muted">
-                              {getCacheEcosystemLabel(item.ecosystem)}
-                            </CapsuleBadge>
-                            <CapsuleBadge
-                              variant={item.cleanMethod === 'command' ? 'info' : 'subtle'}
-                            >
-                              {item.cleanMethod === 'command'
-                                ? t('storage.global.methodCommand')
-                                : t('storage.global.methodDir')}
-                            </CapsuleBadge>
-                          </div>
-
-                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                            <span
-                              title={item.absPath}
-                              className="type-meta-mono truncate text-[var(--text-tertiary)]"
-                            >
-                              {item.absPath}
-                            </span>
-                            {item.hint && (
-                              <span className="type-meta text-[var(--text-quaternary)]">
-                                · {item.hint}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-2">
-                        {item.exists ? (
-                          <>
-                            <div className="text-right">
-                              <div className="type-meta-mono tabular-nums font-medium text-[var(--text-primary)]">
-                                {formatStorageBytes(item.diskBytes)}
-                              </div>
-                              <div className="type-badge font-mono tabular-nums text-[var(--text-quaternary)]">
-                                {t('storage.repos.fileCount', {
-                                  count: item.fileCount.toLocaleString(),
-                                })}
-                              </div>
-                            </div>
-
-                            <Tooltip content={t('storage.repos.revealFinder')} side="top">
-                              <button
-                                type="button"
-                                aria-label={t('storage.repos.revealFinder')}
-                                onClick={() => handleReveal(item.absPath)}
-                                className="focus-ring inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--selected)] hover:text-[var(--text-primary)] motion-reduce:transition-none"
-                              >
-                                <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.65} />
-                              </button>
-                            </Tooltip>
-                          </>
-                        ) : (
-                          <span className="type-meta text-[var(--text-quaternary)]">
-                            {t('storage.global.notFound')}
-                          </span>
-                        )}
-                      </div>
-                    </li>
-                  )
-                })}
-              </ul>
-            )}
-          </Panel>
         </div>
       </OverlayScrollArea>
 

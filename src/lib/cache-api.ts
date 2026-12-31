@@ -38,6 +38,17 @@ export interface CacheEntryItem {
   fileCount: number
 }
 
+export interface PrunableWorktreeItem {
+  id: string
+  repoPath: string
+  repoName: string
+  worktreePath: string
+  worktreeLabel: string
+  branch: string | null
+  agent: string
+  pruneReason: string | null
+}
+
 export interface RepoCacheScanResult {
   repoPath: string
   repoName: string
@@ -53,6 +64,7 @@ export interface RepoCacheScanResult {
   worktreeCount: number
   hasActiveRun: boolean
   items: CacheEntryItem[]
+  prunableWorktrees: PrunableWorktreeItem[]
   scannedAt: number
   elapsedMs: number
   error: string | null
@@ -69,9 +81,22 @@ export interface OrphanDerivedDataItem {
   lastModifiedAt: number | null
 }
 
+export interface OrphanRunnerCacheItem {
+  id: string
+  absPath: string
+  dirName: string
+  category: 'derived-data' | 'spm' | 'cargo' | string
+  diskBytes: number
+  reclaimableBytes: number
+  fileCount: number
+  lastModifiedAt: number | null
+}
+
 export interface OverviewCacheScanResult {
   repos: RepoCacheScanResult[]
   orphanDerivedData: OrphanDerivedDataItem[]
+  orphanRunnerCaches: OrphanRunnerCacheItem[]
+  prunableWorktrees: PrunableWorktreeItem[]
   totalBuildReclaimableBytes: number
   totalExternalReclaimableBytes: number
   totalDependencyReclaimableBytes: number
@@ -80,25 +105,6 @@ export interface OverviewCacheScanResult {
   scannedAt: number
   elapsedMs: number
   cancelled: boolean
-}
-
-export interface GlobalCacheItem {
-  id: string
-  name: string
-  ecosystem: string
-  absPath: string
-  exists: boolean
-  diskBytes: number
-  fileCount: number
-  cleanMethod: 'command' | 'remove-dir'
-  hint: string
-}
-
-export interface GlobalCacheScanResult {
-  items: GlobalCacheItem[]
-  totalBytes: number
-  scannedAt: number
-  elapsedMs: number
 }
 
 export interface CacheCleanTarget {
@@ -160,6 +166,7 @@ function emptyRepoScanResult(repoPath: string): RepoCacheScanResult {
     worktreeCount: 1,
     hasActiveRun: false,
     items: [],
+    prunableWorktrees: [],
     scannedAt: Date.now(),
     elapsedMs: 0,
     error: null,
@@ -187,6 +194,8 @@ export async function cacheScanOverview(
     return {
       repos: repoPaths.map(emptyRepoScanResult),
       orphanDerivedData: [],
+      orphanRunnerCaches: [],
+      prunableWorktrees: [],
       totalBuildReclaimableBytes: 0,
       totalExternalReclaimableBytes: 0,
       totalDependencyReclaimableBytes: 0,
@@ -217,31 +226,6 @@ export async function cacheCleanItems(
   }
   return invoke<CacheCleanResult>('cache_clean_items', {
     targets,
-    jobId: jobId ?? null,
-  })
-}
-
-export async function cacheScanGlobal(): Promise<GlobalCacheScanResult> {
-  if (!isTauriRuntime()) {
-    return {
-      items: [],
-      totalBytes: 0,
-      scannedAt: Date.now(),
-      elapsedMs: 0,
-    }
-  }
-  return invoke<GlobalCacheScanResult>('cache_scan_global')
-}
-
-export async function cacheCleanGlobal(
-  cacheIds: string[],
-  jobId?: string,
-): Promise<CacheCleanResult> {
-  if (!isTauriRuntime()) {
-    throw new Error(t('error.actionFailed'))
-  }
-  return invoke<CacheCleanResult>('cache_clean_global', {
-    cacheIds,
     jobId: jobId ?? null,
   })
 }

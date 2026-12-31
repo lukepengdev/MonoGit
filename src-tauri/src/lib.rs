@@ -333,8 +333,6 @@ pub fn run() {
             commands::cache_scan_overview,
             commands::cache_scan_cancel,
             commands::cache_clean_items,
-            commands::cache_scan_global,
-            commands::cache_clean_global,
             commands::cache_git_gc,
             commands::repo_classify_paths,
             commands::take_pending_cli_paths,

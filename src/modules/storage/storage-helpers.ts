@@ -5,8 +5,10 @@ import type {
   CacheEntryItem,
   CacheTier,
   GitGcResult,
-  GlobalCacheScanResult,
+  OrphanDerivedDataItem,
+  OrphanRunnerCacheItem,
   OverviewCacheScanResult,
+  PrunableWorktreeItem,
   RepoCacheScanResult,
 } from '@/lib/cache-api'
 import type { MessageKey } from '@/lib/i18n'
@@ -58,13 +60,36 @@ export function isRepoDormant(
   return false
 }
 
-export function isRepoLargeCache(
-  repo: Pick<RepoCacheScanResult, 'totalReclaimableBytes'>,
-): boolean {
-  return (
-    Number.isFinite(repo.totalReclaimableBytes) &&
-    repo.totalReclaimableBytes >= STORAGE_LARGE_REPO_BYTES
+export function getRepoBuildCacheItems(
+  repo: Pick<RepoCacheScanResult, 'items'>,
+): CacheEntryItem[] {
+  return repo.items.filter(
+    (item) => isSafeCacheTier(item.tier) && clampNonNegative(item.reclaimableBytes) > 0,
   )
+}
+
+export function getRepoBuildCacheBytes(
+  repo: Pick<RepoCacheScanResult, 'buildReclaimableBytes' | 'externalReclaimableBytes'>,
+): number {
+  return (
+    clampNonNegative(repo.buildReclaimableBytes) +
+    clampNonNegative(repo.externalReclaimableBytes)
+  )
+}
+
+export function isRepoCleanableInOverview(
+  repo: Pick<
+    RepoCacheScanResult,
+    'error' | 'buildReclaimableBytes' | 'externalReclaimableBytes'
+  >,
+): boolean {
+  return repo.error === null && getRepoBuildCacheBytes(repo) > 0
+}
+
+export function isRepoLargeCache(
+  repo: Pick<RepoCacheScanResult, 'buildReclaimableBytes' | 'externalReclaimableBytes'>,
+): boolean {
+  return getRepoBuildCacheBytes(repo) >= STORAGE_LARGE_REPO_BYTES
 }
 
 export function matchesStorageQuery(
@@ -84,22 +109,25 @@ export function countStorageRepoFilters(
   repoLastOpenedMap?: RepoLastOpenedLookup,
   nowSec: number = Math.floor(Date.now() / 1000),
 ): Record<StorageRepoFilter, number> {
+  let all = 0
   let stale = 0
   let large = 0
   for (const repo of repos) {
+    if (!isRepoCleanableInOverview(repo)) continue
+    all += 1
     const lastOpenedMs = readLastOpenedMs(repoLastOpenedMap, repo.repoPath)
     if (isRepoDormant(repo, nowSec, lastOpenedMs)) stale += 1
     if (isRepoLargeCache(repo)) large += 1
   }
   return {
-    all: repos.length,
+    all,
     stale,
     large,
   }
 }
 
 /**
- * 按搜索词与筛选维度过滤仓库缓存结果，并按可清理空间降序、仓库名称升序排列。
+ * 过滤可清理项目缓存结果，并按可清理编译缓存大小降序、仓库名称升序排列。
  */
 export function filterAndSortRepoCaches(
   repos: readonly RepoCacheScanResult[],
@@ -109,6 +137,7 @@ export function filterAndSortRepoCaches(
   nowSec: number = Math.floor(Date.now() / 1000),
 ): RepoCacheScanResult[] {
   const filtered = repos.filter((repo) => {
+    if (!isRepoCleanableInOverview(repo)) return false
     if (!matchesStorageQuery(repo, query)) return false
     if (filter === 'stale') {
       const lastOpenedMs = readLastOpenedMs(repoLastOpenedMap, repo.repoPath)
@@ -121,8 +150,9 @@ export function filterAndSortRepoCaches(
   })
 
   return filtered.sort((a, b) => {
-    if (b.totalReclaimableBytes !== a.totalReclaimableBytes) {
-      return b.totalReclaimableBytes - a.totalReclaimableBytes
+    const buildDiff = getRepoBuildCacheBytes(b) - getRepoBuildCacheBytes(a)
+    if (buildDiff !== 0) {
+      return buildDiff
     }
     const byName = a.repoName.localeCompare(b.repoName)
     if (byName !== 0) return byName
@@ -142,10 +172,13 @@ function toTargetSet(selectedRepoPaths: ReadonlySet<string> | readonly string[])
   return selectedRepoPaths instanceof Set ? selectedRepoPaths : new Set(selectedRepoPaths)
 }
 
-function collectTargetsForTiers(
+/**
+ * 收集选中仓库中可安全清理的编译缓存（构建产物 + 外部归属编译缓存）目标，
+ * 自动跳过正在运行的工作区与未写入 .gitignore 的风险目录。
+ */
+export function selectSafeTargets(
   repos: readonly RepoCacheScanResult[],
   selectedRepoPaths: ReadonlySet<string> | readonly string[],
-  includeDependencies: boolean,
 ): CacheCleanTarget[] {
   const selectedSet = toTargetSet(selectedRepoPaths)
   if (selectedSet.size === 0) return []
@@ -159,7 +192,8 @@ function collectTargetsForTiers(
 
     for (const item of repo.items) {
       if (item.unignoredWarning) continue
-      if (!includeDependencies && !isSafeCacheTier(item.tier)) continue
+      if (!isSafeCacheTier(item.tier)) continue
+      if (clampNonNegative(item.reclaimableBytes) <= 0) continue
       if (seenPaths.has(item.absPath)) continue
       seenPaths.add(item.absPath)
       targets.push({
@@ -172,28 +206,6 @@ function collectTargetsForTiers(
   }
 
   return targets
-}
-
-/**
- * 收集选中仓库中可安全清理的 L1（构建产物）+ L2（外部归属缓存）目标，
- * 自动跳过正在运行的工作区与未写入 .gitignore 的风险目录。
- */
-export function selectSafeTargets(
-  repos: readonly RepoCacheScanResult[],
-  selectedRepoPaths: ReadonlySet<string> | readonly string[],
-): CacheCleanTarget[] {
-  return collectTargetsForTiers(repos, selectedRepoPaths, false)
-}
-
-/**
- * 收集选中仓库中 L1 + L2 + L3（依赖目录）目标，
- * 自动跳过正在运行的工作区与未写入 .gitignore 的风险目录。
- */
-export function selectDeepTargets(
-  repos: readonly RepoCacheScanResult[],
-  selectedRepoPaths: ReadonlySet<string> | readonly string[],
-): CacheCleanTarget[] {
-  return collectTargetsForTiers(repos, selectedRepoPaths, true)
 }
 
 export interface StorageBarSegments {
@@ -331,54 +343,194 @@ export function groupItemsByWorktree(
 }
 
 export interface OverviewStorageStats {
-  safeReclaimableBytes: number
-  dependencyReclaimableBytes: number
+  buildReclaimableBytes: number
+  cleanableRepoCount: number
   dormantReclaimableBytes: number
   dormantRepoCount: number
-  orphanBytes: number
-  globalBytes: number
-  orphanAndGlobalBytes: number
-  totalGitDirBytes: number
+  orphanCacheBytes: number
+  orphanCacheCount: number
+  prunableWorktreeCount: number
 }
 
 export function computeOverviewStorageStats(
   overview: OverviewCacheScanResult | null,
-  globalScan: GlobalCacheScanResult | null,
   repoLastOpenedMap?: RepoLastOpenedLookup,
   nowSec: number = Math.floor(Date.now() / 1000),
 ): OverviewStorageStats {
-  const safeReclaimableBytes = overview
+  const buildReclaimableBytes = overview
     ? clampNonNegative(overview.totalBuildReclaimableBytes) +
       clampNonNegative(overview.totalExternalReclaimableBytes)
     : 0
-  const dependencyReclaimableBytes = overview
-    ? clampNonNegative(overview.totalDependencyReclaimableBytes)
-    : 0
-  const orphanBytes = overview ? clampNonNegative(overview.totalOrphanBytes) : 0
-  const globalBytes = globalScan ? clampNonNegative(globalScan.totalBytes) : 0
-  const totalGitDirBytes = overview ? clampNonNegative(overview.totalGitDirBytes) : 0
 
+  let cleanableRepoCount = 0
   let dormantReclaimableBytes = 0
   let dormantRepoCount = 0
   if (overview) {
     for (const repo of overview.repos) {
+      if (!isRepoCleanableInOverview(repo)) continue
+      cleanableRepoCount += 1
       const lastOpenedMs = readLastOpenedMs(repoLastOpenedMap, repo.repoPath)
       if (isRepoDormant(repo, nowSec, lastOpenedMs)) {
         dormantRepoCount += 1
-        dormantReclaimableBytes += clampNonNegative(repo.totalReclaimableBytes)
+        dormantReclaimableBytes += getRepoBuildCacheBytes(repo)
       }
     }
   }
 
+  const orphanDerivedCount = overview?.orphanDerivedData.length ?? 0
+  const orphanRunnerCount = overview?.orphanRunnerCaches.length ?? 0
+  const orphanCacheCount = orphanDerivedCount + orphanRunnerCount
+  const prunableWorktreeCount = overview?.prunableWorktrees.length ?? 0
+  const orphanCacheBytes = overview
+    ? overview.orphanDerivedData.reduce(
+        (sum, item) => sum + clampNonNegative(item.reclaimableBytes),
+        0,
+      ) +
+      overview.orphanRunnerCaches.reduce(
+        (sum, item) => sum + clampNonNegative(item.reclaimableBytes),
+        0,
+      )
+    : 0
+
   return {
-    safeReclaimableBytes,
-    dependencyReclaimableBytes,
+    buildReclaimableBytes,
+    cleanableRepoCount,
     dormantReclaimableBytes,
     dormantRepoCount,
-    orphanBytes,
-    globalBytes,
-    orphanAndGlobalBytes: orphanBytes + globalBytes,
-    totalGitDirBytes,
+    orphanCacheBytes,
+    orphanCacheCount,
+    prunableWorktreeCount,
+  }
+}
+
+export type OverviewStaleItem =
+  | {
+      kind: 'prunable-worktree'
+      id: string
+      worktree: PrunableWorktreeItem
+    }
+  | {
+      kind: 'orphan-derived-data'
+      id: string
+      derivedData: OrphanDerivedDataItem
+    }
+  | {
+      kind: 'orphan-runner-cache'
+      id: string
+      runnerCache: OrphanRunnerCacheItem
+    }
+
+export function collectOverviewStaleItems(
+  overview: OverviewCacheScanResult | null,
+): OverviewStaleItem[] {
+  if (!overview) return []
+
+  const worktrees: OverviewStaleItem[] = overview.prunableWorktrees.map((worktree) => ({
+    kind: 'prunable-worktree',
+    id: worktree.id,
+    worktree,
+  }))
+
+  const orphanCaches: Array<{ bytes: number; name: string; item: OverviewStaleItem }> = [
+    ...overview.orphanDerivedData.map((derivedData) => ({
+      bytes: clampNonNegative(derivedData.reclaimableBytes),
+      name: derivedData.dirName,
+      item: {
+        kind: 'orphan-derived-data' as const,
+        id: derivedData.id,
+        derivedData,
+      },
+    })),
+    ...overview.orphanRunnerCaches.map((runnerCache) => ({
+      bytes: clampNonNegative(runnerCache.reclaimableBytes),
+      name: runnerCache.dirName,
+      item: {
+        kind: 'orphan-runner-cache' as const,
+        id: runnerCache.id,
+        runnerCache,
+      },
+    })),
+  ]
+
+  orphanCaches.sort((a, b) => {
+    if (b.bytes !== a.bytes) return b.bytes - a.bytes
+    return a.name.localeCompare(b.name)
+  })
+
+  return [...worktrees, ...orphanCaches.map((entry) => entry.item)]
+}
+
+export interface StaleSelectionSummary {
+  pruneRepoPaths: string[]
+  effectivePruneCount: number
+  cacheTargets: CacheCleanTarget[]
+  cacheCount: number
+  estimatedFreedBytes: number
+}
+
+export function summarizeStaleSelection(
+  selectedItems: readonly OverviewStaleItem[],
+  allPrunableWorktrees: readonly PrunableWorktreeItem[],
+): StaleSelectionSummary {
+  const pruneRepoSet = new Set<string>()
+  const pruneRepoPaths: string[] = []
+  const seenCachePaths = new Set<string>()
+  const cacheTargets: CacheCleanTarget[] = []
+  let estimatedFreedBytes = 0
+
+  for (const item of selectedItems) {
+    if (item.kind === 'prunable-worktree') {
+      if (!pruneRepoSet.has(item.worktree.repoPath)) {
+        pruneRepoSet.add(item.worktree.repoPath)
+        pruneRepoPaths.push(item.worktree.repoPath)
+      }
+      continue
+    }
+
+    const raw =
+      item.kind === 'orphan-derived-data' ? item.derivedData : item.runnerCache
+    if (seenCachePaths.has(raw.absPath)) continue
+    seenCachePaths.add(raw.absPath)
+    estimatedFreedBytes += clampNonNegative(raw.reclaimableBytes)
+    cacheTargets.push({
+      absPath: raw.absPath,
+      repoPath: null,
+      worktreePath: null,
+      tier: 'external-attributed',
+    })
+  }
+
+  let effectivePruneCount = 0
+  if (pruneRepoSet.size > 0) {
+    for (const wt of allPrunableWorktrees) {
+      if (pruneRepoSet.has(wt.repoPath)) {
+        effectivePruneCount += 1
+      }
+    }
+    if (effectivePruneCount === 0) {
+      effectivePruneCount = pruneRepoSet.size
+    }
+  }
+
+  return {
+    pruneRepoPaths,
+    effectivePruneCount,
+    cacheTargets,
+    cacheCount: cacheTargets.length,
+    estimatedFreedBytes,
+  }
+}
+
+export function getRunnerCacheCategoryLabel(category: string): string {
+  switch (category) {
+    case 'derived-data':
+      return 'DerivedData'
+    case 'spm':
+      return 'SwiftPM'
+    case 'cargo':
+      return 'Cargo'
+    default:
+      return category
   }
 }
 

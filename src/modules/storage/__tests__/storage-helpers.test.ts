@@ -4,8 +4,8 @@ import {
   type CacheCleanResult,
   type CacheEntryItem,
   type GitGcResult,
-  type GlobalCacheScanResult,
   type OverviewCacheScanResult,
+  type PrunableWorktreeItem,
   type RepoCacheScanResult,
 } from '@/lib/cache-api'
 import { tForLocale } from '@/lib/i18n/locales'
@@ -15,15 +15,19 @@ import {
   buildCleanConfirmDescription,
   buildCleanResultToast,
   buildGitGcToast,
+  collectOverviewStaleItems,
   computeOverviewStorageStats,
   computeStorageBarSegments,
   countStorageRepoFilters,
   filterAndSortRepoCaches,
+  getRepoBuildCacheBytes,
+  getRepoBuildCacheItems,
   groupItemsByWorktree,
+  isRepoCleanableInOverview,
   isRepoDormant,
-  selectDeepTargets,
   selectSafeTargets,
   summarizeCleanSelection,
+  summarizeStaleSelection,
 } from '../storage-helpers'
 
 const NOW_SEC = 1_760_000_000
@@ -71,6 +75,7 @@ function makeRepo(patch: Partial<RepoCacheScanResult> = {}): RepoCacheScanResult
     worktreeCount: patch.worktreeCount ?? 1,
     hasActiveRun: patch.hasActiveRun ?? false,
     items: patch.items ?? [],
+    prunableWorktrees: patch.prunableWorktrees ?? [],
     scannedAt: patch.scannedAt ?? NOW_SEC,
     elapsedMs: patch.elapsedMs ?? 25,
     error: patch.error !== undefined ? patch.error : null,
@@ -132,36 +137,85 @@ describe('filterAndSortRepoCaches', () => {
     repoPath: '/work/alpha',
     repoName: 'Alpha',
     lastCommitAt: NOW_SEC - 5 * 86_400,
+    buildReclaimableBytes: 500_000,
+    externalReclaimableBytes: 0,
+    dependencyReclaimableBytes: 0,
     totalReclaimableBytes: 500_000,
   })
   const beta = makeRepo({
     repoPath: '/work/beta-core',
     repoName: 'Beta',
     lastCommitAt: NOW_SEC - 45 * 86_400,
+    buildReclaimableBytes: STORAGE_LARGE_REPO_BYTES,
+    externalReclaimableBytes: 0,
+    dependencyReclaimableBytes: 0,
     totalReclaimableBytes: STORAGE_LARGE_REPO_BYTES,
   })
   const gamma = makeRepo({
     repoPath: '/work/gamma',
     repoName: 'Gamma',
     lastCommitAt: null,
+    buildReclaimableBytes: STORAGE_LARGE_REPO_BYTES - 1,
+    externalReclaimableBytes: 0,
+    dependencyReclaimableBytes: 0,
     totalReclaimableBytes: STORAGE_LARGE_REPO_BYTES - 1,
   })
   const delta = makeRepo({
     repoPath: '/work/delta',
     repoName: 'Delta',
     lastCommitAt: NOW_SEC - 2 * 86_400,
+    buildReclaimableBytes: STORAGE_LARGE_REPO_BYTES - 500,
+    externalReclaimableBytes: 500,
+    dependencyReclaimableBytes: 0,
     totalReclaimableBytes: STORAGE_LARGE_REPO_BYTES,
+  })
+  const depsOnly = makeRepo({
+    repoPath: '/work/deps-only',
+    repoName: 'DepsOnly',
+    lastCommitAt: NOW_SEC - 60 * 86_400,
+    buildReclaimableBytes: 0,
+    externalReclaimableBytes: 0,
+    dependencyReclaimableBytes: 2 * STORAGE_LARGE_REPO_BYTES,
+    totalReclaimableBytes: 2 * STORAGE_LARGE_REPO_BYTES,
+  })
+  const zeroCache = makeRepo({
+    repoPath: '/work/zero',
+    repoName: 'Zero',
+    lastCommitAt: NOW_SEC - 60 * 86_400,
+    buildReclaimableBytes: 0,
+    externalReclaimableBytes: 0,
+    dependencyReclaimableBytes: 0,
+    totalReclaimableBytes: 0,
+  })
+  const broken = makeRepo({
+    repoPath: '/work/broken',
+    repoName: 'Broken',
+    buildReclaimableBytes: 500_000,
+    externalReclaimableBytes: 0,
+    error: 'missing dir',
   })
 
   const lastOpenedMap: Record<string, number> = {
     [gamma.repoPath]: (NOW_SEC - 40 * 86_400) * 1000,
   }
 
-  it('sorts by totalReclaimableBytes descending then repoName ascending without mutating input', () => {
-    const input = [gamma, alpha, delta, beta]
+  it('hides zero-build, dependency-only, and errored repos and sorts by build cache descending', () => {
+    const input = [gamma, depsOnly, alpha, zeroCache, delta, broken, beta]
     const result = filterAndSortRepoCaches(input, '', 'all', lastOpenedMap, NOW_SEC)
     expect(result.map((r) => r.repoName)).toEqual(['Beta', 'Delta', 'Gamma', 'Alpha'])
-    expect(input.map((r) => r.repoName)).toEqual(['Gamma', 'Alpha', 'Delta', 'Beta'])
+    expect(input.map((r) => r.repoName)).toEqual([
+      'Gamma',
+      'DepsOnly',
+      'Alpha',
+      'Zero',
+      'Delta',
+      'Broken',
+      'Beta',
+    ])
+    expect(isRepoCleanableInOverview(depsOnly)).toBe(false)
+    expect(isRepoCleanableInOverview(zeroCache)).toBe(false)
+    expect(isRepoCleanableInOverview(broken)).toBe(false)
+    expect(getRepoBuildCacheBytes(delta)).toBe(STORAGE_LARGE_REPO_BYTES)
   })
 
   it('filters by query against repoName and repoPath case-insensitively', () => {
@@ -184,9 +238,9 @@ describe('filterAndSortRepoCaches', () => {
     expect(byPath.map((r) => r.repoName)).toEqual(['Beta'])
   })
 
-  it('filters stale and large repositories accurately', () => {
+  it('filters stale and large cleanable repositories accurately by build cache bytes', () => {
     const stale = filterAndSortRepoCaches(
-      [alpha, beta, gamma, delta],
+      [alpha, beta, gamma, delta, depsOnly, zeroCache],
       '',
       'stale',
       lastOpenedMap,
@@ -195,7 +249,7 @@ describe('filterAndSortRepoCaches', () => {
     expect(stale.map((r) => r.repoName)).toEqual(['Beta', 'Gamma'])
 
     const large = filterAndSortRepoCaches(
-      [alpha, beta, gamma, delta],
+      [alpha, beta, gamma, delta, depsOnly, zeroCache],
       '',
       'large',
       lastOpenedMap,
@@ -203,7 +257,13 @@ describe('filterAndSortRepoCaches', () => {
     )
     expect(large.map((r) => r.repoName)).toEqual(['Beta', 'Delta'])
 
-    expect(countStorageRepoFilters([alpha, beta, gamma, delta], lastOpenedMap, NOW_SEC)).toEqual({
+    expect(
+      countStorageRepoFilters(
+        [alpha, beta, gamma, delta, depsOnly, zeroCache, broken],
+        lastOpenedMap,
+        NOW_SEC,
+      ),
+    ).toEqual({
       all: 4,
       stale: 2,
       large: 2,
@@ -211,13 +271,14 @@ describe('filterAndSortRepoCaches', () => {
   })
 })
 
-describe('selectSafeTargets & selectDeepTargets', () => {
+describe('selectSafeTargets & build cache filtering', () => {
   const buildOk = makeEntry({
     id: 'build-ok',
     repoPath: '/repos/one',
     absPath: '/repos/one/target',
     tier: 'build-artifact',
     unignoredWarning: false,
+    reclaimableBytes: 2048,
   })
   const externalOk = makeEntry({
     id: 'ext-ok',
@@ -226,6 +287,14 @@ describe('selectSafeTargets & selectDeepTargets', () => {
     absPath: '/Users/me/Library/Developer/Xcode/DerivedData/One-abc',
     tier: 'external-attributed',
     unignoredWarning: false,
+    reclaimableBytes: 1024,
+  })
+  const zeroBuild = makeEntry({
+    id: 'build-zero',
+    repoPath: '/repos/one',
+    absPath: '/repos/one/dist',
+    tier: 'build-artifact',
+    reclaimableBytes: 0,
   })
   const depsOk = makeEntry({
     id: 'deps-ok',
@@ -239,13 +308,6 @@ describe('selectSafeTargets & selectDeepTargets', () => {
     repoPath: '/repos/one',
     absPath: '/repos/one/build',
     tier: 'build-artifact',
-    unignoredWarning: true,
-  })
-  const unignoredDeps = makeEntry({
-    id: 'deps-unignored',
-    repoPath: '/repos/one',
-    absPath: '/repos/one/vendor',
-    tier: 'dependency',
     unignoredWarning: true,
   })
   const activeRunBuild = makeEntry({
@@ -267,7 +329,7 @@ describe('selectSafeTargets & selectDeepTargets', () => {
     repoPath: '/repos/one',
     repoName: 'one',
     hasActiveRun: false,
-    items: [buildOk, externalOk, depsOk, unignoredBuild, unignoredDeps],
+    items: [buildOk, externalOk, zeroBuild, depsOk, unignoredBuild],
   })
   const repoRunning = makeRepo({
     repoPath: '/repos/running',
@@ -282,7 +344,7 @@ describe('selectSafeTargets & selectDeepTargets', () => {
     items: [unselectedBuild],
   })
 
-  it('selects only L1 + L2 non-unignored targets from non-running selected repos', () => {
+  it('selects only build-artifact & external-attributed non-unignored targets from non-running selected repos', () => {
     const targets = selectSafeTargets(
       [repoOne, repoRunning, repoOther],
       new Set(['/repos/one', '/repos/running']),
@@ -303,15 +365,11 @@ describe('selectSafeTargets & selectDeepTargets', () => {
     ])
   })
 
-  it('selects L1 + L2 + L3 non-unignored targets in selectDeepTargets and skips active runs', () => {
-    const targets = selectDeepTargets(
-      [repoOne, repoRunning, repoOther],
-      ['/repos/one', '/repos/running'],
-    )
-    expect(targets.map((t) => t.absPath)).toEqual([
-      '/repos/one/target',
-      '/Users/me/Library/Developer/Xcode/DerivedData/One-abc',
-      '/repos/one/node_modules',
+  it('filters overview build items to exclude dependencies and 0-byte items', () => {
+    expect(getRepoBuildCacheItems(repoOne).map((i) => i.id)).toEqual([
+      'build-ok',
+      'ext-ok',
+      'build-unignored',
     ])
   })
 })
@@ -430,47 +488,118 @@ describe('grouping, KPI aggregation, and confirmation descriptions', () => {
     expect(groups[1].worktreeLabel).toBe('feat/ui')
   })
 
-  it('aggregates overview KPI stats including dormant and orphan+global totals', () => {
+  it('aggregates lightweight overview KPI stats and unifies stale worktrees & orphan caches', () => {
+    const wt1: PrunableWorktreeItem = {
+      id: 'wt-1',
+      repoPath: '/r/old',
+      repoName: 'old',
+      worktreePath: '/tmp/wt-1',
+      worktreeLabel: 'wt-1',
+      branch: 'feat/a',
+      agent: 'codex',
+      pruneReason: 'gitdir file points to non-existent location',
+    }
+    const wt2: PrunableWorktreeItem = {
+      id: 'wt-2',
+      repoPath: '/r/old',
+      repoName: 'old',
+      worktreePath: '/tmp/wt-2',
+      worktreeLabel: 'wt-2',
+      branch: null,
+      agent: 'linked',
+      pruneReason: null,
+    }
+
     const overview: OverviewCacheScanResult = {
       repos: [
         makeRepo({
           repoPath: '/r/old',
           lastCommitAt: NOW_SEC - 40 * 86_400,
-          totalReclaimableBytes: 700,
+          buildReclaimableBytes: 500,
+          externalReclaimableBytes: 200,
+          dependencyReclaimableBytes: 9_000,
+          totalReclaimableBytes: 9_700,
         }),
         makeRepo({
           repoPath: '/r/fresh',
           lastCommitAt: NOW_SEC - 100,
-          totalReclaimableBytes: 300,
+          buildReclaimableBytes: 100,
+          externalReclaimableBytes: 50,
+          dependencyReclaimableBytes: 0,
+          totalReclaimableBytes: 150,
+        }),
+        makeRepo({
+          repoPath: '/r/deps-only-dormant',
+          lastCommitAt: NOW_SEC - 60 * 86_400,
+          buildReclaimableBytes: 0,
+          externalReclaimableBytes: 0,
+          dependencyReclaimableBytes: 2_000,
+          totalReclaimableBytes: 2_000,
         }),
       ],
-      orphanDerivedData: [],
+      orphanDerivedData: [
+        {
+          id: 'dd-1',
+          absPath: '/Users/me/Library/Developer/Xcode/DerivedData/Gone-1',
+          dirName: 'Gone-1',
+          workspacePath: '/gone/Gone.xcodeproj',
+          diskBytes: 400,
+          reclaimableBytes: 400,
+          fileCount: 12,
+          lastModifiedAt: NOW_SEC,
+        },
+      ],
+      orphanRunnerCaches: [
+        {
+          id: 'rc-1',
+          absPath: '/Users/me/Library/Application Support/run-cache/cargo/gone-2',
+          dirName: 'gone-2',
+          category: 'cargo',
+          diskBytes: 800,
+          reclaimableBytes: 800,
+          fileCount: 20,
+          lastModifiedAt: NOW_SEC,
+        },
+      ],
+      prunableWorktrees: [wt1, wt2],
       totalBuildReclaimableBytes: 600,
-      totalExternalReclaimableBytes: 150,
-      totalDependencyReclaimableBytes: 250,
-      totalOrphanBytes: 400,
+      totalExternalReclaimableBytes: 250,
+      totalDependencyReclaimableBytes: 11_000,
+      totalOrphanBytes: 1_200,
       totalGitDirBytes: 100,
       scannedAt: NOW_SEC,
       elapsedMs: 12,
       cancelled: false,
     }
-    const globalScan: GlobalCacheScanResult = {
-      items: [],
-      totalBytes: 800,
-      scannedAt: NOW_SEC,
-      elapsedMs: 5,
-    }
 
-    const stats = computeOverviewStorageStats(overview, globalScan, {}, NOW_SEC)
+    const stats = computeOverviewStorageStats(overview, {}, NOW_SEC)
     expect(stats).toEqual({
-      safeReclaimableBytes: 750,
-      dependencyReclaimableBytes: 250,
+      buildReclaimableBytes: 850,
+      cleanableRepoCount: 2,
       dormantReclaimableBytes: 700,
       dormantRepoCount: 1,
-      orphanBytes: 400,
-      globalBytes: 800,
-      orphanAndGlobalBytes: 1200,
-      totalGitDirBytes: 100,
+      orphanCacheBytes: 1200,
+      orphanCacheCount: 2,
+      prunableWorktreeCount: 2,
+    })
+
+    const staleItems = collectOverviewStaleItems(overview)
+    expect(staleItems.map((item) => item.id)).toEqual(['wt-1', 'wt-2', 'rc-1', 'dd-1'])
+
+    const summary = summarizeStaleSelection([staleItems[0], staleItems[2]], overview.prunableWorktrees)
+    expect(summary).toEqual({
+      pruneRepoPaths: ['/r/old'],
+      effectivePruneCount: 2,
+      cacheTargets: [
+        {
+          absPath: '/Users/me/Library/Application Support/run-cache/cargo/gone-2',
+          repoPath: null,
+          worktreePath: null,
+          tier: 'external-attributed',
+        },
+      ],
+      cacheCount: 1,
+      estimatedFreedBytes: 800,
     })
   })
 

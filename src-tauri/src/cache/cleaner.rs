@@ -1,28 +1,25 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter};
-use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::db::Database;
 use crate::git::watcher::{canonicalize_best_effort, resolve_git_watch_dirs, RepoWatcher};
 use crate::git::{extract_git_failure_detail, GitService, GIT_IO_TIMEOUT};
 use crate::i18n::{pick, AppLocale};
-use crate::runner::{build_augmented_path, cache_key_for_path, find_program_in_path, RunSessionSnapshot};
+use crate::runner::{cache_key_for_path, RunSessionSnapshot};
 use crate::tray::MAIN_WINDOW_LABEL;
 
-use super::rules::{build_global_cache_defs, default_xcode_derived_data_dir};
+use super::rules::default_xcode_derived_data_dir;
 use super::scanner::measure_dir_stats;
 use super::{
     CacheCleanItemOutcome, CacheCleanProgressEvent, CacheCleanResult, CacheCleanTarget,
     CacheScanManager, GitGcResult, CACHE_CLEAN_PROGRESS_EVENT,
 };
 
-const CLEAN_CMD_TIMEOUT: Duration = Duration::from_secs(120);
 const GIT_GC_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
@@ -271,6 +268,28 @@ async fn validate_clean_target(
                 locale,
                 "安全拒绝：路径中包含符号链接",
                 "Security refusal: path traverses a symlink",
+            )
+            .to_string());
+        }
+        let rel_comps: Vec<String> = canon_target
+            .strip_prefix(rc_canon)
+            .ok()
+            .map(|rel| {
+                rel.components()
+                    .filter_map(|c| match c {
+                        Component::Normal(s) => s.to_str().map(str::to_string),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let valid_bucket_child = rel_comps.len() == 2
+            && matches!(rel_comps[0].as_str(), "derived-data" | "spm" | "cargo");
+        if !valid_bucket_child {
+            return Err(pick(
+                locale,
+                "安全拒绝：仅允许清理 run-cache 分类目录下的具体项目缓存",
+                "Security refusal: only per-project subdirectories inside run-cache buckets can be cleaned",
             )
             .to_string());
         }
@@ -657,370 +676,6 @@ pub async fn clean_items(
     .await)
 }
 
-async fn run_global_clean_command(program: &Path, args: &[&str], path_var: &str) -> Result<(), String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .env("PATH", path_var)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("NONINTERACTIVE", "1")
-        .env("CI", "true")
-        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let output = tokio::time::timeout(CLEAN_CMD_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| "Command timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-
-    if !output.status.success() {
-        return Err(extract_git_failure_detail(
-            &output.stderr,
-            &output.stdout,
-            "Global cache clean command failed",
-        ));
-    }
-    Ok(())
-}
-
-fn measure_paths_stats(paths: &[PathBuf]) -> (u64, u64) {
-    let empty = HashSet::new();
-    let mut disk = 0u64;
-    let mut reclaimable = 0u64;
-    for path in paths {
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if !meta.file_type().is_symlink() && meta.is_dir() {
-                let stats = measure_dir_stats(path, &empty, None);
-                disk = disk.saturating_add(stats.disk_bytes);
-                reclaimable = reclaimable.saturating_add(stats.reclaimable_bytes);
-            }
-        }
-    }
-    (disk, reclaimable)
-}
-
-fn remove_whitelisted_dirs(paths: &[PathBuf], locale: AppLocale) -> Result<u64, String> {
-    let mut freed = 0u64;
-    let empty = HashSet::new();
-    for path in paths {
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(match locale {
-                    AppLocale::ZhCn => format!("检查缓存目录失败: {err}"),
-                    AppLocale::En => format!("Failed to inspect cache directory: {err}"),
-                })
-            }
-        };
-        if meta.file_type().is_symlink() {
-            return Err(pick(
-                locale,
-                "安全拒绝：禁止删除符号链接缓存目录",
-                "Security refusal: cannot delete symlinked cache directory",
-            )
-            .to_string());
-        }
-        if !meta.is_dir() {
-            continue;
-        }
-        let est = measure_dir_stats(path, &empty, None).reclaimable_bytes;
-        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        delete_dir_atomic_with_fallback(&canon).map_err(|err| match locale {
-            AppLocale::ZhCn => format!("清理缓存目录失败: {err}"),
-            AppLocale::En => format!("Failed to clean cache directory: {err}"),
-        })?;
-        freed = freed.saturating_add(est);
-    }
-    Ok(freed)
-}
-
-pub(crate) struct GlobalCleanEnv<'a> {
-    pub home_dir: Option<&'a Path>,
-    pub run_cache_root: &'a Path,
-    pub scan_manager: &'a CacheScanManager,
-    pub sessions: &'a [RunSessionSnapshot],
-    pub locale: AppLocale,
-}
-
-pub(crate) async fn clean_global_core(
-    env: &GlobalCleanEnv<'_>,
-    cache_ids: Vec<String>,
-    job_id: Option<String>,
-    mut on_progress: impl FnMut(CacheCleanProgressEvent),
-) -> CacheCleanResult {
-    let home_dir = env.home_dir;
-    let run_cache_root = env.run_cache_root;
-    let scan_manager = env.scan_manager;
-    let sessions = env.sessions;
-    let locale = env.locale;
-    let effective_job_id = job_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    let mut unique_ids = Vec::new();
-    let mut seen = HashSet::new();
-    for raw in cache_ids {
-        let trimmed = raw.trim().to_string();
-        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
-            unique_ids.push(trimmed);
-        }
-    }
-
-    if unique_ids.is_empty() {
-        on_progress(CacheCleanProgressEvent {
-            job_id: effective_job_id,
-            completed: 0,
-            total: 0,
-            current_path: String::new(),
-            freed_bytes: 0,
-            done: true,
-        });
-        return CacheCleanResult::default();
-    }
-
-    let defs = build_global_cache_defs(home_dir, run_cache_root, locale);
-    let total = unique_ids.len();
-    let mut outcomes = Vec::with_capacity(total);
-    let mut total_freed = 0u64;
-    let path_var = build_augmented_path();
-    let has_any_active_run = sessions.iter().any(|s| s.is_active);
-
-    for (idx, cache_id) in unique_ids.iter().enumerate() {
-        let Some(def) = defs.iter().find(|d| d.id == cache_id) else {
-            let err_msg = match locale {
-                AppLocale::ZhCn => format!("不支持的全局缓存项: {cache_id}"),
-                AppLocale::En => format!("Unsupported global cache ID: {cache_id}"),
-            };
-            outcomes.push(CacheCleanItemOutcome {
-                abs_path: cache_id.clone(),
-                ok: false,
-                freed_bytes: 0,
-                error: Some(err_msg),
-            });
-            on_progress(CacheCleanProgressEvent {
-                job_id: effective_job_id.clone(),
-                completed: idx + 1,
-                total,
-                current_path: cache_id.clone(),
-                freed_bytes: total_freed,
-                done: false,
-            });
-            continue;
-        };
-
-        let abs_str = def.primary_path.to_string_lossy().into_owned();
-
-        if def.id == "monogit-runner-cache" && has_any_active_run {
-            outcomes.push(CacheCleanItemOutcome {
-                abs_path: abs_str.clone(),
-                ok: false,
-                freed_bytes: 0,
-                error: Some(
-                    pick(
-                        locale,
-                        "当前有正在运行的构建/开发任务，请先停止后再清理 MonoGit 运行器缓存",
-                        "Cannot clean MonoGit Runner cache while an active run session is in progress",
-                    )
-                    .to_string(),
-                ),
-            });
-            on_progress(CacheCleanProgressEvent {
-                job_id: effective_job_id.clone(),
-                completed: idx + 1,
-                total,
-                current_path: abs_str,
-                freed_bytes: total_freed,
-                done: false,
-            });
-            continue;
-        }
-
-        let outcome = if def.clean_method == "command" {
-            let paths_for_before = def.clean_paths.clone();
-            let (before_disk, _) =
-                tokio::task::spawn_blocking(move || measure_paths_stats(&paths_for_before))
-                    .await
-                    .unwrap_or((0, 0));
-
-            let cmd_res: Result<u64, String> = match def.id {
-                "pnpm-store" => {
-                    // pnpm store 绝不使用 rm -rf，仅允许官方 pnpm store prune
-                    if let Some(bin) = find_program_in_path(&path_var, "pnpm") {
-                        match run_global_clean_command(&bin, &["store", "prune"], &path_var).await {
-                            Ok(()) => {
-                                let paths_for_after = def.clean_paths.clone();
-                                let (after_disk, _) = tokio::task::spawn_blocking(move || {
-                                    measure_paths_stats(&paths_for_after)
-                                })
-                                .await
-                                .unwrap_or((0, 0));
-                                Ok(before_disk.saturating_sub(after_disk))
-                            }
-                            Err(err) => Err(err),
-                        }
-                    } else {
-                        Err(pick(
-                            locale,
-                            "未检测到 pnpm 可执行文件，已安全跳过（不会直接删除 store 目录）",
-                            "pnpm executable not found; skipped safely without removing store",
-                        )
-                        .to_string())
-                    }
-                }
-                "uv-cache" => {
-                    let ran_ok = if let Some(bin) = find_program_in_path(&path_var, "uv") {
-                        run_global_clean_command(&bin, &["cache", "clean"], &path_var)
-                            .await
-                            .is_ok()
-                    } else {
-                        false
-                    };
-                    if ran_ok {
-                        let paths_for_after = def.clean_paths.clone();
-                        let (after_disk, _) = tokio::task::spawn_blocking(move || {
-                            measure_paths_stats(&paths_for_after)
-                        })
-                        .await
-                        .unwrap_or((0, 0));
-                        Ok(before_disk.saturating_sub(after_disk))
-                    } else {
-                        let paths = def.clean_paths.clone();
-                        tokio::task::spawn_blocking(move || remove_whitelisted_dirs(&paths, locale))
-                            .await
-                            .unwrap_or_else(|e| Err(e.to_string()))
-                    }
-                }
-                "homebrew-cache" => {
-                    let ran_ok = if let Some(bin) = find_program_in_path(&path_var, "brew") {
-                        run_global_clean_command(&bin, &["cleanup", "-s"], &path_var)
-                            .await
-                            .is_ok()
-                    } else {
-                        false
-                    };
-                    if ran_ok {
-                        let paths_for_after = def.clean_paths.clone();
-                        let (after_disk, _) = tokio::task::spawn_blocking(move || {
-                            measure_paths_stats(&paths_for_after)
-                        })
-                        .await
-                        .unwrap_or((0, 0));
-                        Ok(before_disk.saturating_sub(after_disk))
-                    } else {
-                        let paths = def.clean_paths.clone();
-                        tokio::task::spawn_blocking(move || remove_whitelisted_dirs(&paths, locale))
-                            .await
-                            .unwrap_or_else(|e| Err(e.to_string()))
-                    }
-                }
-                _ => Err("Unsupported command cache".to_string()),
-            };
-
-            match cmd_res {
-                Ok(freed) => CacheCleanItemOutcome {
-                    abs_path: abs_str.clone(),
-                    ok: true,
-                    freed_bytes: freed,
-                    error: None,
-                },
-                Err(err) => CacheCleanItemOutcome {
-                    abs_path: abs_str.clone(),
-                    ok: false,
-                    freed_bytes: 0,
-                    error: Some(err),
-                },
-            }
-        } else {
-            let paths = def.clean_paths.clone();
-            let res = tokio::task::spawn_blocking(move || remove_whitelisted_dirs(&paths, locale))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            match res {
-                Ok(freed) => {
-                    if def.id == "monogit-runner-cache" {
-                        scan_manager.invalidate_all();
-                    }
-                    CacheCleanItemOutcome {
-                        abs_path: abs_str.clone(),
-                        ok: true,
-                        freed_bytes: freed,
-                        error: None,
-                    }
-                }
-                Err(err) => CacheCleanItemOutcome {
-                    abs_path: abs_str.clone(),
-                    ok: false,
-                    freed_bytes: 0,
-                    error: Some(err),
-                },
-            }
-        };
-
-        if outcome.ok {
-            total_freed = total_freed.saturating_add(outcome.freed_bytes);
-        }
-        outcomes.push(outcome);
-
-        on_progress(CacheCleanProgressEvent {
-            job_id: effective_job_id.clone(),
-            completed: idx + 1,
-            total,
-            current_path: abs_str,
-            freed_bytes: total_freed,
-            done: false,
-        });
-    }
-
-    on_progress(CacheCleanProgressEvent {
-        job_id: effective_job_id,
-        completed: total,
-        total,
-        current_path: String::new(),
-        freed_bytes: total_freed,
-        done: true,
-    });
-
-    let succeeded_count = outcomes.iter().filter(|o| o.ok).count();
-    let failed_count = outcomes.len().saturating_sub(succeeded_count);
-
-    CacheCleanResult {
-        succeeded_count,
-        failed_count,
-        freed_bytes: total_freed,
-        outcomes,
-    }
-}
-
-pub async fn clean_global(
-    app: &AppHandle,
-    scan_manager: &CacheScanManager,
-    run_cache_root: &Path,
-    sessions: &[RunSessionSnapshot],
-    cache_ids: Vec<String>,
-    job_id: Option<String>,
-    locale: AppLocale,
-) -> CacheCleanResult {
-    clean_global_core(
-        &GlobalCleanEnv {
-            home_dir: None,
-            run_cache_root,
-            scan_manager,
-            sessions,
-            locale,
-        },
-        cache_ids,
-        job_id,
-        |evt| {
-            let _ = app.emit_to(MAIN_WINDOW_LABEL, CACHE_CLEAN_PROGRESS_EVENT, evt);
-        },
-    )
-    .await
-}
-
 pub async fn git_gc(
     git: &GitService,
     scan_manager: &CacheScanManager,
@@ -1383,46 +1038,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn global_clean_whitelist_only_cleans_allowed_subdirs_and_preserves_configs() {
+    async fn cleaner_validates_run_cache_bucket_children_and_blocks_active_session() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
         let run_cache = tmp.path().join("run-cache");
-        fs::create_dir_all(home.join(".cargo/bin")).unwrap();
-        fs::create_dir_all(home.join(".cargo/registry/cache")).unwrap();
-        fs::create_dir_all(home.join(".ohpm/cache")).unwrap();
-        fs::write(home.join(".cargo/bin/cargo"), "keep").unwrap();
-        fs::write(home.join(".cargo/config.toml"), "keep").unwrap();
-        fs::write(home.join(".cargo/registry/cache/a.crate"), vec![1u8; 8192]).unwrap();
-        fs::write(home.join(".ohpm/.ohpmrc"), "registry=keep").unwrap();
-        fs::write(home.join(".ohpm/cache/pkg.har"), vec![2u8; 8192]).unwrap();
+        let dd_bucket = run_cache.join("derived-data");
+        let orphan_child = dd_bucket.join("gone-wt-111");
+        let active_wt = tmp.path().join("active-wt");
+        fs::create_dir_all(&active_wt).unwrap();
+        let active_wt_canon = fs::canonicalize(&active_wt).unwrap();
+        let active_child = dd_bucket.join(cache_key_for_path(&active_wt_canon));
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&orphan_child).unwrap();
+        fs::create_dir_all(&active_child).unwrap();
+        fs::write(orphan_child.join("stale.o"), vec![1u8; 8192]).unwrap();
+        fs::write(active_child.join("live.o"), vec![2u8; 8192]).unwrap();
+        init_repo(&repo);
 
+        let git = GitService::with_locale(Arc::new(LocaleState::new(AppLocale::En)));
         let mgr = CacheScanManager::new();
-        let res = clean_global_core(
-            &GlobalCleanEnv {
-                home_dir: Some(&home),
-                run_cache_root: &run_cache,
+        let registered = vec![repo.to_string_lossy().into_owned()];
+        let active_session = make_active_session(&repo, &active_wt);
+
+        let targets = vec![
+            CacheCleanTarget {
+                abs_path: run_cache.to_string_lossy().into_owned(),
+                repo_path: None,
+                worktree_path: None,
+                tier: CacheTier::ExternalAttributed,
+            },
+            CacheCleanTarget {
+                abs_path: dd_bucket.to_string_lossy().into_owned(),
+                repo_path: None,
+                worktree_path: None,
+                tier: CacheTier::ExternalAttributed,
+            },
+            CacheCleanTarget {
+                abs_path: active_child.to_string_lossy().into_owned(),
+                repo_path: None,
+                worktree_path: None,
+                tier: CacheTier::ExternalAttributed,
+            },
+            CacheCleanTarget {
+                abs_path: orphan_child.to_string_lossy().into_owned(),
+                repo_path: None,
+                worktree_path: None,
+                tier: CacheTier::ExternalAttributed,
+            },
+        ];
+
+        let res = clean_items_core(
+            &CleanItemsEnv {
+                git: &git,
                 scan_manager: &mgr,
-                sessions: &[],
+                registered_repo_paths: &registered,
+                derived_data_root: None,
+                run_cache_root: Some(&run_cache),
+                sessions: &[active_session],
+                watcher_and_app: None,
                 locale: AppLocale::En,
             },
-            vec![
-                "cargo-registry".into(),
-                "ohpm-cache".into(),
-                "unknown-id".into(),
-            ],
+            targets,
             None,
             |_| {},
         )
         .await;
 
-        assert_eq!(res.succeeded_count, 2);
-        assert_eq!(res.failed_count, 1);
+        assert_eq!(res.succeeded_count, 1);
+        assert_eq!(res.failed_count, 3);
         assert!(res.freed_bytes > 0);
-        assert!(home.join(".cargo/bin/cargo").exists());
-        assert!(home.join(".cargo/config.toml").exists());
-        assert!(home.join(".ohpm/.ohpmrc").exists());
-        assert!(!home.join(".cargo/registry/cache").exists());
-        assert!(!home.join(".ohpm/cache").exists());
+        assert!(!orphan_child.exists());
+        assert!(dd_bucket.exists());
+        assert!(active_child.exists());
     }
 
     #[tokio::test]

@@ -63,6 +63,19 @@ pub struct CacheEntryItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PrunableWorktreeItem {
+    pub id: String,
+    pub repo_path: String,
+    pub repo_name: String,
+    pub worktree_path: String,
+    pub worktree_label: String,
+    pub branch: Option<String>,
+    pub agent: String,
+    pub prune_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RepoCacheScanResult {
     pub repo_path: String,
     pub repo_name: String,
@@ -78,6 +91,8 @@ pub struct RepoCacheScanResult {
     pub worktree_count: usize,
     pub has_active_run: bool,
     pub items: Vec<CacheEntryItem>,
+    #[serde(default)]
+    pub prunable_worktrees: Vec<PrunableWorktreeItem>,
     pub scanned_at: i64,
     pub elapsed_ms: u64,
     pub error: Option<String>,
@@ -98,9 +113,24 @@ pub struct OrphanDerivedDataItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OrphanRunnerCacheItem {
+    pub id: String,
+    pub abs_path: String,
+    pub dir_name: String,
+    pub category: String,
+    pub disk_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub file_count: u64,
+    pub last_modified_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OverviewCacheScanResult {
     pub repos: Vec<RepoCacheScanResult>,
     pub orphan_derived_data: Vec<OrphanDerivedDataItem>,
+    pub orphan_runner_caches: Vec<OrphanRunnerCacheItem>,
+    pub prunable_worktrees: Vec<PrunableWorktreeItem>,
     pub total_build_reclaimable_bytes: u64,
     pub total_external_reclaimable_bytes: u64,
     pub total_dependency_reclaimable_bytes: u64,
@@ -109,29 +139,6 @@ pub struct OverviewCacheScanResult {
     pub scanned_at: i64,
     pub elapsed_ms: u64,
     pub cancelled: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GlobalCacheItem {
-    pub id: String,
-    pub name: String,
-    pub ecosystem: String,
-    pub abs_path: String,
-    pub exists: bool,
-    pub disk_bytes: u64,
-    pub file_count: u64,
-    pub clean_method: String,
-    pub hint: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GlobalCacheScanResult {
-    pub items: Vec<GlobalCacheItem>,
-    pub total_bytes: u64,
-    pub scanned_at: i64,
-    pub elapsed_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,7 +234,11 @@ impl CacheScanManager {
             return None;
         }
         let mut cloned = result.clone();
-        cloned.repo_path = repo_path.trim().to_string();
+        let normalized_repo = repo_path.trim().to_string();
+        cloned.repo_path = normalized_repo.clone();
+        for wt in &mut cloned.prunable_worktrees {
+            wt.repo_path = normalized_repo.clone();
+        }
         let repo_canon_str = canonicalize_best_effort(Path::new(repo_path.trim()))
             .to_string_lossy()
             .into_owned();

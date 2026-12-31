@@ -17,7 +17,7 @@ flowchart LR
   end
 
   subgraph Backend["Backend (Tauri 2 + Rust)"]
-    Commands["commands/mod.rs\n167 个 IPC Commands"]
+    Commands["commands/mod.rs\n165 个 IPC Commands"]
     Git["git/{mod,auto_fetch,blame,blob,branch,commit_ops,compare,config,conflict,diff,import,init_ignore,log,patch,rebase,reflog,remote,stash,status,tag,watcher,worktree}.rs & git/stats/\nGitService (tokio::process)"]
     Runner["runner/{mod,detect,devices,bootstrap,xcode,android,harmony,script}.rs\nWorktree 全端运行与设备/缓存管理"]
     Cache["cache/{mod,rules,scanner,cleaner}.rs\n分级项目存储扫描 + 安全清理 + git gc"]
@@ -109,7 +109,7 @@ flowchart LR
 
 ## 5. IPC 契约清单
 
-### 5.1 已注册 IPC Commands（共 167 个，参数为前端 invoke camelCase 键名）
+### 5.1 已注册 IPC Commands（共 165 个，参数为前端 invoke camelCase 键名）
 
 #### 应用、托盘、命令行、更新与键值配置（15 个）
 
@@ -298,7 +298,7 @@ flowchart LR
 | `open_in_terminal` | `dirPath, toolId?` | `()` | 参数数组安全在指定仓库或 Worktree 目录打开外部终端 |
 | `open_in_native_ide` | `dirPath` | `NativeIdeInfo` | 自动识别工程类型并在匹配的 Xcode / Android Studio / DevEco Studio 中打开 |
 
-#### Worktree 全端运行、项目存储与缓存管理（20 个）
+#### Worktree 全端运行、项目存储与缓存管理（18 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -315,12 +315,10 @@ flowchart LR
 | `run_sync_worktree_files` | `mainRepoPath, worktreePath, relPaths, overwrite` | `BootstrapSyncReport` | 将主工作树中被 `.gitignore` 忽略的本地配置文件安全同步至附属工作树 |
 | `run_cache_stats` | 无 | `RunCacheStats` | 统计 `app_data_dir()/run-cache` 下各平台隔离构建缓存体积与条目 |
 | `run_cache_clear` | `scope?` | `u64` | 清理全部或指定工作树的隔离构建缓存并返回释放字节数 |
-| `cache_scan_repo` | `repoPath, forceRefresh?` | `RepoCacheScanResult` | 扫描单仓源码 / `.git` / 工作树分级缓存（L1/L2/L3）与硬链接/未忽略标记 |
-| `cache_scan_overview` | `repoPaths, forceRefresh?` | `OverviewCacheScanResult` | 并发扫描全仓构建缓存、休眠仓与孤儿 Xcode `DerivedData`（单次上限 500 仓，可取消） |
+| `cache_scan_repo` | `repoPath, forceRefresh?` | `RepoCacheScanResult` | 扫描单仓源码 / `.git` / 工作树分级缓存、失效工作树记录与硬链接/未忽略标记 |
+| `cache_scan_overview` | `repoPaths, forceRefresh?` | `OverviewCacheScanResult` | 并发扫描全仓编译缓存、久未活跃项目、失效工作树记录及孤儿 Xcode `DerivedData` / Runner 缓存（单次上限 500 仓，可取消） |
 | `cache_scan_cancel` | 无 | `()` | 中止进行中的磁盘缓存扫描任务 |
-| `cache_clean_items` | `targets, jobId?` | `CacheCleanResult` | 按目标列表安全清理项目构建/外部/依赖缓存并推送 `monogit://cache-clean-progress` |
-| `cache_scan_global` | 无 | `GlobalCacheScanResult` | 扫描本机全局包管理器与构建工具共享缓存占用 |
-| `cache_clean_global` | `cacheIds, jobId?` | `CacheCleanResult` | 按白名单清理所选全局工具链共享缓存并推送 `monogit://cache-clean-progress` |
+| `cache_clean_items` | `targets, jobId?` | `CacheCleanResult` | 按目标列表安全清理项目编译/外部/孤儿/依赖缓存并推送 `monogit://cache-clean-progress` |
 | `cache_git_gc` | `repoPath` | `GitGcResult` | 对指定仓库执行安全的 `git gc` 压缩松散对象并返回压缩前后体积差 |
 
 ### 5.2 Tauri 后端事件清单
@@ -336,7 +334,7 @@ flowchart LR
 | `monogit://cli-open-paths` | `src-tauri/src/lib.rs` | 单实例二次唤醒时向已运行主窗口发送 `Vec<String>` 传入路径 |
 | `monogit://open-updater` | `src-tauri/src/tray.rs` | macOS 原生应用菜单「检查更新…」触发，唤起主窗口并打开更新弹窗 |
 | `monogit://update-progress` | `src-tauri/src/updater.rs` | `UpdateDownloadProgress`，实时推送更新下载进度、校验阶段与就绪/取消状态 |
-| `monogit://cache-clean-progress` | `src-tauri/src/cache/cleaner.rs` | `CacheCleanProgressEvent`（`{ jobId, completed, total, currentPath, freedBytes, done }`），实时推送项目与全局缓存清理进度 |
+| `monogit://cache-clean-progress` | `src-tauri/src/cache/cleaner.rs` | `CacheCleanProgressEvent`（`{ jobId, completed, total, currentPath, freedBytes, done }`），实时推送项目与孤儿缓存清理进度 |
 
 ### 5.3 M3 后续预留扩展接口（规划）
 - **M3 后续**：本地 AI 提交摘要与变更审阅命令

@@ -6,7 +6,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::cache::{
     cleaner as cache_cleaner, scanner as cache_scanner_impl, CacheCleanResult, CacheCleanTarget,
-    GitGcResult, GlobalCacheScanResult, OverviewCacheScanResult, RepoCacheScanResult,
+    GitGcResult, OverviewCacheScanResult, RepoCacheScanResult,
 };
 use crate::cli::{self, CliInstallResult, CliToolStatus};
 use crate::db::{
@@ -1807,7 +1807,10 @@ pub async fn repo_worktree_prune(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<(), String> {
-    state.git.prune_worktrees(Path::new(path.trim())).await
+    let trimmed = path.trim();
+    state.git.prune_worktrees(Path::new(trimmed)).await?;
+    state.cache_scanner.invalidate_repo(Path::new(trimmed));
+    Ok(())
 }
 
 #[tauri::command]
@@ -2898,37 +2901,6 @@ pub async fn cache_clean_items(
         job_id,
     )
     .await
-}
-
-#[tauri::command]
-pub async fn cache_scan_global(
-    state: State<'_, AppState>,
-) -> Result<GlobalCacheScanResult, String> {
-    let locale = state.locale.current();
-    let run_cache_root = state.runner.cache_root().to_path_buf();
-    Ok(cache_scanner_impl::scan_global(&run_cache_root, locale).await)
-}
-
-#[tauri::command]
-pub async fn cache_clean_global(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    cache_ids: Vec<String>,
-    job_id: Option<String>,
-) -> Result<CacheCleanResult, String> {
-    let locale = state.locale.current();
-    let sessions = state.runner.list_sessions();
-    let run_cache_root = state.runner.cache_root().to_path_buf();
-    Ok(cache_cleaner::clean_global(
-        &app,
-        &state.cache_scanner,
-        &run_cache_root,
-        &sessions,
-        cache_ids,
-        job_id,
-        locale,
-    )
-    .await)
 }
 
 #[tauri::command]

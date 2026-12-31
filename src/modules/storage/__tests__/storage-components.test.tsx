@@ -3,7 +3,8 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ToastProvider } from '@/components/ui'
 import type {
-  GlobalCacheScanResult,
+  CacheCleanResult,
+  CacheCleanTarget,
   OverviewCacheScanResult,
   RepoCacheScanResult,
 } from '@/lib/cache-api'
@@ -54,7 +55,10 @@ const cacheScanRepoMock = vi.fn<
 const cacheScanOverviewMock = vi.fn<
   (repoPaths: string[], forceRefresh?: boolean) => Promise<OverviewCacheScanResult>
 >()
-const cacheScanGlobalMock = vi.fn<() => Promise<GlobalCacheScanResult>>()
+const cacheCleanItemsMock = vi.fn<
+  (targets: CacheCleanTarget[], jobId?: string) => Promise<CacheCleanResult>
+>()
+const repoWorktreePruneMock = vi.fn<(path: string) => Promise<void>>()
 
 vi.mock('@/lib/cache-api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/cache-api')>()
@@ -64,7 +68,16 @@ vi.mock('@/lib/cache-api', async (importOriginal) => {
       cacheScanRepoMock(repoPath, forceRefresh),
     cacheScanOverview: (repoPaths: string[], forceRefresh?: boolean) =>
       cacheScanOverviewMock(repoPaths, forceRefresh),
-    cacheScanGlobal: () => cacheScanGlobalMock(),
+    cacheCleanItems: (targets: CacheCleanTarget[], jobId?: string) =>
+      cacheCleanItemsMock(targets, jobId),
+  }
+})
+
+vi.mock('@/lib/tauri', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/tauri')>()
+  return {
+    ...actual,
+    repoWorktreePrune: (path: string) => repoWorktreePruneMock(path),
   }
 })
 
@@ -419,7 +432,8 @@ describe('storage components regression tests', () => {
     dom = installMinimalDom()
     cacheScanRepoMock.mockReset()
     cacheScanOverviewMock.mockReset()
-    cacheScanGlobalMock.mockReset()
+    cacheCleanItemsMock.mockReset()
+    repoWorktreePruneMock.mockReset()
   })
 
   afterEach(async () => {
@@ -492,6 +506,7 @@ describe('storage components regression tests', () => {
           fileCount: 500,
         },
       ],
+      prunableWorktrees: [],
       scannedAt: Date.now(),
       elapsedMs: 12,
       error: null,
@@ -552,6 +567,8 @@ describe('storage components regression tests', () => {
     cacheScanOverviewMock.mockResolvedValue({
       repos: [],
       orphanDerivedData: [],
+      orphanRunnerCaches: [],
+      prunableWorktrees: [],
       totalBuildReclaimableBytes: 0,
       totalExternalReclaimableBytes: 0,
       totalDependencyReclaimableBytes: 0,
@@ -560,12 +577,6 @@ describe('storage components regression tests', () => {
       scannedAt: scannedAtMs,
       elapsedMs: 42,
       cancelled: false,
-    })
-    cacheScanGlobalMock.mockResolvedValue({
-      items: [],
-      totalBytes: 0,
-      scannedAt: scannedAtMs,
-      elapsedMs: 5,
     })
 
     const container = document.createElement('div')
@@ -586,5 +597,318 @@ describe('storage components regression tests', () => {
     })
 
     expect(container.textContent).toContain('上次扫描 14:05:09 · 42 ms')
+    expect(container.textContent).toContain('所有项目都很干净')
+  })
+
+  it('hides non-cleanable and dependency-only repos and removes global cache UI', async () => {
+    const repoClean: RepoRecord = { ...SAMPLE_REPO, id: 'repo-clean', name: 'CleanRepo', path: '/Users/dev/CleanRepo' }
+    const repoDepsOnly: RepoRecord = { ...SAMPLE_REPO, id: 'repo-deps', name: 'DepsOnlyRepo', path: '/Users/dev/DepsOnlyRepo' }
+    const repoBuild: RepoRecord = { ...SAMPLE_REPO, id: 'repo-build', name: 'BuildRepo', path: '/Users/dev/BuildRepo' }
+
+    cacheScanOverviewMock.mockResolvedValue({
+      repos: [
+        {
+          repoPath: repoClean.path,
+          repoName: repoClean.name,
+          lastCommitAt: 1_760_000_000,
+          totalDiskBytes: 500_000,
+          gitDirBytes: 100_000,
+          sourceBytes: 400_000,
+          buildReclaimableBytes: 0,
+          externalReclaimableBytes: 0,
+          dependencyReclaimableBytes: 0,
+          totalReclaimableBytes: 0,
+          totalLogicalBytes: 0,
+          worktreeCount: 1,
+          hasActiveRun: false,
+          items: [],
+          prunableWorktrees: [],
+          scannedAt: Date.now(),
+          elapsedMs: 5,
+          error: null,
+        },
+        {
+          repoPath: repoDepsOnly.path,
+          repoName: repoDepsOnly.name,
+          lastCommitAt: 1_750_000_000,
+          totalDiskBytes: 3_000_000,
+          gitDirBytes: 100_000,
+          sourceBytes: 400_000,
+          buildReclaimableBytes: 0,
+          externalReclaimableBytes: 0,
+          dependencyReclaimableBytes: 2_500_000,
+          totalReclaimableBytes: 2_500_000,
+          totalLogicalBytes: 2_500_000,
+          worktreeCount: 1,
+          hasActiveRun: false,
+          items: [
+            {
+              id: 'nm',
+              repoPath: repoDepsOnly.path,
+              worktreePath: repoDepsOnly.path,
+              worktreeLabel: 'main',
+              isLinkedWorktree: false,
+              absPath: `${repoDepsOnly.path}/node_modules`,
+              displayPath: 'node_modules',
+              ruleId: 'node-modules',
+              ecosystem: 'node',
+              tier: 'dependency',
+              logicalBytes: 2_500_000,
+              diskBytes: 2_500_000,
+              reclaimableBytes: 2_500_000,
+              sharedHardlinkBytes: 0,
+              hasSharedHardlinks: false,
+              unignoredWarning: false,
+              rebuildHint: 'npm install',
+              fileCount: 300,
+            },
+          ],
+          prunableWorktrees: [],
+          scannedAt: Date.now(),
+          elapsedMs: 8,
+          error: null,
+        },
+        {
+          repoPath: repoBuild.path,
+          repoName: repoBuild.name,
+          lastCommitAt: 1_750_000_000,
+          totalDiskBytes: 2_000_000,
+          gitDirBytes: 100_000,
+          sourceBytes: 400_000,
+          buildReclaimableBytes: 1_048_576,
+          externalReclaimableBytes: 0,
+          dependencyReclaimableBytes: 500_000,
+          totalReclaimableBytes: 1_548_576,
+          totalLogicalBytes: 1_548_576,
+          worktreeCount: 1,
+          hasActiveRun: false,
+          items: [
+            {
+              id: 'target',
+              repoPath: repoBuild.path,
+              worktreePath: repoBuild.path,
+              worktreeLabel: 'main',
+              isLinkedWorktree: false,
+              absPath: `${repoBuild.path}/target`,
+              displayPath: 'target',
+              ruleId: 'rust-target',
+              ecosystem: 'rust',
+              tier: 'build-artifact',
+              logicalBytes: 1_048_576,
+              diskBytes: 1_048_576,
+              reclaimableBytes: 1_048_576,
+              sharedHardlinkBytes: 0,
+              hasSharedHardlinks: false,
+              unignoredWarning: false,
+              rebuildHint: 'cargo build',
+              fileCount: 50,
+            },
+          ],
+          prunableWorktrees: [],
+          scannedAt: Date.now(),
+          elapsedMs: 10,
+          error: null,
+        },
+      ],
+      orphanDerivedData: [],
+      orphanRunnerCaches: [],
+      prunableWorktrees: [],
+      totalBuildReclaimableBytes: 1_048_576,
+      totalExternalReclaimableBytes: 0,
+      totalDependencyReclaimableBytes: 3_000_000,
+      totalOrphanBytes: 0,
+      totalGitDirBytes: 300_000,
+      scannedAt: Date.now(),
+      elapsedMs: 25,
+      cancelled: false,
+    })
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    activeContainer = container
+    const root = createRoot(container)
+    activeRoot = root
+
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <ToastProvider>
+            <OverviewStorageView repos={[repoClean, repoDepsOnly, repoBuild]} />
+          </ToastProvider>
+        </I18nProvider>,
+      )
+      await flushMicrotasks()
+    })
+
+    const text = container.textContent ?? ''
+    expect(text).toContain('BuildRepo')
+    expect(text).not.toContain('CleanRepo')
+    expect(text).not.toContain('DepsOnlyRepo')
+    expect(text).toContain('已扫描 3 个仓库 · 1 个可清理')
+    expect(text).not.toContain('全局工具链共享缓存')
+    expect(text).not.toContain('L1')
+    expect(text).not.toContain('L2')
+    expect(text).not.toContain('L3')
+    expect(text).not.toContain('深度清理')
+  })
+
+  it('renders unified stale worktrees & orphan caches panel without empty project list and executes cleanup', async () => {
+    const staleRepo: RepoRecord = { ...SAMPLE_REPO, id: 'repo-stale', name: 'StaleRepo', path: '/Users/dev/StaleRepo' }
+    const orphanDdPath = '/Users/dev/Library/Developer/Xcode/DerivedData/GoneApp-abc'
+    const orphanRunnerPath = '/Users/dev/Library/Application Support/MonoGit/run-cache/cargo/gone-123'
+
+    const overviewPayload: OverviewCacheScanResult = {
+      repos: [
+        {
+          repoPath: staleRepo.path,
+          repoName: staleRepo.name,
+          lastCommitAt: 1_760_000_000,
+          totalDiskBytes: 200_000,
+          gitDirBytes: 50_000,
+          sourceBytes: 150_000,
+          buildReclaimableBytes: 0,
+          externalReclaimableBytes: 0,
+          dependencyReclaimableBytes: 0,
+          totalReclaimableBytes: 0,
+          totalLogicalBytes: 0,
+          worktreeCount: 1,
+          hasActiveRun: false,
+          items: [],
+          prunableWorktrees: [
+            {
+              id: 'prunable-wt::/Users/dev/StaleRepo::/Users/dev/.codex/worktrees/dead123/StaleRepo',
+              repoPath: staleRepo.path,
+              repoName: staleRepo.name,
+              worktreePath: '/Users/dev/.codex/worktrees/dead123/StaleRepo',
+              worktreeLabel: 'dead123',
+              branch: 'feat/dead',
+              agent: 'codex',
+              pruneReason: 'gitdir file points to non-existent location',
+            },
+          ],
+          scannedAt: Date.now(),
+          elapsedMs: 10,
+          error: null,
+        },
+      ],
+      orphanDerivedData: [
+        {
+          id: `orphan-derived-data::${orphanDdPath}`,
+          absPath: orphanDdPath,
+          dirName: 'GoneApp-abc',
+          workspacePath: '/Users/dev/GoneApp/GoneApp.xcodeproj',
+          diskBytes: 1_048_576,
+          reclaimableBytes: 1_048_576,
+          fileCount: 40,
+          lastModifiedAt: 1_750_000_000,
+        },
+      ],
+      orphanRunnerCaches: [
+        {
+          id: `orphan-runner-cache::${orphanRunnerPath}`,
+          absPath: orphanRunnerPath,
+          dirName: 'gone-123',
+          category: 'cargo',
+          diskBytes: 524_288,
+          reclaimableBytes: 524_288,
+          fileCount: 15,
+          lastModifiedAt: 1_750_000_000,
+        },
+      ],
+      prunableWorktrees: [
+        {
+          id: 'prunable-wt::/Users/dev/StaleRepo::/Users/dev/.codex/worktrees/dead123/StaleRepo',
+          repoPath: staleRepo.path,
+          repoName: staleRepo.name,
+          worktreePath: '/Users/dev/.codex/worktrees/dead123/StaleRepo',
+          worktreeLabel: 'dead123',
+          branch: 'feat/dead',
+          agent: 'codex',
+          pruneReason: 'gitdir file points to non-existent location',
+        },
+      ],
+      totalBuildReclaimableBytes: 0,
+      totalExternalReclaimableBytes: 0,
+      totalDependencyReclaimableBytes: 0,
+      totalOrphanBytes: 1_572_864,
+      totalGitDirBytes: 50_000,
+      scannedAt: Date.now(),
+      elapsedMs: 14,
+      cancelled: false,
+    }
+
+    cacheScanOverviewMock.mockResolvedValue(overviewPayload)
+    repoWorktreePruneMock.mockResolvedValue(undefined)
+    cacheCleanItemsMock.mockResolvedValue({
+      succeededCount: 2,
+      failedCount: 0,
+      freedBytes: 1_572_864,
+      outcomes: [],
+    })
+
+    const onCacheCleaned = vi.fn()
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    activeContainer = container
+    const root = createRoot(container)
+    activeRoot = root
+
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <ToastProvider>
+            <OverviewStorageView repos={[staleRepo]} onCacheCleaned={onCacheCleaned} />
+          </ToastProvider>
+        </I18nProvider>,
+      )
+      await flushMicrotasks()
+    })
+
+    const text = container.textContent ?? ''
+    expect(text).toContain('失效工作树与孤儿缓存')
+    expect(text).toContain('dead123')
+    expect(text).toContain('GoneApp-abc')
+    expect(text).toContain('gone-123')
+    expect(text).not.toContain('项目编译缓存')
+
+    const cleanAllBtn = Array.from(container.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('清理全部'),
+    )
+    expect(cleanAllBtn).toBeDefined()
+
+    await act(async () => {
+      if (cleanAllBtn) invokeReactClick(cleanAllBtn)
+      await flushMicrotasks()
+    })
+
+    const confirmBtn = Array.from(document.body.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('确认清理'),
+    )
+    expect(confirmBtn).toBeDefined()
+
+    await act(async () => {
+      if (confirmBtn) invokeReactClick(confirmBtn)
+      await flushMicrotasks()
+    })
+
+    expect(repoWorktreePruneMock).toHaveBeenCalledWith(staleRepo.path)
+    expect(cacheCleanItemsMock).toHaveBeenCalledWith(
+      [
+        {
+          absPath: orphanDdPath,
+          repoPath: null,
+          worktreePath: null,
+          tier: 'external-attributed',
+        },
+        {
+          absPath: orphanRunnerPath,
+          repoPath: null,
+          worktreePath: null,
+          tier: 'external-attributed',
+        },
+      ],
+      expect.any(String),
+    )
+    expect(onCacheCleaned).toHaveBeenCalledWith([staleRepo.path])
   })
 })

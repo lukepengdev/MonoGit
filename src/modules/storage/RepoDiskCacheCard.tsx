@@ -28,6 +28,7 @@ import {
   buildCleanResultToast,
   buildGitGcToast,
   createCleanJobId,
+  getRepoBuildCacheItems,
   groupItemsByWorktree,
   isSafeCleanItem,
   selectSafeTargets,
@@ -99,7 +100,7 @@ export function RepoDiskCacheCard({
 
   const safeItems = useMemo(() => {
     if (!scanResult || scanResult.hasActiveRun) return []
-    return scanResult.items.filter(isSafeCleanItem)
+    return getRepoBuildCacheItems(scanResult).filter(isSafeCleanItem)
   }, [scanResult])
 
   const safeSummary = useMemo(
