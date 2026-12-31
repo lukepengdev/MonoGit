@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
+  TAB_DRAG_AUTO_SCROLL_EDGE_PX,
+  TAB_DRAG_AUTO_SCROLL_MAX_SPEED,
   TAB_DRAG_MAX_RELEASE_VELOCITY,
   TAB_DRAG_MAX_RUBBERBAND_PX,
   applyTabDragBounds,
+  computeDragAutoScrollVelocity,
   computeDragBounds,
   computeDragSlotLefts,
   computeNeighborShiftX,
@@ -255,5 +258,45 @@ describe('samplePointerVelocity', () => {
         125,
       ),
     ).toBe(-TAB_DRAG_MAX_RELEASE_VELOCITY)
+  })
+})
+
+describe('computeDragAutoScrollVelocity', () => {
+  it('returns 0 inside center deadzone or for invalid viewports', () => {
+    expect(computeDragAutoScrollVelocity(250, 100, 400)).toBe(0)
+    expect(computeDragAutoScrollVelocity(100 + TAB_DRAG_AUTO_SCROLL_EDGE_PX, 100, 400)).toBe(0)
+    expect(computeDragAutoScrollVelocity(400 - TAB_DRAG_AUTO_SCROLL_EDGE_PX, 100, 400)).toBe(0)
+    expect(computeDragAutoScrollVelocity(120, 400, 400)).toBe(0)
+    expect(computeDragAutoScrollVelocity(120, 400, 200)).toBe(0)
+    expect(computeDragAutoScrollVelocity(Number.NaN, 100, 400)).toBe(0)
+  })
+
+  it('accelerates quadratically near left and right edges and clamps past bounds', () => {
+    expect(computeDragAutoScrollVelocity(120, 100, 400)).toBeCloseTo(
+      -TAB_DRAG_AUTO_SCROLL_MAX_SPEED * 0.25,
+      6,
+    )
+    expect(computeDragAutoScrollVelocity(100, 100, 400)).toBe(-TAB_DRAG_AUTO_SCROLL_MAX_SPEED)
+    expect(computeDragAutoScrollVelocity(40, 100, 400)).toBe(-TAB_DRAG_AUTO_SCROLL_MAX_SPEED)
+
+    expect(computeDragAutoScrollVelocity(380, 100, 400)).toBeCloseTo(
+      TAB_DRAG_AUTO_SCROLL_MAX_SPEED * 0.25,
+      6,
+    )
+    expect(computeDragAutoScrollVelocity(400, 100, 400)).toBe(TAB_DRAG_AUTO_SCROLL_MAX_SPEED)
+    expect(computeDragAutoScrollVelocity(480, 100, 400)).toBe(TAB_DRAG_AUTO_SCROLL_MAX_SPEED)
+  })
+
+  it('shrinks edge width symmetrically for narrow viewports', () => {
+    // 宽度 50px 时有效边缘收敛为 25px（中点 125）
+    expect(computeDragAutoScrollVelocity(125, 100, 150)).toBe(0)
+    expect(computeDragAutoScrollVelocity(112.5, 100, 150)).toBeCloseTo(
+      -TAB_DRAG_AUTO_SCROLL_MAX_SPEED * 0.25,
+      6,
+    )
+    expect(computeDragAutoScrollVelocity(137.5, 100, 150)).toBeCloseTo(
+      TAB_DRAG_AUTO_SCROLL_MAX_SPEED * 0.25,
+      6,
+    )
   })
 })

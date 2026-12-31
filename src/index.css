@@ -250,4 +250,51 @@
     pointer-events: none;
     user-select: none;
   }
+
+  /* 顶部仓库标签栏横向滚动容器：隐藏原生滚动条，并在溢出侧叠加 24px 边缘渐隐 */
+  .mono-tab-scroll {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .mono-tab-scroll::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mono-tab-scroll[data-fade-left='true'][data-fade-right='true'] {
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      black 24px,
+      black calc(100% - 24px),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      black 24px,
+      black calc(100% - 24px),
+      transparent 100%
+    );
+  }
+
+  .mono-tab-scroll[data-fade-left='true']:not([data-fade-right='true']) {
+    -webkit-mask-image: linear-gradient(to right, transparent 0, black 24px, black 100%);
+    mask-image: linear-gradient(to right, transparent 0, black 24px, black 100%);
+  }
+
+  .mono-tab-scroll[data-fade-right='true']:not([data-fade-left='true']) {
+    -webkit-mask-image: linear-gradient(
+      to right,
+      black 0,
+      black calc(100% - 24px),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      to right,
+      black 0,
+      black calc(100% - 24px),
+      transparent 100%
+    );
+  }
 }

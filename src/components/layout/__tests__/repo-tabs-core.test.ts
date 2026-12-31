@@ -1,17 +1,21 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   EMPTY_REPO_TABS,
+  EMPTY_TAB_SCROLL_STATE,
   REPO_TABS_STORAGE_KEY,
+  TAB_SCROLL_EDGE_PADDING,
   activateOverviewTab,
   closeOtherRepoTabs,
   closeRepoTab,
-  computeTabOverflow,
+  computeScrollTargetForTab,
+  computeTabScrollState,
   cycleRepoTab,
   moveRepoTab,
   openRepoTab,
   parseRepoTabsState,
   readInitialRepoTabs,
   reconcileRepoTabs,
+  resolveTabWheelDelta,
   serializeRepoTabsState,
   writeLocalRepoTabs,
   type RepoTabsState,
@@ -98,23 +102,87 @@ describe('repo-tabs-core operations', () => {
   })
 })
 
-describe('computeTabOverflow', () => {
-  it('shows every tab when they fit', () => {
-    expect(computeTabOverflow([100, 100], 200, 0, 40)).toEqual({ visible: [0, 1], hidden: [] })
+describe('computeTabScrollState', () => {
+  it('returns non-overflowing state when content fits within epsilon', () => {
+    expect(computeTabScrollState(0, 400, 400)).toEqual(EMPTY_TAB_SCROLL_STATE)
+    expect(computeTabScrollState(0, 400, 401)).toEqual(EMPTY_TAB_SCROLL_STATE)
+    expect(computeTabScrollState(10, 400, 320)).toEqual(EMPTY_TAB_SCROLL_STATE)
+    expect(computeTabScrollState(Number.NaN, 400, Number.NaN)).toEqual(EMPTY_TAB_SCROLL_STATE)
+    expect(computeTabScrollState(Number.NaN, 0, 400)).toEqual({
+      isOverflowing: true,
+      canScrollLeft: false,
+      canScrollRight: true,
+    })
   })
 
-  it('reserves room for the overflow trigger and keeps the active tab visible', () => {
-    expect(computeTabOverflow([100, 100, 100, 100], 300, 1, 40)).toEqual({
-      visible: [0, 1],
-      hidden: [2, 3],
+  it('tracks left and right scroll edges accurately across positions', () => {
+    expect(computeTabScrollState(0, 300, 600)).toEqual({
+      isOverflowing: true,
+      canScrollLeft: false,
+      canScrollRight: true,
     })
-    expect(computeTabOverflow([100, 100, 100, 100], 300, 3, 40)).toEqual({
-      visible: [0, 3],
-      hidden: [1, 2],
+    expect(computeTabScrollState(1, 300, 600)).toEqual({
+      isOverflowing: true,
+      canScrollLeft: false,
+      canScrollRight: true,
     })
-    expect(computeTabOverflow([100, 100, 100], 120, 2, 40)).toEqual({
-      visible: [2],
-      hidden: [0, 1],
+    expect(computeTabScrollState(120, 300, 600)).toEqual({
+      isOverflowing: true,
+      canScrollLeft: true,
+      canScrollRight: true,
     })
+    expect(computeTabScrollState(299, 300, 600)).toEqual({
+      isOverflowing: true,
+      canScrollLeft: true,
+      canScrollRight: false,
+    })
+    expect(computeTabScrollState(350, 300, 600)).toEqual({
+      isOverflowing: true,
+      canScrollLeft: true,
+      canScrollRight: false,
+    })
+  })
+})
+
+describe('resolveTabWheelDelta', () => {
+  it('passes through pinch zoom, zero deltaY, and horizontal-dominant trackpad swipes', () => {
+    expect(resolveTabWheelDelta({ deltaX: 0, deltaY: 40, ctrlKey: true }, 400)).toBeNull()
+    expect(resolveTabWheelDelta({ deltaX: 0, deltaY: 0 }, 400)).toBeNull()
+    expect(resolveTabWheelDelta({ deltaX: 24, deltaY: 24 }, 400)).toBeNull()
+    expect(resolveTabWheelDelta({ deltaX: -50, deltaY: 12 }, 400)).toBeNull()
+  })
+
+  it('converts vertical wheel delta across pixel, line, and page modes', () => {
+    expect(resolveTabWheelDelta({ deltaX: 0, deltaY: 48, deltaMode: 0 }, 400)).toBe(48)
+    expect(resolveTabWheelDelta({ deltaX: 5, deltaY: -32 }, 400)).toBe(-32)
+    expect(resolveTabWheelDelta({ deltaX: 0, deltaY: 2, deltaMode: 1 }, 400)).toBe(56)
+    expect(resolveTabWheelDelta({ deltaX: 0, deltaY: 1, deltaMode: 2 }, 400)).toBe(320)
+    expect(resolveTabWheelDelta({ deltaX: 0, deltaY: -1, deltaMode: 2 }, 100)).toBe(-120)
+  })
+})
+
+describe('computeScrollTargetForTab', () => {
+  it('returns null when there is no overflow or tab is already inside the safe area', () => {
+    expect(computeScrollTargetForTab(10, 100, 0, 300, 300)).toBeNull()
+    expect(computeScrollTargetForTab(0, 100, 0, 300, 600)).toBeNull()
+    expect(computeScrollTargetForTab(150, 100, 0, 300, 600)).toBeNull()
+    expect(computeScrollTargetForTab(500, 100, 300, 300, 600)).toBeNull()
+  })
+
+  it('scrolls partially occluded tabs clear of the edge fade zone and snaps near ends', () => {
+    // 右侧进入 28px 渐隐区时向右补齐边距
+    expect(computeScrollTargetForTab(200, 100, 0, 300, 600)).toBe(TAB_SCROLL_EDGE_PADDING)
+    // 左侧进入 28px 渐隐区时向左补齐边距
+    expect(computeScrollTargetForTab(100, 100, 200, 300, 600)).toBe(100 - TAB_SCROLL_EDGE_PADDING)
+    // 接近起点时吸附到 0
+    expect(computeScrollTargetForTab(28.5, 100, 200, 300, 600)).toBe(0)
+    // 接近终点时吸附到 maxScroll
+    expect(computeScrollTargetForTab(471.5, 100, 0, 300, 600)).toBe(300)
+  })
+
+  it('aligns oversized tabs to the viewport start without redundant micro-scrolls', () => {
+    expect(computeScrollTargetForTab(120, 360, 0, 300, 600)).toBe(120)
+    expect(computeScrollTargetForTab(120, 360, 120.5, 300, 600)).toBeNull()
+    expect(computeScrollTargetForTab(420, 360, 0, 300, 600)).toBe(300)
   })
 })

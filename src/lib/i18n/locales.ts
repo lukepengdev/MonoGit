@@ -124,7 +124,7 @@ const zhCnMessages = {
   'tabs.close': '关闭「{name}」',
   'tabs.closeTab': '关闭标签',
   'tabs.closeOthers': '关闭其他标签',
-  'tabs.more': '其余 {count} 个标签',
+  'tabs.allOpen': '全部 {count} 个已打开标签',
   'tabs.menuAria': '{name} 标签操作菜单',
   'tabs.changeCount': '{count} 处变更',
 
@@ -2522,7 +2522,7 @@ const enMessages: Record<MessageKey, string> = {
   'tabs.close': 'Close "{name}"',
   'tabs.closeTab': 'Close Tab',
   'tabs.closeOthers': 'Close Other Tabs',
-  'tabs.more': '{count} more tabs',
+  'tabs.allOpen': 'All {count} open tabs',
   'tabs.menuAria': 'Actions for tab {name}',
   'tabs.changeCount': '{count} changes',
 

@@ -21,6 +21,53 @@ const TAB_DRAG_RUBBERBAND_CONSTANT = 0.55
 export const TAB_DRAG_MAX_RELEASE_VELOCITY = 1600
 const TAB_DRAG_VELOCITY_WINDOW_MS = 80
 const TAB_DRAG_VELOCITY_STALE_MS = 100
+export const TAB_DRAG_AUTO_SCROLL_EDGE_PX = 40
+export const TAB_DRAG_AUTO_SCROLL_MAX_SPEED = 520
+
+/**
+ * 计算拖拽靠近滚动视口左右边缘时的自动滚屏速度（px/s，左负右正，二次缓入）。
+ */
+export function computeDragAutoScrollVelocity(
+  pointerX: number,
+  viewportLeft: number,
+  viewportRight: number,
+  options?: {
+    edgePx?: number
+    maxSpeed?: number
+  },
+): number {
+  if (
+    !Number.isFinite(pointerX) ||
+    !Number.isFinite(viewportLeft) ||
+    !Number.isFinite(viewportRight)
+  ) {
+    return 0
+  }
+  const viewportWidth = viewportRight - viewportLeft
+  if (viewportWidth <= 0) return 0
+
+  const rawEdge = options?.edgePx ?? TAB_DRAG_AUTO_SCROLL_EDGE_PX
+  const edgePx = Number.isFinite(rawEdge) ? Math.max(0, Math.min(rawEdge, viewportWidth / 2)) : 0
+  if (edgePx <= 0) return 0
+
+  const rawMaxSpeed = options?.maxSpeed ?? TAB_DRAG_AUTO_SCROLL_MAX_SPEED
+  const maxSpeed = Number.isFinite(rawMaxSpeed) ? Math.max(0, rawMaxSpeed) : 0
+  if (maxSpeed === 0) return 0
+
+  const leftEdge = viewportLeft + edgePx
+  if (pointerX < leftEdge) {
+    const ratio = Math.max(0, Math.min(1, (leftEdge - pointerX) / edgePx))
+    return -maxSpeed * ratio * ratio
+  }
+
+  const rightEdge = viewportRight - edgePx
+  if (pointerX > rightEdge) {
+    const ratio = Math.max(0, Math.min(1, (pointerX - rightEdge) / edgePx))
+    return maxSpeed * ratio * ratio
+  }
+
+  return 0
+}
 
 /**
  * Apple 渐进阻力橡胶回弹函数：越界越远越难拉动，极限渐近 maxPull。

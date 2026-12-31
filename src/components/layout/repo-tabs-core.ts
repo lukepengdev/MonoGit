@@ -125,46 +125,118 @@ export function cycleRepoTab(state: RepoTabsState, delta: 1 | -1): RepoTabsState
   return { ...state, activeId: next }
 }
 
-export interface TabOverflowResult {
-  visible: number[]
-  hidden: number[]
+export const TAB_SCROLL_EDGE_EPSILON = 1
+export const TAB_SCROLL_EDGE_PADDING = 28
+
+export interface TabScrollState {
+  isOverflowing: boolean
+  canScrollLeft: boolean
+  canScrollRight: boolean
+}
+
+export const EMPTY_TAB_SCROLL_STATE: TabScrollState = {
+  isOverflowing: false,
+  canScrollLeft: false,
+  canScrollRight: false,
 }
 
 /**
- * 计算标签溢出：优先按顺序放入可见区，放不下的收进溢出菜单；
- * 当前标签被挤出时从可见区尾部让位，保证当前标签始终可见。
+ * 计算标签滚动容器的溢出及左右可滚状态。
  */
-export function computeTabOverflow(
-  widths: readonly number[],
-  available: number,
-  activeIndex: number,
-  overflowTriggerWidth: number,
-): TabOverflowResult {
-  const all = widths.map((_, idx) => idx)
-  const total = widths.reduce((sum, w) => sum + w, 0)
-  if (total <= available) {
-    return { visible: all, hidden: [] }
-  }
+export function computeTabScrollState(
+  scrollLeft: number,
+  clientWidth: number,
+  scrollWidth: number,
+  epsilon = TAB_SCROLL_EDGE_EPSILON,
+): TabScrollState {
+  const safeClient = Number.isFinite(clientWidth) ? Math.max(0, clientWidth) : 0
+  const safeScrollWidth = Number.isFinite(scrollWidth) ? Math.max(0, scrollWidth) : 0
+  const maxScroll = Math.max(0, safeScrollWidth - safeClient)
+  const safeEps = Number.isFinite(epsilon) ? Math.max(0, epsilon) : TAB_SCROLL_EDGE_EPSILON
+  const isOverflowing = maxScroll > safeEps
+  if (!isOverflowing) return EMPTY_TAB_SCROLL_STATE
 
-  const budget = Math.max(0, available - overflowTriggerWidth)
-  const visible: number[] = []
-  let used = 0
-  for (const idx of all) {
-    if (used + widths[idx] > budget) break
-    visible.push(idx)
-    used += widths[idx]
-  }
-
-  if (activeIndex >= 0 && activeIndex < widths.length && !visible.includes(activeIndex)) {
-    while (visible.length > 0 && used + widths[activeIndex] > budget) {
-      used -= widths[visible.pop()!]
-    }
-    visible.push(activeIndex)
-  }
-
-  const visibleSet = new Set(visible)
+  const safeLeft = Number.isFinite(scrollLeft)
+    ? Math.max(0, Math.min(scrollLeft, maxScroll))
+    : 0
   return {
-    visible,
-    hidden: all.filter((idx) => !visibleSet.has(idx)),
+    isOverflowing: true,
+    canScrollLeft: safeLeft > safeEps,
+    canScrollRight: safeLeft < maxScroll - safeEps,
   }
+}
+
+export interface TabWheelInput {
+  deltaX: number
+  deltaY: number
+  deltaMode?: number
+  ctrlKey?: boolean
+}
+
+/**
+ * 将鼠标纵滚转换为水平滚动增量；触控板原生横向滑动与捏合缩放返回 null 不拦截。
+ */
+export function resolveTabWheelDelta(input: TabWheelInput, clientWidth: number): number | null {
+  if (input.ctrlKey) return null
+  const dy = Number.isFinite(input.deltaY) ? input.deltaY : 0
+  const dx = Number.isFinite(input.deltaX) ? input.deltaX : 0
+  if (dy === 0 || Math.abs(dx) >= Math.abs(dy)) return null
+
+  const mode = input.deltaMode ?? 0
+  if (mode === 1) return dy * 28
+  if (mode === 2) {
+    const safeWidth = Number.isFinite(clientWidth) ? Math.max(0, clientWidth) : 0
+    return dy * Math.max(120, safeWidth * 0.8)
+  }
+  return dy
+}
+
+/**
+ * 计算让目标标签完整落入安全可见区（避开边缘渐隐区）所需的 scrollLeft；已在可见区时返回 null。
+ */
+export function computeScrollTargetForTab(
+  tabLeft: number,
+  tabWidth: number,
+  scrollLeft: number,
+  clientWidth: number,
+  scrollWidth: number,
+  edgePadding = TAB_SCROLL_EDGE_PADDING,
+): number | null {
+  const safeClient = Number.isFinite(clientWidth) ? Math.max(0, clientWidth) : 0
+  const safeScrollWidth = Number.isFinite(scrollWidth) ? Math.max(0, scrollWidth) : 0
+  const maxScroll = Math.max(0, safeScrollWidth - safeClient)
+  if (maxScroll <= TAB_SCROLL_EDGE_EPSILON) return null
+
+  const safeScrollLeft = Number.isFinite(scrollLeft)
+    ? Math.max(0, Math.min(scrollLeft, maxScroll))
+    : 0
+  const safeTabLeft = Number.isFinite(tabLeft) ? tabLeft : 0
+  const safeTabWidth = Number.isFinite(tabWidth) ? Math.max(0, tabWidth) : 0
+
+  let target: number | null = null
+
+  if (safeTabWidth >= safeClient) {
+    target = Math.max(0, Math.min(safeTabLeft, maxScroll))
+  } else {
+    const rawPad = Number.isFinite(edgePadding) ? Math.max(0, edgePadding) : TAB_SCROLL_EDGE_PADDING
+    const pad = Math.min(rawPad, Math.max(0, (safeClient - safeTabWidth) / 2))
+    const leftLimit = safeScrollLeft > TAB_SCROLL_EDGE_EPSILON ? safeScrollLeft + pad : safeScrollLeft
+    const rightLimit =
+      safeScrollLeft < maxScroll - TAB_SCROLL_EDGE_EPSILON
+        ? safeScrollLeft + safeClient - pad
+        : safeScrollLeft + safeClient
+
+    if (safeTabLeft < leftLimit) {
+      target = Math.max(0, safeTabLeft - pad)
+      if (target <= TAB_SCROLL_EDGE_EPSILON) target = 0
+    } else if (safeTabLeft + safeTabWidth > rightLimit) {
+      target = Math.min(maxScroll, safeTabLeft + safeTabWidth - safeClient + pad)
+      if (maxScroll - target <= TAB_SCROLL_EDGE_EPSILON) target = maxScroll
+    }
+  }
+
+  if (target === null || Math.abs(target - safeScrollLeft) <= TAB_SCROLL_EDGE_EPSILON) {
+    return null
+  }
+  return target
 }
