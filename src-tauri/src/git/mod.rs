@@ -46,8 +46,8 @@ use rebase::read_rebase_progress_from_git_dir;
 pub use remote::PreparedClone;
 use status::{count_changed_paths, encode_repo_error, RepoErrorKind, RepoStatus};
 
-pub(super) const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const GIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const GIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const GIT_COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
 /// 单次批量状态摘要最多处理的仓库数
@@ -1011,7 +1011,7 @@ impl GitService {
             .await
     }
 
-    pub(super) async fn run_git_raw_no_locks(
+    pub(crate) async fn run_git_raw_no_locks(
         &self,
         cwd: Option<&Path>,
         args: &[&str],
@@ -1175,7 +1175,7 @@ impl GitService {
         Ok(output.stdout)
     }
 
-    pub(super) async fn run_git_output_inner(
+    pub(crate) async fn run_git_output_inner(
         &self,
         cwd: Option<&Path>,
         no_optional_locks: bool,

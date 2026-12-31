@@ -4,6 +4,10 @@ use std::path::Path;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::cache::{
+    cleaner as cache_cleaner, scanner as cache_scanner_impl, CacheCleanResult, CacheCleanTarget,
+    GitGcResult, GlobalCacheScanResult, OverviewCacheScanResult, RepoCacheScanResult,
+};
 use crate::cli::{self, CliInstallResult, CliToolStatus};
 use crate::db::{
     Database, KvEntry, RepoGroupRecord, RepoOrderItem, RepoRecord, ResolvedBatchImportItem,
@@ -2818,4 +2822,120 @@ pub async fn app_install_and_relaunch(
         .updater
         .install_and_relaunch(&app, state.locale.current())
         .await
+}
+
+#[tauri::command]
+pub async fn cache_scan_repo(
+    state: State<'_, AppState>,
+    repo_path: String,
+    force_refresh: Option<bool>,
+) -> Result<RepoCacheScanResult, String> {
+    let locale = state.locale.current();
+    let sessions = state.runner.list_sessions();
+    let run_cache_root = state.runner.cache_root().to_path_buf();
+    Ok(cache_scanner_impl::scan_repo(
+        &state.git,
+        &state.cache_scanner,
+        &run_cache_root,
+        &sessions,
+        &repo_path,
+        force_refresh.unwrap_or(false),
+        locale,
+    )
+    .await)
+}
+
+#[tauri::command]
+pub async fn cache_scan_overview(
+    state: State<'_, AppState>,
+    repo_paths: Vec<String>,
+    force_refresh: Option<bool>,
+) -> Result<OverviewCacheScanResult, String> {
+    let locale = state.locale.current();
+    let sessions = state.runner.list_sessions();
+    let run_cache_root = state.runner.cache_root().to_path_buf();
+    let limited: Vec<String> = repo_paths.into_iter().take(500).collect();
+    Ok(cache_scanner_impl::scan_overview(
+        &state.git,
+        &state.cache_scanner,
+        &run_cache_root,
+        &sessions,
+        &limited,
+        force_refresh.unwrap_or(false),
+        locale,
+    )
+    .await)
+}
+
+#[tauri::command]
+pub fn cache_scan_cancel(state: State<'_, AppState>) -> Result<(), String> {
+    state.cache_scanner.cancel_all();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cache_clean_items(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    targets: Vec<CacheCleanTarget>,
+    job_id: Option<String>,
+) -> Result<CacheCleanResult, String> {
+    let locale = state.locale.current();
+    let sessions = state.runner.list_sessions();
+    let run_cache_root = state.runner.cache_root().to_path_buf();
+    cache_cleaner::clean_items(
+        &cache_cleaner::CleanRequestContext {
+            app: &app,
+            db: &state.db,
+            git: &state.git,
+            watcher: &state.watcher,
+            scan_manager: &state.cache_scanner,
+            run_cache_root: &run_cache_root,
+            sessions: &sessions,
+            locale,
+        },
+        targets,
+        job_id,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cache_scan_global(
+    state: State<'_, AppState>,
+) -> Result<GlobalCacheScanResult, String> {
+    let locale = state.locale.current();
+    let run_cache_root = state.runner.cache_root().to_path_buf();
+    Ok(cache_scanner_impl::scan_global(&run_cache_root, locale).await)
+}
+
+#[tauri::command]
+pub async fn cache_clean_global(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cache_ids: Vec<String>,
+    job_id: Option<String>,
+) -> Result<CacheCleanResult, String> {
+    let locale = state.locale.current();
+    let sessions = state.runner.list_sessions();
+    let run_cache_root = state.runner.cache_root().to_path_buf();
+    Ok(cache_cleaner::clean_global(
+        &app,
+        &state.cache_scanner,
+        &run_cache_root,
+        &sessions,
+        cache_ids,
+        job_id,
+        locale,
+    )
+    .await)
+}
+
+#[tauri::command]
+pub async fn cache_git_gc(
+    state: State<'_, AppState>,
+    repo_path: String,
+) -> Result<GitGcResult, String> {
+    let locale = state.locale.current();
+    cache_cleaner::git_gc(&state.git, &state.cache_scanner, &repo_path, locale).await
 }

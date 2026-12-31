@@ -1,6 +1,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ToastProvider } from '@/components/ui'
 import { I18nProvider } from '@/lib/i18n'
 import { ShortcutsProvider } from '@/lib/shortcuts'
 import type { GlobalDayCommitItem, OverviewGlobalInsights, RepoRecord } from '@/lib/tauri'
@@ -8,6 +9,7 @@ import {
   DEFAULT_AUTHOR_EMAIL_FILTER_PREF,
   type AuthorEmailFilterPref,
 } from '../overview-insights-helpers'
+import { OverviewContextMenu } from '../OverviewContextMenu'
 import { OverviewInsightsView } from '../OverviewInsightsView'
 import { OverviewView } from '../OverviewView'
 import { ActivityHeatmap } from '@/modules/workspace/InsightsCharts'
@@ -798,7 +800,7 @@ describe('OverviewInsightsView & OverviewView subview integration', () => {
     expect(document.body.querySelector('div[role="dialog"]')).toBeNull()
   })
 
-  it('supports switching between Repositories and Insights in OverviewView while preserving repos view', async () => {
+  it('supports switching between Repositories, Insights, and Storage in OverviewView while preserving repos view', async () => {
     const container = document.createElement('div')
     document.body.appendChild(container)
     activeContainer = container
@@ -810,41 +812,43 @@ describe('OverviewInsightsView & OverviewView subview integration', () => {
       root.render(
         <I18nProvider>
           <ShortcutsProvider>
-            <OverviewView
-              groups={[]}
-              repos={SAMPLE_REPOS}
-              summaries={{}}
-              openRepoIds={[]}
-              focusSearchToken={0}
-              fetchingAll={false}
-              hydrated
-              onOpenRepo={() => {}}
-              onAddRepo={() => {}}
-              onCloneRepo={() => {}}
-              onInitRepo={() => {}}
-              onConfigureRemotes={() => {}}
-              onRemoveRepo={() => {}}
-              onTogglePinRepo={() => {}}
-              onCopyRepoPath={() => {}}
-              onRevealRepoPath={() => {}}
-              onCreateGroup={async () => null}
-              onRenameGroup={async () => true}
-              onToggleGroupCollapse={() => {}}
-              onRequestDeleteGroup={() => {}}
-              onReorderCommit={() => {}}
-              onFetchAll={() => {}}
-              globalInsights={{
-                data: SAMPLE_GLOBAL_INSIGHTS,
-                loading: false,
-                error: null,
-                timeRange: '52w',
-                onTimeRangeChange: () => {},
-                authorFilter: DEFAULT_AUTHOR_EMAIL_FILTER_PREF,
-                onAuthorFilterChange: () => {},
-                onRefresh: () => {},
-                onOpenRepoInsights,
-              }}
-            />
+            <ToastProvider>
+              <OverviewView
+                groups={[]}
+                repos={SAMPLE_REPOS}
+                summaries={{}}
+                openRepoIds={[]}
+                focusSearchToken={0}
+                fetchingAll={false}
+                hydrated
+                onOpenRepo={() => {}}
+                onAddRepo={() => {}}
+                onCloneRepo={() => {}}
+                onInitRepo={() => {}}
+                onConfigureRemotes={() => {}}
+                onRemoveRepo={() => {}}
+                onTogglePinRepo={() => {}}
+                onCopyRepoPath={() => {}}
+                onRevealRepoPath={() => {}}
+                onCreateGroup={async () => null}
+                onRenameGroup={async () => true}
+                onToggleGroupCollapse={() => {}}
+                onRequestDeleteGroup={() => {}}
+                onReorderCommit={() => {}}
+                onFetchAll={() => {}}
+                globalInsights={{
+                  data: SAMPLE_GLOBAL_INSIGHTS,
+                  loading: false,
+                  error: null,
+                  timeRange: '52w',
+                  onTimeRangeChange: () => {},
+                  authorFilter: DEFAULT_AUTHOR_EMAIL_FILTER_PREF,
+                  onAuthorFilterChange: () => {},
+                  onRefresh: () => {},
+                  onOpenRepoInsights,
+                }}
+              />
+            </ToastProvider>
           </ShortcutsProvider>
         </I18nProvider>,
       )
@@ -865,6 +869,139 @@ describe('OverviewInsightsView & OverviewView subview integration', () => {
 
     expect(container.textContent).toContain('PERSONAL OVERVIEW')
     expect(container.textContent).toContain('42.8k')
+
+    const storageTabBtn = container.querySelector('button[data-overview-subview="storage"]')
+    expect(storageTabBtn).not.toBeNull()
+
+    await act(async () => {
+      if (storageTabBtn) invokeReactEventBubble(storageTabBtn, 'onClick')
+      await flushMicrotasks()
+    })
+
+    expect(container.textContent).toContain('STORAGE OVERVIEW')
+    expect(container.textContent).toContain('GLOBAL CACHES')
+
+    const reposTabBtn = container.querySelector('button[data-overview-subview="repos"]')
+    expect(reposTabBtn).not.toBeNull()
+
+    await act(async () => {
+      if (reposTabBtn) invokeReactEventBubble(reposTabBtn, 'onClick')
+      await flushMicrotasks()
+    })
+
+    expect(container.textContent).toContain('全部获取')
+  })
+
+  it('renders clean cache menu action in OverviewContextMenu and disables when repo unavailable', async () => {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    activeContainer = container
+    const root = createRoot(container)
+    activeRoot = root
+
+    const onOpenRepoCache = vi.fn()
+    const onClose = vi.fn()
+
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <OverviewContextMenu
+            menu={{
+              kind: 'repo',
+              repo: SAMPLE_REPOS[0],
+              left: 100,
+              top: 100,
+              triggerEl: null,
+            }}
+            groups={[]}
+            repos={SAMPLE_REPOS}
+            summaries={{}}
+            onClose={onClose}
+            onAddRepo={() => {}}
+            onCloneRepo={() => {}}
+            onConfigureRemotes={() => {}}
+            onOpenRepoCache={onOpenRepoCache}
+            onRemoveRepo={() => {}}
+            onTogglePinRepo={() => {}}
+            onCopyRepoPath={() => {}}
+            onRevealRepoPath={() => {}}
+            onCreateGroup={async () => null}
+            onToggleGroupCollapse={() => {}}
+            onRequestDeleteGroup={() => {}}
+            onReorderCommit={() => {}}
+            onStartRenameGroup={() => {}}
+          />
+        </I18nProvider>,
+      )
+      await flushMicrotasks()
+    })
+
+    const cacheMenuBtn = Array.from(
+      document.body.querySelectorAll('button[role="menuitem"]'),
+    ).find((b) => b.textContent?.includes('清理构建缓存')) as HTMLButtonElement | undefined
+    expect(cacheMenuBtn).toBeDefined()
+    expect(cacheMenuBtn?.disabled).toBe(false)
+
+    await act(async () => {
+      if (cacheMenuBtn) invokeReactEventBubble(cacheMenuBtn, 'onClick')
+      await flushMicrotasks()
+    })
+    expect(onClose).toHaveBeenCalledWith(false)
+    expect(onOpenRepoCache).toHaveBeenCalledWith(SAMPLE_REPOS[0])
+
+    // When repo is unavailable, clean cache menu item should be disabled
+    await act(async () => {
+      root.render(
+        <I18nProvider>
+          <OverviewContextMenu
+            menu={{
+              kind: 'repo',
+              repo: SAMPLE_REPOS[0],
+              left: 100,
+              top: 100,
+              triggerEl: null,
+            }}
+            groups={[]}
+            repos={SAMPLE_REPOS}
+            summaries={{
+              [SAMPLE_REPOS[0].path]: {
+                path: SAMPLE_REPOS[0].path,
+                branch: null,
+                isDetached: false,
+                upstream: null,
+                ahead: 0,
+                behind: 0,
+                changeCount: 0,
+                hasRemote: false,
+                lastCommitAt: null,
+                error: 'Missing directory',
+                errorKind: 'missing',
+              },
+            }}
+            onClose={onClose}
+            onAddRepo={() => {}}
+            onCloneRepo={() => {}}
+            onConfigureRemotes={() => {}}
+            onOpenRepoCache={onOpenRepoCache}
+            onRemoveRepo={() => {}}
+            onTogglePinRepo={() => {}}
+            onCopyRepoPath={() => {}}
+            onRevealRepoPath={() => {}}
+            onCreateGroup={async () => null}
+            onToggleGroupCollapse={() => {}}
+            onRequestDeleteGroup={() => {}}
+            onReorderCommit={() => {}}
+            onStartRenameGroup={() => {}}
+          />
+        </I18nProvider>,
+      )
+      await flushMicrotasks()
+    })
+
+    const disabledBtn = Array.from(
+      document.body.querySelectorAll('button[role="menuitem"]'),
+    ).find((b) => b.textContent?.includes('清理构建缓存')) as HTMLButtonElement | undefined
+    expect(disabledBtn?.disabled).toBe(true)
   })
 
   it('bounds early-year heatmap canvas width proportionally while preserving full 52-week span', async () => {

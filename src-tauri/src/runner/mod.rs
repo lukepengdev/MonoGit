@@ -454,7 +454,7 @@ fn discover_nvm_bin(home: &Path) -> Option<PathBuf> {
     versions.into_iter().next().map(|dir| dir.join("bin"))
 }
 
-fn build_augmented_path() -> String {
+pub(crate) fn build_augmented_path() -> String {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(existing) = env::var_os("PATH") {
         dirs.extend(env::split_paths(&existing));

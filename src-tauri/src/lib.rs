@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod cli;
 pub mod commands;
 pub mod db;
@@ -13,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{Emitter, Manager};
 
+use crate::cache::CacheScanManager;
 use crate::db::Database;
 use crate::git::auto_fetch::AutoFetchManager;
 use crate::git::remote::CloneManager;
@@ -30,6 +32,7 @@ pub struct AppState {
     pub auto_fetch: AutoFetchManager,
     pub clone_manager: CloneManager,
     pub runner: RunManager,
+    pub cache_scanner: CacheScanManager,
     pub desktop_behavior: DesktopBehavior,
     pub updater: UpdateManager,
     pub locale: Arc<LocaleState>,
@@ -120,6 +123,7 @@ pub fn run() {
                 auto_fetch,
                 clone_manager: CloneManager::new(),
                 runner: RunManager::new(cache_dir),
+                cache_scanner: CacheScanManager::new(),
                 desktop_behavior,
                 updater: UpdateManager::new(updater_plugin_enabled),
                 locale,
@@ -325,6 +329,13 @@ pub fn run() {
             commands::run_sync_worktree_files,
             commands::run_cache_stats,
             commands::run_cache_clear,
+            commands::cache_scan_repo,
+            commands::cache_scan_overview,
+            commands::cache_scan_cancel,
+            commands::cache_clean_items,
+            commands::cache_scan_global,
+            commands::cache_clean_global,
+            commands::cache_git_gc,
             commands::repo_classify_paths,
             commands::take_pending_cli_paths,
             commands::cli_tool_status,

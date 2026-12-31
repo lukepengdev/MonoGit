@@ -78,6 +78,7 @@ export interface EnvironmentSectionProps {
   clearingCache: boolean
   onRefreshCacheStats: () => Promise<void>
   onRequestClearCache: () => void
+  onOpenStorageManager?: () => void
 }
 
 /**
@@ -102,6 +103,7 @@ export function EnvironmentSection({
   clearingCache,
   onRefreshCacheStats,
   onRequestClearCache,
+  onOpenStorageManager,
 }: EnvironmentSectionProps) {
   const { t } = useI18n()
   const { toast } = useToast()
@@ -431,10 +433,19 @@ export function EnvironmentSection({
                   : t('settings.env.runCacheEmpty')
               }
             >
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center justify-end gap-2">
                 <span className="type-meta-mono tabular-nums text-[var(--text-secondary)]">
                   {formatByteSize(cacheStats?.totalBytes ?? 0)}
                 </span>
+                {onOpenStorageManager && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={onOpenStorageManager}
+                  >
+                    {t('settings.env.openStorageManager')}
+                  </Button>
+                )}
                 <Button
                   variant="destructive"
                   size="sm"

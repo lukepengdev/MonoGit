@@ -540,8 +540,8 @@ describe('InsightsView interactions and states', () => {
     dom.teardown()
   })
 
-  function renderView(overrides: Partial<InsightsViewProps> = {}) {
-    act(() => {
+  async function renderView(overrides: Partial<InsightsViewProps> = {}) {
+    await act(async () => {
       root!.render(
         <I18nProvider>
           <ShortcutsProvider>
@@ -564,18 +564,22 @@ describe('InsightsView interactions and states', () => {
           </ShortcutsProvider>
         </I18nProvider>,
       )
+      await Promise.resolve()
+      await Promise.resolve()
     })
   }
 
-  it('toggles scope, selects heatmap day to jump to History, and opens file history or external editor', () => {
+  it('toggles scope, selects heatmap day to jump to History, and opens file history or external editor', async () => {
     const onJumpToHistoryByDate = vi.fn()
     const onOpenFileHistory = vi.fn()
     const onOpenInEditor = vi.fn()
+    const onOpenRepoCacheModal = vi.fn()
 
-    renderView({
+    await renderView({
       onJumpToHistoryByDate,
       onOpenFileHistory,
       onOpenInEditor,
+      onOpenRepoCacheModal,
     })
 
     // 默认仅代码口径不包含 Markdown 与 docs/ARCHITECTURE.md
@@ -626,14 +630,25 @@ describe('InsightsView interactions and states', () => {
     })
     expect(onOpenFileHistory).toHaveBeenCalledWith('src-tauri/src/git/mod.rs', 'history')
     expect(onOpenInEditor).toHaveBeenCalledWith('/Users/dev/MonoGit/src-tauri/src/git/mod.rs')
+
+    // 磁盘与构建缓存卡片挂载并触发查看明细回调
+    expect(container.textContent).toContain('DISK & CACHE')
+    const inspectCacheBtn = (
+      container.querySelectorAll('button') as unknown as HTMLButtonElement[]
+    ).find((b) => b.textContent?.includes('查看明细'))
+    expect(inspectCacheBtn).toBeDefined()
+    act(() => {
+      getReactProps<{ onClick?: () => void }>(inspectCacheBtn!).onClick?.()
+    })
+    expect(onOpenRepoCacheModal).toHaveBeenCalledTimes(1)
   })
 
-  it('renders loading, empty, and error states with retry callback', () => {
+  it('renders loading, empty, and error states with retry callback', async () => {
     const onRefresh = vi.fn()
-    renderView({ codeStats: null, heatmap: null, radar: null, loading: true })
+    await renderView({ codeStats: null, heatmap: null, radar: null, loading: true })
     expect(container.textContent).toContain('正在扫描仓库代码体量与提交热力图')
 
-    renderView({
+    await renderView({
       codeStats: null,
       heatmap: null,
       radar: null,
@@ -651,7 +666,7 @@ describe('InsightsView interactions and states', () => {
     })
     expect(onRefresh).toHaveBeenCalledTimes(1)
 
-    renderView({
+    await renderView({
       codeStats: { ...SAMPLE_STATS, languages: [], largestFiles: [] },
       heatmap: { ...SAMPLE_HEATMAP, totalCommits: 0, activeDays: 0, days: [] },
       radar: null,
@@ -662,7 +677,7 @@ describe('InsightsView interactions and states', () => {
 
   it('renders 12-week LOC growth chart, switches bloat radar dimensions, supports blame jump, and copies AI slimming report', async () => {
     const onOpenFileHistory = vi.fn()
-    renderView({ onOpenFileHistory })
+    await renderView({ onOpenFileHistory })
 
     // 12 周净规模趋势曲线及峰值周高亮节点
     expect(container.textContent).toContain('12 周净规模趋势')

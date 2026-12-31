@@ -17,9 +17,10 @@ flowchart LR
   end
 
   subgraph Backend["Backend (Tauri 2 + Rust)"]
-    Commands["commands/mod.rs\n158 个 IPC Commands"]
+    Commands["commands/mod.rs\n167 个 IPC Commands"]
     Git["git/{mod,auto_fetch,blame,blob,branch,commit_ops,compare,config,conflict,diff,import,init_ignore,log,patch,rebase,reflog,remote,stash,status,tag,watcher,worktree}.rs & git/stats/\nGitService (tokio::process)"]
     Runner["runner/{mod,detect,devices,bootstrap,xcode,android,harmony,script}.rs\nWorktree 全端运行与设备/缓存管理"]
+    Cache["cache/{mod,rules,scanner,cleaner}.rs\n分级项目存储扫描 + 安全清理 + git gc"]
     ExtToolsBE["external_tools.rs\nIDE 与终端安全探测/参数数组拉起"]
     CliUpdater["cli.rs / updater.rs\n单实例 CLI 与双轨更新引擎"]
     Watcher["git/watcher.rs & git/auto_fetch.rs\nnotify v9 分级作用域监听 + 后台静默同步"]
@@ -37,6 +38,7 @@ flowchart LR
   IPC <--> Commands
   Commands --> Git
   Commands --> Runner
+  Commands --> Cache
   Commands --> ExtToolsBE
   Commands --> CliUpdater
   Commands --> Watcher
@@ -65,6 +67,7 @@ flowchart LR
 - **外部工具与原生 IDE 安全拉起（`src-tauri/src/external_tools.rs`）**：全部 9 款编辑器（Cursor / VS Code / Zed / Antigravity / Winc / Xcode / Sublime Text / Android Studio / DevEco Studio）与 4 款终端（iTerm2 / Terminal.app / Warp / Ghostty）及原生 IDE 直达均以参数数组拉起进程（零 Shell 拼接）；自定义编辑器命令模板通过黑名单拦截 `sh`、`bash`、`zsh`、`fish`、`dash`、`ksh`、`csh`、`tcsh`、`cmd`、`powershell`、`pwsh` 等 Shell 解释器，仅允许 `{file}` 与 `{line}` 白名单占位符展开；
 - **批量扫描导入（`src-tauri/src/git/import.rs`）**：目录 BFS 扫描默认深度 `4`、最大深度 `8`、单次最多发现 `500` 个仓库及 `25,000` 目录访问保护；SourceTree 书签通过 `plist` 解析并同步还原原分组结构，URL 返回前脱敏凭据；
 - **Worktree 全端运行与进程组隔离（`src-tauri/src/runner/`）**：支持 `XcodeIos` / `XcodeMacos` / `Android` / `Harmony` / `Tauri` / `Web` / `Custom` 七类工程探测、设备枚举与启动运行；采用 Unix 进程组强杀（`-TERM` + 2s 超时强杀兜底）、ANSI 转义清洗、`80ms` 日志批处理推送（单会话缓冲上限 `MAX_LOG_LINES = 2,000` / `MAX_LOG_BYTES = 512 KB`）及 `app_data_dir()/run-cache` 隔离构建缓存目录；
+- **分级项目存储扫描与安全清理（`src-tauri/src/cache/`）**：识别跨生态构建产物（L1）、Xcode 归属/孤儿 DerivedData 与 Runner 外部缓存（L2）及可重装依赖目录（L3），支持全仓可取消扫描、硬链接共享空间去重估算、未命中 `.gitignore` 的通用目录预警、活跃运行会话硬锁定、禁止跟随符号链接的安全删目录与 `monogit://cache-clean-progress` 实时进度推送，并提供不执行 `--prune=now` 的安全 `git gc` 压缩；
 - **远程仓库输入防护、凭据隔离与可取消克隆**：前后端双重校验远端名称（同分支安全命名）、URL（拦截 `-` 开头参数注入、控制字符及 `ext::` / `fd::` 危险传输协议）与目标文件夹名，所有命令参数经 `--` 隔离；错误返回前强制脱敏 `https://user:pass@` 并通过结构化前缀区分 `auth-required` / `host-key-unverified` / `ssh-key-rejected` 等错因；HTTPS 临时鉴权采用 `0o700` RAII `AskpassGuard` 通过子进程环境变量注入并在任务结束后立即销毁（可选调用 `git credential approve` 存入系统钥匙串，SQLite 零明文存密），前端通过 FIFO 串行凭据队列按 Host 隔离并发多远端 401 重试；多远端并发推送仅对主远端按需写入 `-u`，副远端绝不改写本地分支 upstream；`CloneManager` 为 `git clone --progress` 提供 `120s` 无输出停滞超时、按 `100ms` 节流推送 `monogit://clone-progress` 事件以及基于预创建标记的安全目录回滚清理。
 
 ---
@@ -106,7 +109,7 @@ flowchart LR
 
 ## 5. IPC 契约清单
 
-### 5.1 已注册 IPC Commands（共 158 个，参数为前端 invoke camelCase 键名）
+### 5.1 已注册 IPC Commands（共 167 个，参数为前端 invoke camelCase 键名）
 
 #### 应用、托盘、命令行、更新与键值配置（15 个）
 
@@ -128,7 +131,7 @@ flowchart LR
 | `app_cancel_update_download` | 无 | `()` | 取消进行中的更新包下载并清理 `.part` 临时文件 |
 | `app_install_and_relaunch` | 无 | `UpdateInstallResult` | 先触发 `monogit://flush-drafts` 落盘，随后执行插件重启更新或打开已校验 `.dmg` 安装包 |
 
-#### Git 环境、仓库书签、批量导入、重定位与分组排序（17 个）
+#### Git 环境、仓库书签、批量导入、重定位与分组排序（19 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -143,6 +146,8 @@ flowchart LR
 | `repo_relocate` | `id, path` | `RepoRecord` | 将失效仓库书签重新绑定至迁移后的目录，保留原分组、置顶与排序位 |
 | `repo_suggest_relocate_dir` | `path` | `Option<String>` | 为失效仓库路径寻找最近的可用父级存在目录以辅助定位 |
 | `repo_set_pinned` | `id, pinned` | `RepoRecord` | 置顶或取消置顶仓库并重排序列 |
+| `repo_set_platform` | `id, platform?` | `RepoRecord` | 手动设置或重置仓库平台标识（传空或 `auto` 回退自动探测） |
+| `repo_detect_platforms` | `ids?, force?` | `Vec<RepoRecord>` | 探测或强制刷新全部或指定仓库的平台与框架识别结果 |
 | `repo_group_list` | 无 | `Vec<RepoGroupRecord>` | 按 `sort_order` 返回仓库分组列表 |
 | `repo_group_create` | `name` | `RepoGroupRecord` | 创建新仓库分组（校验空名与大小写去重） |
 | `repo_group_rename` | `id, name` | `RepoGroupRecord` | 重命名仓库分组（校验重名冲突） |
@@ -293,7 +298,7 @@ flowchart LR
 | `open_in_terminal` | `dirPath, toolId?` | `()` | 参数数组安全在指定仓库或 Worktree 目录打开外部终端 |
 | `open_in_native_ide` | `dirPath` | `NativeIdeInfo` | 自动识别工程类型并在匹配的 Xcode / Android Studio / DevEco Studio 中打开 |
 
-#### Worktree 全端运行与缓存管理（13 个）
+#### Worktree 全端运行、项目存储与缓存管理（20 个）
 
 | Command | 参数 | 返回值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -310,6 +315,13 @@ flowchart LR
 | `run_sync_worktree_files` | `mainRepoPath, worktreePath, relPaths, overwrite` | `BootstrapSyncReport` | 将主工作树中被 `.gitignore` 忽略的本地配置文件安全同步至附属工作树 |
 | `run_cache_stats` | 无 | `RunCacheStats` | 统计 `app_data_dir()/run-cache` 下各平台隔离构建缓存体积与条目 |
 | `run_cache_clear` | `scope?` | `u64` | 清理全部或指定工作树的隔离构建缓存并返回释放字节数 |
+| `cache_scan_repo` | `repoPath, forceRefresh?` | `RepoCacheScanResult` | 扫描单仓源码 / `.git` / 工作树分级缓存（L1/L2/L3）与硬链接/未忽略标记 |
+| `cache_scan_overview` | `repoPaths, forceRefresh?` | `OverviewCacheScanResult` | 并发扫描全仓构建缓存、休眠仓与孤儿 Xcode `DerivedData`（单次上限 500 仓，可取消） |
+| `cache_scan_cancel` | 无 | `()` | 中止进行中的磁盘缓存扫描任务 |
+| `cache_clean_items` | `targets, jobId?` | `CacheCleanResult` | 按目标列表安全清理项目构建/外部/依赖缓存并推送 `monogit://cache-clean-progress` |
+| `cache_scan_global` | 无 | `GlobalCacheScanResult` | 扫描本机全局包管理器与构建工具共享缓存占用 |
+| `cache_clean_global` | `cacheIds, jobId?` | `CacheCleanResult` | 按白名单清理所选全局工具链共享缓存并推送 `monogit://cache-clean-progress` |
+| `cache_git_gc` | `repoPath` | `GitGcResult` | 对指定仓库执行安全的 `git gc` 压缩松散对象并返回压缩前后体积差 |
 
 ### 5.2 Tauri 后端事件清单
 
@@ -324,6 +336,7 @@ flowchart LR
 | `monogit://cli-open-paths` | `src-tauri/src/lib.rs` | 单实例二次唤醒时向已运行主窗口发送 `Vec<String>` 传入路径 |
 | `monogit://open-updater` | `src-tauri/src/tray.rs` | macOS 原生应用菜单「检查更新…」触发，唤起主窗口并打开更新弹窗 |
 | `monogit://update-progress` | `src-tauri/src/updater.rs` | `UpdateDownloadProgress`，实时推送更新下载进度、校验阶段与就绪/取消状态 |
+| `monogit://cache-clean-progress` | `src-tauri/src/cache/cleaner.rs` | `CacheCleanProgressEvent`（`{ jobId, completed, total, currentPath, freedBytes, done }`），实时推送项目与全局缓存清理进度 |
 
 ### 5.3 M3 后续预留扩展接口（规划）
 - **M3 后续**：本地 AI 提交摘要与变更审阅命令
@@ -339,4 +352,4 @@ flowchart LR
 | **M0** | `tauri`、`tauri-plugin-{dialog,clipboard-manager,opener}`、`rusqlite`、`tokio`、`serde`、`serde_json`、`uuid` | `react`、`react-dom`、`framer-motion`、`lucide-react`、`clsx`、`tailwind-merge`、`tailwindcss` | 基础壳层、SQLite 持久化、托盘与仓库管理 |
 | **M1** | 启用 `tokio` `io-util`（标准输入管道，零新增 crate） | `@tanstack/react-virtual`、`highlight.js`（按需注册 18 种常用语言） | 变更文件列表、Unified/Split 虚拟化 Diff 与 Hunk 级操作 |
 | **M2** | `notify`（`tokio` 启用 `sync` 特性支持克隆即时取消） | 复用 `@tanstack/react-virtual` | 工作区自动刷新（M3 升级为原生 `notify` v9 分级作用域实时监听）、提交历史图与远程仓库克隆/配置闭环 |
-| **M3（当前）** | 新增 `tauri-plugin-{single-instance,updater}`、`plist` 与 `tokio` `macros`/`time` | 复用 `@tanstack/react-virtual` 与 `@tauri-apps/api/webview` | 多 Agent Worktree 协同、收口与全端一键运行（`lock/unlock`、合入主分支清理、设备枚举与构建缓存管理）、SourceTree/本地目录批量导入、失效仓库重定位、交互式变基（`Pick / Reword / Squash / Fixup / Drop`）、全局拖放文件夹归类与 `monogit .` 命令行工具、应用内双轨检查更新、后台静默自动获取、单仓/跨仓代码统计与膨胀雷达（`repo_stats_cache`）、Diff 流式截断与渲染缓存优化、块级冲突裁决画布、行级暂存/取消/丢弃、全仓历史检索与单文件历史/Blame、变更目录树/多选/草稿持久化与安全批量丢弃、Diff 查找/上下文展开/`-w`/软换行、区间对比审阅、Reflog 恢复中心、仓库/全局 Git 配置、补丁导入/导出、GPG/SSH 签名徽章、托管平台直达、统一命令面板（`⌘K`）、提交补救与变基闭环、外部编辑器/终端/原生 IDE 联动及 27 项快捷键自定义 |
+| **M3（当前）** | 新增 `tauri-plugin-{single-instance,updater}`、`plist` 与 `tokio` `macros`/`time` | 复用 `@tanstack/react-virtual` 与 `@tauri-apps/api/webview` | 多 Agent Worktree 协同、收口与全端一键运行（`lock/unlock`、合入主分支清理、设备枚举与构建缓存管理）、SourceTree/本地目录批量导入、失效仓库重定位、交互式变基（`Pick / Reword / Squash / Fixup / Drop`）、全局拖放文件夹归类与 `monogit .` 命令行工具、应用内双轨检查更新、后台静默自动获取、单仓/跨仓代码统计与膨胀雷达（`repo_stats_cache`）、全仓与单仓项目存储及构建缓存分级扫描清理（`cache/*` + `RepoCacheDialog` + `RepoDiskCacheCard` + 安全 `git gc`）、Diff 流式截断与渲染缓存优化、块级冲突裁决画布、行级暂存/取消/丢弃、全仓历史检索与单文件历史/Blame、变更目录树/多选/草稿持久化与安全批量丢弃、Diff 查找/上下文展开/`-w`/软换行、区间对比审阅、Reflog 恢复中心、仓库/全局 Git 配置、补丁导入/导出、GPG/SSH 签名徽章、托管平台直达、统一命令面板（`⌘K`）、提交补救与变基闭环、外部编辑器/终端/原生 IDE 联动及 27 项快捷键自定义 |

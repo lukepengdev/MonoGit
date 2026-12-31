@@ -26,6 +26,7 @@ import {
   Folders,
   GitBranch,
   Grid3X3,
+  HardDrive,
   LayoutGrid,
   List,
   ListPlus,
@@ -71,6 +72,7 @@ import { cn } from '@/lib/utils'
 import { formatRelativeTime } from '@/modules/workspace/commit-graph'
 import { OverviewContextMenu, type OverviewContextMenuState } from './OverviewContextMenu'
 import { OverviewInsightsView } from './OverviewInsightsView'
+import { OverviewStorageView } from '@/modules/storage/OverviewStorageView'
 import { countBatchPushRepos, type BatchPushScope } from './batch-push-helpers'
 import {
   DEFAULT_AUTHOR_EMAIL_FILTER_PREF,
@@ -91,7 +93,7 @@ import {
 } from './overview-helpers'
 
 const MENU_ESTIMATED_WIDTH = 224
-const REPO_MENU_BASE_HEIGHT = 324
+const REPO_MENU_BASE_HEIGHT = 356
 const GROUP_MENU_ESTIMATED_HEIGHT = 252
 
 export interface OverviewViewProps {
@@ -128,6 +130,8 @@ export interface OverviewViewProps {
   onImportRepos?: () => void
   onConfigureRemotes: (repo: RepoRecord) => void
   onOpenRepoGitConfig?: (repo: RepoRecord) => void
+  onOpenRepoCache?: (repo: RepoRecord) => void
+  onCacheCleaned?: (affectedRepoPaths: string[]) => void
   onRelocateRepo?: (repo: RepoRecord) => void
   onRecheckRepo?: (repo: RepoRecord) => void
   onRemoveRepo: (repo: RepoRecord) => void
@@ -226,6 +230,8 @@ export function OverviewView({
   onImportRepos,
   onConfigureRemotes,
   onOpenRepoGitConfig,
+  onOpenRepoCache,
+  onCacheCleaned,
   onRelocateRepo,
   onRecheckRepo,
   onRemoveRepo,
@@ -264,7 +270,7 @@ export function OverviewView({
     }
   }
   const handleSubviewChange = (next: OverviewSubview) => {
-    if (next === 'insights') {
+    if (next !== 'repos') {
       setContextMenu(null)
       setAddMenuOpen(false)
     }
@@ -1125,6 +1131,11 @@ export function OverviewView({
             label: t('overview.subview.insights'),
             icon: BarChart3,
           },
+          {
+            key: 'storage' as const,
+            label: t('overview.subview.storage'),
+            icon: HardDrive,
+          },
         ] as const
       ).map(({ key, label, icon: Icon }) => {
         const active = activeSubview === key
@@ -1165,6 +1176,18 @@ export function OverviewView({
         onRefresh={globalInsights?.onRefresh ?? (() => {})}
         onOpenRepoInsights={globalInsights?.onOpenRepoInsights}
         leadingToolbarSlot={subviewSwitcher}
+      />
+    )
+  }
+
+  if (activeSubview === 'storage') {
+    return (
+      <OverviewStorageView
+        repos={repos}
+        leadingToolbarSlot={subviewSwitcher}
+        onOpenRepo={onOpenRepo}
+        onRevealPath={onRevealRepoPath}
+        onCacheCleaned={onCacheCleaned}
       />
     )
   }
@@ -1718,6 +1741,7 @@ export function OverviewView({
         onCloneRepo={onCloneRepo}
         onConfigureRemotes={onConfigureRemotes}
         onOpenRepoGitConfig={onOpenRepoGitConfig}
+        onOpenRepoCache={onOpenRepoCache}
         onRelocateRepo={onRelocateRepo}
         onRecheckRepo={onRecheckRepo}
         onRemoveRepo={onRemoveRepo}

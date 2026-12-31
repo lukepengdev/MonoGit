@@ -247,7 +247,7 @@ pub fn count_porcelain_v1_z_changes(bytes: &[u8]) -> u32 {
 }
 
 impl GitService {
-    pub(super) async fn list_worktrees_raw(
+    pub(crate) async fn list_worktrees_raw(
         &self,
         repo_path: &Path,
     ) -> Result<Vec<WorktreeInfo>, String> {

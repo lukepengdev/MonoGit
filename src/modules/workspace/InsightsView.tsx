@@ -54,6 +54,7 @@ import {
   type InsightsScope,
 } from './insights-helpers'
 import { buildAiSlimmingReport } from './insights-report'
+import { RepoDiskCacheCard } from '@/modules/storage/RepoDiskCacheCard'
 
 type RadarTabId = 'oversized' | 'churn' | 'stale'
 
@@ -180,6 +181,10 @@ export interface InsightsViewProps {
     rev?: string | null,
   ) => void
   onOpenInEditor?: (absPath: string) => void
+  onRevealPath?: (path: string) => void
+  onOpenRepoCacheModal?: () => void
+  onCacheCleaned?: () => void
+  diskCacheRefreshKey?: number
 }
 
 /**
@@ -204,6 +209,10 @@ export function InsightsView({
   onJumpToHistoryByDate,
   onOpenFileHistory,
   onOpenInEditor,
+  onRevealPath,
+  onOpenRepoCacheModal,
+  onCacheCleaned,
+  diskCacheRefreshKey = 0,
 }: InsightsViewProps) {
   const { locale, t } = useI18n()
   const { toast } = useToast()
@@ -1262,6 +1271,16 @@ export function InsightsView({
                   )}
                 </Panel>
               )}
+
+              {/* 5. DISK & CACHE（单仓磁盘构成与构建缓存清理） */}
+              <RepoDiskCacheCard
+                key={diskCacheRefreshKey}
+                repoPath={repoPath}
+                repoName={repoName}
+                onRevealPath={onRevealPath}
+                onOpenRepoCacheModal={onOpenRepoCacheModal}
+                onCacheCleaned={onCacheCleaned}
+              />
             </>
           )}
         </div>

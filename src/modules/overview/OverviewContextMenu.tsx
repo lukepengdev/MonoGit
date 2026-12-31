@@ -11,6 +11,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSearch,
+  HardDrive,
   Pin,
   PinOff,
   PanelTop,
@@ -70,6 +71,7 @@ export interface OverviewContextMenuProps {
   onCloneRepo: (groupId?: string | null) => void
   onConfigureRemotes: (repo: RepoRecord) => void
   onOpenRepoGitConfig?: (repo: RepoRecord) => void
+  onOpenRepoCache?: (repo: RepoRecord) => void
   onRelocateRepo?: (repo: RepoRecord) => void
   onRecheckRepo?: (repo: RepoRecord) => void
   onRemoveRepo: (repo: RepoRecord) => void
@@ -114,6 +116,7 @@ export function OverviewContextMenu({
   onCloneRepo,
   onConfigureRemotes,
   onOpenRepoGitConfig,
+  onOpenRepoCache,
   onRelocateRepo,
   onRecheckRepo,
   onRemoveRepo,
@@ -349,6 +352,21 @@ export function OverviewContextMenu({
           >
             <SlidersHorizontal aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
             <span className="truncate">{t('repoConfig.openAction')}</span>
+          </button>
+        )}
+        {onOpenRepoCache && (
+          <button
+            type="button"
+            role="menuitem"
+            disabled={isUnavailable}
+            className={ITEM_CLASS}
+            onClick={() => {
+              onClose(false)
+              onOpenRepoCache(target)
+            }}
+          >
+            <HardDrive aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+            <span className="truncate">{t('overview.context.cleanCache')}</span>
           </button>
         )}
         {onConfigurePlatform && (() => {

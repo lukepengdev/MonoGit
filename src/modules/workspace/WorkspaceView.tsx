@@ -276,6 +276,9 @@ export interface WorkspaceViewProps {
   insightsRadarError?: string | null
   onRefreshInsights?: () => void
   onJumpToHistoryByDate?: (dateYmd: string) => void
+  onOpenRepoCacheModal?: () => void
+  onCacheCleaned?: (affectedRepoPaths: string[]) => void
+  diskCacheRefreshKey?: number
 }
 
 /**
@@ -438,6 +441,9 @@ export function WorkspaceView({
   insightsRadarError = null,
   onRefreshInsights,
   onJumpToHistoryByDate,
+  onOpenRepoCacheModal,
+  onCacheCleaned,
+  diskCacheRefreshKey = 0,
 }: WorkspaceViewProps) {
   const { locale, t } = useI18n()
   const shortcuts = useShortcuts()
@@ -793,6 +799,19 @@ export function WorkspaceView({
           onJumpToHistoryByDate={onJumpToHistoryByDate}
           onOpenFileHistory={onOpenFileHistory}
           onOpenInEditor={onOpenInEditor ? (absPath) => onOpenInEditor(absPath) : undefined}
+          onRevealPath={onRevealPath}
+          onOpenRepoCacheModal={onOpenRepoCacheModal}
+          onCacheCleaned={
+            onCacheCleaned
+              ? () =>
+                  onCacheCleaned(
+                    effectiveRepoPath === activeRepo.path
+                      ? [effectiveRepoPath]
+                      : [effectiveRepoPath, activeRepo.path],
+                  )
+              : undefined
+          }
+          diskCacheRefreshKey={diskCacheRefreshKey}
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">

@@ -107,6 +107,7 @@ export interface SettingsDialogProps {
   onGlobalGitConfigSaved?: (config: RepoGitConfig) => void
   showPlatformIcons?: boolean
   onShowPlatformIconsChange?: (enabled: boolean) => void
+  onOpenStorageManager?: () => void
   updater?: {
     phase: 'idle' | 'checking' | 'available' | 'downloading' | 'ready' | 'up-to-date' | 'error'
     latestVersion: string | null
@@ -203,6 +204,7 @@ export function SettingsDialog({
   onGlobalGitConfigSaved,
   showPlatformIcons = true,
   onShowPlatformIconsChange,
+  onOpenStorageManager,
   updater,
 }: SettingsDialogProps) {
   const { t } = useI18n()
@@ -851,7 +853,7 @@ export function SettingsDialog({
         sectionLabel: t('settings.cat.environment.label'),
         title: t('settings.env.runCacheSection'),
         description: t('settings.env.runCacheLabel'),
-        keywords: ['cache', 'deriveddata', 'spm', 'cargo', 'worktree', '缓存', '构建'],
+        keywords: ['cache', 'deriveddata', 'spm', 'cargo', 'worktree', 'storage', '缓存', '构建', '存储', '清理'],
       },
       {
         id: 'commandLine',
@@ -1010,6 +1012,14 @@ export function SettingsDialog({
         clearingCache={clearingCache}
         onRefreshCacheStats={handleRefreshCacheStats}
         onRequestClearCache={() => setConfirmClearCacheOpen(true)}
+        onOpenStorageManager={
+          onOpenStorageManager
+            ? () => {
+                onOpenChange(false)
+                onOpenStorageManager()
+              }
+            : undefined
+        }
       />
     )
   }

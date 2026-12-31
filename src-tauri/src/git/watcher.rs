@@ -1,5 +1,5 @@
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -165,6 +165,117 @@ impl Drop for ActiveWatch {
     }
 }
 
+pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(Component::ParentDir.as_os_str());
+                }
+            }
+            Component::Normal(s) => normalized.push(s),
+        }
+    }
+
+    let mut missing_parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = normalized.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(current) {
+            let mut result = canon;
+            for part in missing_parts.into_iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        let Some(file_name) = current.file_name() else {
+            return normalized;
+        };
+        missing_parts.push(file_name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return normalized;
+        };
+        current = parent;
+    }
+}
+
+enum BulkEmitTarget {
+    App(AppHandle),
+    #[cfg(test)]
+    TestSink(Arc<Mutex<Vec<RepoChangedPayload>>>),
+}
+
+/// 批量文件操作（如缓存清理）期间用于静默仓库监听的 RAII 守卫。
+/// 释放最后一层守卫时自动恢复监听，并在命中受监听仓库时派发一次工作区刷新事件。
+#[must_use]
+pub struct BulkWatchGuard {
+    counter: Option<Arc<AtomicUsize>>,
+    watched_path: Option<Arc<Mutex<Option<String>>>>,
+    muted_reported_path: Option<String>,
+    emit_target: Option<BulkEmitTarget>,
+}
+
+impl Drop for BulkWatchGuard {
+    fn drop(&mut self) {
+        let Some(counter) = self.counter.take() else {
+            return;
+        };
+        let prev = counter.fetch_sub(1, Ordering::AcqRel);
+        if prev != 1 {
+            return;
+        }
+        let Some(muted_path) = self.muted_reported_path.take() else {
+            return;
+        };
+        let still_watched = self
+            .watched_path
+            .as_ref()
+            .and_then(|wp| wp.lock().ok())
+            .is_some_and(|guard| guard.as_deref() == Some(muted_path.as_str()));
+        if !still_watched {
+            return;
+        }
+        let payload = RepoChangedPayload {
+            path: muted_path,
+            kind: "cache-clean".to_string(),
+            scopes: vec![RepoChangeScope::Worktree],
+        };
+        match self.emit_target.take() {
+            Some(BulkEmitTarget::App(app)) => {
+                let _ = app.emit_to(MAIN_WINDOW_LABEL, REPO_CHANGED_EVENT, payload);
+            }
+            #[cfg(test)]
+            Some(BulkEmitTarget::TestSink(sink)) => {
+                if let Ok(mut guard) = sink.lock() {
+                    guard.push(payload);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn should_skip_notify_for_bulk(
+    muted_for_bulk: &AtomicUsize,
+    window_visible: &AtomicBool,
+    dirty_while_hidden: &AtomicU8,
+) -> bool {
+    if muted_for_bulk.load(Ordering::Acquire) > 0 {
+        if !window_visible.load(Ordering::Acquire) {
+            dirty_while_hidden.fetch_or(ScopeMask::WORKTREE.bits(), Ordering::AcqRel);
+        }
+        return true;
+    }
+    false
+}
+
 /// 仓库文件系统监听器：
 /// - 前置路径过滤与语义作用域分级（`worktree` / `index` / `refs` / `config`）
 /// - 分级防抖 + 上限等待时间（`refs` 快速通道 ~80ms，普通文件 ~280ms）
@@ -175,6 +286,7 @@ pub struct RepoWatcher {
     window_focused: Arc<AtomicBool>,
     window_visible: Arc<AtomicBool>,
     dirty_while_hidden: Arc<AtomicU8>,
+    muted_for_bulk: Arc<AtomicUsize>,
     watched_path: Arc<Mutex<Option<String>>>,
 }
 
@@ -191,8 +303,85 @@ impl RepoWatcher {
             window_focused: Arc::new(AtomicBool::new(true)),
             window_visible: Arc::new(AtomicBool::new(true)),
             dirty_while_hidden: Arc::new(AtomicU8::new(0)),
+            muted_for_bulk: Arc::new(AtomicUsize::new(0)),
             watched_path: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn suspend_for_bulk_op(&self, app: AppHandle, target_path: &Path) -> BulkWatchGuard {
+        self.suspend_for_bulk_op_inner(BulkEmitTarget::App(app), target_path)
+    }
+
+    fn suspend_for_bulk_op_inner(
+        &self,
+        emit_target: BulkEmitTarget,
+        target_path: &Path,
+    ) -> BulkWatchGuard {
+        let canonical_target = canonicalize_best_effort(target_path);
+        let matched_reported = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().and_then(|active| {
+                    let overlaps = canonical_target.starts_with(&active.canonical_root)
+                        || active.canonical_root.starts_with(&canonical_target);
+                    overlaps.then(|| active.reported_path.clone())
+                })
+            });
+
+        let Some(reported_path) = matched_reported else {
+            return BulkWatchGuard {
+                counter: None,
+                watched_path: None,
+                muted_reported_path: None,
+                emit_target: None,
+            };
+        };
+
+        self.muted_for_bulk.fetch_add(1, Ordering::AcqRel);
+        BulkWatchGuard {
+            counter: Some(Arc::clone(&self.muted_for_bulk)),
+            watched_path: Some(Arc::clone(&self.watched_path)),
+            muted_reported_path: Some(reported_path),
+            emit_target: Some(emit_target),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bulk_mute_count(&self) -> usize {
+        self.muted_for_bulk.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_watched_root_for_test(
+        &self,
+        canonical_root: PathBuf,
+        reported_path: String,
+    ) {
+        if let Ok(mut wp) = self.watched_path.lock() {
+            *wp = Some(reported_path.clone());
+        }
+        if let Ok(mut active) = self.active.lock() {
+            *active = Some(ActiveWatch {
+                canonical_root,
+                reported_path,
+                watcher: None,
+                coalescer: CoalescerHandle {
+                    state: Arc::new((Mutex::new(PendingBatch::default()), Condvar::new())),
+                    thread: None,
+                },
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn suspend_for_bulk_op_for_test(
+        &self,
+        sink: Arc<Mutex<Vec<RepoChangedPayload>>>,
+        target_path: &Path,
+    ) -> BulkWatchGuard {
+        self.suspend_for_bulk_op_inner(BulkEmitTarget::TestSink(sink), target_path)
     }
 
     pub fn start(
@@ -259,11 +448,19 @@ impl RepoWatcher {
         let cb_state = Arc::clone(&coalescer_state);
         let visible_for_cb = Arc::clone(&self.window_visible);
         let hidden_dirty_for_cb = Arc::clone(&self.dirty_while_hidden);
+        let muted_for_cb = Arc::clone(&self.muted_for_bulk);
 
         let mut watcher =
             notify::recommended_watcher(move |res: notify::Result<Event>| {
                 if let Ok(event) = res {
                     if matches!(event.kind, EventKind::Access(_)) && !event.need_rescan() {
+                        return;
+                    }
+                    if should_skip_notify_for_bulk(
+                        &muted_for_cb,
+                        &visible_for_cb,
+                        &hidden_dirty_for_cb,
+                    ) {
                         return;
                     }
 
@@ -859,5 +1056,106 @@ mod tests {
                 UNFOCUSED_VISIBLE_WORKTREE_MAX_WAIT
             )
         );
+    }
+
+    #[test]
+    fn suspend_for_bulk_op_refcounts_and_emits_cache_clean_on_final_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("repo");
+        let target_a = repo_root.join("target");
+        let target_b = repo_root.join("node_modules");
+        std::fs::create_dir_all(&target_a).unwrap();
+        std::fs::create_dir_all(&target_b).unwrap();
+
+        let canonical_root = std::fs::canonicalize(&repo_root).unwrap();
+        let reported_path = repo_root.to_string_lossy().into_owned();
+
+        let watcher = RepoWatcher::new();
+        watcher.set_watched_root_for_test(canonical_root, reported_path.clone());
+        let sink = Arc::new(Mutex::new(Vec::new()));
+
+        assert_eq!(watcher.bulk_mute_count(), 0);
+        assert!(!should_skip_notify_for_bulk(
+            &watcher.muted_for_bulk,
+            &watcher.window_visible,
+            &watcher.dirty_while_hidden
+        ));
+
+        let guard1 = watcher.suspend_for_bulk_op_for_test(Arc::clone(&sink), &target_a);
+        assert_eq!(watcher.bulk_mute_count(), 1);
+        assert!(should_skip_notify_for_bulk(
+            &watcher.muted_for_bulk,
+            &watcher.window_visible,
+            &watcher.dirty_while_hidden
+        ));
+
+        let guard2 = watcher.suspend_for_bulk_op_for_test(Arc::clone(&sink), &target_b);
+        assert_eq!(watcher.bulk_mute_count(), 2);
+
+        drop(guard1);
+        assert_eq!(watcher.bulk_mute_count(), 1);
+        assert!(sink.lock().unwrap().is_empty());
+
+        drop(guard2);
+        assert_eq!(watcher.bulk_mute_count(), 0);
+        assert!(!should_skip_notify_for_bulk(
+            &watcher.muted_for_bulk,
+            &watcher.window_visible,
+            &watcher.dirty_while_hidden
+        ));
+
+        let events = sink.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].path, reported_path);
+        assert_eq!(events[0].kind, "cache-clean");
+        assert_eq!(events[0].scopes, vec![RepoChangeScope::Worktree]);
+    }
+
+    #[test]
+    fn suspend_for_bulk_op_isolates_non_matching_paths_and_restores_on_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched_repo = dir.path().join("watched");
+        let other_repo = dir.path().join("other");
+        std::fs::create_dir_all(&watched_repo).unwrap();
+        std::fs::create_dir_all(&other_repo).unwrap();
+
+        let canonical_root = std::fs::canonicalize(&watched_repo).unwrap();
+        let reported_path = watched_repo.to_string_lossy().into_owned();
+
+        let watcher = RepoWatcher::new();
+        watcher.set_watched_root_for_test(canonical_root.clone(), reported_path);
+        let sink = Arc::new(Mutex::new(Vec::new()));
+
+        // 非匹配路径不应开启静默，也不应触发事件
+        let unrelated_guard =
+            watcher.suspend_for_bulk_op_for_test(Arc::clone(&sink), &other_repo.join("target"));
+        assert_eq!(watcher.bulk_mute_count(), 0);
+        drop(unrelated_guard);
+        assert_eq!(watcher.bulk_mute_count(), 0);
+        assert!(sink.lock().unwrap().is_empty());
+
+        // 反向包含（target 为已删除子路径或父级路径）与 RAII unwind 恢复
+        let deleted_child = watched_repo.join("dist");
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = watcher.suspend_for_bulk_op_for_test(Arc::clone(&sink), &deleted_child);
+            assert_eq!(watcher.bulk_mute_count(), 1);
+            panic!("simulated panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(watcher.bulk_mute_count(), 0);
+        assert_eq!(sink.lock().unwrap().len(), 1);
+
+        // macOS /var vs /private/var 等符号链接路径规范化兼容
+        #[cfg(unix)]
+        {
+            let link_parent = dir.path().join("symlink-parent");
+            std::os::unix::fs::symlink(&watched_repo, &link_parent).unwrap();
+            let guard = watcher
+                .suspend_for_bulk_op_for_test(Arc::clone(&sink), &link_parent.join("target"));
+            assert_eq!(watcher.bulk_mute_count(), 1);
+            drop(guard);
+            assert_eq!(watcher.bulk_mute_count(), 0);
+            assert_eq!(sink.lock().unwrap().len(), 2);
+        }
     }
 }

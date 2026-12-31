@@ -9,7 +9,7 @@ import {
   languageColorVar,
 } from '@/modules/workspace/insights-helpers'
 
-export type OverviewSubview = 'repos' | 'insights'
+export type OverviewSubview = 'repos' | 'insights' | 'storage'
 export type OverviewInsightsTimeRange = '52w' | 'year'
 
 export const OVERVIEW_AUTHOR_FILTER_STORAGE_KEY =

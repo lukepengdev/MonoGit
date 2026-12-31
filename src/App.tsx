@@ -306,6 +306,7 @@ import { extractRemoteHostForAuth } from '@/modules/remote/remote-helpers'
 import { SettingsDialog, type SettingsSectionId } from '@/modules/settings/SettingsDialog'
 import { UpdateDialog } from '@/modules/settings/UpdateDialog'
 import { useAppUpdater } from '@/modules/settings/useAppUpdater'
+import { RepoCacheDialog } from '@/modules/storage/RepoCacheDialog'
 import {
   CreateBranchDialog,
   DeleteBranchDialog,
@@ -632,6 +633,8 @@ function MonoGitWorkspace() {
     readInitialShowPlatformIcons,
   )
   const [platformDialogRepoId, setPlatformDialogRepoId] = useState<string | null>(null)
+  const [cacheDialogRepo, setCacheDialogRepo] = useState<RepoRecord | null>(null)
+  const [diskCacheRefreshKey, setDiskCacheRefreshKey] = useState(0)
   const [savingPlatform, setSavingPlatform] = useState(false)
   const [redetectingPlatform, setRedetectingPlatform] = useState(false)
   const [overviewSubview, setOverviewSubview] = useState<OverviewSubview>('repos')
@@ -6622,6 +6625,33 @@ function MonoGitWorkspace() {
     [liveSummaries, openTabForRepo, repos],
   )
 
+  const handleCacheCleaned = useCallback(
+    (affectedRepoPaths: string[]) => {
+      const uniquePaths = Array.from(
+        new Set(affectedRepoPaths.map((p) => p.trim()).filter(Boolean)),
+      )
+      if (uniquePaths.length === 0) return
+
+      const knownRepoPaths = uniquePaths.filter((p) =>
+        reposRef.current.some((r) => r.path === p),
+      )
+      if (knownRepoPaths.length > 0) {
+        void refreshSummaries(knownRepoPaths)
+      }
+
+      const currentPath = effectiveRepoPathRef.current
+      const basePath = activeRepoBasePathRef.current
+      if (
+        currentPath &&
+        (uniquePaths.includes(currentPath) ||
+          (basePath !== null && uniquePaths.includes(basePath)))
+      ) {
+        void refreshRepoStatus(currentPath, undefined, true)
+      }
+    },
+    [refreshRepoStatus, refreshSummaries],
+  )
+
   const activeRepoChangeCount = useMemo(() => {
     if (!activeRepo) return 0
     if (status) return countChangedPaths(status)
@@ -9098,6 +9128,8 @@ function MonoGitWorkspace() {
             onImportRepos={() => setImportDialogOpen(true)}
             onConfigureRemotes={(repo) => void handleConfigureOverviewRemotes(repo)}
             onOpenRepoGitConfig={(repo) => handleOpenRepoGitConfigFor(repo)}
+            onOpenRepoCache={(repo) => setCacheDialogRepo(repo)}
+            onCacheCleaned={handleCacheCleaned}
             onRelocateRepo={(repo) => void handleRelocateRepo(repo, { source: 'menu' })}
             onRecheckRepo={(repo) => void handleRetryMissingRepo(repo, { source: 'menu' })}
             onRemoveRepo={setPendingRemoveRepo}
@@ -9660,6 +9692,11 @@ function MonoGitWorkspace() {
             effectiveRepoPath && void loadRepoInsights(effectiveRepoPath, true)
           }
           onJumpToHistoryByDate={handleOpenHistoryByDate}
+          onOpenRepoCacheModal={
+            activeRepo ? () => setCacheDialogRepo(activeRepo) : undefined
+          }
+          onCacheCleaned={handleCacheCleaned}
+          diskCacheRefreshKey={diskCacheRefreshKey}
         />
       </AppShell>
 
@@ -10066,6 +10103,11 @@ function MonoGitWorkspace() {
         }}
         showPlatformIcons={showPlatformIcons}
         onShowPlatformIconsChange={handleShowPlatformIconsChange}
+        onOpenStorageManager={() => {
+          setSettingsOpen(false)
+          setOverviewSubview('storage')
+          setTabs((prev) => activateOverviewTab(prev))
+        }}
         updater={{
           phase: appUpdater.phase,
           latestVersion: appUpdater.checkResult?.available
@@ -10104,6 +10146,19 @@ function MonoGitWorkspace() {
           if (savedPath === effectiveRepoPath || savedPath in workspaceSnapshotsRef.current) {
             updateWorkspaceSnapshot(savedPath, { gitConfig: updated, gitConfigLoaded: true })
           }
+        }}
+      />
+
+      <RepoCacheDialog
+        open={cacheDialogRepo !== null}
+        onOpenChange={(next) => {
+          if (!next) setCacheDialogRepo(null)
+        }}
+        repo={cacheDialogRepo}
+        onRevealPath={(path) => void handleRevealPath(path)}
+        onCacheCleaned={(affected) => {
+          setDiskCacheRefreshKey((prev) => prev + 1)
+          handleCacheCleaned(affected)
         }}
       />
 
