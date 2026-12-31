@@ -1239,7 +1239,7 @@ export async function appInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
       name: 'MonoGit',
-      version: '0.5.1',
+      version: '0.5.2',
       dbPath: t('runtime.browserDbPath'),
       dataDir: t('runtime.browserDataDir'),
     }
@@ -4013,8 +4013,8 @@ export async function appCheckUpdate(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
       available: false,
-      currentVersion: '0.5.1',
-      latestVersion: '0.5.1',
+      currentVersion: '0.5.2',
+      latestVersion: '0.5.2',
       publishedAt: null,
       releaseUrl: 'https://github.com/lukepengdev/MonoGit/releases',
       downloadUrl: null,

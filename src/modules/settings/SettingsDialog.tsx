@@ -1122,7 +1122,7 @@ export function SettingsDialog({
                     </span>
                   </span>
                   <span className="type-meta-mono tabular-nums text-[var(--text-tertiary)]">
-                    v{envInfo?.version ?? '0.5.1'}
+                    v{envInfo?.version ?? '0.5.2'}
                   </span>
                 </button>
               </div>
