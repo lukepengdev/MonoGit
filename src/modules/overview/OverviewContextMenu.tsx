@@ -13,6 +13,7 @@ import {
   FolderSearch,
   Pin,
   PinOff,
+  PanelTop,
   Plus,
   RefreshCw,
   SlidersHorizontal,
@@ -83,6 +84,7 @@ export interface OverviewContextMenuProps {
   onRequestDeleteGroup: (group: RepoGroupRecord) => void
   onReorderCommit: (commit: SidebarReorderCommit) => void
   onStartRenameGroup: (groupId: string) => void
+  onOpenGroupTabs?: (group: RepoGroupRecord) => void
   onPushGroup?: (group: RepoGroupRecord) => void
 }
 
@@ -126,6 +128,7 @@ export function OverviewContextMenu({
   onRequestDeleteGroup,
   onReorderCommit,
   onStartRenameGroup,
+  onOpenGroupTabs,
   onPushGroup,
 }: OverviewContextMenuProps) {
   const { t } = useI18n()
@@ -526,6 +529,7 @@ export function OverviewContextMenu({
     const hasGroupRepos = repos.some(
       (repo) => repo.pinnedAt === null && repo.groupId === target.id,
     )
+    const hasAnyGroupMembers = repos.some((repo) => repo.groupId === target.id)
     const commitMove = (delta: -1 | 1) => {
       const res = stepMoveGroup(groups, target.id, delta)
       if (!res.changed) return
@@ -534,6 +538,21 @@ export function OverviewContextMenu({
 
     return (
       <>
+        {onOpenGroupTabs && (
+          <button
+            type="button"
+            role="menuitem"
+            disabled={!hasAnyGroupMembers}
+            className={ITEM_CLASS}
+            onClick={() => {
+              onClose(false)
+              onOpenGroupTabs(target)
+            }}
+          >
+            <PanelTop aria-hidden="true" className={ICON_CLASS} strokeWidth={1.65} />
+            <span className="truncate">{t('overview.openGroupTabs')}</span>
+          </button>
+        )}
         {onPushGroup && (
           <button
             type="button"

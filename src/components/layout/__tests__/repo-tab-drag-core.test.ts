@@ -172,7 +172,9 @@ describe('resolveCommitOpenIndex', () => {
     const visible = ['a', 'd']
     const dToFront = resolveCommitOpenIndex(visible, open, 1, 0)
     expect(dToFront).toBe(0)
-    expect(moveRepoTab({ openIds: open, activeId: 'd' }, 'd', dToFront!).openIds).toEqual([
+    expect(
+      moveRepoTab({ openIds: open, activeId: 'd', activeGroupId: null }, 'd', dToFront!).openIds,
+    ).toEqual([
       'd',
       'a',
       'b',
@@ -181,7 +183,9 @@ describe('resolveCommitOpenIndex', () => {
 
     const aAfterD = resolveCommitOpenIndex(visible, open, 0, 1)
     expect(aAfterD).toBe(3)
-    expect(moveRepoTab({ openIds: open, activeId: 'd' }, 'a', aAfterD!).openIds).toEqual([
+    expect(
+      moveRepoTab({ openIds: open, activeId: 'd', activeGroupId: null }, 'a', aAfterD!).openIds,
+    ).toEqual([
       'b',
       'c',
       'd',

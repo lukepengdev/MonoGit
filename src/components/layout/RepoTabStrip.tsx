@@ -20,11 +20,14 @@ import {
 } from 'framer-motion'
 import {
   ArrowUp,
+  Check,
   ChevronDown,
   Copy,
   FolderGit2,
+  FolderInput,
   FolderOpen,
   FolderSearch,
+  Layers,
   Plus,
   Settings,
   SlidersHorizontal,
@@ -38,12 +41,18 @@ import { useI18n } from '@/lib/i18n'
 import { motionTransitions } from '@/lib/motion'
 import { PLATFORM_LABEL_KEYS, resolveEffectivePlatform } from '@/lib/repo-platform'
 import { appendShortcutHint, useShortcuts } from '@/lib/shortcuts'
-import { isTauriRuntime, type RepoRecord, type RepoStatusSummary } from '@/lib/tauri'
+import {
+  isTauriRuntime,
+  type RepoGroupRecord,
+  type RepoRecord,
+  type RepoStatusSummary,
+} from '@/lib/tauri'
 import { cn } from '@/lib/utils'
 import {
   getRepoUnavailableLabelKey,
   getRepoUnavailableReason,
 } from '@/modules/overview/overview-helpers'
+import { sortRepoGroups } from './repo-sidebar-core'
 import {
   applyTabDragBounds,
   computeDragAutoScrollVelocity,
@@ -74,9 +83,12 @@ const TAB_MENU_HEIGHT = 236
 
 export interface RepoTabStripProps {
   repos: readonly RepoRecord[]
+  groups?: readonly RepoGroupRecord[]
   openRepoIds: readonly string[]
+  allOpenRepoIds?: readonly string[]
   /** null 表示当前停留在「总览」标签 */
   activeRepoTabId: string | null
+  activeGroupId?: string | null
   summaries: Readonly<Record<string, RepoStatusSummary>>
   settingsOpen: boolean
   showPlatformIcons?: boolean
@@ -87,6 +99,11 @@ export interface RepoTabStripProps {
   onMoveRepo: (id: string, targetIndex: number) => void
   onNewTab: () => void
   onOpenSettings: () => void
+  onSelectGroupScope?: (groupId: string | null) => void
+  onOpenGroupRemaining?: (groupId: string) => void
+  onCloseGroupTabs?: (groupId: string) => void
+  onMoveRepoToGroup?: (repo: RepoRecord, groupId: string | null) => void
+  onCreateGroupAndMoveRepo?: (repo: RepoRecord, groupName: string) => Promise<boolean>
   updateBadge?: {
     version: string
     onClick: () => void
@@ -158,8 +175,11 @@ function sameScrollState(a: TabScrollState, b: TabScrollState): boolean {
  */
 export function RepoTabStrip({
   repos,
+  groups = [],
   openRepoIds,
+  allOpenRepoIds,
   activeRepoTabId,
+  activeGroupId = null,
   summaries,
   settingsOpen,
   showPlatformIcons = true,
@@ -170,6 +190,11 @@ export function RepoTabStrip({
   onMoveRepo,
   onNewTab,
   onOpenSettings,
+  onSelectGroupScope,
+  onOpenGroupRemaining,
+  onCloseGroupTabs,
+  onMoveRepoToGroup,
+  onCreateGroupAndMoveRepo,
   updateBadge = null,
   onConfigurePlatform,
   onOpenRepoGitConfig,
@@ -187,13 +212,28 @@ export function RepoTabStrip({
   const listAreaRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const trackRef = useRef<HTMLDivElement>(null)
+  const groupScopeTriggerRef = useRef<HTMLButtonElement>(null)
+  const groupScopePanelRef = useRef<HTMLDivElement>(null)
   const allTabsTriggerRef = useRef<HTMLButtonElement>(null)
   const allTabsPanelRef = useRef<HTMLDivElement>(null)
   const tabMenuRef = useRef<HTMLDivElement>(null)
+  const newTabGroupInputRef = useRef<HTMLInputElement>(null)
+  const creatingTabGroupPendingRef = useRef(false)
 
   const [scrollState, setScrollState] = useState<TabScrollState>(EMPTY_TAB_SCROLL_STATE)
+  const [groupScopeOpen, setGroupScopeOpen] = useState(false)
   const [allTabsOpen, setAllTabsOpen] = useState(false)
   const [tabMenu, setTabMenu] = useState<TabMenuState | null>(null)
+  const [tabMenuAdjusted, setTabMenuAdjusted] = useState<{
+    menu: TabMenuState
+    left: number
+    top: number
+  } | null>(null)
+  const [tabMenuGroupOpen, setTabMenuGroupOpen] = useState(false)
+  const [creatingTabGroup, setCreatingTabGroup] = useState(false)
+  const creatingTabGroupRef = useRef(creatingTabGroup)
+  creatingTabGroupRef.current = creatingTabGroup
+  const [newTabGroupName, setNewTabGroupName] = useState('')
   const [dragUi, setDragUi] = useState<TabDragUiState | null>(null)
 
   const tabs = useMemo(() => {
@@ -202,6 +242,49 @@ export function RepoTabStrip({
       .map((id) => byId.get(id))
       .filter((repo): repo is RepoRecord => repo !== undefined)
   }, [openRepoIds, repos])
+
+  const sortedGroups = useMemo(() => sortRepoGroups(groups), [groups])
+  const showGroupSwitcher = sortedGroups.length > 0 && Boolean(onSelectGroupScope)
+  const activeGroup = useMemo(
+    () =>
+      activeGroupId ? (sortedGroups.find((group) => group.id === activeGroupId) ?? null) : null,
+    [activeGroupId, sortedGroups],
+  )
+  const groupNameById = useMemo(
+    () => new Map(sortedGroups.map((group) => [group.id, group.name])),
+    [sortedGroups],
+  )
+  const allOpenSet = useMemo(
+    () => new Set(allOpenRepoIds ?? openRepoIds),
+    [allOpenRepoIds, openRepoIds],
+  )
+  const totalOpenCount = allOpenRepoIds?.length ?? openRepoIds.length
+
+  const groupMetrics = useMemo(() => {
+    const map = new Map<
+      string,
+      { memberCount: number; openCount: number; changeCount: number }
+    >()
+    for (const group of sortedGroups) {
+      map.set(group.id, { memberCount: 0, openCount: 0, changeCount: 0 })
+    }
+    for (const repo of repos) {
+      if (!repo.groupId) continue
+      const entry = map.get(repo.groupId)
+      if (!entry) continue
+      entry.memberCount += 1
+      if (allOpenSet.has(repo.id)) entry.openCount += 1
+      entry.changeCount += summaries[repo.path]?.changeCount ?? 0
+    }
+    return map
+  }, [allOpenSet, repos, sortedGroups, summaries])
+
+  const activeGroupStats = activeGroup
+    ? (groupMetrics.get(activeGroup.id) ?? { memberCount: 0, openCount: 0, changeCount: 0 })
+    : null
+  const closedCountInActiveGroup = activeGroupStats
+    ? Math.max(0, activeGroupStats.memberCount - activeGroupStats.openCount)
+    : 0
 
   // ---- 物理拖拽重排（MotionValue 1:1 跟手 + 边缘自动滚屏 + 弹簧让位 + 边界橡胶阻尼 + 速度继承落位） ----
   const tabXMapRef = useRef<Map<string, MotionValue<number>>>(new Map())
@@ -212,6 +295,7 @@ export function RepoTabStrip({
   const suppressClickRef = useRef(false)
   const suppressTimerRef = useRef<number | null>(null)
   const prevRenderedActiveRef = useRef<string | null>(null)
+  const prevGroupIdRef = useRef<string | null>(activeGroupId)
   const hasInitializedActiveScrollRef = useRef(false)
 
   const latestRef = useRef({
@@ -293,28 +377,70 @@ export function RepoTabStrip({
   )
 
   useLayoutEffect(() => {
-    if (tabs.length === 0) return
+    if (tabs.length === 0) {
+      prevGroupIdRef.current = activeGroupId
+      return
+    }
 
     if (!hasInitializedActiveScrollRef.current) {
       hasInitializedActiveScrollRef.current = true
       prevRenderedActiveRef.current = activeRepoTabId
+      prevGroupIdRef.current = activeGroupId
       if (activeRepoTabId && tabs.some((repo) => repo.id === activeRepoTabId)) {
         ensureTabVisible(activeRepoTabId, { instant: true })
       }
       return
     }
 
-    if (activeRepoTabId !== prevRenderedActiveRef.current) {
+    const groupChanged = activeGroupId !== prevGroupIdRef.current
+    const activeChanged = activeRepoTabId !== prevRenderedActiveRef.current
+    if (activeChanged || groupChanged) {
       prevRenderedActiveRef.current = activeRepoTabId
+      prevGroupIdRef.current = activeGroupId
       if (
         activeRepoTabId &&
         dragUi === null &&
         tabs.some((repo) => repo.id === activeRepoTabId)
       ) {
-        ensureTabVisible(activeRepoTabId)
+        ensureTabVisible(activeRepoTabId, { instant: groupChanged })
       }
     }
-  }, [activeRepoTabId, dragUi, ensureTabVisible, tabs])
+  }, [activeGroupId, activeRepoTabId, dragUi, ensureTabVisible, tabs])
+
+  useEffect(() => {
+    if (!showGroupSwitcher && groupScopeOpen) setGroupScopeOpen(false)
+  }, [groupScopeOpen, showGroupSwitcher])
+
+  const closeGroupScope = useCallback((restoreFocus: boolean) => {
+    setGroupScopeOpen(false)
+    if (restoreFocus) groupScopeTriggerRef.current?.focus()
+  }, [])
+
+  const groupScopePosition = useFloatingPopover({
+    open: groupScopeOpen,
+    onClose: closeGroupScope,
+    triggerRef: groupScopeTriggerRef,
+    panelRef: groupScopePanelRef,
+    align: 'start',
+    preferredSide: 'bottom',
+    sideOffset: 6,
+    preferredWidth: 260,
+    estimatedHeight: Math.min(360, (sortedGroups.length + 3) * 34 + 16),
+  })
+
+  useEffect(() => {
+    if (!groupScopeOpen) return
+    const timer = window.setTimeout(() => {
+      const panel = groupScopePanelRef.current
+      if (!panel) return
+      const targetItem =
+        panel.querySelector<HTMLButtonElement>('[role="menuitem"][data-active="true"]') ??
+        panel.querySelector<HTMLButtonElement>('[role="menuitem"]')
+      targetItem?.focus()
+      targetItem?.scrollIntoView({ block: 'nearest' })
+    }, 10)
+    return () => window.clearTimeout(timer)
+  }, [groupScopeOpen])
 
   useEffect(() => {
     if (!scrollState.isOverflowing && allTabsOpen) setAllTabsOpen(false)
@@ -769,6 +895,7 @@ export function RepoTabStrip({
         session.neighborTargets = new Map(visibleIds.map((id) => [id, 0]))
 
         setTabMenu(null)
+        setGroupScopeOpen(false)
         setAllTabsOpen(false)
 
         if (session.captureEl) {
@@ -923,15 +1050,69 @@ export function RepoTabStrip({
         window.innerWidth,
         window.innerHeight,
       )
+      setTabMenuGroupOpen(false)
+      setCreatingTabGroup(false)
+      setNewTabGroupName('')
       setTabMenu({ repo, left: pos.left, top: pos.top, triggerEl })
     },
     [],
   )
 
+  useLayoutEffect(() => {
+    if (!tabMenu) {
+      setTabMenuAdjusted(null)
+      return
+    }
+    const el = tabMenuRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const clamped = clampContextMenuPosition(
+      tabMenu.left,
+      tabMenu.top,
+      el.offsetWidth || rect.width,
+      Math.min(el.offsetHeight || rect.height, window.innerHeight - 16),
+      window.innerWidth,
+      window.innerHeight,
+    )
+    setTabMenuAdjusted((prev) =>
+      prev?.menu === tabMenu && prev.left === clamped.left && prev.top === clamped.top
+        ? prev
+        : { menu: tabMenu, left: clamped.left, top: clamped.top },
+    )
+  }, [tabMenu, tabMenuGroupOpen, creatingTabGroup, sortedGroups.length])
+
+  useEffect(() => {
+    if (!creatingTabGroup) return
+    const timer = window.setTimeout(() => {
+      newTabGroupInputRef.current?.focus()
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [creatingTabGroup])
+
+  const submitCreateGroupAndMove = useCallback(async () => {
+    if (!tabMenu || !onCreateGroupAndMoveRepo || creatingTabGroupPendingRef.current) return
+    const trimmed = newTabGroupName.trim()
+    if (!trimmed) return
+    creatingTabGroupPendingRef.current = true
+    try {
+      const ok = await onCreateGroupAndMoveRepo(tabMenu.repo, trimmed)
+      if (ok) {
+        setTabMenu(null)
+      } else {
+        newTabGroupInputRef.current?.focus()
+      }
+    } finally {
+      creatingTabGroupPendingRef.current = false
+    }
+  }, [newTabGroupName, onCreateGroupAndMoveRepo, tabMenu])
+
   useEffect(() => {
     if (!tabMenu) return
     const close = (restoreFocus: boolean) => {
       setTabMenu(null)
+      setTabMenuGroupOpen(false)
+      setCreatingTabGroup(false)
+      setNewTabGroupName('')
       if (restoreFocus) tabMenu.triggerEl?.focus()
     }
     const focusTimer = window.setTimeout(() => {
@@ -944,9 +1125,15 @@ export function RepoTabStrip({
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
+        if (creatingTabGroupRef.current) {
+          setCreatingTabGroup(false)
+          setNewTabGroupName('')
+          return
+        }
         close(true)
         return
       }
+      if (document.activeElement instanceof HTMLInputElement) return
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
       const items = Array.from(
         tabMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [],
@@ -1063,8 +1250,11 @@ export function RepoTabStrip({
           animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
           exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
           transition={reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy}
-          style={{ top: tabMenu.top, left: tabMenu.left }}
-          className="fixed z-[70] min-w-[208px] rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
+          style={{
+            top: `${tabMenuAdjusted?.menu === tabMenu ? tabMenuAdjusted.top : tabMenu.top}px`,
+            left: `${tabMenuAdjusted?.menu === tabMenu ? tabMenuAdjusted.left : tabMenu.left}px`,
+          }}
+          className="fixed z-[70] max-h-[calc(100vh-16px)] min-w-[216px] max-w-[min(268px,calc(100vw-16px))] overflow-y-auto overscroll-contain rounded-[var(--radius-control)] border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-elevated)] outline-none select-none"
         >
           <button
             type="button"
@@ -1139,6 +1329,126 @@ export function RepoTabStrip({
                     </button>
                   )
                 })()}
+                {onMoveRepoToGroup && (sortedGroups.length > 0 || onCreateGroupAndMoveRepo) && (() => {
+                  const currentGroupName = tabMenu.repo.groupId
+                    ? groupNameById.get(tabMenu.repo.groupId)
+                    : undefined
+                  const groupLabel = currentGroupName ?? t('tabs.groupScopeUngrouped')
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        aria-expanded={tabMenuGroupOpen}
+                        className={`${MENU_ITEM_CLASS} justify-between`}
+                        onClick={() => setTabMenuGroupOpen((prev) => !prev)}
+                      >
+                        <span className="inline-flex min-w-0 items-center gap-2">
+                          <FolderInput
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                            strokeWidth={1.65}
+                          />
+                          <span className="truncate">{t('tabs.moveToGroup')}</span>
+                        </span>
+                        <span className="inline-flex shrink-0 items-center gap-1 pl-2 text-[var(--text-tertiary)]">
+                          <span className="type-meta max-w-[84px] truncate">{groupLabel}</span>
+                          <ChevronDown
+                            aria-hidden="true"
+                            className={cn(
+                              'h-3 w-3 transition-transform duration-150',
+                              tabMenuGroupOpen && 'rotate-180',
+                            )}
+                            strokeWidth={1.75}
+                          />
+                        </span>
+                      </button>
+                      {tabMenuGroupOpen && (
+                        <div className="my-0.5 space-y-0.5 pl-3 pr-0.5">
+                          {sortedGroups.map((grp) => {
+                            const isMember = tabMenu.repo.groupId === grp.id
+                            return (
+                              <button
+                                key={grp.id}
+                                type="button"
+                                role="menuitem"
+                                className="type-meta focus-ring flex h-7 w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-xs)] px-2 text-left text-[var(--text-primary)] transition-[background-color] duration-150 hover:bg-[var(--surface-hover)]"
+                                onClick={() => {
+                                  const target = tabMenu.repo
+                                  setTabMenu(null)
+                                  onMoveRepoToGroup(target, grp.id)
+                                }}
+                              >
+                                <span className="truncate">{grp.name}</span>
+                                {isMember && (
+                                  <Check
+                                    aria-hidden="true"
+                                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]"
+                                    strokeWidth={1.8}
+                                  />
+                                )}
+                              </button>
+                            )
+                          })}
+                          {tabMenu.repo.groupId !== null && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="type-meta focus-ring flex h-7 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-xs)] px-2 text-left text-[var(--text-secondary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                              onClick={() => {
+                                const target = tabMenu.repo
+                                setTabMenu(null)
+                                onMoveRepoToGroup(target, null)
+                              }}
+                            >
+                              <span className="truncate">{t('shell.sidebar.removeFromGroup')}</span>
+                            </button>
+                          )}
+                          {onCreateGroupAndMoveRepo && (
+                            creatingTabGroup ? (
+                              <div className="px-1 py-0.5">
+                                <input
+                                  ref={newTabGroupInputRef}
+                                  type="text"
+                                  value={newTabGroupName}
+                                  onChange={(event) => setNewTabGroupName(event.target.value)}
+                                  placeholder={t('tabs.newGroupPlaceholder')}
+                                  aria-label={t('shell.sidebar.groupNameAria')}
+                                  onKeyDown={(event) => {
+                                    if (event.key === 'Enter') {
+                                      event.preventDefault()
+                                      event.stopPropagation()
+                                      void submitCreateGroupAndMove()
+                                    } else if (event.key === 'Escape') {
+                                      event.preventDefault()
+                                      event.stopPropagation()
+                                      setCreatingTabGroup(false)
+                                      setNewTabGroupName('')
+                                    }
+                                  }}
+                                  className="type-meta focus-ring h-7 w-full rounded-[var(--radius-xs)] border border-[var(--border-hover)] bg-[var(--bg)] px-2 text-[var(--text-primary)] placeholder:text-[var(--text-quaternary)] outline-none"
+                                />
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="type-meta focus-ring flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-[var(--radius-xs)] px-2 text-left text-[var(--text-secondary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                                onClick={() => {
+                                  setNewTabGroupName('')
+                                  setCreatingTabGroup(true)
+                                }}
+                              >
+                                <Plus aria-hidden="true" className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                                <span className="truncate">{t('shell.sidebar.createGroupAndMove')}</span>
+                              </button>
+                            )
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )
+                })()}
                 {onOpenRepoGitConfig && (
                   <button
                     type="button"
@@ -1201,6 +1511,158 @@ export function RepoTabStrip({
               </>
             )
           })()}
+        </motion.div>
+      )}
+    </AnimatePresence>
+  )
+
+  const groupScopeTree = (
+    <AnimatePresence>
+      {groupScopeOpen && showGroupSwitcher && (
+        <motion.div
+          ref={groupScopePanelRef}
+          role="menu"
+          aria-label={t('tabs.groupScopeAria')}
+          initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.98 }}
+          animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }}
+          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.98 }}
+          transition={reducedMotion ? motionTransitions.reduced : motionTransitions.springSnappy}
+          style={{
+            top: groupScopePosition?.top ?? 0,
+            left: groupScopePosition?.left ?? 0,
+            maxHeight: groupScopePosition?.maxHeight,
+            transformOrigin: groupScopePosition?.transformOrigin ?? '0% 0%',
+            visibility: groupScopePosition ? 'visible' : 'hidden',
+          }}
+          onKeyDown={(event) => {
+            handleMenuRovingKeyDown(event, groupScopePanelRef.current)
+          }}
+          className="fixed z-[65] w-[260px] overflow-y-auto overscroll-contain rounded-[var(--radius-subpanel)] border border-[var(--border)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-elevated)]"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            data-active={activeGroup === null ? 'true' : undefined}
+            onClick={() => {
+              setGroupScopeOpen(false)
+              onSelectGroupScope?.(null)
+            }}
+            className={cn(
+              'focus-ring flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[var(--text-primary)] transition-[background-color] duration-150',
+              activeGroup === null
+                ? 'bg-[var(--selected)] type-compact-medium'
+                : 'hover:bg-[var(--surface-hover)] type-compact',
+            )}
+          >
+            <span className="inline-flex w-3.5 shrink-0 items-center justify-center" aria-hidden="true">
+              {activeGroup === null && (
+                <Check className="h-3.5 w-3.5 text-[var(--text-primary)]" strokeWidth={1.8} />
+              )}
+            </span>
+            <span className="min-w-0 flex-1 truncate">{t('tabs.groupScopeAll')}</span>
+            <span className="type-meta-mono shrink-0 text-[var(--text-tertiary)]">
+              {totalOpenCount}
+            </span>
+          </button>
+
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+          {sortedGroups.map((group) => {
+            const isSelected = activeGroup?.id === group.id
+            const stats = groupMetrics.get(group.id) ?? {
+              memberCount: 0,
+              openCount: 0,
+              changeCount: 0,
+            }
+            return (
+              <button
+                key={group.id}
+                type="button"
+                role="menuitem"
+                data-active={isSelected ? 'true' : undefined}
+                onClick={() => {
+                  setGroupScopeOpen(false)
+                  onSelectGroupScope?.(group.id)
+                }}
+                className={cn(
+                  'focus-ring flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[var(--text-primary)] transition-[background-color] duration-150',
+                  isSelected
+                    ? 'bg-[var(--selected)] type-compact-medium'
+                    : 'hover:bg-[var(--surface-hover)] type-compact',
+                )}
+              >
+                <span className="inline-flex w-3.5 shrink-0 items-center justify-center" aria-hidden="true">
+                  {isSelected && (
+                    <Check className="h-3.5 w-3.5 text-[var(--text-primary)]" strokeWidth={1.8} />
+                  )}
+                </span>
+                <span className="min-w-0 flex-1 truncate">{group.name}</span>
+                <span className="ml-auto flex shrink-0 items-center gap-2 pl-2">
+                  {stats.changeCount > 0 && (
+                    <span className="type-meta-mono inline-flex items-center gap-1 text-[var(--text-secondary)]">
+                      <span
+                        aria-hidden="true"
+                        className="h-[5px] w-[5px] rounded-[var(--radius-pill)] bg-[var(--warning)]"
+                      />
+                      {stats.changeCount}
+                    </span>
+                  )}
+                  <span className="type-meta-mono text-[var(--text-tertiary)]">
+                    {stats.memberCount}
+                  </span>
+                </span>
+              </button>
+            )
+          })}
+
+          {activeGroup &&
+            activeGroupStats &&
+            ((closedCountInActiveGroup > 0 && onOpenGroupRemaining) ||
+              (activeGroupStats.openCount > 0 && onCloseGroupTabs)) && (
+              <>
+                <div className="my-1 border-t border-[var(--border-subtle)]" />
+                {closedCountInActiveGroup > 0 && onOpenGroupRemaining && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setGroupScopeOpen(false)
+                      onOpenGroupRemaining(activeGroup.id)
+                    }}
+                    className={MENU_ITEM_CLASS}
+                  >
+                    <Plus
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.75}
+                    />
+                    <span className="truncate">
+                      {activeGroupStats.openCount === 0
+                        ? t('tabs.groupScopeOpenAll', { count: activeGroupStats.memberCount })
+                        : t('tabs.groupScopeOpenRemaining', { count: closedCountInActiveGroup })}
+                    </span>
+                  </button>
+                )}
+                {activeGroupStats.openCount > 0 && onCloseGroupTabs && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setGroupScopeOpen(false)
+                      onCloseGroupTabs(activeGroup.id)
+                    }}
+                    className={MENU_ITEM_CLASS}
+                  >
+                    <X
+                      aria-hidden="true"
+                      className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]"
+                      strokeWidth={1.75}
+                    />
+                    <span className="truncate">{t('tabs.groupScopeCloseGroup')}</span>
+                  </button>
+                )}
+              </>
+            )}
         </motion.div>
       )}
     </AnimatePresence>
@@ -1362,6 +1824,58 @@ export function RepoTabStrip({
       </Tooltip>
 
       <span aria-hidden="true" className="mx-1.5 h-4 w-px shrink-0 bg-[var(--border)]" />
+
+      {showGroupSwitcher && (
+        <Tooltip
+          content={
+            activeGroup
+              ? t('tabs.groupScopeActiveTooltip', { name: activeGroup.name })
+              : t('tabs.groupScopeTooltip')
+          }
+          side="bottom"
+          disabled={isDraggingAny || groupScopeOpen}
+          className={cn('no-drag mr-1 shrink-0', isDraggingAny && 'pointer-events-none')}
+        >
+          <button
+            ref={groupScopeTriggerRef}
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={groupScopeOpen}
+            aria-label={t('tabs.groupScopeAria')}
+            onClick={() => setGroupScopeOpen((prev) => !prev)}
+            className={cn(
+              'no-drag focus-ring inline-flex h-[30px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] px-2 transition-[color,background-color] duration-150',
+              groupScopeOpen
+                ? 'bg-[var(--surface)] text-[var(--text-primary)]'
+                : activeGroup
+                  ? 'type-compact-medium bg-[var(--selected)] text-[var(--text-primary)] hover:bg-[var(--selected-strong)]'
+                  : 'type-compact bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]',
+            )}
+          >
+            <Layers
+              aria-hidden="true"
+              className={cn(
+                'h-[13px] w-[13px] shrink-0',
+                activeGroup || groupScopeOpen
+                  ? 'text-[var(--text-primary)]'
+                  : 'text-[var(--text-tertiary)]',
+              )}
+              strokeWidth={1.7}
+            />
+            <span className="max-w-[132px] truncate whitespace-nowrap">
+              {activeGroup ? activeGroup.name : t('tabs.groupScopeAll')}
+            </span>
+            <ChevronDown
+              aria-hidden="true"
+              className={cn(
+                'h-3 w-3 shrink-0 text-[var(--text-tertiary)] transition-transform duration-150',
+                groupScopeOpen && 'rotate-180',
+              )}
+              strokeWidth={1.75}
+            />
+          </button>
+        </Tooltip>
+      )}
 
       <div
         ref={listAreaRef}
@@ -1617,6 +2131,7 @@ export function RepoTabStrip({
       </Tooltip>
 
       {typeof document !== 'undefined' && createPortal(tabMenuTree, document.body)}
+      {typeof document !== 'undefined' && createPortal(groupScopeTree, document.body)}
       {typeof document !== 'undefined' && createPortal(allTabsTree, document.body)}
     </div>
   )

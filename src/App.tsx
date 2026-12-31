@@ -24,21 +24,29 @@ import {
   writeLocalSidebarCollapsed,
 } from '@/components/layout/sidebar-prefs'
 import type { WorkspaceViewId } from '@/components/layout/Sidebar'
-import type { SidebarReorderCommit } from '@/components/layout/repo-sidebar-core'
+import {
+  moveRepoToGroup,
+  sortRepoGroups,
+  type SidebarReorderCommit,
+} from '@/components/layout/repo-sidebar-core'
 import { recordRecentRepo } from '@/components/layout/repo-switcher-core'
 import {
   EMPTY_REPO_TABS,
   REPO_TABS_KV_KEY,
   activateOverviewTab,
   closeOtherRepoTabs,
+  closeRepoGroupTabs,
   closeRepoTab,
   cycleRepoTab,
-  moveRepoTab,
+  getGroupMemberRepoIds,
+  moveRepoTabWithinScope,
   openRepoTab,
   parseRepoTabsState,
   readInitialRepoTabs,
   reconcileRepoTabs,
+  resolveScopedOpenIds,
   serializeRepoTabsState,
+  switchRepoTabGroupScope,
   writeLocalRepoTabs,
   type RepoTabsState,
 } from '@/components/layout/repo-tabs-core'
@@ -657,6 +665,8 @@ function MonoGitWorkspace() {
   }>({ open: false, mode: 'all' })
   const paletteOpen = paletteState.open
   const [recentRepoIds, setRecentRepoIds] = useState<string[]>([])
+  const recentRepoIdsRef = useRef(recentRepoIds)
+  recentRepoIdsRef.current = recentRepoIds
   const [reflogOpen, setReflogOpen] = useState(false)
   const [reflogRefreshToken, setReflogRefreshToken] = useState(0)
   const [compareRefreshToken, setCompareRefreshToken] = useState(0)
@@ -1008,6 +1018,21 @@ function MonoGitWorkspace() {
   const pushRemotesByRepoRef = useRef(pushRemotesByRepo)
   pushRemotesByRepoRef.current = pushRemotesByRepo
 
+  const visibleOpenIds = useMemo(
+    () => resolveScopedOpenIds(tabs.openIds, repos, tabs.activeGroupId),
+    [repos, tabs.activeGroupId, tabs.openIds],
+  )
+  const visibleOpenIdsRef = useRef(visibleOpenIds)
+  visibleOpenIdsRef.current = visibleOpenIds
+
+  const openTabForRepo = useCallback((id: string, groupIdOverride?: string | null) => {
+    const resolvedGroupId =
+      groupIdOverride !== undefined
+        ? groupIdOverride
+        : (reposRef.current.find((item) => item.id === id)?.groupId ?? null)
+    setTabs((prev) => openRepoTab(prev, id, resolvedGroupId))
+  }, [])
+
   const showOverview = tabs.activeId === null
   const showOverviewRef = useRef(showOverview)
   showOverviewRef.current = showOverview
@@ -1247,6 +1272,10 @@ function MonoGitWorkspace() {
         parseRepoTabsState(storedTabs?.value) ?? readInitialRepoTabs(),
         list.map((item) => item.id),
         list[0]?.id ?? null,
+        {
+          validGroupIds: groupItems.map((item) => item.id),
+          repoGroupById: new Map(list.map((item) => [item.id, item.groupId])),
+        },
       )
       setTabs(nextTabs)
       writeLocalRepoTabs(nextTabs)
@@ -1504,10 +1533,10 @@ function MonoGitWorkspace() {
       clearAllDedicatedOverlays()
       setActiveView(view)
       if (showOverview && activeRepoId) {
-        setTabs((prev) => openRepoTab(prev, activeRepoId))
+        openTabForRepo(activeRepoId)
       }
     },
-    [activeRepoId, clearAllDedicatedOverlays, showOverview],
+    [activeRepoId, clearAllDedicatedOverlays, openTabForRepo, showOverview],
   )
 
   const refreshDetachedReviewStatus = useCallback(
@@ -2307,16 +2336,26 @@ function MonoGitWorkspace() {
     toast,
   ])
 
-  // 仓库被移除（含删除分组后重载）时同步剔除失效标签与最近记录
+  // 仓库或分组被移除/变动时同步剔除失效标签、校正分组作用域与最近记录
   useEffect(() => {
     if (!tabsHydrated) return
-    setTabs((prev) => reconcileRepoTabs(prev, repos.map((item) => item.id), null))
+    setTabs((prev) =>
+      reconcileRepoTabs(
+        prev,
+        repos.map((item) => item.id),
+        null,
+        {
+          validGroupIds: groups.map((item) => item.id),
+          repoGroupById: new Map(repos.map((item) => [item.id, item.groupId])),
+        },
+      ),
+    )
     setRecentRepoIds((prev) => {
       const known = new Set(repos.map((item) => item.id))
       const next = prev.filter((id) => known.has(id))
       return next.length === prev.length ? prev : next
     })
-  }, [repos, tabsHydrated])
+  }, [groups, repos, tabsHydrated])
 
   useEffect(() => {
     if (!tabs.activeId) return
@@ -5627,12 +5666,12 @@ function MonoGitWorkspace() {
   const registerRepo = useCallback(
     (repo: RepoRecord, openTab: boolean, groupId?: string | null) => {
       setRepos((prev) => [repo, ...prev.filter((item) => item.id !== repo.id)])
-      if (openTab) setTabs((prev) => openRepoTab(prev, repo.id))
+      if (openTab) openTabForRepo(repo.id, repo.groupId)
       if (groupId && groups.find((group) => group.id === groupId)?.collapsed) {
         void handleToggleGroupCollapse(groupId, false)
       }
     },
-    [groups, handleToggleGroupCollapse],
+    [groups, handleToggleGroupCollapse, openTabForRepo],
   )
 
   const handleOpenRepo = useCallback(
@@ -5947,7 +5986,7 @@ function MonoGitWorkspace() {
         clearCommitDraftFor(target.path)
         runManager.removeRepoConfig(target.path)
         invalidateRepoSnapshot(target.path)
-        setTabs((prev) => closeRepoTab(prev, target.id))
+        setTabs((prev) => closeRepoTab(prev, target.id, visibleOpenIdsRef.current))
         toast({
           title: t('workspace.toast.repoRemoved', { name: target.name }),
           variant: 'neutral',
@@ -6038,7 +6077,7 @@ function MonoGitWorkspace() {
         }
         void refreshSummaries([newPath])
         if (options?.openAfterResolve) {
-          setTabs((prev) => openRepoTab(prev, updated.id))
+          openTabForRepo(updated.id, updated.groupId)
         }
         toast({
           title: t('repoMissing.relocatedToast', { name: updated.name }),
@@ -6066,7 +6105,16 @@ function MonoGitWorkspace() {
         setRelocatingRepo(false)
       }
     },
-    [invalidateRepoSnapshot, refreshSummaries, relocatingRepo, runManager, saveDraftsToKv, t, toast],
+    [
+      invalidateRepoSnapshot,
+      openTabForRepo,
+      refreshSummaries,
+      relocatingRepo,
+      runManager,
+      saveDraftsToKv,
+      t,
+      toast,
+    ],
   )
 
   const handleRetryMissingRepo = useCallback(
@@ -6087,7 +6135,7 @@ function MonoGitWorkspace() {
             setRepoReloadSeq((seq) => seq + 1)
           }
           if (options?.openAfterResolve) {
-            setTabs((prev) => openRepoTab(prev, target.id))
+            openTabForRepo(target.id, target.groupId)
           }
           toast({
             title: t('repoMissing.reconnectedToast', { name: target.name }),
@@ -6125,7 +6173,7 @@ function MonoGitWorkspace() {
         setRetryingRepo(false)
       }
     },
-    [refreshSummaries, retryingRepo, t, toast],
+    [openTabForRepo, refreshSummaries, retryingRepo, t, toast],
   )
 
   const copyWithFeedback = async (text: string, key: MessageKey, params?: TranslationParams) => {
@@ -6431,9 +6479,85 @@ function MonoGitWorkspace() {
     [t, toast],
   )
 
-  const handleOpenRepoTab = useCallback((id: string) => {
-    setTabs((prev) => openRepoTab(prev, id))
+  const handleOpenRepoTab = useCallback(
+    (id: string) => {
+      openTabForRepo(id)
+    },
+    [openTabForRepo],
+  )
+
+  const handleSelectGroupScope = useCallback((groupId: string | null) => {
+    const memberIds =
+      groupId === null ? [] : getGroupMemberRepoIds(reposRef.current, groupId)
+    setTabs((prev) =>
+      switchRepoTabGroupScope(prev, groupId, memberIds, {
+        recentRepoIds: recentRepoIdsRef.current,
+        openAll: false,
+      }),
+    )
   }, [])
+
+  const handleOpenGroupTabsById = useCallback((groupId: string) => {
+    const memberIds = getGroupMemberRepoIds(reposRef.current, groupId)
+    setTabs((prev) =>
+      switchRepoTabGroupScope(prev, groupId, memberIds, {
+        recentRepoIds: recentRepoIdsRef.current,
+        openAll: true,
+      }),
+    )
+  }, [])
+
+  const handleCloseGroupTabs = useCallback((groupId: string) => {
+    const memberIds = getGroupMemberRepoIds(reposRef.current, groupId)
+    setTabs((prev) => closeRepoGroupTabs(prev, memberIds))
+  }, [])
+
+  const handleMoveRepoToGroupFromTab = useCallback(
+    (target: RepoRecord, targetGroupId: string | null) => {
+      const grp = targetGroupId ? groups.find((item) => item.id === targetGroupId) : null
+      if (targetGroupId && grp?.collapsed) {
+        void handleToggleGroupCollapse(targetGroupId, false)
+      }
+      const res = moveRepoToGroup(groups, repos, target.id, targetGroupId)
+      if (!res.changed) return
+      const toastMessage = targetGroupId
+        ? grp
+          ? t('shell.sidebar.repoMovedToGroupToast', {
+              name: target.name,
+              group: grp.name,
+            })
+          : undefined
+        : t('shell.sidebar.repoMovedToUngroupedToast', {
+            name: target.name,
+          })
+      void handleReorderCommit({
+        repoOrders: res.orderItems,
+        nextRepos: res.repos,
+        toastMessage,
+      })
+    },
+    [groups, handleReorderCommit, handleToggleGroupCollapse, repos, t],
+  )
+
+  const handleCreateGroupAndMoveRepoFromTab = useCallback(
+    async (target: RepoRecord, groupName: string): Promise<boolean> => {
+      const created = await handleCreateGroup(groupName)
+      if (!created) return false
+      const res = moveRepoToGroup([...groups, created], repos, target.id, created.id)
+      if (res.changed) {
+        await handleReorderCommit({
+          repoOrders: res.orderItems,
+          nextRepos: res.repos,
+          toastMessage: t('shell.sidebar.repoMovedToGroupToast', {
+            name: target.name,
+            group: created.name,
+          }),
+        })
+      }
+      return true
+    },
+    [groups, handleCreateGroup, handleReorderCommit, repos, t],
+  )
 
   const handleShowOverview = useCallback(() => {
     setTabs((prev) => activateOverviewTab(prev))
@@ -6474,9 +6598,9 @@ function MonoGitWorkspace() {
         })
         return
       }
-      setTabs((prev) => openRepoTab(prev, id))
+      openTabForRepo(id, target?.groupId)
     },
-    [liveSummaries, repos],
+    [liveSummaries, openTabForRepo, repos],
   )
 
   const handleOpenRepoInsights = useCallback(
@@ -6493,9 +6617,9 @@ function MonoGitWorkspace() {
         })
         return
       }
-      setTabs((prev) => openRepoTab(prev, repoId))
+      openTabForRepo(repoId, target?.groupId)
     },
-    [liveSummaries, repos],
+    [liveSummaries, openTabForRepo, repos],
   )
 
   const activeRepoChangeCount = useMemo(() => {
@@ -6887,7 +7011,7 @@ function MonoGitWorkspace() {
         if (res.importedRepos.length > 0) {
           void refreshSummaries(res.importedRepos.map((r) => r.path))
           if (openFirst) {
-            setTabs((prev) => openRepoTab(prev, res.importedRepos[0].id))
+            openTabForRepo(res.importedRepos[0].id, res.importedRepos[0].groupId)
           }
           if (groupId && nextGroups.find((g) => g.id === groupId)?.collapsed) {
             void handleToggleGroupCollapse(groupId, false)
@@ -6915,7 +7039,7 @@ function MonoGitWorkspace() {
         setImportingDropped(false)
       }
     },
-    [handleToggleGroupCollapse, refreshSummaries, t, toast],
+    [handleToggleGroupCollapse, openTabForRepo, refreshSummaries, t, toast],
   )
 
   const handleUndoGitignore = useCallback(
@@ -7745,7 +7869,7 @@ function MonoGitWorkspace() {
       if (cycleDelta !== 0) {
         if (hasOpenDialog()) return
         event.preventDefault()
-        setTabs((prev) => cycleRepoTab(prev, cycleDelta))
+        setTabs((prev) => cycleRepoTab(prev, cycleDelta, visibleOpenIdsRef.current))
         return
       }
 
@@ -8499,7 +8623,7 @@ function MonoGitWorkspace() {
     (branch: BranchInfo) => {
       if (!effectiveRepoPath) return
       if (showOverview && activeRepoId) {
-        setTabs((prev) => openRepoTab(prev, activeRepoId))
+        openTabForRepo(activeRepoId)
       }
       if (branch.isRemote) {
         setCreateBranchRequest({ trackingRemoteBranch: branch.name })
@@ -8507,7 +8631,7 @@ function MonoGitWorkspace() {
         void handleRequestSwitchBranch(branch)
       }
     },
-    [activeRepoId, effectiveRepoPath, handleRequestSwitchBranch, showOverview],
+    [activeRepoId, effectiveRepoPath, handleRequestSwitchBranch, openTabForRepo, showOverview],
   )
 
   const commandPaletteRebaseCandidate = useMemo(() => {
@@ -8833,6 +8957,26 @@ function MonoGitWorkspace() {
         shortcut: shortcuts.format('openSettings') ?? undefined,
         onExecute: () => setSettingsOpen(true),
       },
+      ...(groups.length > 0
+        ? [
+            ...(tabs.activeGroupId !== null
+              ? [
+                  {
+                    id: 'tab-group-all',
+                    title: t('commandPalette.action.showAllTabGroups'),
+                    keywords: ['group', 'tab', 'all', '分组', '全部', '标签'],
+                    onExecute: () => handleSelectGroupScope(null),
+                  },
+                ]
+              : []),
+            ...sortRepoGroups(groups).map((group) => ({
+              id: `tab-group:${group.id}`,
+              title: t('commandPalette.action.switchTabGroup', { name: group.name }),
+              keywords: ['group', 'tab', '分组', '标签', group.name],
+              onExecute: () => handleSelectGroupScope(group.id),
+            })),
+          ]
+        : []),
     ]
   }, [
     activeRepo,
@@ -8843,6 +8987,7 @@ function MonoGitWorkspace() {
     branches,
     commandPaletteRebaseCandidate,
     effectiveRepoPath,
+    groups,
     handleCopyAllDiff,
     handleExportWorkspacePatch,
     handleOpenCloneDialog,
@@ -8856,6 +9001,7 @@ function MonoGitWorkspace() {
     handleOpenRepoGitConfigFor,
     handleRevealPath,
     handleRetryMissingRepo,
+    handleSelectGroupScope,
     handleShowOverview,
     handleToggleSidebarCollapsed,
     handleTopBarPrimaryRun,
@@ -8871,6 +9017,7 @@ function MonoGitWorkspace() {
     status?.headCommit,
     status?.isDetached,
     syncingAction,
+    tabs.activeGroupId,
     triggerManualRefresh,
     t,
   ])
@@ -8880,18 +9027,29 @@ function MonoGitWorkspace() {
       <AppShell
         tabStrip={{
           repos,
-          openRepoIds: tabs.openIds,
+          groups,
+          openRepoIds: visibleOpenIds,
+          allOpenRepoIds: tabs.openIds,
           activeRepoTabId: tabs.activeId,
+          activeGroupId: tabs.activeGroupId,
           summaries: liveSummaries,
           settingsOpen,
           showPlatformIcons,
           onSelectOverview: handleShowOverview,
           onSelectRepo: handleOpenRepoTab,
-          onCloseRepo: (id) => setTabs((prev) => closeRepoTab(prev, id)),
-          onCloseOtherRepos: (id) => setTabs((prev) => closeOtherRepoTabs(prev, id)),
-          onMoveRepo: (id, index) => setTabs((prev) => moveRepoTab(prev, id, index)),
+          onCloseRepo: (id) =>
+            setTabs((prev) => closeRepoTab(prev, id, visibleOpenIdsRef.current)),
+          onCloseOtherRepos: (id) =>
+            setTabs((prev) => closeOtherRepoTabs(prev, id, visibleOpenIdsRef.current)),
+          onMoveRepo: (id, index) =>
+            setTabs((prev) => moveRepoTabWithinScope(prev, id, index, visibleOpenIdsRef.current)),
           onNewTab: handleNewTab,
           onOpenSettings: () => setSettingsOpen(true),
+          onSelectGroupScope: handleSelectGroupScope,
+          onOpenGroupRemaining: handleOpenGroupTabsById,
+          onCloseGroupTabs: handleCloseGroupTabs,
+          onMoveRepoToGroup: handleMoveRepoToGroupFromTab,
+          onCreateGroupAndMoveRepo: handleCreateGroupAndMoveRepoFromTab,
           updateBadge:
             appUpdater.showPill && appUpdater.checkResult
               ? {
@@ -8955,6 +9113,7 @@ function MonoGitWorkspace() {
             onRequestDeleteGroup={(group) => void handleRequestDeleteGroup(group)}
             onReorderCommit={(commit) => void handleReorderCommit(commit)}
             onFetchAll={() => void handleFetchAll()}
+            onOpenGroupTabs={(group) => handleOpenGroupTabsById(group.id)}
             onOpenBatchPush={setBatchPushScope}
           />
         }

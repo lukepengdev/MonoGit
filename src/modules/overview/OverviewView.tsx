@@ -30,6 +30,7 @@ import {
   List,
   ListPlus,
   MoreHorizontal,
+  PanelTop,
   Pin,
   Plus,
   Search,
@@ -142,6 +143,7 @@ export interface OverviewViewProps {
   onRequestDeleteGroup: (group: RepoGroupRecord) => void
   onReorderCommit: (commit: SidebarReorderCommit) => void
   onFetchAll: () => void
+  onOpenGroupTabs?: (group: RepoGroupRecord) => void
   onOpenBatchPush?: (scope: BatchPushScope) => void
 }
 
@@ -239,6 +241,7 @@ export function OverviewView({
   onRequestDeleteGroup,
   onReorderCommit,
   onFetchAll,
+  onOpenGroupTabs,
   onOpenBatchPush,
 }: OverviewViewProps) {
   const { t, locale } = useI18n()
@@ -1548,6 +1551,28 @@ export function OverviewView({
                               {group.collapsed ? t('shell.sidebar.autoExpandHint') : t('shell.sidebar.dropIntoGroup')}
                             </span>
                           )}
+                          {onOpenGroupTabs && repos.some((r) => r.groupId === group.id) && (
+                            <Tooltip
+                              content={t('overview.openGroupTabsTooltip', { name: group.name })}
+                              side="bottom"
+                            >
+                              <button
+                                type="button"
+                                data-no-drag-item="true"
+                                aria-label={t('overview.openGroupTabsTooltip', { name: group.name })}
+                                onClick={(event) => {
+                                  event.stopPropagation()
+                                  onOpenGroupTabs(group)
+                                }}
+                                className={cn(
+                                  toolbarIconButton,
+                                  'opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
+                                )}
+                              >
+                                <PanelTop className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              </button>
+                            </Tooltip>
+                          )}
                           {groupPushCounts.ready > 0 && onOpenBatchPush && (
                             <Tooltip
                               content={t('overview.pushGroupTooltip', {
@@ -1707,6 +1732,7 @@ export function OverviewView({
         onRequestDeleteGroup={onRequestDeleteGroup}
         onReorderCommit={onReorderCommit}
         onStartRenameGroup={setEditingGroupId}
+        onOpenGroupTabs={onOpenGroupTabs}
         onPushGroup={
           onOpenBatchPush
             ? (group) =>
