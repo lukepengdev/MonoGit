@@ -4,8 +4,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n'
 import type { BranchInfo, RemoteInfo, RepoGitConfig, StashEntry, TagInfo } from '@/lib/tauri'
 import {
+  SIDEBAR_DEFAULT_VISIBLE_TAGS,
+  SIDEBAR_TAG_FILTER_THRESHOLD,
   parseSidebarCollapsed,
   resolveBranchSectionState,
+  resolveTagSectionState,
   splitRemoteBranchDisplay,
 } from '../sidebar-prefs'
 import { Sidebar, type SidebarProps } from '../Sidebar'
@@ -149,6 +152,89 @@ describe('sidebar-prefs helpers', () => {
     expect(splitRemoteBranchDisplay('main', null)).toEqual({
       prefix: null,
       shortName: 'main',
+    })
+  })
+
+  it('resolves sidebar tag folding and filter visibility across count thresholds', () => {
+    const makeTags = (count: number) =>
+      Array.from({ length: count }, (_, idx) =>
+        makeTag({
+          name: `v1.0.${count - idx}`,
+          shortHash: `abc10${idx.toString().padStart(2, '0')}`,
+          message: idx === 0 ? 'Latest release' : `Release ${count - idx}`,
+        }),
+      )
+
+    expect(SIDEBAR_DEFAULT_VISIBLE_TAGS).toBe(5)
+    expect(SIDEBAR_TAG_FILTER_THRESHOLD).toBe(10)
+
+    // <= 5 个标签：全量展示且不显示展开/收起按钮与筛选框
+    const fiveTags = makeTags(5)
+    expect(resolveTagSectionState([], false, 'v1')).toEqual({
+      visibleTags: [],
+      canToggleExpand: false,
+      isExpanded: false,
+      showFilter: false,
+    })
+    const fiveCollapsed = resolveTagSectionState(fiveTags, false, '')
+    expect(fiveCollapsed.visibleTags.map((t) => t.name)).toEqual(fiveTags.map((t) => t.name))
+    expect(fiveCollapsed).toMatchObject({
+      canToggleExpand: false,
+      isExpanded: false,
+      showFilter: false,
+    })
+    // 标签删减至 <= 5 时，即使曾处于展开/筛选态也安全回落
+    const fiveFallback = resolveTagSectionState(fiveTags, true, 'Latest')
+    expect(fiveFallback.visibleTags.map((t) => t.name)).toEqual(fiveTags.map((t) => t.name))
+    expect(fiveFallback).toMatchObject({
+      canToggleExpand: false,
+      isExpanded: false,
+      showFilter: false,
+    })
+
+    // 6–10 个标签：默认折叠只展示前 5 个且忽略残留筛选词；展开后全量展示但不显示筛选框
+    const eightTags = makeTags(8)
+    const eightCollapsed = resolveTagSectionState(eightTags, false, 'v1.0.1')
+    expect(eightCollapsed.visibleTags.map((t) => t.name)).toEqual(
+      eightTags.slice(0, 5).map((t) => t.name),
+    )
+    expect(eightCollapsed).toMatchObject({
+      canToggleExpand: true,
+      isExpanded: false,
+      showFilter: false,
+    })
+    const eightExpanded = resolveTagSectionState(eightTags, true, 'v1.0.1')
+    expect(eightExpanded.visibleTags.map((t) => t.name)).toEqual(eightTags.map((t) => t.name))
+    expect(eightExpanded).toMatchObject({
+      canToggleExpand: true,
+      isExpanded: true,
+      showFilter: false,
+    })
+
+    // > 10 个标签：默认折叠只展示前 5 个且隐藏筛选框；展开后显示筛选框并支持过滤（含部分与零命中）
+    const twelveTags = makeTags(12)
+    const twelveCollapsed = resolveTagSectionState(twelveTags, false, 'Latest')
+    expect(twelveCollapsed.visibleTags.map((t) => t.name)).toEqual(
+      twelveTags.slice(0, 5).map((t) => t.name),
+    )
+    expect(twelveCollapsed).toMatchObject({
+      canToggleExpand: true,
+      isExpanded: false,
+      showFilter: false,
+    })
+    const twelveExpandedFiltered = resolveTagSectionState(twelveTags, true, 'Latest')
+    expect(twelveExpandedFiltered.visibleTags.map((t) => t.name)).toEqual(['v1.0.12'])
+    expect(twelveExpandedFiltered).toMatchObject({
+      canToggleExpand: true,
+      isExpanded: true,
+      showFilter: true,
+    })
+    const twelveExpandedEmpty = resolveTagSectionState(twelveTags, true, 'no-such-tag')
+    expect(twelveExpandedEmpty.visibleTags).toEqual([])
+    expect(twelveExpandedEmpty).toMatchObject({
+      canToggleExpand: true,
+      isExpanded: true,
+      showFilter: true,
     })
   })
 })

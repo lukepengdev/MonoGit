@@ -1,11 +1,23 @@
+import type { TagInfo } from '@/lib/tauri'
+import { filterTags } from '@/modules/workspace/tag-helpers'
+
 const SIDEBAR_COLLAPSED_STORAGE_KEY = 'monogit.sidebarCollapsed'
 export const SIDEBAR_COLLAPSED_KV_KEY = 'workspace.sidebarCollapsed'
+export const SIDEBAR_DEFAULT_VISIBLE_TAGS = 5
+export const SIDEBAR_TAG_FILTER_THRESHOLD = 10
 
 export type BranchListTab = 'local' | 'remote'
 
 export interface BranchSectionState {
   mode: 'empty' | BranchListTab
   showSwitcher: boolean
+}
+
+export interface TagSectionState {
+  visibleTags: TagInfo[]
+  canToggleExpand: boolean
+  isExpanded: boolean
+  showFilter: boolean
 }
 
 export function parseSidebarCollapsed(raw: string | null | undefined): boolean {
@@ -74,4 +86,32 @@ export function splitRemoteBranchDisplay(
     }
   }
   return { prefix: null, shortName: name }
+}
+
+/**
+ * 解析侧栏标签分组展示状态：
+ * - 默认仅展示前 5 个标签，超出 5 个时显示展开/收起切换按钮；
+ * - 仅在已展开全部标签且总数超过 10 个时显示筛选框并应用过滤；
+ * - 折叠态下即使残留筛选词也不参与过滤，保证默认只展示前 5 个。
+ */
+export function resolveTagSectionState(
+  tags: readonly TagInfo[],
+  showAllTags: boolean,
+  tagQuery: string,
+): TagSectionState {
+  const canToggleExpand = tags.length > SIDEBAR_DEFAULT_VISIBLE_TAGS
+  const isExpanded = canToggleExpand && showAllTags
+  const showFilter = isExpanded && tags.length > SIDEBAR_TAG_FILTER_THRESHOLD
+  const visibleTags = isExpanded
+    ? showFilter
+      ? filterTags(tags, tagQuery)
+      : [...tags]
+    : tags.slice(0, SIDEBAR_DEFAULT_VISIBLE_TAGS)
+
+  return {
+    visibleTags,
+    canToggleExpand,
+    isExpanded,
+    showFilter,
+  }
 }

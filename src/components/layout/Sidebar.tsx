@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
@@ -47,9 +47,10 @@ import {
   isIdentityMissing,
   isSigningKeyMissingWarning,
 } from '@/modules/workspace/repo-config-helpers'
-import { filterTags, formatTagTooltip } from '@/modules/workspace/tag-helpers'
+import { formatTagTooltip } from '@/modules/workspace/tag-helpers'
 import {
   resolveBranchSectionState,
+  resolveTagSectionState,
   splitRemoteBranchDisplay,
   type BranchListTab,
 } from './sidebar-prefs'
@@ -578,6 +579,11 @@ function SidebarContent({
   const [tagQuery, setTagQuery] = useState('')
   const [showAllTags, setShowAllTags] = useState(false)
 
+  useEffect(() => {
+    setShowAllTags(false)
+    setTagQuery('')
+  }, [activeWorktreePath])
+
   const visibleStashes = useMemo(
     () => (showAllStashes ? stashes : stashes.slice(0, 15)),
     [showAllStashes, stashes],
@@ -597,17 +603,10 @@ function SidebarContent({
     branchSectionState.mode === 'remote' ? remoteBranches : localBranches
   const isRemoteBranchTab = branchSectionState.mode === 'remote'
 
-  const effectiveTagQuery = tags.length > 10 ? tagQuery : ''
-  const filteredTags = useMemo(
-    () => filterTags(tags, effectiveTagQuery),
-    [tags, effectiveTagQuery],
+  const tagSectionState = useMemo(
+    () => resolveTagSectionState(tags, showAllTags, tagQuery),
+    [tags, showAllTags, tagQuery],
   )
-  const isTagFiltered = effectiveTagQuery.trim().length > 0
-  const visibleTags = useMemo(
-    () => (showAllTags || isTagFiltered ? filteredTags : filteredTags.slice(0, 20)),
-    [filteredTags, isTagFiltered, showAllTags],
-  )
-  const hasMoreTags = !isTagFiltered && filteredTags.length > 20
 
   const viewItems: readonly {
     id: WorkspaceViewId
@@ -1548,7 +1547,13 @@ function SidebarContent({
                 title={t('shell.sidebar.tagsTitle')}
                 count={tags.length}
                 collapsed={tagsCollapsed}
-                onToggle={() => setTagsCollapsed((prev) => !prev)}
+                onToggle={() => {
+                  if (!tagsCollapsed) {
+                    setShowAllTags(false)
+                    setTagQuery('')
+                  }
+                  setTagsCollapsed((prev) => !prev)
+                }}
                 addTooltip={onRequestCreateTag ? t('shell.sidebar.newTagTooltip') : undefined}
                 onAdd={
                   onRequestCreateTag
@@ -1562,7 +1567,7 @@ function SidebarContent({
 
               {!tagsCollapsed && (
                 <div className="space-y-1.5">
-                  {tags.length > 10 && (
+                  {tagSectionState.showFilter && (
                     <div className="px-1">
                       <div className="flex h-7 items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--surface)] px-2 focus-within:border-[var(--border-hover)]">
                         <Search
@@ -1592,7 +1597,7 @@ function SidebarContent({
                     </div>
                   )}
 
-                  {visibleTags.length === 0 ? (
+                  {tagSectionState.visibleTags.length === 0 ? (
                     <div className="px-2.5 py-1.5">
                       <span className="type-meta text-[var(--text-quaternary)]">
                         {t('shell.sidebar.noMatchingTags')}
@@ -1600,7 +1605,7 @@ function SidebarContent({
                     </div>
                   ) : (
                     <ul className="space-y-0.5" role="list">
-                      {visibleTags.map((tag) => (
+                      {tagSectionState.visibleTags.map((tag) => (
                         <li key={`sb-t:${tag.name}`} className="group relative flex items-center">
                           <button
                             type="button"
@@ -1684,15 +1689,33 @@ function SidebarContent({
                     </ul>
                   )}
 
-                  {hasMoreTags && (
+                  {tagSectionState.canToggleExpand && (
                     <button
                       type="button"
-                      onClick={() => setShowAllTags((prev) => !prev)}
-                      className="focus-ring type-meta w-full rounded-[var(--radius-xs)] px-2.5 py-1 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                      aria-expanded={tagSectionState.isExpanded}
+                      onClick={() => {
+                        if (tagSectionState.isExpanded) {
+                          setShowAllTags(false)
+                          setTagQuery('')
+                        } else {
+                          setShowAllTags(true)
+                        }
+                      }}
+                      className="focus-ring type-meta flex min-h-7 w-full items-center gap-1.5 rounded-[var(--radius-xs)] px-2.5 py-1 text-left text-[var(--text-tertiary)] transition-[color,background-color] duration-150 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
-                      {showAllTags
-                        ? t('shell.sidebar.collapseTagsList')
-                        : t('shell.sidebar.showAllTags', { count: filteredTags.length })}
+                      <ChevronDown
+                        aria-hidden="true"
+                        className={cn(
+                          'h-3.5 w-3.5 shrink-0 transition-transform duration-150 motion-reduce:transition-none',
+                          tagSectionState.isExpanded && 'rotate-180',
+                        )}
+                        strokeWidth={1.65}
+                      />
+                      <span className="truncate">
+                        {tagSectionState.isExpanded
+                          ? t('shell.sidebar.collapseTagsList')
+                          : t('shell.sidebar.showAllTags', { count: tags.length })}
+                      </span>
                     </button>
                   )}
                 </div>

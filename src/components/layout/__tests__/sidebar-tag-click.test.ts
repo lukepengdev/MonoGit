@@ -160,4 +160,75 @@ describe('Sidebar tag list rendering and interaction', () => {
     expect(stopPropagation).toHaveBeenCalledTimes(1)
     expect(onOpenTagMenu).toHaveBeenCalledWith(v1, 120, 240, null)
   })
+
+  it('renders all 5 tags without expand toggle or filter input when count is 5', () => {
+    const tags = Array.from({ length: 5 }, (_, idx) =>
+      makeTag({ name: `v0.${5 - idx}.0`, shortHash: `hash00${idx}` }),
+    )
+
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(Sidebar, makeBaseSidebarProps({ tags })),
+      ),
+    )
+
+    expect(capturedTagItems).toHaveLength(5)
+    for (const tag of tags) {
+      expect(html).toContain(tag.name)
+    }
+    expect(html).not.toContain('显示全部')
+    expect(html).not.toContain('筛选标签…')
+  })
+
+  it('shows only first 5 tags by default and hides filter input when count is 8', () => {
+    const tags = Array.from({ length: 8 }, (_, idx) =>
+      makeTag({ name: `v0.${8 - idx}.0`, shortHash: `hash00${idx}` }),
+    )
+
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(Sidebar, makeBaseSidebarProps({ tags })),
+      ),
+    )
+
+    expect(capturedTagItems).toHaveLength(5)
+    for (const tag of tags.slice(0, 5)) {
+      expect(html).toContain(tag.name)
+    }
+    for (const tag of tags.slice(5)) {
+      expect(html).not.toContain(tag.name)
+    }
+    expect(html).toContain('显示全部 8 个标签')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('筛选标签…')
+  })
+
+  it('shows only first 5 tags and hides filter input in default collapsed state when count is 12', () => {
+    const tags = Array.from({ length: 12 }, (_, idx) =>
+      makeTag({ name: `v1.${12 - idx}.0`, shortHash: `hash0${idx.toString().padStart(2, '0')}` }),
+    )
+
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        null,
+        createElement(Sidebar, makeBaseSidebarProps({ tags })),
+      ),
+    )
+
+    expect(capturedTagItems).toHaveLength(5)
+    for (const tag of tags.slice(0, 5)) {
+      expect(html).toContain(tag.name)
+    }
+    for (const tag of tags.slice(5)) {
+      expect(html).not.toContain(tag.name)
+    }
+    expect(html).toContain('显示全部 12 个标签')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('筛选标签…')
+  })
 })

@@ -93,7 +93,7 @@ const zhCnMessages = {
   'shell.sidebar.clearTagFilter': '清除筛选',
   'shell.sidebar.noMatchingTags': '没有匹配的标签',
   'shell.sidebar.showAllTags': '显示全部 {count} 个标签',
-  'shell.sidebar.collapseTagsList': '收起标签列表',
+  'shell.sidebar.collapseTagsList': '收起其余标签',
   'shell.sidebar.tagActionsAria': '{name} 标签操作',
   'shell.sidebar.remotesTitle': '远端',
   'shell.sidebar.addRemoteTooltip': '添加远程仓库',
