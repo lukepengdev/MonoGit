@@ -103,7 +103,7 @@ export function CompareReviewPane({
   onRevealPath,
 }: CompareReviewPaneProps) {
   const { t } = useI18n()
-  const { codeFontSize, uiFontSize } = useTheme()
+  const { codeFontSize, uiFontSize, fontPreference } = useTheme()
   const shortcuts = useShortcuts()
   const lineHeight = codeRowHeight(codeFontSize)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -330,12 +330,20 @@ export function CompareReviewPane({
 
   useLayoutEffect(() => {
     measureHeaderAndScrollbar()
-  }, [measureHeaderAndScrollbar, sessionKey, summary.files.length, uiFontSize, diffMode, rows.length])
+  }, [
+    measureHeaderAndScrollbar,
+    sessionKey,
+    summary.files.length,
+    uiFontSize,
+    fontPreference,
+    diffMode,
+    rows.length,
+  ])
 
   useLayoutEffect(() => {
     virtualizer.measure()
     virtualizer.getTotalSize()
-  }, [virtualizer, codeFontSize, diffMode, wordWrap, rows.length])
+  }, [virtualizer, codeFontSize, fontPreference, diffMode, wordWrap, rows.length])
 
   useLayoutEffect(() => {
     lockedActiveRef.current = null

@@ -23,7 +23,13 @@ import {
   type LocalePreference,
 } from '@/lib/i18n'
 import type { DetectedExternalTools } from '@/lib/tauri'
-import { CODE_FONT_SIZES, UI_FONT_SIZES, useTheme, type ThemeMode } from '@/lib/theme'
+import {
+  CODE_FONT_SIZES,
+  FONT_PREFERENCES,
+  UI_FONT_SIZES,
+  useTheme,
+  type ThemeMode,
+} from '@/lib/theme'
 
 export interface GeneralSectionProps {
   macDesktop: boolean
@@ -67,7 +73,16 @@ export function GeneralSection({
   onSetTerminalPref,
 }: GeneralSectionProps) {
   const { preference, locale, systemLocale, setPreference, t } = useI18n()
-  const { mode, setMode, uiFontSize, setUiFontSize, codeFontSize, setCodeFontSize } = useTheme()
+  const {
+    mode,
+    setMode,
+    uiFontSize,
+    setUiFontSize,
+    codeFontSize,
+    setCodeFontSize,
+    fontPreference,
+    setFontPreference,
+  } = useTheme()
 
   const themeOptions = useMemo(
     () => [
@@ -75,6 +90,15 @@ export function GeneralSection({
       { value: 'light', label: t('settings.appearance.light') },
       { value: 'dark', label: t('settings.appearance.dark') },
     ],
+    [t],
+  )
+
+  const fontPreferenceOptions = useMemo(
+    () =>
+      FONT_PREFERENCES.map((value) => ({
+        value,
+        label: t(`settings.font.family.${value}` as const),
+      })),
     [t],
   )
 
@@ -193,6 +217,20 @@ export function GeneralSection({
               onChange={(next) => {
                 if (next === 'system' || next === 'light' || next === 'dark') {
                   setMode(next as ThemeMode)
+                }
+              }}
+              className="w-full sm:w-44"
+            />
+          </SettingRow>
+          <CardDivider inset />
+          <SettingRow label={t('settings.font.family.label')}>
+            <Select
+              value={fontPreference}
+              options={fontPreferenceOptions}
+              ariaLabel={t('settings.font.family.label')}
+              onChange={(next) => {
+                if (next === 'system' || next === 'project') {
+                  setFontPreference(next)
                 }
               }}
               className="w-full sm:w-44"

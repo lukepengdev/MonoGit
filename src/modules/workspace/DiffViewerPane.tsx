@@ -486,7 +486,7 @@ export function DiffViewerPane({
 }: DiffViewerPaneProps) {
   const { locale, t } = useI18n()
   const shortcuts = useShortcuts()
-  const { codeFontSize } = useTheme()
+  const { codeFontSize, fontPreference } = useTheme()
   const [localIgnoreWhitespace, setLocalIgnoreWhitespace] = useState(false)
   const [localWordWrap, setLocalWordWrap] = useState(false)
   const ignoreWhitespace = controlledIgnoreWhitespace ?? localIgnoreWhitespace
@@ -684,7 +684,7 @@ export function DiffViewerPane({
     return () => {
       active = false
     }
-  }, [])
+  }, [fontPreference])
 
   const showStagedBadge = Boolean(selectedFile?.staged)
   const showUntrackedBadge = Boolean(selectedFile?.status === '?')
@@ -742,9 +742,11 @@ export function DiffViewerPane({
       el && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
         ? window.getComputedStyle(el)
         : null
-    const fontFamily =
-      computed?.fontFamily ||
-      "'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace"
+    const fallbackFontFamily =
+      fontPreference === 'system'
+        ? "ui-monospace, 'SF Mono', Menlo, Consolas, monospace"
+        : "'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace"
+    const fontFamily = computed?.fontFamily || fallbackFontFamily
     const parsedFontSize = computed ? Number.parseFloat(computed.fontSize) : NaN
     const fontSizePx =
       Number.isFinite(parsedFontSize) && parsedFontSize > 0 ? parsedFontSize : codeFontSize
@@ -754,7 +756,14 @@ export function DiffViewerPane({
       pathAvailableWidth,
       (text, isFileName) => measurePathText(text, isFileName, fontFamily, fontSizePx),
     )
-  }, [selectedFile, diff?.origPath, pathAvailableWidth, codeFontSize, fontMeasureTick])
+  }, [
+    selectedFile,
+    diff?.origPath,
+    pathAvailableWidth,
+    codeFontSize,
+    fontPreference,
+    fontMeasureTick,
+  ])
 
   const handleCopyDisplayPath = useCallback(() => {
     if (!selectedFile) return

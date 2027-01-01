@@ -100,7 +100,7 @@ export function SingleFileDiffCanvas({
   overrideContent,
   emptyDiffContent,
 }: SingleFileDiffCanvasProps) {
-  const { codeFontSize } = useTheme()
+  const { codeFontSize, fontPreference } = useTheme()
   const lineHeight = codeRowHeight(codeFontSize)
   const scrollRef = useRef<HTMLDivElement>(null)
 
@@ -156,7 +156,7 @@ export function SingleFileDiffCanvas({
 
   useEffect(() => {
     virtualizer.measure()
-  }, [virtualizer, lineHeight, wordWrap, diffMode, scrollResetKey, rowCount])
+  }, [virtualizer, lineHeight, fontPreference, wordWrap, diffMode, scrollResetKey, rowCount])
 
   const canSearchDiff = Boolean(activeTextDiff && rowCount > 0)
   const find = useDiffFindController({

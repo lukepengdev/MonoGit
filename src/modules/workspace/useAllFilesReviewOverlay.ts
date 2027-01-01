@@ -63,7 +63,7 @@ export function useAllFilesReviewOverlay<
   defaultSummaryHeaderHeight = 120,
 }: UseAllFilesReviewOverlayOptions<TFile, TRow, TIdentity>) {
   const shortcuts = useShortcuts()
-  const { uiFontSize, codeFontSize } = useTheme()
+  const { uiFontSize, codeFontSize, fontPreference } = useTheme()
   const lineHeight = codeRowHeight(codeFontSize)
 
   const isFileExpandedRef = useRef(isFileExpanded)
@@ -127,7 +127,7 @@ export function useAllFilesReviewOverlay<
   useLayoutEffect(() => {
     virtualizer.measure()
     virtualizer.getTotalSize()
-  }, [virtualizer, codeFontSize, diffMode, wordWrap, rows.length])
+  }, [virtualizer, codeFontSize, fontPreference, diffMode, wordWrap, rows.length])
 
   useLayoutEffect(() => {
     pendingJumpIdentityRef.current = null

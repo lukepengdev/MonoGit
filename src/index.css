@@ -209,6 +209,10 @@
     color: var(--text-primary);
   }
 
+  html[data-font='system'] {
+    font-feature-settings: normal;
+  }
+
   body {
     background-color: var(--bg);
     color: var(--text-primary);
