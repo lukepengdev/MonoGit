@@ -179,9 +179,9 @@
   --radius-dialog: 24px;
   --radius-pill: 9999px;
 
-  /* 字体栈 */
-  --font-sans: 'Geist', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  /* 字体栈（默认跟随系统；切换至项目字体时由 :root[data-font='project'] 覆盖） */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 
   /* 字号偏好（由设置 › 外观写入 documentElement 内联样式覆盖） */
   --ui-font-scale: 1;
@@ -276,10 +276,10 @@
   --syn-attr: #D4D4D8;
 }
 
-/* 字体偏好：跟随系统时跳过第三方字体，使用纯系统无衬线与等宽字体栈 */
-:root[data-font='system'] {
-  --font-sans: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;
-  --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+/* 字体偏好：项目字体模式启用内置 JetBrains Mono 与项目无衬线字体栈 */
+:root[data-font='project'] {
+  --font-sans: 'Geist', 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 }
 
 /* Tooltip 轻量入场动画（连续悬停热身态下跳过以保持即时响应） */

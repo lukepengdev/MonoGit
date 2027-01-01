@@ -116,43 +116,43 @@ it('synchronizes the current menu language when an older preference write comple
   expect(setAppLocale).toHaveBeenLastCalledWith('zh-CN')
 })
 
-it('defaults fontPreference to project and applies data-font on mount', async () => {
+it('defaults fontPreference to system and applies data-font on mount', async () => {
   vi.mocked(kvGet).mockResolvedValue(null)
   await mount()
-  expect(theme.fontPreference).toBe('project')
-  expect(document.documentElement.setAttribute).toHaveBeenCalledWith('data-font', 'project')
+  expect(theme.fontPreference).toBe('system')
+  expect(document.documentElement.setAttribute).toHaveBeenCalledWith('data-font', 'system')
 })
 
 it('restores monogit.font from storage unless manually changed before response arrives', async () => {
   vi.mocked(kvGet).mockImplementation(async (key) => {
-    if (key === 'monogit.font') return { value: 'system', isRaw: true }
+    if (key === 'monogit.font') return { value: 'project', isRaw: true }
     return null
   })
   await mount()
-  expect(theme.fontPreference).toBe('system')
-  expect(localStorage.getItem('monogit.font')).toBe('system')
-  expect(document.documentElement.setAttribute).toHaveBeenCalledWith('data-font', 'system')
+  expect(theme.fontPreference).toBe('project')
+  expect(localStorage.getItem('monogit.font')).toBe('project')
+  expect(document.documentElement.setAttribute).toHaveBeenCalledWith('data-font', 'project')
 
   act(() => root.unmount())
   vi.clearAllMocks()
-  localStorage.setItem('monogit.font', 'system')
+  localStorage.setItem('monogit.font', 'project')
   root = createRoot(document.createElement('div'))
 
   let finish!: () => void
   const pending = new Promise<void>((resolve) => { finish = resolve })
   vi.mocked(kvGet).mockImplementation(async (key) => {
     await pending
-    if (key === 'monogit.font') return { value: 'system', isRaw: true }
+    if (key === 'monogit.font') return { value: 'project', isRaw: true }
     return null
   })
   await mount()
   act(() => {
-    theme.setFontPreference('project')
+    theme.setFontPreference('system')
   })
   await act(async () => finish())
-  expect(theme.fontPreference).toBe('project')
-  expect(localStorage.getItem('monogit.font')).toBe('project')
-  expect(document.documentElement.setAttribute).toHaveBeenLastCalledWith('data-font', 'project')
+  expect(theme.fontPreference).toBe('system')
+  expect(localStorage.getItem('monogit.font')).toBe('system')
+  expect(document.documentElement.setAttribute).toHaveBeenLastCalledWith('data-font', 'system')
 })
 
 it('persists valid fontPreference changes and ignores invalid values', async () => {
@@ -161,18 +161,18 @@ it('persists valid fontPreference changes and ignores invalid values', async () 
   vi.mocked(document.documentElement.setAttribute).mockClear()
 
   act(() => {
-    theme.setFontPreference('system')
+    theme.setFontPreference('project')
   })
-  expect(theme.fontPreference).toBe('system')
-  expect(localStorage.getItem('monogit.font')).toBe('system')
-  expect(document.documentElement.setAttribute).toHaveBeenCalledWith('data-font', 'system')
-  expect(kvSet).toHaveBeenCalledExactlyOnceWith('monogit.font', 'system', true)
+  expect(theme.fontPreference).toBe('project')
+  expect(localStorage.getItem('monogit.font')).toBe('project')
+  expect(document.documentElement.setAttribute).toHaveBeenCalledWith('data-font', 'project')
+  expect(kvSet).toHaveBeenCalledExactlyOnceWith('monogit.font', 'project', true)
 
   vi.mocked(kvSet).mockClear()
   act(() => {
     theme.setFontPreference('invalid' as never)
   })
-  expect(theme.fontPreference).toBe('system')
-  expect(localStorage.getItem('monogit.font')).toBe('system')
+  expect(theme.fontPreference).toBe('project')
+  expect(localStorage.getItem('monogit.font')).toBe('project')
   expect(kvSet).not.toHaveBeenCalled()
 })

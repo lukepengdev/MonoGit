@@ -25,7 +25,7 @@ export const CODE_FONT_SIZES: readonly number[] = [12, 13, 14, 15, 16]
 export const FONT_PREFERENCES: readonly FontPreference[] = ['system', 'project']
 const UI_FONT_SCALE: Record<UiFontSize, number> = { small: 0.93, default: 1, large: 1.07 }
 const DEFAULT_CODE_FONT_SIZE = 13
-const DEFAULT_FONT_PREFERENCE: FontPreference = 'project'
+const DEFAULT_FONT_PREFERENCE: FontPreference = 'system'
 
 function isValidThemeMode(value: unknown): value is ThemeMode {
   return value === 'system' || value === 'light' || value === 'dark'
