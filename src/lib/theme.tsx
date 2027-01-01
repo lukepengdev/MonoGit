@@ -13,15 +13,19 @@ import { isTauriRuntime, kvGet, kvSet } from './tauri'
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type ResolvedTheme = 'light' | 'dark'
 export type UiFontSize = 'small' | 'default' | 'large'
+export type FontPreference = 'system' | 'project'
 
 const THEME_STORAGE_KEY = 'monogit.theme'
 const UI_FONT_SIZE_KEY = 'monogit.uiFontSize'
 const CODE_FONT_SIZE_KEY = 'monogit.codeFontSize'
+const FONT_PREFERENCE_KEY = 'monogit.font'
 
 export const UI_FONT_SIZES: readonly UiFontSize[] = ['small', 'default', 'large']
 export const CODE_FONT_SIZES: readonly number[] = [12, 13, 14, 15, 16]
+export const FONT_PREFERENCES: readonly FontPreference[] = ['system', 'project']
 const UI_FONT_SCALE: Record<UiFontSize, number> = { small: 0.93, default: 1, large: 1.07 }
 const DEFAULT_CODE_FONT_SIZE = 13
+const DEFAULT_FONT_PREFERENCE: FontPreference = 'project'
 
 function isValidThemeMode(value: unknown): value is ThemeMode {
   return value === 'system' || value === 'light' || value === 'dark'
@@ -29,6 +33,10 @@ function isValidThemeMode(value: unknown): value is ThemeMode {
 
 function isValidUiFontSize(value: unknown): value is UiFontSize {
   return value === 'small' || value === 'default' || value === 'large'
+}
+
+function isValidFontPreference(value: unknown): value is FontPreference {
+  return value === 'system' || value === 'project'
 }
 
 function parseCodeFontSize(value: unknown): number | null {
@@ -75,6 +83,11 @@ function applyResolvedTheme(resolved: ResolvedTheme): void {
   root.style.colorScheme = resolved
 }
 
+function applyFontPreference(pref: FontPreference): void {
+  if (typeof document === 'undefined') return
+  document.documentElement.setAttribute('data-font', pref)
+}
+
 interface ThemeContextValue {
   mode: ThemeMode
   resolvedTheme: ResolvedTheme
@@ -83,6 +96,8 @@ interface ThemeContextValue {
   setUiFontSize: (next: UiFontSize) => void
   codeFontSize: number
   setCodeFontSize: (next: number) => void
+  fontPreference: FontPreference
+  setFontPreference: (next: FontPreference) => void
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null)
@@ -97,6 +112,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const [codeFontSize, setCodeFontSizeState] = useState<number>(
     () => parseCodeFontSize(readLocal(CODE_FONT_SIZE_KEY)) ?? DEFAULT_CODE_FONT_SIZE,
   )
+  const [fontPreference, setFontPreferenceState] = useState<FontPreference>(() => {
+    const saved = readLocal(FONT_PREFERENCE_KEY)
+    return isValidFontPreference(saved) ? saved : DEFAULT_FONT_PREFERENCE
+  })
 
   const resolvedTheme: ResolvedTheme = mode === 'system' ? systemTheme : mode
 
@@ -108,7 +127,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const root = document.documentElement
     root.style.setProperty('--ui-font-scale', String(UI_FONT_SCALE[uiFontSize]))
     root.style.setProperty('--code-font-size', `${codeFontSize}px`)
-  }, [uiFontSize, codeFontSize])
+    applyFontPreference(fontPreference)
+  }, [uiFontSize, codeFontSize, fontPreference])
 
   useEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)')
@@ -147,6 +167,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       setCodeFontSizeState(size)
       writeLocal(CODE_FONT_SIZE_KEY, String(size))
     })
+    restore(FONT_PREFERENCE_KEY, (value) => {
+      if (!isValidFontPreference(value)) return
+      applyFontPreference(value)
+      setFontPreferenceState(value)
+      writeLocal(FONT_PREFERENCE_KEY, value)
+    })
     return () => {
       active = false
     }
@@ -175,6 +201,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     save(CODE_FONT_SIZE_KEY, String(size))
   }, [save])
 
+  const setFontPreference = useCallback((next: FontPreference) => {
+    if (!isValidFontPreference(next)) return
+    applyFontPreference(next)
+    setFontPreferenceState(next)
+    save(FONT_PREFERENCE_KEY, next)
+  }, [save])
+
   const value = useMemo(
     () => ({
       mode,
@@ -184,8 +217,20 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       setUiFontSize,
       codeFontSize,
       setCodeFontSize,
+      fontPreference,
+      setFontPreference,
     }),
-    [mode, resolvedTheme, setMode, uiFontSize, setUiFontSize, codeFontSize, setCodeFontSize],
+    [
+      mode,
+      resolvedTheme,
+      setMode,
+      uiFontSize,
+      setUiFontSize,
+      codeFontSize,
+      setCodeFontSize,
+      fontPreference,
+      setFontPreference,
+    ],
   )
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>

@@ -19,6 +19,8 @@
         if (codeSize >= 12 && codeSize <= 16) {
           document.documentElement.style.setProperty('--code-font-size', codeSize + 'px')
         }
+        var fontPref = localStorage.getItem('monogit.font') === 'system' ? 'system' : 'project'
+        document.documentElement.dataset.font = fontPref
 
         var localePref = localStorage.getItem('monogit.locale') || 'system'
         var resolvedLocale = 'zh-CN'
